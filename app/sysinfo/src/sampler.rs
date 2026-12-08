@@ -13,7 +13,7 @@ use std::{
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use sysinfo::Components;
-use sysinfo::{Disks, MINIMUM_CPU_UPDATE_INTERVAL, Networks, System};
+use sysinfo::{Disks, MINIMUM_CPU_UPDATE_INTERVAL, Networks, Pid, ProcessesToUpdate, System};
 
 use crate::error::Result;
 
@@ -179,7 +179,7 @@ impl Sampler {
   /// What the table leaves out of a process, as of the last read. `None`
   /// when the process is gone, or is not one the platform lets be seen.
   pub fn process_detail(&self, pid: u32) -> Option<ProcDetail> {
-    let proc = self.system.process(sysinfo::Pid::from_u32(pid))?;
+    let proc = self.system.process(Pid::from_u32(pid))?;
     let path = |path: Option<&Path>| {
       path.map_or_else(String::new, |path| path.to_string_lossy().into_owned())
     };
@@ -225,9 +225,7 @@ impl Sampler {
 
     self.system.refresh_cpu_usage();
     self.system.refresh_memory();
-    self
-      .system
-      .refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    self.system.refresh_processes(ProcessesToUpdate::All, true);
     self.disk_li.refresh(true);
     self.net_li.refresh(false);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

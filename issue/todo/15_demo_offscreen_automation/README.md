@@ -6,7 +6,7 @@
 |---|---|---|
 | 1501 | [DevTools 远程调试与 `devtools` 特性](./1501_devtools_remote_debug.md) | 0203 |
 | 1502 | [离屏渲染 `offscreen`：不上屏出帧与截图](./1502_offscreen.md) | 0203 |
-| 1503 | [`web0_cdp`：DevTools 协议客户端](./1503_web0_cdp.md) | 无 |
+| 1503 | [`web0_cdp`：DevTools 协议客户端](../../done/15_demo_offscreen_automation/1503_web0_cdp.md) | 无 |
 | 1504 | [`web0-cdp run`：离屏启动与脚本化视觉测试](./1504_visual_script.md) | 1501, 1502, 1503 |
 | 1505 | [参考应用 sysinfo：系统信息面板与 `sysinfo` 插件](../../ing/15_demo_offscreen_automation/1505_app_sysinfo.md) | 0303, 0306 |
 | 1506 | [10 个目标的出图矩阵与视觉回归](./1506_target_matrix.md) | 1504, 1505, 1406, 0803, 0903 |

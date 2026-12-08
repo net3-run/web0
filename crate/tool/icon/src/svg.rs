@@ -7,6 +7,7 @@ use std::{
   time::UNIX_EPOCH,
 };
 
+use fontdb::{Database, Source};
 use image::{Rgba, RgbaImage};
 use resvg::{
   render,
@@ -149,11 +150,11 @@ static FONT: OnceLock<Font> = OnceLock::new();
 
 fn font() -> &'static Font {
   FONT.get_or_init(|| {
-    let mut db = fontdb::Database::new();
+    let mut db = Database::new();
     db.load_system_fonts();
     let mut path_li = Vec::new();
     for face in db.faces() {
-      if let fontdb::Source::File(path) = &face.source {
+      if let Source::File(path) = &face.source {
         path_li.push((path, face.index));
       }
     }
@@ -201,7 +202,7 @@ impl Logo {
     let tree = Tree::from_str(
       text,
       &Options {
-        fontdb: font.map_or_else(|| Arc::new(fontdb::Database::new()), |font| font.db.clone()),
+        fontdb: font.map_or_else(|| Arc::new(Database::new()), |font| font.db.clone()),
         ..Options::default()
       },
     )?;

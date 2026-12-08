@@ -1,0 +1,23 @@
+[package]
+name = "web0_cdp"
+homepage = "https://atomgit.com/net3/web0/blob/main/crate/dev/cdp/README.md"
+description = "The DevTools protocol client of web0: commands and events over the loopback, in one thread"
+keywords = ["webview", "chromium", "devtools", "cdp", "web0"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "web0-cdp"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22.1"
+fastrand = "2.5.0"
+sha1 = { version = "0.11.0", default-features = false }
+sonic-rs = "0.5.12"
+thiserror = "2.0.21"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
