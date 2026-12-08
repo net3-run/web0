@@ -41,5 +41,5 @@
 
 ## 五、验收标准与执行命令
 
-- `engine/src/third_party/ninja/ninja -C engine/out/<build_key> blink_webview:blink_client` 产出客户端，连续启停 3 次无崩溃。
+- `engine/src/third_party/ninja/ninja -C engine/out/<build_key> web0:web0` 产出客户端，连续启停 3 次无崩溃。
 - `bun patch.js --check` 里 singleProcess 规则集为空或全部未打。

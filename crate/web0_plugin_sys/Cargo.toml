@@ -1,0 +1,10 @@
+[package]
+name = "web0-plugin-sys"
+homepage = "https://atomgit.com/net3/web0/blob/main/crate/web0_plugin_sys/README.md"
+description = "Raw C ABI declarations of the web0 plugin interface, matching embed/include/web0_plugin.h field by field"
+keywords = ["webview", "chromium", "blink", "plugin", "v8"]
+categories = []
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true

@@ -10,7 +10,7 @@
 
 ## 二、核心设计与规范要求
 
-1. 统一手法：`sub_modules` 过滤对应的 Blink 模块，IDL 清单同步删行；`content/browser/BUILD.gn` 里对应的 sources 段与依赖用 `wrapGuard` 包进 `blink_wv_<特性>`；content 公开头仍引用的入口补最小空桩，约定与 0605 一致，模块被过滤的 DOM 入口不暴露，只裁后端的 API 保留并拒绝服务。
+1. 统一手法：`sub_modules` 过滤对应的 Blink 模块，IDL 清单同步删行；`content/browser/BUILD.gn` 里对应的 sources 段与依赖用 `wrapGuard` 包进 `web0_<特性>`；content 公开头仍引用的入口补最小空桩，约定与 0605 一致，模块被过滤的 DOM 入口不暴露，只裁后端的 API 保留并拒绝服务。
 2. `webauthn`：过滤 `credentialmanagement` 模块，`navigator.credentials` 随之不暴露；收走 `content/browser/webauth` 与 `//components/webauthn/core/browser`、`//device/fido`。通行密钥登录已经普及，它进 `preset-standard`。
 3. `download`：Blink 侧没有独立模块，`download` 属性在 core；裁 `content/browser/download` 与 `//components/download/database`、`//components/download/public/common`。客户端不提供下载处理时页面照常可用，它进 `preset-standard`。
 4. `push` 与 `background-sync`：都建立在 Service Worker 上，特性表里两者都依赖 `service-worker`。收走 `content/browser/push_messaging`、`background_sync`、`background_fetch` 与三个模块。推送需要推送服务，后台同步会让 Service Worker 在后台联网，默认都不开。

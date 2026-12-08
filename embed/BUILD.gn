@@ -1,22 +1,22 @@
-# The embedding layer of blink_webview in the build graph of Chromium. The
-# link engine/src/blink_webview, made by script/chromiumSync.js, puts this
-# directory at //blink_webview, and `root_extra_deps` in args.gn adds the
+# The embedding layer of web0 in the build graph of Chromium. The
+# link engine/src/web0, made by script/chromiumSync.js, puts this
+# directory at //web0, and `root_extra_deps` in args.gn adds the
 # group at the bottom to the root target of the build.
 
 import("//build/buildflag_header.gni")
-import("blink_wv.gni")
-import("blink_wv_flag.gni")
+import("web0.gni")
+import("web0_flag.gni")
 
-# BUILDFLAG(BLINK_WV_<FEATURE>) for the C++ of the layer and for the patched
-# files of upstream, one per build argument of blink_wv.gni.
-buildflag_header("blink_wv_buildflags") {
-  header = "blink_wv_buildflags.h"
-  flags = blink_wv_flag_li
+# BUILDFLAG(WEB0_<FEATURE>) for the C++ of the layer and for the patched
+# files of upstream, one per build argument of web0.gni.
+buildflag_header("web0_buildflags") {
+  header = "web0_buildflags.h"
+  flags = web0_flag_li
 }
 
 # The engine behind the layer: what the C++ of the layer includes and links.
 # The sources of the layer join it with the cards after 0201.
-source_set("blink_webview_core") {
+source_set("web0_core") {
   public_deps = [
     "//content/public/app",
     "//content/public/browser",
@@ -50,7 +50,7 @@ source_set("blink_webview_core") {
   ]
 }
 
-group("blink_webview") {
-  # The client target `blink_client` is added by 0201.
-  deps = [ ":blink_wv_buildflags" ]
+group("web0") {
+  # The client target `web0` is added by 0201.
+  deps = [ ":web0_buildflags" ]
 }

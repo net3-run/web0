@@ -13,9 +13,9 @@ import { ERR_OS, gclientText, stepLi, targetOsLi } from './syncPlan.js'
 // Brings `engine/` to the release tag of `engine/chromium.ver`: the plan of
 // `syncPlan.js`, run with its output on the terminal.
 
-const // `embed/` becomes //blink_webview of the build graph through this link in
+const // `embed/` becomes //web0 of the build graph through this link in
   // the source root: GN cannot mount a directory outside of it.
-  LINK_NAME = 'blink_webview',
+  LINK_NAME = 'web0',
   LINK_TARGET = '../../embed',
   ERR_CMD = 6, // a git or gclient command failed
   // Where depot_tools comes from, for a machine that has none.

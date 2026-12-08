@@ -29,7 +29,7 @@
 
 export const TIER_CORE = 0, // `embed/` only, upstream is untouched
   TIER_A = 1, // an upstream `declare_args` argument
-  TIER_B = 2, // a patch hands a hard coded value to `blink_wv_*`
+  TIER_B = 2, // a patch hands a hard coded value to `web0_*`
   TIER_C = 3, // a patch deep in Blink core, `//net` or Skia
   TIER_RUN = 4, // a policy of the embedding layer
   FEATURE_LI = [

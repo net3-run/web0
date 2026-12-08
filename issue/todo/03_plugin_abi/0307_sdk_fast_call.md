@@ -1,7 +1,7 @@
 # 0307 快速调用：V8 Fast API 与回退
 
-目标包: embed, blink-plugin-derive
-目标文件: ./embed/plugin/fast_call.h, ./embed/plugin/fast_call.cc, ./crate/blink_plugin_derive/src/fast.rs
+目标包: embed, web0-plugin-derive
+目标文件: ./embed/plugin/fast_call.h, ./embed/plugin/fast_call.cc, ./crate/web0_plugin_derive/src/fast.rs
 前置依赖: 0303, 0306
 
 ## 一、闭环目标
@@ -19,7 +19,7 @@
 4. 签名约定：首参固定是接收者，末参可选 `FastApiCallbackOptions*`，单字节字符串按指针传。宏生成的 Rust 快速入口是 `extern "C"`，与标签数组一一对应。
 5. 二进制按普通 V8 值传入，入口里用 0305 的同一个宿主函数解包。
 6. 出错：快速入口里抛出后返回全零值。抛出点之前不能有副作用，否则回退到慢路径时会执行两次。
-7. 选择：`#[blink_plugin::function(fast)]` 显式开启。参数或返回类型不满足时编译期报错并说明原因，不悄悄降级。
+7. 选择：`#[web0_plugin::function(fast)]` 显式开启。参数或返回类型不满足时编译期报错并说明原因，不悄悄降级。
 8. 同一个函数的快速入口与慢入口共用一个 `FunctionTemplate`，不另建模板（0302 第 6 条的缓存）。
 9. 先核实项：V8 缓存类型信息时要求它有静态存储期，所以按标签构造的 `CFunctionInfo` 要放进进程期的表，不能放在栈上。
 10. 首参接收者对应的内部字段指针，写入与读取都用 V8 给快速调用规定的那个 tag。
@@ -48,4 +48,4 @@
 
 ## 五、验收标准与执行命令
 
-- `cargo test -p blink-plugin-derive` 与宿主测试目标里上述用例全绿，基准数据已登记。
+- `cargo test -p web0-plugin-derive` 与宿主测试目标里上述用例全绿，基准数据已登记。

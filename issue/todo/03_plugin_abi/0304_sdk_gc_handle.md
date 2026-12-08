@@ -1,7 +1,7 @@
 # 0304 GC：句柄、终结器与上下文状态
 
-目标包: embed, blink-plugin
-目标文件: ./embed/plugin/handle.h, ./embed/plugin/handle.cc, ./crate/blink_plugin/src/handle.rs
+目标包: embed, web0-plugin
+目标文件: ./embed/plugin/handle.h, ./embed/plugin/handle.cc, ./crate/web0_plugin/src/handle.rs
 前置依赖: 0303
 
 ## 一、闭环目标
@@ -36,4 +36,4 @@ Rust 侧持有的 JS 值有明确的寿命：要留住就换成句柄，由 V8 �
 
 ## 五、验收标准与执行命令
 
-- `cargo test -p blink-plugin` 与宿主测试目标里上述用例全绿。
+- `cargo test -p web0-plugin` 与宿主测试目标里上述用例全绿。

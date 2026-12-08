@@ -1,4 +1,4 @@
-# blink_webview
+# web0
 
 把 Chromium 剪成一个客户端：去掉地址栏、书签这些只属于浏览器的东西，加载本地文件或网址就能启动，网页表现和 Chrome 一致。五个平台都是单进程多线程。
 
@@ -14,7 +14,7 @@
 |---|---|
 | `embed/` | 客户端与插件宿主，挂进内核构建图的 C++ 层 |
 | `engine/` | 内核版本、同步配置与源码树 |
-| `crate/` | 插件 SDK 的三个 Rust 包：`blink-plugin-sys`、`blink-plugin`、`blink-plugin-derive` |
+| `crate/` | 插件 SDK 的三个 Rust 包：`web0-plugin-sys`、`web0-plugin`、`web0-plugin-derive` |
 | `patch/` | 补丁规则，`patch.js` 是入口 |
 | `script/` | 源码同步与构建参数生成器 |
 | `tool/` | 规划、引用与特性的校验工具 |
@@ -61,7 +61,7 @@ bun script/chromiumSync.js --init --sync
 
 `git fetch` 与 `git pull` 默认会递归进子模块。源码树是浅检出，取回的提交指向一个它没有的指针时，git 会去 Chromium 的远端取那个提交，能卡上几分钟。`./init.sh` 与 `--init` 把本仓库的 `fetch.recurseSubmodules` 设为 `false`，这个开关只认本地配置，写进 `.gitmodules` 无效。
 
-- `--init`：建源码树、远端、源码根里指向 `embed/` 的软链 `src/blink_webview` 与 `engine/.gclient`。
+- `--init`：建源码树、远端、源码根里指向 `embed/` 的软链 `src/web0` 与 `engine/.gclient`。
 - `--sync`：五步，按 `engine/chromium.ver` 的 tag 浅取，同步依赖，清理残留，跑 hook，初始化树内的 depot_tools；结束时补建软链，`git clean` 会删掉它。
 - `--tag <ver>`：切到另一个发行 tag，并写回 `engine/chromium.ver`。
 - `--target-os <os,...>`：在主机系统之外追加目标平台。
@@ -96,7 +96,7 @@ bun script/gnGen.js --gni
 bun script/gnGen.js --features preset-full,jit --dry-run
 ```
 
-- `--gni`：按特性表重新生成 `embed/blink_wv.gni` 与 `embed/blink_wv_flag.gni`。
+- `--gni`：按特性表重新生成 `embed/web0.gni` 与 `embed/web0_flag.gni`。
 - `--features <a,b,...>`：激活的特性，预设与蕴含自动展开。
 - `--target <triple>`：目标三元组，默认主机。
 - `--dry-run`：只打印构建键与 `args.gn`。不带则写入 `engine/out/<构建键>/args.gn`，随后用源码树自带的 `gn gen` 核对参数，有对不上的以退出码 `5` 结束；源码树未同步时跳过核对。

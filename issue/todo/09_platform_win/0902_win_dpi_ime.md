@@ -38,4 +38,4 @@ Windows 客户端在 Per-Monitor V2 DPI 下跨屏拖拽不错位，TSF 中文输
 
 ## 五、验收标准与执行命令
 
-- x64 与 arm64 各自 `engine/src/third_party/ninja/ninja -C engine/out/<build_key> blink_webview:blink_client` 编通；DPI、IME 与插件端到端测试全过。
+- x64 与 arm64 各自 `engine/src/third_party/ninja/ninja -C engine/out/<build_key> web0:web0` 编通；DPI、IME 与插件端到端测试全过。

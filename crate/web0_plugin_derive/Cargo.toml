@@ -1,0 +1,16 @@
+[package]
+name = "web0-plugin-derive"
+homepage = "https://atomgit.com/net3/web0/blob/main/crate/web0_plugin_derive/README.md"
+description = "Proc macros of the web0 plugin SDK, turning plain Rust functions and structs into plugin entries callable from JavaScript"
+keywords = ["webview", "chromium", "blink", "plugin", "proc-macro"]
+categories = []
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+web0-plugin = { path = "../web0_plugin" }

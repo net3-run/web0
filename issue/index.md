@@ -1,6 +1,6 @@
-# blink_webview 架构与裁剪总纲
+# web0 架构与裁剪总纲
 
-`blink_webview` 是一个基于 Chromium `161.0.8207.0` 的 `//content` 的剪裁版浏览器客户端，加一套把 Rust 函数注入 V8 的插件 SDK。客户端加载本地文件或网址就能启动，默认和 Chrome 一样兼容网页，去掉了 Chrome 的界面层与只为浏览器服务的东西；要更小的体积就按特性自己编译。五个平台都是单进程多线程。插件是 Rust 写的动态库，页面里的 JS 直接调用，支持同步直调、异步与零拷贝的二进制。
+`web0` 是一个基于 Chromium `161.0.8207.0` 的 `//content` 的剪裁版浏览器客户端，加一套把 Rust 函数注入 V8 的插件 SDK。客户端加载本地文件或网址就能启动，默认和 Chrome 一样兼容网页，去掉了 Chrome 的界面层与只为浏览器服务的东西；要更小的体积就按特性自己编译。五个平台都是单进程多线程。插件是 Rust 写的动态库，页面里的 JS 直接调用，支持同步直调、异步与零拷贝的二进制。
 
 ## 一、目标与度量
 
@@ -20,7 +20,7 @@ flowchart LR
   subgraph Page["页面 JS，每个 V8 上下文"]
     NS["blink.<插件>.<函数>"]
   end
-  subgraph Client["客户端 blink_client，C++，挂成 //blink_webview"]
+  subgraph Client["客户端 web0，C++，挂成 //web0"]
     WIN["原生窗口与页面加载"]
     HOST["插件宿主：加载、安装上下文、轮询异步任务"]
   end
@@ -29,11 +29,11 @@ flowchart LR
     NET["//net、存储、媒体"]
   end
   subgraph Plugin["插件动态库，Rust"]
-    SDK["blink-plugin SDK 与过程宏"]
+    SDK["web0-plugin SDK 与过程宏"]
     USER["用户的函数"]
   end
   NS -->|V8 回调| HOST
-  HOST <-->|C ABI，blink_plugin.h| SDK
+  HOST <-->|C ABI，web0_plugin.h| SDK
   USER --- SDK
   WIN --> CONTENT --> NET
 ```
@@ -41,19 +41,19 @@ flowchart LR
 仓库目录不使用英文复数，多值集合用 `_li` 后缀：
 
 ```text
-blink_webview/
-├── Cargo.toml                  # workspace 成员: crate/blink_plugin_sys, crate/blink_plugin, crate/blink_plugin_derive, crate/plugin_example
+web0/
+├── Cargo.toml                  # workspace 成员: crate/web0_plugin_sys, crate/web0_plugin, crate/web0_plugin_derive, crate/plugin_example
 ├── patch.js                    # Bun CLI 主入口 (--apply / --check / --revert)
 ├── patch/                      # 特征锚点补丁模块 (*.js)，lib/ 是规则引擎
 ├── script/                     # 同步与构建脚本的入口 (chromiumSync.js, gnGen.js, build.js)，lib/ 是特性表与它们的函数
 ├── tool/                       # 规划、引用与特性矩阵校验工具的入口，lib/ 是各检查的纯函数
 ├── lib/                        # 全仓脚本共享: path, arg, cmd, md, graph, sha, host, depot
 ├── template/plugin/            # 插件工程模板
-├── embed/                      # 客户端与插件宿主，挂成 //blink_webview
+├── embed/                      # 客户端与插件宿主，挂成 //web0
 │   ├── BUILD.gn
-│   ├── blink_wv.gni            # 全部 blink_wv_* 构建参数，只有 declare_args
-│   ├── blink_wv_flag.gni       # 同一组参数的 buildflag 字符串
-│   ├── include/blink_plugin.h  # 插件 C ABI
+│   ├── web0.gni            # 全部 web0_* 构建参数，只有 declare_args
+│   ├── web0_flag.gni       # 同一组参数的 buildflag 字符串
+│   ├── include/web0_plugin.h  # 插件 C ABI
 │   ├── client/                 # 启动、单进程、窗口、配置、协议、界面处理
 │   ├── plugin/                 # 插件宿主
 │   ├── patch/                  # add 规则复制进源码树的新文件
@@ -63,13 +63,13 @@ blink_webview/
 │   ├── .gclient
 │   ├── chromium.ver            # 钉 Chromium 发行 tag
 │   ├── src/                    # git submodule，指向 AtomGit net3 上的 Chromium fork
-│   │   └── blink_webview -> ../../embed   # 软链，使 embed 成为 //blink_webview
+│   │   └── web0 -> ../../embed   # 软链，使 embed 成为 //web0
 │   ├── patch_state.json        # patch.js 的内容指纹状态
 │   └── out/                    # 按 <build_key> 隔离的 GN/Ninja 构建目录
 ├── crate/
-│   ├── blink_plugin_sys/       # 插件 C ABI 的 Rust 声明
-│   ├── blink_plugin/           # 插件 SDK
-│   ├── blink_plugin_derive/    # 过程宏
+│   ├── web0_plugin_sys/       # 插件 C ABI 的 Rust 声明
+│   ├── web0_plugin/           # 插件 SDK
+│   ├── web0_plugin_derive/    # 过程宏
 │   └── plugin_example/         # 示例插件，兼测试插件
 └── issue/                      # 开发规划总纲与任务卡片
 ```
@@ -78,9 +78,9 @@ blink_webview/
 
 ## 三、Rust Crate 边界与依赖规则
 
-1. `blink-plugin-sys`（`crate/blink_plugin_sys`）：只有 `#[repr(C)]` 的类型、两张函数表与状态码，与 `embed/include/blink_plugin.h` 逐字段对应。不依赖其它 crate。
-2. `blink-plugin`（`crate/blink_plugin`）：安全封装，含 `Env`、值、缓冲、句柄、异步、错误，以及测试用的假宿主。只依赖 `blink-plugin-sys`，不依赖 serde 与 tokio。
-3. `blink-plugin-derive`（`crate/blink_plugin_derive`）：过程宏，只依赖 `blink-plugin`。
+1. `web0-plugin-sys`（`crate/web0_plugin_sys`）：只有 `#[repr(C)]` 的类型、两张函数表与状态码，与 `embed/include/web0_plugin.h` 逐字段对应。不依赖其它 crate。
+2. `web0-plugin`（`crate/web0_plugin`）：安全封装，含 `Env`、值、缓冲、句柄、异步、错误，以及测试用的假宿主。只依赖 `web0-plugin-sys`，不依赖 serde 与 tokio。
+3. `web0-plugin-derive`（`crate/web0_plugin_derive`）：过程宏，只依赖 `web0-plugin`。
 4. `plugin_example`（`crate/plugin_example`）：示例插件，同时是宿主测试的测试插件。
 5. 客户端与插件宿主是 C++，在 GN 构建图里，不经 Rust。脚本遵守 `./skill/js.md`，Rust 遵守 `./skill/rust.md`，代码注释用英文。
 
@@ -90,7 +90,7 @@ blink_webview/
 
 - Core：只改 `embed/`，不动上游。
 - Tier A：上游 `declare_args` 的 GN 参数，零补丁。
-- Tier B：`patch/*.js` 把上游硬编码改成受 `blink_wv_*` 参数控制，或改静态模块清单。
+- Tier B：`patch/*.js` 把上游硬编码改成受 `web0_*` 参数控制，或改静态模块清单。
 - Tier C：深入 Blink core、`//net` 或 Skia 的补丁。
 - Tier A + Tier B：参数是上游的，但单独设了链接不过，要配一个补丁才生效，见第八节第 15、19 条（`wasm`、`websocket`）。
 - 运行期：客户端的策略，不影响编译产物。
@@ -170,7 +170,7 @@ blink_webview/
 
 1. 确定性 `build_key`：`<chromium_ver>-<target_triple>-<sha256_12(sorted_features)>`。参与散列的是全部激活特性去掉预设与 `macos-private-api`，去重排序后以逗号连接；`<chromium_ver>` 取 `engine/chromium.ver` 钉的发行 tag。由 `script/gnGen.js` 计算，测试向量钉在 `script/build_key_vector.json`。
 2. 三步构建：`bun script/chromiumSync.js --init --sync` 拉源码并建软链；`bun patch.js --apply` 按锚点打补丁；`bun script/build.js --features <列表>` 生成 `args.gn`、跑 `gn gen` 与 `ninja`，两个工具都取源码树自带的版本（0201）。没有预构建产物，每个开发者从源码构建，输出目录按 `build_key` 隔离，同一特性组合增量编译。
-3. `args.gn` 由四部分组成：共享基线与永久剔除清单（`script/lib/baseGn.js`，0401）、每个特性一条 `blink_wv_*`、挂载行 `root_extra_deps`、按目标平台生效的参数。`use_thin_lto` 不写，客户端由 GN 做最终链接，取上游 official 构建的默认值。
+3. `args.gn` 由四部分组成：共享基线与永久剔除清单（`script/lib/baseGn.js`，0401）、每个特性一条 `web0_*`、挂载行 `root_extra_deps`、按目标平台生效的参数。`use_thin_lto` 不写，客户端由 GN 做最终链接，取上游 official 构建的默认值。
 4. 平台约束在生成前执行：目标是 iOS 而激活特性含 `jit`，以数值错误码终止，`jit-baseline` 蕴含 `jit` 所以一并被拒；`wasm` 开而没有 TurboFan 时自动加 `v8_enable_drumbrake`。
 5. 补丁常驻，特性开关只改 `args.gn`，不按特性重新打补丁。同步会清掉补丁，所以每次同步之后都要重新 `--apply`。
 
@@ -179,8 +179,8 @@ blink_webview/
 | 平台 | 客户端形态 | 窗口宿主 | 合成路径 | 插件库形态 |
 |---|---|---|---|---|
 | macOS | app bundle | `views::Widget` 承载 `WebContentsView` | IOSurface 加 CAMetalLayer 加 Dawn Metal | `.dylib`；启用 Hardened Runtime 且加载第三方签名的库时，要 `disable-library-validation` 授权 |
-| Windows | `blink_client.exe` 加资源 | `views::Widget` | DirectComposition 加 Dawn D3D | `.dll` |
-| Linux | `blink_client` 加资源 | `views::Widget`，X11 会话，Wayland 待定 | dmabuf 加 Dawn Vulkan | `.so` |
+| Windows | `web0.exe` 加资源 | `views::Widget` | DirectComposition 加 Dawn D3D | `.dll` |
+| Linux | `web0` 加资源 | `views::Widget`，X11 会话，Wayland 待定 | dmabuf 加 Dawn Vulkan | `.so` |
 | Android | APK：一个 Activity 加 `libclient.so` | `ui::ViewAndroid` 加 SurfaceControl | SurfaceControl 直连 Viz | `lib/<abi>/` 下的 `.so`，随 APK 分发 |
 | iOS | App 包：UIKit 外壳加 Blink，无 JIT | `UIView` | Dawn Metal | 随包签名的 framework，不支持裸 `.dylib` |
 
@@ -194,10 +194,10 @@ blink_webview/
 ## 七、`patch.js` 特征自动打补丁与 AtomGit 子仓升级流程
 
 1. 所有脚本遵守 `./skill/js.md`：`#!/usr/bin/env -S bun` 开头，禁用 `class`、`function` 与 `.then()`，用 `import.meta.dirname`、`@1-/read`、`@3-/write`、合并 `const`、列表 `_li` 后缀与数值错误码。
-2. 补丁常驻，按源码特征锚点而非行号编写。每条规则声明 `file`、`anchor`（字面字符串或正则）、`expect`（期望命中次数，默认 `1`）、`op`（`OP_*` 数值常量）与载荷 `with`、`guard` 或 `from`。补丁把上游硬编码改成受 `blink_wv_*` 参数控制，特性开关只改 `args.gn`，不重打补丁。规则登记在 `patch/lib/ruleRegistry.js` 的 `MODULE_LI`，同一文件上的规则按顺序链式套用。
+2. 补丁常驻，按源码特征锚点而非行号编写。每条规则声明 `file`、`anchor`（字面字符串或正则）、`expect`（期望命中次数，默认 `1`）、`op`（`OP_*` 数值常量）与载荷 `with`、`guard` 或 `from`。补丁把上游硬编码改成受 `web0_*` 参数控制，特性开关只改 `args.gn`，不重打补丁。规则登记在 `patch/lib/ruleRegistry.js` 的 `MODULE_LI`，同一文件上的规则按顺序链式套用。
 3. 幂等状态记在 `engine/patch_state.json`：按规则保存打补丁前后的文件 SHA-256 与源码 tag，新增文件的 `before` 与删除文件的 `after` 记为 `null`。不在源码里留标记注释，格式化器会把它清掉。
 4. `--check` 把每条规则判为未打、已打或漂移，整棵树必须全未打或全已打；漂移立即返回非零错误码并打印文件、锚点、实际命中次数与上下文。指纹对不上时靠补丁痕迹判定：`replace` 看 `with` 是否在文件里，`insert` 与 `wrapGuard` 看锚点旁边是否已有插入文本或条件编译行，`remove` 不留痕迹则看文件相对 git HEAD 是否有改动。`--apply` 先在内存里跑完全部规则再统一写入；`--revert` 按 `patch_state.json` 记录的路径 `git checkout` 并删除新建文件。
-5. 被补丁的上游文件可以 `import("//blink_webview/blink_wv.gni")`，所以 `blink_wv.gni` 只放 `declare_args`。`//base` 与 `//v8` 不能依赖 `//blink_webview` 的头文件，这两处的 C++ 补丁由被补丁的 `BUILD.gn` 加一个预处理宏来控制（1101）。
+5. 被补丁的上游文件可以 `import("//web0/web0.gni")`，所以 `web0.gni` 只放 `declare_args`。`//base` 与 `//v8` 不能依赖 `//web0` 的头文件，这两处的 C++ 补丁由被补丁的 `BUILD.gn` 加一个预处理宏来控制（1101）。
 6. 升级流水线：`script/chromiumBump.js` 查最新 Stable tag，更新 submodule 与 `chromium.ver`，`gclient sync`，跑 `bun patch.js --check`，修漂移规则后 `--apply`，跑通三个预设的构建与回归后合并。
 
 ## 八、已核实的不成立假设
@@ -215,7 +215,7 @@ blink_webview/
 9. 单进程不是单线程：`DidCreateScriptContext` 是 `RenderFrameObserver` 的回调（`./engine/src/content/public/renderer/render_frame_observer.h:116`），跑在渲染器线程，必须投递回 UI 线程。`ContentRendererClient` 在 161 没有这个方法，worker 的挂载点是 `DidInitializeWorkerContextOnWorkerThread`（`./engine/src/content/public/renderer/content_renderer_client.h:433`）。
 10. 自定义协议钩子的名字是 `CreateNonNetworkNavigationURLLoaderFactory`（`./engine/src/content/public/browser/content_browser_client.h:1851`），不是 `RegisterNonNetworkNavigationURLLoaderFactories`。
 11. `use_on_device_model_service = false` 摘不掉 LiteRT：Blink platform 无条件依赖语言检测（`./engine/src/third_party/blink/renderer/platform/BUILD.gn:1864`），`content/utility` 无条件依赖端侧模型服务（`./engine/src/content/utility/BUILD.gn:62`）。
-12. `enable_pdf = false` 对体积没有意义：`//pdf:pdf` 到 `//content` 没有路径，PDF 查看器是 Chrome 层的插件，`//blink_webview` 的构建闭包里 PDFium 是 0 个目标文件。
+12. `enable_pdf = false` 对体积没有意义：`//pdf:pdf` 到 `//content` 没有路径，PDF 查看器是 Chrome 层的插件，`//web0` 的构建闭包里 PDFium 是 0 个目标文件。
 13. `gn gen` 通过不代表参数生效：没声明的参数只得到一句警告，退出码仍是 0，而且一次只报第一个；声明的参数也可能动不了产物，比如 `enable_trace_logging` 全仓无人读取。核对要看 `gn args --list` 与构建闭包。
 14. `media_use_ffmpeg` 不能单独关：`./engine/src/media/media_options.gni:213` 断言它离不开 Symphonia 解码器，`media_use_symphonia` 得一起关。
 15. `wasm` 不能只靠参数关：`v8_enable_webassembly = false` 之后 V8 不编译 WebAssembly 的 JS 胶水（`./engine/src/v8/BUILD.gn:7117` 在开关之内），Blink 的脚本流式加载器却无条件引用 `v8::WasmModuleCompilation`（`./engine/src/third_party/blink/renderer/bindings/core/v8/script_streamer.cc:1880`），链接报未定义符号（2026-12-08 实测）。

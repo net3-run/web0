@@ -10,7 +10,7 @@
 
 ## 二、核心设计与规范要求
 
-1. 统一手法与 0607 相同：`sub_modules` 过滤模块，IDL 清单同步删行，`content/browser/BUILD.gn` 里对应的后端依赖与 sources 段用 `wrapGuard` 包进 `blink_wv_<特性>`，content 公开头仍引用的入口补最小空桩。
+1. 统一手法与 0607 相同：`sub_modules` 过滤模块，IDL 清单同步删行，`content/browser/BUILD.gn` 里对应的后端依赖与 sources 段用 `wrapGuard` 包进 `web0_<特性>`，content 公开头仍引用的入口补最小空桩。
 2. `gamepad`：`gamepad` 模块与 `//device/gamepad`。Linux 上靠 udev 枚举，`udev` 特性关着时找不到设备；这是运行结果，不写成特性依赖。
 3. `bluetooth`：`bluetooth` 模块、`content/browser/bluetooth` 与 `//device/bluetooth`。Linux 后端由 `use_bluez` 决定，它要求 `use_dbus`，没开 `dbus` 时 API 存在但找不到适配器。
 4. `usb`：WebUSB 与 Web Serial 共用 `//device/usb`，并成一个特性，收走 `webusb`、`serial` 两个模块与 `content/browser/serial`。

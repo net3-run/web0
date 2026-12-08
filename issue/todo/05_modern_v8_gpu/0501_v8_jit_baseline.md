@@ -10,7 +10,7 @@
 
 ## 二、核心设计与规范要求
 
-1. `jit-baseline`（`blink_wv_jit_baseline`）映射 `v8_enable_turbofan = false`；依赖 `jit`（index.md 蕴含），即 `v8_enable_lite_mode = false`。Maglev 由推导链自动关闭（默认值是 `turbofan` 与 CPU 白名单的合取），强设 `v8_enable_maglev = true` 会被断言拦下；Sparkplug 保留（默认 `!v8_jitless`）。
+1. `jit-baseline`（`web0_jit_baseline`）映射 `v8_enable_turbofan = false`；依赖 `jit`（index.md 蕴含），即 `v8_enable_lite_mode = false`。Maglev 由推导链自动关闭（默认值是 `turbofan` 与 CPU 白名单的合取），强设 `v8_enable_maglev = true` 会被断言拦下；Sparkplug 保留（默认 `!v8_jitless`）。
 2. 无 TurboFan 而开 `wasm` 时必须 `v8_enable_drumbrake = true`（0403 的断言规则同样生效），`gnGen.test.js` 固化 `jit-baseline + wasm` 快照。
 3. `v8_enable_turbofan = false` 的实际收益是把发布二进制里的 `v8_compiler` 换成只含 turbofan-disabled.cc 的桩；构建期 mksnapshot 不变——上游注释明说即使 turbofan 未设，mksnapshot 也始终带完整 TurboFan 来生成内建。
 4. Sea-of-Nodes 不可剥离的三处证据（写进本卡，防止后续再立项剥离）：

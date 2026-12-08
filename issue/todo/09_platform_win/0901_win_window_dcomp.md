@@ -38,5 +38,5 @@ Windows（x64 / arm64）上客户端拥有自己的顶层窗口：`views::Widget
 
 ## 五、验收标准与执行命令
 
-- `bun script/build.js --features preset-full,jit`（x64）编通：`engine/src/third_party/ninja/ninja -C engine/out/<build_key> blink_webview:blink_client`；arm64 编通并冒烟。
+- `bun script/build.js --features preset-full,jit`（x64）编通：`engine/src/third_party/ninja/ninja -C engine/out/<build_key> web0:web0`；arm64 编通并冒烟。
 - DirectComposition 渲染、窗口重排、透明两档、焦点与动画测试全过。

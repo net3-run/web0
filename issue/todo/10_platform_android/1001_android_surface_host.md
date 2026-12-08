@@ -1,7 +1,7 @@
 # 1001 Android 视图宿主与单进程客户端
 
 目标包: embed
-目标文件: ./embed/platform/android/client_shell.h, ./embed/platform/android/client_shell.cc, ./embed/platform/android/java/BlinkClientActivity.java, ./embed/platform/android/BUILD.gn
+目标文件: ./embed/platform/android/client_shell.h, ./embed/platform/android/client_shell.cc, ./embed/platform/android/java/Web0Activity.java, ./embed/platform/android/BUILD.gn
 前置依赖: 0203, 0503
 
 ## 一、闭环目标
@@ -14,7 +14,7 @@ Android（`aarch64-v8a` 与 `x86_64`）上以 `shared_library("libclient")` 产�
 2. 挂载原语：161 已删 `ContentViewCore`。Java 外壳构造 `ui.base.WindowAndroid`（`WindowAndroid.java:336`），native 侧 `WindowAndroid::WindowAndroid(JNIEnv*)`（`window_android.cc:99`）接管；它是 ViewAndroid 树的根（`window_android.h:45-46`）。`RenderWidgetHostViewAndroid` 自持 `mutable ui::ViewAndroid view_`（`render_widget_host_view_android.h:753`），用 `AddChild`（`view_android.h:144`）接进树，触控经 `EventForwarder`（`view_android.h:141`）转发。
 3. 渲染面：不走 android_webview 的 DrawFunctor/HWUI 桥，直连 Viz。复用 content 的 `AndroidSurfaceControlCompositor`（继承 `viz::HostDisplayClient`，`android_surface_control_compositor.cc:26-28`）并自己完成 `CompositorImpl` 的接线；SurfaceControl 可用时优先，否则退 `ANativeWindow`，GLES 兜底路径保留。图形栈是 0503 的 Graphite + Dawn，本卡只验 Android 侧出图。
 4. 单进程开关与桌面一致（0202）：命令行注入 `switches::kSingleProcess`（`content_switches.cc:649`）并显式调 `RenderProcessHost::SetRunRendererInProcess(true)`（`render_process_host_impl.cc:5281`）；`child_process_launcher_helper_android.cc:79-81` 的 CHECK 保证单进程不进子进程 launcher。渲染器跑在 `Chrome_InProcRendererThread`（`in_process_renderer_thread.cc:30`），GPU 是进程内独立线程（`in_process_gpu_thread.h:21`）。上游把单进程定位为测试模式、Android WebView 产品默认多进程，本产品仍选单进程，无崩溃隔离的风险沿用 0202 的声明。
-5. 不引入 `android_webview` 的 glue 层：目标只依赖 `//content`，挂在 `//blink_webview` 下。
+5. 不引入 `android_webview` 的 glue 层：目标只依赖 `//content`，挂在 `//web0` 下。
 
 ## 三、测试
 
@@ -40,4 +40,4 @@ Android（`aarch64-v8a` 与 `x86_64`）上以 `shared_library("libclient")` 产�
 
 ## 五、验收标准与执行命令
 
-- `engine/src/third_party/ninja/ninja -C engine/out/<build_key> blink_webview:libclient` 产出 `libclient.so`，随 1003 的 APK 装进 arm64 真机与 x86_64 模拟器；页面首帧在 SurfaceControl 直连路径上屏，logcat 无断言。
+- `engine/src/third_party/ninja/ninja -C engine/out/<build_key> web0:libclient` 产出 `libclient.so`，随 1003 的 APK 装进 arm64 真机与 x86_64 模拟器；页面首帧在 SurfaceControl 直连路径上屏，logcat 无断言。

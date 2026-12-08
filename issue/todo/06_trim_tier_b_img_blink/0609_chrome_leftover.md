@@ -10,7 +10,7 @@
 
 ## 二、核心设计与规范要求
 
-1. `crash-reporter` 是 Core 特性，零补丁。`//content` 的 browser、app、renderer 都不依赖 `//components/crash/core/app`，链接它的只有测试壳 `content/shell`；`//content/browser` 带的只是错误上报的接口。默认不链接，进程的崩溃处理回到系统默认行为；开启时 `embed/BUILD.gn` 按 `blink_wv_crash_reporter` 链接，上传地址与产品标识从 `client.json` 读。单进程里同时装两个崩溃处理器会互相抢异常端口，所以默认关。0401 第 6 条“剔除 crashpad 需要补丁”的前提由此更正。
+1. `crash-reporter` 是 Core 特性，零补丁。`//content` 的 browser、app、renderer 都不依赖 `//components/crash/core/app`，链接它的只有测试壳 `content/shell`；`//content/browser` 带的只是错误上报的接口。默认不链接，进程的崩溃处理回到系统默认行为；开启时 `embed/BUILD.gn` 按 `web0_crash_reporter` 链接，上传地址与产品标识从 `client.json` 读。单进程里同时装两个崩溃处理器会互相抢异常端口，所以默认关。0401 第 6 条“剔除 crashpad 需要补丁”的前提由此更正。
 2. 永久剔除、不设特性，API 缺失时网页自行回退到普通流程：
    - Payment Request：`payments` 模块、`content/browser/payments` 与 `//components/payments/mojom`、`//components/payments/content/icon`。
    - FedCM：`content/browser/webid`，它需要浏览器掌握身份提供方的账号。

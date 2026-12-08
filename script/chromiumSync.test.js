@@ -149,7 +149,7 @@ test('--init creates the source tree, the link and .gclient without a network', 
     await gitOf(src_dir)('remote', 'get-url', 'origin')
   ]).toEqual([true, [0, CHROMIUM_GIT]])
   // The link sits in the source root: GN resolves // from there.
-  expect(await readlink(join(src_dir, 'blink_webview'))).toBe('../../embed')
+  expect(await readlink(join(src_dir, 'web0'))).toBe('../../embed')
   expect(await read(join(engine_dir, '.gclient'))).toBe(
     gclientText(CHROMIUM_GIT, [HOST_OS, 'android', 'ios'])
   )
@@ -192,7 +192,7 @@ test('a sync brings the link of the source root back', async () => {
     bin_dir = join(base, 'bin'),
     depot_dir = join(src_dir, 'third_party', 'depot_tools'),
     log_path = join(base, 'sync.log'),
-    link_path = join(src_dir, 'blink_webview'),
+    link_path = join(src_dir, 'web0'),
     // Stub git and gclient: every call is logged, `git clean` drops the link
     // like the real one does, `rev-parse` goes on to the real git.
     stub = async (path, body_li) => {
@@ -212,8 +212,8 @@ test('a sync brings the link of the source root back', async () => {
     'echo "git $*" >> "$SYNC_LOG"',
     'case "$1" in',
     '  rev-parse) exec "' + Bun.which('git') + '" "$@" ;;',
-    '  clean) [ -e blink_webview ] && echo "clean: link was there" >> "$SYNC_LOG"',
-    '    /bin/rm -f blink_webview ;;',
+    '  clean) [ -e web0 ] && echo "clean: link was there" >> "$SYNC_LOG"',
+    '    /bin/rm -f web0 ;;',
     'esac'
   ])
   await stub(join(depot_dir, 'gclient'), ['echo "gclient $*" >> "$SYNC_LOG"'])
@@ -229,7 +229,7 @@ test('a sync brings the link of the source root back', async () => {
     ])
   ).toEqual([0, ''])
   // The clean of the third step took the link, the end of the sync put it
-  // back: the build graph needs it for //blink_webview.
+  // back: the build graph needs it for //web0.
   const log = await read(log_path)
   expect(log).toContain('clean: link was there')
   expect(log.indexOf('git clean -ffd')).toBeLessThan(
@@ -343,7 +343,7 @@ test('the command line prints the plan and touches nothing', async () => {
     '# --init\n(..) $ git config --local fetch.recurseSubmodules false\n'
   )
   // Both --init and --sync leave the link in the source root.
-  expect(out).toContain('(src) link blink_webview -> ../../embed')
+  expect(out).toContain('(src) link web0 -> ../../embed')
   expect(out.trim().split('\n').at(-1)).toBe(
     'plan only: pass --init --sync to bring the tree to ' + TAG
   )

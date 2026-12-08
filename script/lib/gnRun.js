@@ -45,7 +45,7 @@ const ERR_TARGET = 2, // unknown target triple
     ]
   },
   // Arguments of `args.gn` that `gn` does not declare, or what `gn` failed
-  // on. The `blink_wv_*` arguments live in `embed/blink_wv.gni`: a build file
+  // on. The `web0_*` arguments live in `embed/web0.gni`: a build file
   // loads it once `embed/BUILD.gn` is in the graph, so they are not checked.
   // Returns [0, ''] or [ERR_GN, message].
   gnVerify = async (out_dir, line_li, src_dir) => {
@@ -55,7 +55,7 @@ const ERR_TARGET = 2, // unknown target triple
       bad = line_li
         .flatMap((line) => {
           const hit = line.match(/^([a-z0-9_]+) = /)
-          return hit && !hit[1].startsWith('blink_wv_') && !name_set.has(hit[1])
+          return hit && !hit[1].startsWith('web0_') && !name_set.has(hit[1])
             ? [hit[1]]
             : []
         })

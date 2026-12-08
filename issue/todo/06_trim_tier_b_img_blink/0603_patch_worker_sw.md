@@ -10,7 +10,7 @@
 
 ## 二、核心设计与规范要求
 
-1. modules 列表：`insertAfter` 在 `sub_modules` 后补 `-= [ ".../modules/service_worker" ]` 过滤，受 `blink_wv_service_worker` 控制（0602 同款规则形态）。
+1. modules 列表：`insertAfter` 在 `sub_modules` 后补 `-= [ ".../modules/service_worker" ]` 过滤，受 `web0_service_worker` 控制（0602 同款规则形态）。
 2. IDL：`idl_in_modules.gni` 里 ServiceWorkerGlobalScope / ServiceWorkerRegistration 的扩展 idl 分散在 background_fetch、background_sync、content_index、cookie_store、notifications 各段，`remove` 删行后统一收进开关。
 3. modules 内部反向引用是主要牵连面，引用方清单以 rg `modules/service_worker/` 为准：background_fetch、background_sync、content_index、webusb、hid、payments 不在特性矩阵，随开关整裁；cache_storage、cookie_store、notifications 对应特性保留窗口侧 API，只把 SW global scope 与 registration 胶水类 `wrapGuard` 进条件；`modules_initializer.cc` 与 `exported/web_embedded_worker_impl.cc` 的引用点同样收进条件。
 4. content 侧：`content/browser/BUILD.gn` 的 service_worker 源文件段（百余个文件）与 devtools 的 `service_worker_handler` 生成源整段 `wrapGuard`；`ServiceWorkerContext` 的磁盘注册表初始化随之消失。

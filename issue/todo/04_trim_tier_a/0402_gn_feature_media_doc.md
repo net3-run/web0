@@ -19,7 +19,7 @@
 3. 移除的三条映射及去向：`blink_enable_devtools` 全仓不存在；`enable_spellcheck` 是 spellcheck_build_features.gni 里的普通赋值（整个文件没有 declare_args），`args.gn` 设不进；`enable_web_speech` 不存在，speech 归 0604。devtools 前端资源裁剪与 spellcheck 归 0606 的 `patch/upstreamFlag.js`。
 4. 未开启时的剔除面：`enable_jxl_decoder = false` 摘掉 jxl_image_decoder.cc 与 jxl_rs 依赖；`enable_dav1d_decoder = false` 摘掉 avif_image_decoder.cc 与 crabbyavif 依赖；`media-proprietary` 关闭时 `proprietary_codecs = false`，branding 留在上游默认。
 5. PDF 与打印的真实情况（`gn path` 与构建闭包实测）：
-   - `//pdf:pdf` 到 `//blink_webview` 没有路径，`//content` 只在测试支持里引用 `//pdf:buildflags`。PDF 查看器是 Chrome 层的插件，`//content` 自己不链接 PDFium，所以 `pdf` 关闭是 `//content` 构建的本来状态；`pdf` 开启要做的是客户端自己链接 PDFium 与查看器胶水，归后续卡。
+   - `//pdf:pdf` 到 `//web0` 没有路径，`//content` 只在测试支持里引用 `//pdf:buildflags`。PDF 查看器是 Chrome 层的插件，`//content` 自己不链接 PDFium，所以 `pdf` 关闭是 `//content` 构建的本来状态；`pdf` 开启要做的是客户端自己链接 PDFium 与查看器胶水，归后续卡。
    - 桌面上 `enable_pdf = false` 过不了 `gn gen`：`chrome/browser/pdf/BUILD.gn:9` 无条件断言 `enable_pdf`，打印预览断言 `enable_print_preview`，而它要求 PDF。两个参数要等根构建图的解锁补丁，见 0401。
    - `printing` 的后端 `//printing` 在 `//content` 的链接图里，解锁后 `enable_printing = false` 才能把它与 `skia_support_pdf` 一起摘掉。
 

@@ -49,7 +49,7 @@ const tmpMake = testOf('/tmp/blink-patch-'),
   GN_GUARDED = [
     'source_set("x") {',
     '  sources = [ "a.cc" ]',
-    '  if (blink_wv_webgl) {',
+    '  if (web0_webgl) {',
     '    deps = [ "//skia" ]',
     '  }',
     '}',
@@ -60,14 +60,14 @@ const tmpMake = testOf('/tmp/blink-patch-'),
     file: 'x.cc',
     anchor: '#include "b.h"\n',
     op: OP_INSERT_AFTER,
-    with: '#include "blink_wv.h"\n'
+    with: '#include "web0.h"\n'
   },
   gnGuard = {
     id: 'gn_guard_deps',
     file: 'BUILD.gn',
     anchor: '  deps = [ "//skia" ]\n',
     op: OP_WRAP_GUARD,
-    guard: 'blink_wv_webgl'
+    guard: 'web0_webgl'
   },
   // The root build file of upstream, cut down to the lines the rules
   // anchor on.
@@ -217,7 +217,7 @@ test('apply patches the exact hit, chains the records and writes nothing twice',
     ],
     once = CC.replace(
       '#include "b.h"\n',
-      '#include "b.h"\n#include "blink_wv.h"\n'
+      '#include "b.h"\n#include "web0.h"\n'
     ),
     twice = once.replace('int legacy() { return 1; }\n', ''),
     [code, plan] = await patchApply(
@@ -310,7 +310,7 @@ test('every op patches its hit and records what it did', async () => {
         file: 'x.cc',
         anchor: 'return 2;',
         op: OP_REPLACE,
-        with: 'return blink_wv::two();'
+        with: 'return web0::two();'
       },
       {
         id: 'x_first_include',
@@ -339,7 +339,7 @@ test('every op patches its hit and records what it did', async () => {
     [ST_NONE, ST_NONE, ST_NONE, ST_NONE, ST_NONE]
   ])
   expect(await read(join(root_dir, 'x.cc'))).toBe(
-    '#include "basefirst.h"\n#include "a.h"\n#include "b.h"\n\nint legacy() { return 1; }\nint keep() { return blink_wv::two(); }\n'
+    '#include "basefirst.h"\n#include "a.h"\n#include "b.h"\n\nint legacy() { return 1; }\nint keep() { return web0::two(); }\n'
   )
   expect(await read(join(root_dir, 'BUILD.gn'))).toBe(GN_GUARDED)
   expect(await read(join(root_dir, 'new/added.cc'))).toBe('int added() {}\n')
@@ -360,7 +360,7 @@ test('wrapGuard picks the syntax from the file extension and wraps whole lines',
         file: 'x.cc',
         anchor: 'int legacy() { return 1; }\n',
         op: OP_WRAP_GUARD,
-        guard: 'BUILDFLAG(BLINK_WV_LEGACY)'
+        guard: 'BUILDFLAG(WEB0_LEGACY)'
       },
       { ...gnGuard, anchor: '"//skia"' },
       {
@@ -368,7 +368,7 @@ test('wrapGuard picks the syntax from the file extension and wraps whole lines',
         file: 'y.cc',
         anchor: '  int legacy();\n',
         op: OP_WRAP_GUARD,
-        guard: 'BUILDFLAG(BLINK_WV_LEGACY)'
+        guard: 'BUILDFLAG(WEB0_LEGACY)'
       }
     ]
   await write(join(root_dir, 'y.cc'), 'class Foo {\n  int legacy();\n};\n')
@@ -381,11 +381,11 @@ test('wrapGuard picks the syntax from the file extension and wraps whole lines',
   )
   expect(code).toBe(0)
   expect(await read(join(root_dir, 'x.cc'))).toBe(
-    '#include "a.h"\n#include "b.h"\n\n#if BUILDFLAG(BLINK_WV_LEGACY)\nint legacy() { return 1; }\n#endif\nint keep() { return 2; }\n'
+    '#include "a.h"\n#include "b.h"\n\n#if BUILDFLAG(WEB0_LEGACY)\nint legacy() { return 1; }\n#endif\nint keep() { return 2; }\n'
   )
   expect(await read(join(root_dir, 'BUILD.gn'))).toBe(GN_GUARDED)
   expect(await read(join(root_dir, 'y.cc'))).toBe(
-    'class Foo {\n  #if BUILDFLAG(BLINK_WV_LEGACY)\n  int legacy();\n  #endif\n};\n'
+    'class Foo {\n  #if BUILDFLAG(WEB0_LEGACY)\n  int legacy();\n  #endif\n};\n'
   )
   // The anchor outlives its guard, so the guard itself is the marker.
   expect(
@@ -406,9 +406,9 @@ test('a rule anchors on what an earlier rule wrote into the same file', async ()
       {
         id: 'x_define',
         file: 'x.cc',
-        anchor: '#include "blink_wv.h"\n',
+        anchor: '#include "web0.h"\n',
         op: OP_INSERT_AFTER,
-        with: '#define BLINK_WV 1\n'
+        with: '#define WEB0 1\n'
       }
     ]
   // On disk the second anchor is nowhere, in the plan it is right there.
@@ -422,7 +422,7 @@ test('a rule anchors on what an earlier rule wrote into the same file', async ()
   expect(await read(join(root_dir, 'x.cc'))).toBe(
     CC.replace(
       '#include "b.h"\n',
-      '#include "b.h"\n#include "blink_wv.h"\n#define BLINK_WV 1\n'
+      '#include "b.h"\n#include "web0.h"\n#define WEB0 1\n'
     )
   )
 })
@@ -529,7 +529,7 @@ test('after an upgrade a rule is judged by its anchor or by what it left', async
         file: 'x.cc',
         anchor: 'int legacy() { return 1; }',
         op: OP_REPLACE,
-        with: 'int legacy() { return blink_wv::one(); }'
+        with: 'int legacy() { return web0::one(); }'
       },
       addInclude,
       {
@@ -537,7 +537,7 @@ test('after an upgrade a rule is judged by its anchor or by what it left', async
         file: 'x.cc',
         anchor: 'int keep() { return 2; }\n',
         op: OP_WRAP_GUARD,
-        guard: 'BUILDFLAG(BLINK_WV_KEEP)'
+        guard: 'BUILDFLAG(WEB0_KEEP)'
       },
       { ...gnGuard, op: OP_REMOVE }
     ],
@@ -704,7 +704,7 @@ test('an added file edited by a later rule stays applied', async () => {
         file: 'added.cc',
         anchor: 'return 1;',
         op: OP_REPLACE,
-        with: 'return blink_wv::version();'
+        with: 'return web0::version();'
       }
     ],
     file = join(root_dir, 'added.cc'),
@@ -720,7 +720,7 @@ test('an added file edited by a later rule stays applied', async () => {
   // The file is the template plus the edit: neither fingerprint matches,
   // the applied edit is what marks the add as applied.
   expect([await read(file), await planOf(await stateOf(state_path))]).toEqual([
-    'int version() { return blink_wv::version(); }\n',
+    'int version() { return web0::version(); }\n',
     both(ST_DONE)
   ])
   // The template moved on: the new one goes over the file and the edit
@@ -729,7 +729,7 @@ test('an added file edited by a later rule stays applied', async () => {
   expect(await planOf(await stateOf(state_path))).toEqual(both(ST_NONE))
   await patchApply(rule_li, root_dir, embed_dir, state_path, '')
   expect(await read(file)).toBe(
-    '// v2\nint version() { return blink_wv::version(); }\n'
+    '// v2\nint version() { return web0::version(); }\n'
   )
   // The tree kept its patches, the state file did not come along.
   await rm(state_path)
@@ -753,7 +753,7 @@ test('an added file edited by a later rule stays applied', async () => {
   )
   expect([code, stateLi(plan)]).toEqual([0, [ST_DONE, ST_DONE, ST_NONE]])
   expect(await read(file)).toBe(
-    '// v2\n#define NOTE 1\nint version() { return blink_wv::version(); }\n'
+    '// v2\n#define NOTE 1\nint version() { return web0::version(); }\n'
   )
   // A file of another origin is not ours, even where its anchor is found.
   await write(file, 'int upstream() { return 1; }\n')
@@ -780,7 +780,7 @@ test('the CLI loads a module, reports and exits with the matching code', async (
     module_path,
     "export const rule_li = [{ id: 'x_add_include', file: 'x.cc', anchor: '#include \"b.h\"\\n', op: " +
       OP_INSERT_AFTER +
-      ', with: \'#include "blink_wv.h"\\n\' }]\n'
+      ', with: \'#include "web0.h"\\n\' }]\n'
   )
   // The listed module loads as well, so the tree carries its anchors.
   const mount_li = (await import('./buildMount.js')).rule_li,
@@ -885,7 +885,7 @@ test('the mount module keeps the Chrome groups out of an embedding build', async
     line_li.slice(line_li.indexOf('if (root_extra_deps != []) {')).slice(0, 7)
   ).toEqual([
     'if (root_extra_deps != []) {',
-    '  group("blink_webview_root") {',
+    '  group("web0_root") {',
     '    deps = root_extra_deps',
     '  }',
     '}',

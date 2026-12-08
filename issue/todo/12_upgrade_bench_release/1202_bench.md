@@ -16,7 +16,7 @@
    - 插件调用开销：同步慢路径、同步快速调用（0307）、异步（0306）、缓冲入参与出参（0305）四类，各 10 万次，取 p50/p99。
    - JS 得分：Speedometer / JetStream 子集，按 `jit` 关（纯 Ignition）、`jit-baseline`（只留 Sparkplug）、`jit` 开（Sparkplug + Maglev + TurboFan）三档；iOS 只参与 `jit` 关档。
    - 常驻内存：RSS。
-2. 采集脚本一套跑全平台：macOS、Linux（x86_64 与 arm64）、Windows（x64 与 arm64）、Android（1004）、iOS（1104）；输入是 0803、0903、1004、1104 产出的 `blink_client` 与各基线文件。
+2. 采集脚本一套跑全平台：macOS、Linux（x86_64 与 arm64）、Windows（x64 与 arm64）、Android（1004）、iOS（1104）；输入是 0803、0903、1004、1104 产出的 `web0` 与各基线文件。
 3. 文档引用按 `./skill/bench.md`：表格、图与数字的写法照办，引用必须指向 `./issue/bench_summary.md` 的数据行。
 4. 数据必须真实采集：来自本机或测试机的真实跑测日志，脚本同时输出原始数据文件与汇总表，严禁估算或捏造。
 5. 体积维度多一档代码生成：默认 `-O2` 与 `opt-size` 的 `-Os`（0401 定义）；起点是 0201 在 macOS 上首次实测的最小组合数字。

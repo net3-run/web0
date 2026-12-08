@@ -10,10 +10,10 @@
 
 ## 二、核心设计与规范要求
 
-1. `modules/BUILD.gn` 的 `sub_modules` 是静态列表，`allow_circular_includes_from` 直接引用整个列表，逐条 `remove` 行会牵连环引用声明；改用 `insertAfter` 在列表后补 GN 过滤 `sub_modules -= [...]`，受 `blink_wv_storage_*` 控制，五个存储各一条规则。模块映射：`storage-indexeddb`→indexeddb、`storage-local`→storage、`storage-cookie`→cookie_store、`storage-cache`→cache_storage、`storage-opfs`→file_system_access。
+1. `modules/BUILD.gn` 的 `sub_modules` 是静态列表，`allow_circular_includes_from` 直接引用整个列表，逐条 `remove` 行会牵连环引用声明；改用 `insertAfter` 在列表后补 GN 过滤 `sub_modules -= [...]`，受 `web0_storage_*` 控制，五个存储各一条规则。模块映射：`storage-indexeddb`→indexeddb、`storage-local`→storage、`storage-cookie`→cookie_store、`storage-cache`→cache_storage、`storage-opfs`→file_system_access。
 2. `bindings/idl_in_modules.gni` 的 `static_idl_files_in_modules` 是纯静态列表，`remove` 删对应 idl 行后统一收进开关，与 GN 过滤联动。
 3. core 不反向 include 这些模块（rg 零命中），牵连在 modules 内部：indexeddb 被 storage_access 的 `StorageAccessHandle`、buckets 的 `storage_bucket.cc`、`modules_initializer.cc` 与 bindings 的 `v8_binding_for_modules.cc` include。storage_access、buckets 不在特性矩阵，其引用点随 `storage-indexeddb` 一并收进条件裁掉。
-4. content 桥接：`content/browser/BUILD.gn` 的 public_deps 无条件含 `//content/browser/indexed_db`，包 `blink_wv_storage_indexeddb` 条件；其余存储的 content 后端以 rg 清单为准补同类规则。
+4. content 桥接：`content/browser/BUILD.gn` 的 public_deps 无条件含 `//content/browser/indexed_db`，包 `web0_storage_indexeddb` 条件；其余存储的 content 后端以 rg 清单为准补同类规则。
 5. `document.cookie` 基础通道在 core，不在本卡；`storage-cookie` 只裁 CookieStore API。WebSQL、AppCache 已在 161 上游删除，无残留可裁。
 
 ## 三、测试

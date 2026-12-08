@@ -12,7 +12,7 @@
 
 1. `net-http` 运行期策略：客户端的 `ContentClient::AddAdditionalSchemes` 只登记 `app://`（0205 的协议工厂）；不创建 http(s) 的 URLLoaderFactory，fetch/XHR 到 http(s) 返回 `ERR_DISALLOWED_URL_SCHEME` 类错误。`//net` 的 HTTP、HTTP2、DNS、缓存代码照常编译链接，省体积靠链接器死代码消除，不做编译期剥离。
 2. BoringSSL 剔不掉：`//base` 无条件 public_deps boringssl（sha1 等原语），`base/rand_util.h` 直接 include openssl 头。剥离 HTTP/TLS 需大改 net/BUILD.gn 并处理 `//services/network`、`//content` 的深度耦合，记为长期项，不在本卡验收。
-3. `http3-quic` 补丁：net/BUILD.gn 没有任何 QUIC 条件块，quic/ 目录源与 http_stream_pool 的 QUIC 尝试路径都在无条件 sources。规则：sources 条目 `remove` 后按 `blink_wv_http3_quic` 条件块加回，调用点 `wrapGuard` 包 `#if !BUILDFLAG(BLINK_WV_HTTP3_QUIC)`；引用点横跨 `//net` 与 `//services/network`，以 rg `quic` 清单为准逐个处理。
+3. `http3-quic` 补丁：net/BUILD.gn 没有任何 QUIC 条件块，quic/ 目录源与 http_stream_pool 的 QUIC 尝试路径都在无条件 sources。规则：sources 条目 `remove` 后按 `web0_http3_quic` 条件块加回，调用点 `wrapGuard` 包 `#if !BUILDFLAG(WEB0_HTTP3_QUIC)`；引用点横跨 `//net` 与 `//services/network`，以 rg `quic` 清单为准逐个处理。
 
 ## 三、测试
 

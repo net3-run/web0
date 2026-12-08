@@ -37,4 +37,4 @@
 
 ## 五、验收标准与执行命令
 
-- `engine/src/third_party/ninja/ninja -C engine/out/<build_key> blink_webview:blink_client` 后，集成测试全绿。
+- `engine/src/third_party/ninja/ninja -C engine/out/<build_key> web0:web0` 后，集成测试全绿。

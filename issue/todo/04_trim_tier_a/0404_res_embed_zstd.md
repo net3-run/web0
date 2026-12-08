@@ -10,7 +10,7 @@
 
 ## 二、核心设计与规范要求
 
-1. pak 内嵌样板取自 headless：`HEADLESS_USE_EMBEDDED_RESOURCES` 下 `InitializeResourceBundle` 先 `InitSharedInstanceWithBuffer` 再紧跟 `AddDataPackFromBuffer`，两步必须连续完成；ResourceBundle 非线程安全，只能在启动单线程阶段调用。构建侧由 repack 汇总各组件 pak，`embedded_resource_pack_data` 用 embed_data.py 生成 C 数组。`patch/resEmbed.js` 以特征锚点把这套机制移植到 `//blink_webview`：只随启用特性打包必需 pak，未启 `devtools` 不含 devtools_resources。
+1. pak 内嵌样板取自 headless：`HEADLESS_USE_EMBEDDED_RESOURCES` 下 `InitializeResourceBundle` 先 `InitSharedInstanceWithBuffer` 再紧跟 `AddDataPackFromBuffer`，两步必须连续完成；ResourceBundle 非线程安全，只能在启动单线程阶段调用。构建侧由 repack 汇总各组件 pak，`embedded_resource_pack_data` 用 embed_data.py 生成 C 数组。`patch/resEmbed.js` 以特征锚点把这套机制移植到 `//web0`：只随启用特性打包必需 pak，未启 `devtools` 不含 devtools_resources。
 2. ICU 没有内存加载 API，`base/i18n` 只暴露两种入口：数据编入二进制（`ICU_UTIL_DATA_STATIC`）或文件 fd 映射（`InitializeICUWithFileDescriptor`）。`icudtl.dat` 是否落盘由 `icu_use_data_file` 决定（mac 侧打包逻辑显式判它），headless 样板直接置 false 把数据烘进二进制。本卡同样写 `icu_use_data_file = false`；zstd 内嵌解压后走 memfd/临时文件的 fd 路径兜底，与 Android 从 APK assets 拿 fd 的用法同构。`icu_use_data_file` 的上游默认值在 third_party/icu（DEPS 仓库），同步后核实再收敛措辞。
 3. V8 snapshot：`v8_use_external_startup_data = false` 时 mksnapshot 生成 snapshot.cc 编入二进制，产物不含 snapshot_blob.bin；上游默认 `!is_ios`，全平台显式写 false。
 4. `embed/res/res_loader.cc` 启动时一次性 zstd 解压：pak 直接 `AddDataPackFromBuffer`；ICU 走 fd；snapshot 无运行期动作。解压失败以数值错误码终止启动，不静默回退外置文件。

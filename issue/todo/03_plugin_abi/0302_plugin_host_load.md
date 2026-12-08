@@ -16,7 +16,7 @@
 4. 释放用 `WillReleaseScriptContext`。换 document 时 `DidClearWindowObject` 会让主 world 再初始化一次，安装逻辑必须幂等。
 5. `PluginContext` 每个 isolate 的每个上下文一个，挂在 `Context` 的 embedder data 上，回调里用当前上下文取回。它持有这个上下文的全部 Rust 侧状态：待完成的 future、句柄、闭包槽。析构时先通知插件，再在 JS 线程上逐个 drop，最后释放句柄。
 6. 每个函数描述符对应一个 per-isolate 的 `v8::FunctionTemplate`。V8 会把模板缓存到页面结束，重复创建会泄漏，所以模板建一次放进自己的表；每个上下文只取函数再挂到命名空间对象上。模板的 `data` 放描述符的指针。
-7. JS 命名空间是全局的 `blink.<插件名>.<函数名>`，根名字取自客户端配置。
+7. JS 命名空间是全局的 `web0.<插件名>.<函数名>`，根名字取自客户端配置。
 8. 来源白名单：只在来源命中配置的上下文里安装。默认放行 `file://` 与配置的起始来源，跨源子 frame 一律不装。
 9. worker 的来源怎么判定先核实：钩子触发时 worker 全局上的 `location` 是否已经可用。不可用就由创建它的 frame 把许可带过去。
 10. 安全模型写进文档：插件是进程内完全信任的原生代码，单进程没有沙箱隔离，插件崩溃即客户端崩溃。来源白名单是唯一的隔离手段。
@@ -25,9 +25,9 @@
 
 ## 三、测试
 
-- 宿主测试目标 `//blink_webview:blink_plugin_host_test`：不依赖 Blink，直接建 isolate，加载测试插件，跑 JS 片段断言结果。
+- 宿主测试目标 `//web0:web0_plugin_host_test`：不依赖 Blink，直接建 isolate，加载测试插件，跑 JS 片段断言结果。
 - 页面第一行内联脚本调用插件函数成功。
-- 跨源 iframe 里 `blink` 是 `undefined`；worker 里的结果与白名单一致。
+- 跨源 iframe 里 `web0` 是 `undefined`；worker 里的结果与白名单一致。
 - 连续导航 100 次，`PluginContext` 的计数归零。
 
 ## 四、相对参考路径
@@ -51,4 +51,4 @@
 
 ## 五、验收标准与执行命令
 
-- `engine/src/third_party/ninja/ninja -C engine/out/<build_key> blink_webview:blink_client blink_webview:blink_plugin_host_test` 通过，上述测试全绿。
+- `engine/src/third_party/ninja/ninja -C engine/out/<build_key> web0:web0 web0:web0_plugin_host_test` 通过，上述测试全绿。

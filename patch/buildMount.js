@@ -96,7 +96,7 @@ export const rule_li = [
     anchor: 'group("all_rust") {',
     with: [
       'if (root_extra_deps != []) {',
-      '  group("blink_webview_root") {',
+      '  group("web0_root") {',
       '    deps = root_extra_deps',
       '  }',
       '}',

@@ -47,5 +47,5 @@ Linux（x86_64 / arm64）上客户端拥有自己的顶层窗口：`views::Widge
 
 ## 五、验收标准与执行命令
 
-- `bun script/build.js --features preset-minimal` 产出的 `engine/out/<build_key>/args.gn` 含 `ozone_platform_x11 = true`、`ozone_platform_wayland = true`、`ozone_platform = "x11"`；`engine/src/third_party/ninja/ninja -C engine/out/<build_key> blink_webview:blink_client` 编通。
+- `bun script/build.js --features preset-minimal` 产出的 `engine/out/<build_key>/args.gn` 含 `ozone_platform_x11 = true`、`ozone_platform_wayland = true`、`ozone_platform = "x11"`；`engine/src/third_party/ninja/ninja -C engine/out/<build_key> web0:web0` 编通。
 - X11 与 XWayland 下渲染、resize、HiDPI 全部通过，无黑屏或撕裂；原生 Wayland 与 `software-gpu` 兜底的结论记入本卡评论。

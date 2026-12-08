@@ -1,6 +1,6 @@
 # P10 Android 客户端
 
-本工期交付 Android（arm64-v8a 与 x86_64）客户端：`libclient.so` 加一个 Activity 的 Java 外壳，`ui::WindowAndroid` + `ui::ViewAndroid` 挂载、SurfaceControl 直连 Viz、单进程多线程（1001），外壳主线程的 Looper 附着、JNI 与生命周期（1002），`blink_client_apk` 组包与插件 `.so` 随包分发、16 KB 页对齐（1003），真机与模拟器的回归、插件端到端与基线（1004）。插件随 APK 整包分发，不运行期下载。
+本工期交付 Android（arm64-v8a 与 x86_64）客户端：`libclient.so` 加一个 Activity 的 Java 外壳，`ui::WindowAndroid` + `ui::ViewAndroid` 挂载、SurfaceControl 直连 Viz、单进程多线程（1001），外壳主线程的 Looper 附着、JNI 与生命周期（1002），`web0_apk` 组包与插件 `.so` 随包分发、16 KB 页对齐（1003），真机与模拟器的回归、插件端到端与基线（1004）。插件随 APK 整包分发，不运行期下载。
 
 | 编号 | 主题 | 前置依赖 |
 |---|---|---|

@@ -209,18 +209,18 @@ test('args.gn carries the baseline, the target and every feature argument', () =
       '# Off in every feature set, see script/lib/baseGn.js.'
     ),
     gni_at = rest_li.indexOf(
-      '# The build arguments of blink_webview, see embed/blink_wv.gni.'
+      '# The build arguments of web0, see embed/web0.gni.'
     )
   expect(gni_at - purge_at).toBe(1 + PURGE_LI.length)
   expect(rest_li.slice(-2)).toEqual([
     '# The embedding layer joins `gn_all` of the root build file.',
-    'root_extra_deps = [ "//blink_webview:blink_webview" ]'
+    'root_extra_deps = [ "//web0:web0" ]'
   ])
   // Exactly one build argument per feature, none for a preset.
-  const gni_li = rest_li.filter((line) => line.startsWith('blink_wv_'))
+  const gni_li = rest_li.filter((line) => line.startsWith('web0_'))
   expect(
     gni_li.map((line) =>
-      line.split(' ')[0].slice('blink_wv_'.length).replaceAll('_', '-')
+      line.split(' ')[0].slice('web0_'.length).replaceAll('_', '-')
     )
   ).toEqual(
     FEATURE_LI.filter((entry) => !entry.is_preset).map((entry) => entry.feature)
@@ -231,13 +231,13 @@ test('args.gn carries the baseline, the target and every feature argument', () =
       .filter((line) => line.endsWith(' true'))
       .map((line) => line.split(' ')[0])
   ).toEqual([
-    'blink_wv_wasm',
-    'blink_wv_net_http',
-    'blink_wv_img_png',
-    'blink_wv_img_jpeg',
-    'blink_wv_svg',
-    'blink_wv_canvas2d',
-    'blink_wv_storage_local'
+    'web0_wasm',
+    'web0_net_http',
+    'web0_img_png',
+    'web0_img_jpeg',
+    'web0_svg',
+    'web0_canvas2d',
+    'web0_storage_local'
   ])
 })
 
@@ -299,13 +299,11 @@ test('an argument follows its shape in the table', async () => {
     purgeOf = (line_li) =>
       line_li.slice(
         line_li.indexOf(purgeHead) + 1,
-        line_li.indexOf(
-          '# The build arguments of blink_webview, see embed/blink_wv.gni.'
-        )
+        line_li.indexOf('# The build arguments of web0, see embed/web0.gni.')
       ),
     mount_li = [
       '# The embedding layer joins `gn_all` of the root build file.',
-      'root_extra_deps = [ "//blink_webview:blink_webview" ]'
+      'root_extra_deps = [ "//web0:web0" ]'
     ],
     run = (name_li, triple = MAC) => {
       const [head_li, ...rest_li] = argsLi(
@@ -329,13 +327,13 @@ test('an argument follows its shape in the table', async () => {
     purgeHead,
     // Every entry is written for macOS, the scoped ones name it.
     ...PURGE_LI.map(([name, value]) => name + ' = ' + value),
-    '# The build arguments of blink_webview, see embed/blink_wv.gni.',
-    'blink_wv_plain = true',
-    'blink_wv_inverted = false',
-    'blink_wv_branded = true',
-    'blink_wv_switched = false',
-    'blink_wv_phone = false',
-    'blink_wv_desktop = false',
+    '# The build arguments of web0, see embed/web0.gni.',
+    'web0_plain = true',
+    'web0_inverted = false',
+    'web0_branded = true',
+    'web0_switched = false',
+    'web0_phone = false',
+    'web0_desktop = false',
     ...mount_li
   ])
   // On, `phone` keeps the upstream default; `desktop` is off.
@@ -383,15 +381,15 @@ test('an argument follows its shape in the table', async () => {
   // The flags of the generated header: one string per build argument.
   expect(flagGniText(feature_li)).toBe(
     [
-      ...(await read(join(ROOT, 'embed/blink_wv_flag.gni')))
+      ...(await read(join(ROOT, 'embed/web0_flag.gni')))
         .split('\n')
         .slice(0, 6),
-      '  "BLINK_WV_PLAIN=$blink_wv_plain",',
-      '  "BLINK_WV_INVERTED=$blink_wv_inverted",',
-      '  "BLINK_WV_BRANDED=$blink_wv_branded",',
-      '  "BLINK_WV_SWITCHED=$blink_wv_switched",',
-      '  "BLINK_WV_PHONE=$blink_wv_phone",',
-      '  "BLINK_WV_DESKTOP=$blink_wv_desktop",',
+      '  "WEB0_PLAIN=$web0_plain",',
+      '  "WEB0_INVERTED=$web0_inverted",',
+      '  "WEB0_BRANDED=$web0_branded",',
+      '  "WEB0_SWITCHED=$web0_switched",',
+      '  "WEB0_PHONE=$web0_phone",',
+      '  "WEB0_DESKTOP=$web0_desktop",',
       ']',
       ''
     ].join('\n')
@@ -421,16 +419,16 @@ test('args.gn snapshots of the five platforms', () => {
 })
 
 test('the two gni of embed/ are what the table generates', async () => {
-  const text = await read(join(ROOT, 'embed/blink_wv.gni')),
+  const text = await read(join(ROOT, 'embed/web0.gni')),
     entry_li = FEATURE_LI.filter((entry) => !entry.is_preset),
     body_li = text.split('\n').slice(4, -2)
   expect(text).toBe(gniText())
   expect(body_li.length).toBe(entry_li.length)
   expect(
-    body_li.every((line) => /^  blink_wv_[a-z0-9_]+ = false$/.test(line))
+    body_li.every((line) => /^  web0_[a-z0-9_]+ = false$/.test(line))
   ).toBe(true)
   // One `NAME=value` string per build argument, in the same order.
-  const flag_text = await read(join(ROOT, 'embed/blink_wv_flag.gni'))
+  const flag_text = await read(join(ROOT, 'embed/web0_flag.gni'))
   expect(flag_text).toBe(flagGniText())
   expect(flag_text.split('\n').slice(6, -2)).toEqual(
     body_li.map((line) => {
@@ -441,7 +439,7 @@ test('the two gni of embed/ are what the table generates', async () => {
   // The command line writes both and names them.
   expect(await cli('--gni')).toEqual([
     0,
-    'gni: embed/blink_wv.gni, embed/blink_wv_flag.gni\n'
+    'gni: embed/web0.gni, embed/web0_flag.gni\n'
   ])
 })
 
@@ -708,8 +706,8 @@ test('gn checks the arguments once it generated the directory', async () => {
   // An argument `gn` does not declare.
   await writeFile(join(key_dir, 'forget'), 'is_official_build\n')
   expect(await run()).toEqual([5, '✗ [5] is_official_build\n'])
-  // `blink_wv_*` is declared by embed/blink_wv.gni, not in the graph yet.
-  await writeFile(join(key_dir, 'forget'), 'blink_wv_net_http\n')
+  // `web0_*` is declared by embed/web0.gni, not in the graph yet.
+  await writeFile(join(key_dir, 'forget'), 'web0_net_http\n')
   expect((await run())[0]).toBe(0)
   // A `gn gen` that fails is reported in the words of `gn`.
   await writeFile(join(base, 'fail'), '')
