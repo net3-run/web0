@@ -1,0 +1,16 @@
+[package]
+name = "blink-plugin-derive"
+homepage = "https://atomgit.com/net3/blink_webview/blob/main/crate/blink_plugin_derive/README.md"
+description = "Proc macros of the blink_webview plugin SDK, turning plain Rust functions and structs into plugin entries callable from JavaScript"
+keywords = ["webview", "chromium", "blink", "plugin", "proc-macro"]
+categories = []
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+blink-plugin = { path = "../blink_plugin" }

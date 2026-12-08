@@ -1,0 +1,13 @@
+[package]
+name = "blink-plugin"
+homepage = "https://atomgit.com/net3/blink_webview/blob/main/crate/blink_plugin/README.md"
+description = "Plugin SDK of blink_webview: write functions in Rust, build a dynamic library, and the JavaScript of the page calls them directly"
+keywords = ["webview", "chromium", "blink", "plugin", "v8"]
+categories = []
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+blink-plugin-sys = { path = "../blink_plugin_sys" }

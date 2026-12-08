@@ -1,0 +1,727 @@
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { afterEach, expect, test } from 'bun:test'
+import read from '@1-/read'
+import cmdRun from '../tool/lib/cmdRun.js'
+import {
+  FEATURE_LI,
+  IMPLY_LI,
+  LINK_LI,
+  PRESET_LI,
+  TIER_B,
+  TIER_C
+} from './featureTable.js'
+import { BASE_LI, PURGE_LI } from './baseGn.js'
+import {
+  argsLi,
+  buildKey,
+  featureExpand,
+  flagGniText,
+  gniText,
+  targetLi
+} from './gnGen.js'
+
+const ROOT = resolve(import.meta.dirname, '..'),
+  VER = '161.0.8207.0',
+  MAC = 'aarch64-apple-darwin',
+  KEY = '161.0.8207.0-aarch64-apple-darwin-091198ef58ba',
+  // The regression vectors of the build key.
+  VECTOR_LI = JSON.parse(
+    await read(join(import.meta.dirname, 'build_key_vector.json'))
+  ),
+  // Presets and implications come from the feature table.
+  FEATURE_MAP = Object.fromEntries([...PRESET_LI, ...IMPLY_LI]),
+  tmp_li = [],
+  path_backup = process.env.PATH,
+  activeOf = (name_li) => featureExpand(name_li, FEATURE_MAP),
+  // The lines of `args.gn` after the baseline.
+  linesOf = (name_li, triple = MAC) => {
+    const [head_li, ...rest_li] = argsLi(targetLi(triple), activeOf(name_li))
+    return rest_li
+  },
+  // `gnGen.js` on the command line, with the Chromium tag of the vectors.
+  run = async (...arg_li) =>
+    cmdRun(
+      [process.execPath, 'script/gnGen.js', '--ver', VER, ...arg_li],
+      ROOT
+    ),
+  // The same without the compiler cache of the host.
+  cli = (...arg_li) => run('--no-cc-wrapper', ...arg_li),
+  hasLine = (line_li, line) => line_li.includes(line)
+
+afterEach(async () => {
+  for (const dir of tmp_li) await rm(dir, { recursive: true, force: true })
+  tmp_li.length = 0
+  process.env.PATH = path_backup
+})
+
+test('build_key equals the pinned vectors', () => {
+  for (const {
+    chromium_ver,
+    target_triple,
+    feature_li,
+    build_key
+  } of VECTOR_LI)
+    expect(buildKey(chromium_ver, target_triple, feature_li)).toBe(build_key)
+  // The first two vectors differ in order and duplicates only.
+  expect(
+    new Set(VECTOR_LI.slice(0, 2).map((item) => item.build_key)).size
+  ).toBe(1)
+})
+
+test('the build key has no link mode segment', () => {
+  const key = buildKey(VER, MAC, ['preset-minimal', 'jit'])
+  expect(key).toBe(VER + '-' + MAC + '-' + key.split('-').at(-1))
+  expect(key.split('-').at(-1)).toMatch(/^[0-9a-f]{12}$/)
+  expect(key.includes('static') || key.includes('dynamic')).toBe(false)
+})
+
+test('a preset and an implication expand from the table', () => {
+  const active = activeOf(['preset-standard', 'http3-quic'])
+  expect([...active].sort()).toEqual(
+    [
+      'brotli',
+      'canvas2d',
+      'clipboard',
+      'download',
+      'drag-drop',
+      'file-dialog',
+      'http3-quic',
+      'img-gif',
+      'img-jpeg',
+      'img-png',
+      'img-webp',
+      'intl-icu',
+      'net-http',
+      'preset-minimal',
+      'preset-standard',
+      'storage-cache',
+      'storage-cookie',
+      'storage-indexeddb',
+      'storage-local',
+      'svg',
+      'wasm',
+      'web-worker',
+      'webauthn',
+      'websocket',
+      'zstd'
+    ].sort()
+  )
+  // A preset never pulls the JIT, iOS would refuse it.
+  expect(active.has('jit')).toBe(false)
+  expect(activeOf(['webrtc']).has('media-capture')).toBe(true)
+  expect(activeOf(['img-ico']).has('img-bmp')).toBe(true)
+  expect(activeOf(['jit-baseline']).has('jit')).toBe(true)
+})
+
+test('the preset expansion and the implication closure follow the table', () => {
+  const preset_map = new Map(PRESET_LI),
+    imply_map = new Map(IMPLY_LI),
+    // An independent walk over the two lists: a member and an implication
+    // pull in what they name, nothing else.
+    grow = (seed_li) => {
+      const out_set = new Set(seed_li)
+      for (;;) {
+        const next_li = [...out_set].flatMap((name) => [
+          ...(preset_map.get(name) ?? []),
+          ...(imply_map.get(name) ?? [])
+        ])
+        if (next_li.every((name) => out_set.has(name))) return out_set
+        next_li.forEach((name) => out_set.add(name))
+      }
+    }
+  // Every preset expands into exactly what its members pull in.
+  for (const [preset, member_li] of PRESET_LI) {
+    const want = grow(member_li)
+    want.add(preset)
+    expect([...activeOf([preset])].sort()).toEqual([...want].sort())
+    expect(activeOf([preset]).has('jit')).toBe(false)
+  }
+  // Every implication closes over the same walk.
+  for (const [feature, dep_li] of IMPLY_LI) {
+    const want = grow(dep_li)
+    want.add(feature)
+    expect([...activeOf([feature])].sort()).toEqual([...want].sort())
+  }
+})
+
+test('a Rust target triple maps to the GN target', () => {
+  expect([
+    targetLi('aarch64-apple-darwin'),
+    targetLi('x86_64-apple-darwin'),
+    targetLi('x86_64-unknown-linux-gnu'),
+    targetLi('aarch64-unknown-linux-gnu'),
+    targetLi('x86_64-pc-windows-msvc'),
+    targetLi('aarch64-pc-windows-msvc'),
+    targetLi('aarch64-linux-android'),
+    targetLi('x86_64-linux-android'),
+    targetLi('aarch64-apple-ios'),
+    targetLi('aarch64-apple-ios-sim'),
+    targetLi('x86_64-apple-ios')
+  ]).toEqual([
+    ['mac', 'arm64'],
+    ['mac', 'x64'],
+    ['linux', 'x64'],
+    ['linux', 'arm64'],
+    ['win', 'x64'],
+    ['win', 'arm64'],
+    ['android', 'arm64'],
+    ['android', 'x64'],
+    ['ios', 'arm64'],
+    ['ios', 'arm64'],
+    ['ios', 'x64']
+  ])
+  expect([targetLi('mips-elf'), targetLi('armv7-linux-androideabi')]).toEqual([
+    null,
+    null
+  ])
+})
+
+test('args.gn carries the baseline, the target and every feature argument', () => {
+  const [head_li, ...rest_li] = argsLi(
+    targetLi(MAC),
+    activeOf(['preset-minimal', 'svg', 'wasm'])
+  )
+  expect(head_li).toEqual([
+    '# Baseline shared by every feature set.',
+    'is_official_build = true',
+    'is_component_build = false',
+    'symbol_level = 0',
+    'blink_symbol_level = 0',
+    'v8_symbol_level = 0',
+    'chrome_pgo_phase = 0',
+    'dcheck_always_on = false',
+    'treat_warnings_as_errors = false'
+  ])
+  expect(rest_li.slice(0, 4)).toEqual([
+    '# Target.',
+    'target_os = "mac"',
+    'target_cpu = "arm64"',
+    '# Upstream arguments switched by the active features.'
+  ])
+  // In the order of the table: code generation, then V8.
+  expect(rest_li.slice(4, 8)).toEqual([
+    'optimize_for_size = false',
+    'v8_advanced_bigint_algorithms = true',
+    'v8_enable_i18n_support = false',
+    'v8_enable_temporal_support = false'
+  ])
+  expect(hasLine(rest_li, 'v8_enable_lite_mode = true')).toBe(true)
+  expect(hasLine(rest_li, 'v8_enable_webassembly = true')).toBe(true)
+  // The purge, one build argument per feature, then the mount.
+  const purge_at = rest_li.indexOf(
+      '# Off in every feature set, see script/baseGn.js.'
+    ),
+    gni_at = rest_li.indexOf(
+      '# The build arguments of blink_webview, see embed/blink_wv.gni.'
+    )
+  expect(gni_at - purge_at).toBe(1 + PURGE_LI.length)
+  expect(rest_li.slice(-2)).toEqual([
+    '# The embedding layer joins `gn_all` of the root build file.',
+    'root_extra_deps = [ "//blink_webview:blink_webview" ]'
+  ])
+  // Exactly one build argument per feature, none for a preset.
+  const gni_li = rest_li.filter((line) => line.startsWith('blink_wv_'))
+  expect(
+    gni_li.map((line) =>
+      line.split(' ')[0].slice('blink_wv_'.length).replaceAll('_', '-')
+    )
+  ).toEqual(
+    FEATURE_LI.filter((entry) => !entry.is_preset).map((entry) => entry.feature)
+  )
+  // In the order of the table.
+  expect(
+    gni_li
+      .filter((line) => line.endsWith(' true'))
+      .map((line) => line.split(' ')[0])
+  ).toEqual([
+    'blink_wv_wasm',
+    'blink_wv_net_http',
+    'blink_wv_img_png',
+    'blink_wv_img_jpeg',
+    'blink_wv_svg',
+    'blink_wv_canvas2d',
+    'blink_wv_storage_local'
+  ])
+})
+
+test('the V8 tiers write one source argument and DrumBrake when TurboFan is gone', () => {
+  const derived_li = ['v8_jitless', 'v8_enable_sparkplug', 'v8_enable_maglev']
+  derived_li.forEach((line) => {
+    expect(hasLine(linesOf(['preset-standard', 'wasm', 'jit']), line)).toBe(
+      false
+    )
+    expect(
+      hasLine(linesOf(['preset-minimal', 'wasm', 'jit-baseline']), line)
+    ).toBe(false)
+  })
+  // The JIT tier on: TurboFan is there, Wasm needs no interpreter.
+  const jit_li = linesOf(['preset-minimal', 'jit', 'wasm'])
+  expect(hasLine(jit_li, 'v8_enable_lite_mode = false')).toBe(true)
+  expect(hasLine(jit_li, 'v8_enable_drumbrake = true')).toBe(false)
+  // Jitless: lite mode is the single switch, DrumBrake comes with Wasm.
+  const lite_li = linesOf(['preset-minimal', 'wasm'])
+  expect(hasLine(lite_li, 'v8_enable_lite_mode = true')).toBe(true)
+  expect(hasLine(lite_li, 'v8_enable_drumbrake = true')).toBe(true)
+  // The baseline tier keeps Sparkplug and drops TurboFan, Maglev follows.
+  const base_li = linesOf(['preset-minimal', 'jit-baseline', 'wasm'])
+  expect([
+    hasLine(base_li, 'v8_enable_lite_mode = false'),
+    hasLine(base_li, 'v8_enable_turbofan = false'),
+    hasLine(base_li, 'v8_enable_drumbrake = true')
+  ]).toEqual([true, true, true])
+  // Without Wasm the baseline tier writes no interpreter.
+  expect(
+    hasLine(
+      linesOf(['preset-minimal', 'jit-baseline']),
+      'v8_enable_drumbrake = true'
+    )
+  ).toBe(false)
+})
+
+test('an argument follows its shape in the table', async () => {
+  const feature_li = [
+      { feature: 'plain' },
+      { feature: 'inverted', arg_li: [{ name: 'up_inverted', neg: true }] },
+      // A value only while on, the upstream default otherwise.
+      { feature: 'branded', arg_li: [{ name: 'up_branding', on: 'Chrome' }] },
+      { feature: 'preset', is_preset: true },
+      {
+        feature: 'switched',
+        arg_li: [{ name: 'up_switched', on: false, off: true }]
+      },
+      // A value only while off.
+      { feature: 'phone', arg_li: [{ name: 'up_phone', off: false }] },
+      // Nothing on iOS: the upstream default of the platform holds there.
+      {
+        feature: 'desktop',
+        arg_li: [{ name: 'up_desktop', no_os_li: ['ios'] }]
+      }
+    ],
+    purgeHead = '# Off in every feature set, see script/baseGn.js.',
+    // What a platform gets of the purge.
+    purgeOf = (line_li) =>
+      line_li.slice(
+        line_li.indexOf(purgeHead) + 1,
+        line_li.indexOf(
+          '# The build arguments of blink_webview, see embed/blink_wv.gni.'
+        )
+      ),
+    mount_li = [
+      '# The embedding layer joins `gn_all` of the root build file.',
+      'root_extra_deps = [ "//blink_webview:blink_webview" ]'
+    ],
+    run = (name_li, triple = MAC) => {
+      const [head_li, ...rest_li] = argsLi(
+        targetLi(triple),
+        featureExpand(name_li, {}),
+        feature_li,
+        []
+      )
+      return rest_li
+    }
+  expect(run(['plain', 'branded'])).toEqual([
+    '# Target.',
+    'target_os = "mac"',
+    'target_cpu = "arm64"',
+    '# Upstream arguments switched by the active features.',
+    'up_inverted = true',
+    'up_branding = "Chrome"',
+    'up_switched = true',
+    'up_phone = false',
+    'up_desktop = false',
+    purgeHead,
+    // Every entry is written for macOS, the scoped ones name it.
+    ...PURGE_LI.map(([name, value]) => name + ' = ' + value),
+    '# The build arguments of blink_webview, see embed/blink_wv.gni.',
+    'blink_wv_plain = true',
+    'blink_wv_inverted = false',
+    'blink_wv_branded = true',
+    'blink_wv_switched = false',
+    'blink_wv_phone = false',
+    'blink_wv_desktop = false',
+    ...mount_li
+  ])
+  // On, `phone` keeps the upstream default; `desktop` is off.
+  expect(run(['inverted', 'switched', 'phone']).slice(4, 9)).toEqual([
+    'up_inverted = false',
+    'up_switched = false',
+    'up_desktop = false',
+    purgeHead,
+    ...PURGE_LI.slice(0, 1).map(([name, value]) => name + ' = ' + value)
+  ])
+  // `phone` writes nothing while on, `desktop` nothing for iOS.
+  expect(hasLine(run(['phone']), 'up_phone = true')).toBe(false)
+  expect(hasLine(run(['desktop'], 'aarch64-apple-ios'), 'up_desktop')).toBe(
+    false
+  )
+  // The backends of ANGLE, of Dawn and of Tint are macOS only, Linux keeps
+  // its defaults.
+  const scoped_li = PURGE_LI.filter(([, , os_li]) => os_li)
+  expect(scoped_li.length).toBe(6)
+  scoped_li.forEach(([name]) =>
+    expect(hasLine(run(['plain'], 'x86_64-unknown-linux-gnu'), name)).toBe(
+      false
+    )
+  )
+  // A link rule leaves an argument out on a platform it names.
+  const link_li = argsLi(
+    targetLi(MAC),
+    new Set(['plain', 'preset', 'wasm']),
+    feature_li,
+    [
+      {
+        feature: 'plain',
+        with: 'wasm',
+        arg_li: [
+          { name: 'up_link' },
+          { name: 'up_link_mac', no_os_li: ['mac'] }
+        ]
+      }
+    ]
+  )
+  expect([
+    hasLine(link_li, 'up_link = true'),
+    hasLine(link_li, 'up_link_mac = true')
+  ]).toEqual([true, false])
+  // The flags of the generated header: one string per build argument.
+  expect(flagGniText(feature_li)).toBe(
+    [
+      ...(await read(join(ROOT, 'embed/blink_wv_flag.gni')))
+        .split('\n')
+        .slice(0, 6),
+      '  "BLINK_WV_PLAIN=$blink_wv_plain",',
+      '  "BLINK_WV_INVERTED=$blink_wv_inverted",',
+      '  "BLINK_WV_BRANDED=$blink_wv_branded",',
+      '  "BLINK_WV_SWITCHED=$blink_wv_switched",',
+      '  "BLINK_WV_PHONE=$blink_wv_phone",',
+      '  "BLINK_WV_DESKTOP=$blink_wv_desktop",',
+      ']',
+      ''
+    ].join('\n')
+  )
+})
+
+test('a patch tier names the module that carries its switch', () => {
+  expect(
+    FEATURE_LI.filter(
+      (entry) => entry.tier === TIER_B || entry.tier === TIER_C
+    ).every((entry) => entry.module)
+  ).toBe(true)
+  expect(LINK_LI.length).toBeGreaterThan(0)
+})
+
+test('args.gn snapshots of the five platforms', () => {
+  const snap = (triple) =>
+    JSON.stringify(argsLi(targetLi(triple), activeOf(['preset-standard'])))
+  for (const triple of [
+    'aarch64-apple-darwin',
+    'x86_64-unknown-linux-gnu',
+    'x86_64-pc-windows-msvc',
+    'aarch64-linux-android',
+    'aarch64-apple-ios'
+  ])
+    expect(snap(triple)).toMatchSnapshot(triple)
+})
+
+test('the two gni of embed/ are what the table generates', async () => {
+  const text = await read(join(ROOT, 'embed/blink_wv.gni')),
+    entry_li = FEATURE_LI.filter((entry) => !entry.is_preset),
+    body_li = text.split('\n').slice(4, -2)
+  expect(text).toBe(gniText())
+  expect(body_li.length).toBe(entry_li.length)
+  expect(
+    body_li.every((line) => /^  blink_wv_[a-z0-9_]+ = false$/.test(line))
+  ).toBe(true)
+  // One `NAME=value` string per build argument, in the same order.
+  const flag_text = await read(join(ROOT, 'embed/blink_wv_flag.gni'))
+  expect(flag_text).toBe(flagGniText())
+  expect(flag_text.split('\n').slice(6, -2)).toEqual(
+    body_li.map((line) => {
+      const name = line.trim().split(' ')[0]
+      return '  "' + name.toUpperCase() + '=$' + name + '",'
+    })
+  )
+  // The command line writes both and names them.
+  expect(await cli('--gni')).toEqual([
+    0,
+    'gni: embed/blink_wv.gni, embed/blink_wv_flag.gni\n'
+  ])
+})
+
+test('the switches of the table write what their cards verified', () => {
+  // The codecs and the branding of FFmpeg go together.
+  const codec_li = linesOf(['preset-minimal', 'media-proprietary'])
+  expect(
+    ['proprietary_codecs = true', 'ffmpeg_branding = "Chrome"'].map((line) =>
+      hasLine(codec_li, line)
+    )
+  ).toEqual([true, true])
+  // Off, the branding stays at its upstream default.
+  const plain_li = linesOf(['preset-minimal'])
+  expect(hasLine(plain_li, 'proprietary_codecs = false')).toBe(true)
+  expect(plain_li.some((line) => line.startsWith('ffmpeg_branding'))).toBe(
+    false
+  )
+  // The software decoders: FFmpeg for audio and demuxing, libvpx for video.
+  const video_li = linesOf(['preset-minimal', 'media-video'])
+  expect([
+    hasLine(plain_li, 'media_use_ffmpeg = false'),
+    hasLine(plain_li, 'media_use_libvpx = false'),
+    hasLine(plain_li, 'enable_ffmpeg_video_decoders = false'),
+    hasLine(video_li, 'media_use_libvpx = true'),
+    // On, the video decoders of FFmpeg stay with the platform default.
+    video_li.some((line) => line.startsWith('enable_ffmpeg_video_decoders'))
+  ]).toEqual([true, true, true, true, false])
+  // The content filters are named after what is left out.
+  expect(
+    hasLine(
+      linesOf(['preset-minimal', 'brotli']),
+      'disable_brotli_filter = false'
+    )
+  ).toBe(true)
+  // Three backends of WebNN turn together.
+  const webnn_li = linesOf(['preset-minimal', 'webnn'])
+  ;['webnn_use_tflite', 'webnn_use_litert', 'webnn_use_chrome_ml_api'].forEach(
+    (name) => {
+      expect(hasLine(plain_li, name + ' = false')).toBe(true)
+      expect(hasLine(webnn_li, name + ' = true')).toBe(true)
+    }
+  )
+  // Kerberos is not compiled for iOS, the argument is left to the platform.
+  const kerberos = ['preset-minimal', 'kerberos']
+  expect(hasLine(linesOf(kerberos), 'use_kerberos = true')).toBe(true)
+  expect(
+    hasLine(linesOf(kerberos, 'aarch64-apple-ios'), 'use_kerberos = true')
+  ).toBe(false)
+  // The audio decoders of FFmpeg and of Symphonia go together, and the AV1
+  // encoder leaves with video. On, libaom keeps the upstream default.
+  expect([
+    hasLine(plain_li, 'media_use_symphonia = false'),
+    hasLine(plain_li, 'enable_libaom = false'),
+    video_li.some((line) => line.startsWith('enable_libaom'))
+  ]).toEqual([true, true, false])
+  // Code generation for size: upstream takes -O2 and the BigInt algorithms.
+  const size_li = linesOf(['preset-minimal', 'opt-size'])
+  expect([
+    hasLine(size_li, 'optimize_for_size = true'),
+    hasLine(size_li, 'v8_advanced_bigint_algorithms = false'),
+    hasLine(plain_li, 'optimize_for_size = false'),
+    hasLine(plain_li, 'v8_advanced_bigint_algorithms = true')
+  ]).toEqual([true, true, true, true])
+  // The desktop root build asserts these three, they carry no argument.
+  ;['pdf', 'printing', 'software-gpu'].forEach((feature) =>
+    expect(FEATURE_LI.find((entry) => entry.feature === feature).arg_li).toBe(
+      undefined
+    )
+  )
+})
+
+test('every args.gn carries the baseline and the purge, never a removed switch', () => {
+  const gone_li = [
+      'enable_nacl',
+      'use_crashpad',
+      'enable_safe_browsing',
+      'enable_service_discovery',
+      'use_thin_lto'
+    ],
+    scoped_li = PURGE_LI.filter(([, , os_li]) => os_li)
+  for (const triple of [
+    'aarch64-apple-darwin',
+    'x86_64-unknown-linux-gnu',
+    'x86_64-pc-windows-msvc',
+    'aarch64-linux-android',
+    'aarch64-apple-ios'
+  ])
+    for (const name_li of [[], ['preset-full'], ['preset-minimal', 'jit']]) {
+      const line_li = argsLi(targetLi(triple), activeOf(name_li)).flat()
+      expect(line_li.slice(1, 1 + BASE_LI.length)).toEqual(
+        BASE_LI.map(([name, value]) => name + ' = ' + value)
+      )
+      PURGE_LI.forEach(([name, value, os_li]) =>
+        expect(hasLine(line_li, name + ' = ' + value)).toBe(
+          os_li ? os_li.includes(targetLi(triple)[0]) : true
+        )
+      )
+      gone_li.forEach((name) =>
+        expect(line_li.some((line) => line.startsWith(name + ' '))).toBe(false)
+      )
+    }
+  // macOS is the one platform the scoped entries are written for.
+  expect(scoped_li.every(([, , os_li]) => os_li.join() === 'mac')).toBe(true)
+})
+
+test('iOS refuses the JIT before anything is written', async () => {
+  for (const [name_li, feature] of [
+    [['preset-minimal', 'jit'], 'jit'],
+    // The baseline tier implies the JIT.
+    [['preset-minimal', 'jit-baseline'], 'jit']
+  ]) {
+    const [code, out] = await cli(
+      '--target',
+      'aarch64-apple-ios',
+      '--features',
+      name_li.join(','),
+      '--dry-run'
+    )
+    expect([code, out]).toEqual([4, '✗ [4] ' + feature + '\n'])
+  }
+  expect(
+    (
+      await cli(
+        '--target',
+        'aarch64-apple-ios-sim',
+        '--features',
+        'preset-minimal,wasm',
+        '--dry-run'
+      )
+    )[0]
+  ).toBe(0)
+})
+
+test('the command line reports the build key and rejects what it does not know', async () => {
+  const [code, out] = await cli(
+    '--target',
+    MAC,
+    '--features',
+    'preset-minimal',
+    '--dry-run'
+  )
+  expect(code).toBe(0)
+  expect(out.split('\n').slice(0, 4)).toEqual([
+    'build key: ' + VECTOR_LI[0].build_key,
+    '# Generated by script/gnGen.js, do not edit.',
+    '# build key: ' + VECTOR_LI[0].build_key,
+    '# Baseline shared by every feature set.'
+  ])
+  expect([
+    await cli('--features', 'nope', '--dry-run'),
+    await cli('--target', 'mips-elf', '--dry-run'),
+    await cli('--link', 'shared', '--dry-run'),
+    await cli('--bogus'),
+    await cli('--target')
+  ]).toEqual([
+    [3, '✗ [3] nope\n'],
+    [2, '✗ [2] mips-elf\n'],
+    // The link mode is gone with the features it named.
+    [1, expect.stringContaining('unknown option: --link')],
+    [1, expect.stringContaining('unknown option: --bogus')],
+    [1, expect.stringContaining('--target needs a value')]
+  ])
+  // Given twice, the last value of an option wins, as with `--target`.
+  const [, again] = await cli('--cc-wrapper', 'sccache', '--dry-run')
+  expect(again).toContain('cc_wrapper = "sccache"')
+})
+
+test('a run writes args.gn under its build key and names the compiler cache', async () => {
+  const base = await mkdtemp('/tmp/blink-gn-')
+  tmp_li.push(base)
+  // A gn of the host would fail on the empty source dir beside the output.
+  await mkdir(join(base, 'bin'))
+  process.env.PATH = join(base, 'bin')
+  const out_dir = join(base, 'out'),
+    [code, out] = await run(
+      '--target',
+      MAC,
+      '--features',
+      'preset-minimal,wasm',
+      '--cc-wrapper',
+      'sccache',
+      '--out',
+      out_dir,
+      '--src',
+      base
+    )
+  expect(code).toBe(0)
+  const path = join(out_dir, KEY, 'args.gn')
+  expect(out).toBe('build key: ' + KEY + '\nargs: ' + path + '\n')
+  const text = await read(path)
+  expect(text.split('\n').slice(11, 14)).toEqual([
+    '# Compiler cache found on PATH.',
+    'cc_wrapper = "sccache"',
+    '# Target.'
+  ])
+})
+
+test('a missing source root skips the gn check even with a gn on PATH', async () => {
+  const base = await mkdtemp('/tmp/blink-gn-')
+  tmp_li.push(base)
+  const bin_dir = join(base, 'bin')
+  await mkdir(bin_dir)
+  // The check would fail the run if it ever reached this gn.
+  await writeFile(join(bin_dir, 'gn'), '#!/bin/sh\nexit 1\n')
+  await chmod(join(bin_dir, 'gn'), 0o755)
+  process.env.PATH = bin_dir + ':' + path_backup
+  const [code] = await cli(
+    '--target',
+    MAC,
+    '--features',
+    'preset-minimal',
+    '--out',
+    join(base, 'out'),
+    '--src',
+    join(base, 'gone')
+  )
+  expect(code).toBe(0)
+})
+
+test('gn checks the arguments once it generated the directory', async () => {
+  const base = await mkdtemp('/tmp/blink-gn-')
+  tmp_li.push(base)
+  const bin_dir = join(base, 'bin'),
+    src_dir = join(base, 'src'),
+    out_dir = join(base, 'out')
+  await mkdir(bin_dir)
+  await mkdir(src_dir)
+  // A stub of `gn gen <out>` and `gn args <out> --list`: it fails on a
+  // `fail` file beside it, and declares every name args.gn starts with,
+  // less the lines of a `forget` file in the output directory.
+  const stub = join(bin_dir, 'gn')
+  await writeFile(
+    stub,
+    [
+      '#!/bin/sh',
+      '# $1 is `gen` or `args`, $2 the output directory.',
+      'echo "$2" > "' + join(base, 'called') + '"',
+      'if [ -f "' + join(base, 'fail') + '" ]; then',
+      '  echo "ERROR at build arg file:1:1: made up"',
+      '  exit 1',
+      'fi',
+      'grep -o "^[a-z0-9_]*" "$2/args.gn" | {',
+      '  if [ -f "$2/forget" ]; then grep -v -x -F -f "$2/forget"; else cat; fi',
+      '}',
+      'echo "    Current value (from default) = true"',
+      ''
+    ].join('\n')
+  )
+  await chmod(stub, 0o755)
+  process.env.PATH = bin_dir + ':' + path_backup
+  const run = () =>
+      cli(
+        '--target',
+        MAC,
+        '--features',
+        'preset-minimal',
+        '--out',
+        out_dir,
+        '--src',
+        src_dir
+      ),
+    key_dir = join(out_dir, VECTOR_LI[0].build_key)
+  const [ok_code] = await run()
+  expect(ok_code).toBe(0)
+  // The directory of the build key, the same for `gen` and for `args`.
+  expect(await read(join(base, 'called'))).toBe(key_dir + '\n')
+  // An argument `gn` does not declare.
+  await writeFile(join(key_dir, 'forget'), 'is_official_build\n')
+  expect(await run()).toEqual([5, '✗ [5] is_official_build\n'])
+  // `blink_wv_*` is declared by embed/blink_wv.gni, not in the graph yet.
+  await writeFile(join(key_dir, 'forget'), 'blink_wv_net_http\n')
+  expect((await run())[0]).toBe(0)
+  // A `gn gen` that fails is reported in the words of `gn`.
+  await writeFile(join(base, 'fail'), '')
+  expect(await run()).toEqual([
+    5,
+    '✗ [5] ERROR at build arg file:1:1: made up\n'
+  ])
+})

@@ -1,0 +1,8 @@
+[submodule "engine/src"]
+	path = engine/src
+	url = https://atomgit.com/net3/chromium.git
+	# The tree comes in through script/chromiumSync.js, a shallow fetch of one
+	# release tag. A full clone carries the whole history of Chromium.
+	update = none
+	# patch.js works inside the tree, the outer repository only tracks HEAD.
+	ignore = dirty

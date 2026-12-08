@@ -1,0 +1,246 @@
+# blink_webview 架构与裁剪总纲
+
+`blink_webview` 是一个基于 Chromium `161.0.8207.0` 的 `//content` 的剪裁版浏览器客户端，加一套把 Rust 函数注入 V8 的插件 SDK。客户端加载本地文件或网址就能启动，默认和 Chrome 一样兼容网页，去掉了 Chrome 的界面层与只为浏览器服务的东西；要更小的体积就按特性自己编译。五个平台都是单进程多线程。插件是 Rust 写的动态库，页面里的 JS 直接调用，支持同步直调、异步与零拷贝的二进制。
+
+## 一、目标与度量
+
+| 维度 | 目标 | 说明 |
+|---|---|---|
+| 进程模型 | 5 平台统一单进程多线程 | UI、IO、进程内渲染线程、进程内 GPU 线程；没有崩溃隔离 |
+| 网页兼容 | 默认构建与 Chrome 一致 | 默认是 `preset-full,jit`；每个可选特性关一个少一个能力，以行为验收 |
+| 插件调用 | 同步直调、异步、零拷贝 | 慢路径不序列化、不分配；桌面与 Android 的热函数走 V8 快速调用；数字以 1202 为准 |
+| 启动 | 加载本地文件或网址 | 配置是可执行文件旁边的 `client.json`；冷启动数据进 1202 |
+| JIT | 桌面与 Android 开，iOS 禁用 | 三档见第四节；无 JIT 时快速调用不生效，全部走慢路径 |
+| 体积 | 随特性递减 | 基线登记在 0201，每张裁剪卡以产物体积差验收；`opt-size` 再压一档 |
+
+## 二、总体架构与仓库目录规划
+
+```mermaid
+flowchart LR
+  subgraph Page["页面 JS，每个 V8 上下文"]
+    NS["blink.<插件>.<函数>"]
+  end
+  subgraph Client["客户端 blink_client，C++，挂成 //blink_webview"]
+    WIN["原生窗口与页面加载"]
+    HOST["插件宿主：加载、安装上下文、轮询异步任务"]
+  end
+  subgraph Engine["单进程多线程 Chromium 内核"]
+    CONTENT["//content 与 Blink"]
+    NET["//net、存储、媒体"]
+  end
+  subgraph Plugin["插件动态库，Rust"]
+    SDK["blink-plugin SDK 与过程宏"]
+    USER["用户的函数"]
+  end
+  NS -->|V8 回调| HOST
+  HOST <-->|C ABI，blink_plugin.h| SDK
+  USER --- SDK
+  WIN --> CONTENT --> NET
+```
+
+仓库目录不使用英文复数，多值集合用 `_li` 后缀：
+
+```text
+blink_webview/
+├── Cargo.toml                  # workspace 成员: crate/blink_plugin_sys, crate/blink_plugin, crate/blink_plugin_derive, crate/plugin_example
+├── patch.js                    # Bun CLI 主入口 (--apply / --check / --revert)
+├── patch/                      # 按模块拆分的特征锚点补丁 (*.js)，lib/ 为引擎
+├── script/                     # 同步、构建、升级脚本，如 featureTable.js, gnGen.js, build.js
+├── tool/                       # 规划、引用与特性矩阵校验工具
+├── template/plugin/            # 插件工程模板
+├── embed/                      # 客户端与插件宿主，挂成 //blink_webview
+│   ├── BUILD.gn
+│   ├── blink_wv.gni            # 全部 blink_wv_* 构建参数，只有 declare_args
+│   ├── blink_wv_flag.gni       # 同一组参数的 buildflag 字符串
+│   ├── include/blink_plugin.h  # 插件 C ABI
+│   ├── client/                 # 启动、单进程、窗口、配置、协议、界面处理
+│   ├── plugin/                 # 插件宿主
+│   ├── patch/                  # add 规则复制进源码树的新文件
+│   ├── res/                    # 资源装载
+│   └── platform/               # mac / linux / win / android / ios
+├── engine/                     # Chromium 源码与同步配置
+│   ├── .gclient
+│   ├── chromium.ver            # 钉 Chromium 发行 tag
+│   ├── src/                    # git submodule，指向 AtomGit net3 上的 Chromium fork
+│   │   └── blink_webview -> ../../embed   # 软链，使 embed 成为 //blink_webview
+│   ├── patch_state.json        # patch.js 的内容指纹状态
+│   └── out/                    # 按 <build_key> 隔离的 GN/Ninja 构建目录
+├── crate/
+│   ├── blink_plugin_sys/       # 插件 C ABI 的 Rust 声明
+│   ├── blink_plugin/           # 插件 SDK
+│   ├── blink_plugin_derive/    # 过程宏
+│   └── plugin_example/         # 示例插件，兼测试插件
+└── issue/                      # 开发规划总纲与任务卡片
+```
+
+## 三、Rust Crate 边界与依赖规则
+
+1. `blink-plugin-sys`（`crate/blink_plugin_sys`）：只有 `#[repr(C)]` 的类型、两张函数表与状态码，与 `embed/include/blink_plugin.h` 逐字段对应。不依赖其它 crate。
+2. `blink-plugin`（`crate/blink_plugin`）：安全封装，含 `Env`、值、缓冲、句柄、异步、错误，以及测试用的假宿主。只依赖 `blink-plugin-sys`，不依赖 serde 与 tokio。
+3. `blink-plugin-derive`（`crate/blink_plugin_derive`）：过程宏，只依赖 `blink-plugin`。
+4. `plugin_example`（`crate/plugin_example`）：示例插件，同时是宿主测试的测试插件。
+5. 客户端与插件宿主是 C++，在 GN 构建图里，不经 Rust。脚本遵守 `./skill/js.md`，Rust 遵守 `./skill/rust.md`，代码注释用英文。
+
+## 四、原子化特性总矩阵
+
+原子特性默认全部关闭。裁剪机制分四种：
+
+- Core：只改 `embed/`，不动上游。
+- Tier A：上游 `declare_args` 的 GN 参数，零补丁。
+- Tier B：`patch/*.js` 把上游硬编码改成受 `blink_wv_*` 参数控制，或改静态模块清单。
+- Tier C：深入 Blink core、`//net` 或 Skia 的补丁。
+- Tier A + Tier B：参数是上游的，但单独设了链接不过，要配一个补丁才生效，见第八节第 15、19 条（`wasm`、`websocket`）。
+- 运行期：客户端的策略，不影响编译产物。
+
+一个能力进不进矩阵，按三条判定：网页可见、应用可能要也可能不要、能在一条模块族内干净剥离，三条都满足才是可选特性，默认关闭。关掉就大面积坏网页的是核心，始终编入；依赖 Google 后端、`chrome/` 层或商业授权、客户端无从实现的是永久关闭，不设特性。逐类的结论见第九节。
+
+<!-- feature:start -->
+| 类别 | 特性 | 机制 | 裁剪方式 | 负责卡 |
+|---|---|---|---|---|
+| 体积与资源 | `opt-size` | Tier A | `optimize_for_size`：C++ 换 `-Os`、Rust 换 opt-level `s`，上游随之去掉 alloc token 加固；不进预设 | 0401 |
+| | `ext-res` | Core | `embed/res` 外置 mmap，替代 zstd 内嵌 | 0404 |
+| | `intl-icu` | Tier A | `v8_enable_i18n_support` | 0403, 0704 |
+| | `temporal` | Tier A | `v8_enable_temporal_support` | 0403 |
+| 执行引擎 | `jit` | Tier A | `v8_enable_lite_mode = !jit`，`v8_jitless` 与 Sparkplug/Maglev/TurboFan 随之推导 | 0403, 0502 |
+| | `jit-baseline` | Tier A | `v8_enable_turbofan = false`，只留 Sparkplug | 0501 |
+| | `wasm` | Tier A + Tier B | `v8_enable_webassembly`，无 TurboFan 时加 `v8_enable_drumbrake`；Blink 的脚本流式加载器无条件引用 V8 的流式编译类，参数关掉后链接失败，`patch/wasmTrim.js` 把引用包进开关 | 0403, 0502 |
+| | `devtools` | Tier B | `patch/upstreamFlag.js` 只裁前端资源，CDP 后端无条件编译 | 0606 |
+| 网络协议 | `net-http` | 运行期 | 客户端拒绝 `http(s)` scheme；BoringSSL 是 `//base` 硬依赖，无法编译期剔除 | 0701 |
+| | `http3-quic` | Tier C | `patch/netTrim.js`，上游没有 QUIC 编译开关，WebTransport 随它进退 | 0701 |
+| | `websocket` | Tier A + Tier B | `enable_websockets` 只关 `//net` 传输，Blink API 仍在；DevTools 的 HTTP 处理器无条件用 `net::HttpServer`，参数关掉后链接失败，`patch/websocketTrim.js` 把 `//net` 的服务端源文件挪到开关之外 | 0403 |
+| | `webrtc` | Tier B | `patch/blinkMedia.js`，上游已无 `enable_webrtc`；蕴含 `media-capture` | 0604 |
+| | `brotli` / `zstd` | Tier A | `disable_brotli_filter` / `disable_zstd_filter` | 0403 |
+| | `mdns` / `net-reporting` / `kerberos` | Tier A | `enable_mdns` / `enable_reporting` / `use_kerberos`，三个上游在桌面默认开启的网页能力 | 0405 |
+| 图像解码 | `img-png` / `img-jpeg` / `img-webp` / `img-gif` / `img-bmp` / `img-ico` | Tier B | `patch/imgDecoder.js`，六种格式上游无条件编译 | 0601 |
+| | `img-avif` / `img-jxl` | Tier A | `enable_dav1d_decoder` / `enable_jxl_decoder` | 0402 |
+| | `svg` | Tier C | `patch/blinkSvg.js` | 0702 |
+| 图形渲染 | `canvas2d` | Tier C | `patch/blinkCanvas.js` | 0703 |
+| | `webgl` / `webgpu` | Tier B | `patch/blinkMisc.js` | 0605 |
+| | `software-gpu` | Tier A | `enable_swiftshader`，桌面上被根构建图锁住，见第九节 | 0503 |
+| | `webxr` | Tier A | `enable_vr` | 0405 |
+| Worker 存储 | `web-worker` / `shared-worker` | Tier C | `patch/blinkCoreMisc.js`，两者都在 Blink core 的 workers | 0705 |
+| | `service-worker` | Tier B | `patch/blinkWorker.js` | 0603 |
+| | `storage-indexeddb` / `storage-local` / `storage-cookie` / `storage-cache` / `storage-opfs` | Tier B | `patch/blinkStorage.js` | 0602 |
+| | `push` / `background-sync` | Tier B | `patch/blinkIdentity.js` 裁 `content/browser` 的 push_messaging、background_sync、background_fetch 与对应模块 | 0607 |
+| | `prerender` | Tier B | `patch/blinkIdentity.js` 裁 `content/browser/preloading` | 0607 |
+| 音视频 | `web-audio` / `media-audio` / `media-video` | Tier B | `media-audio` 关 `media_use_ffmpeg` 与 `media_use_symphonia`，`media-video` 关 `media_use_libvpx`、`enable_ffmpeg_video_decoders` 与 `enable_libaom`；`patch/blinkMedia.js` 再裁元素与 Web Audio | 0604 |
+| | `media-proprietary` | Tier A | `proprietary_codecs` 加 `ffmpeg_branding = "Chrome"` | 0402 |
+| | `media-capture` / `media-recorder` / `webcodecs` | Tier B | `patch/blinkMedia.js`，采集、录制与编解码是播放之外的三个独立能力 | 0604 |
+| | `speech` | Tier B | `patch/blinkMedia.js`，上游没有 `enable_web_speech` | 0604 |
+| 文档系统 | `pdf` / `printing` | Tier A | 暂无参数：PDFium 本来就不在 `//content` 的链接图里，`enable_pdf` 与 `enable_printing` 在桌面上被根构建图锁住，见第九节 | 0402 |
+| | `spellcheck` | Tier B | `patch/upstreamFlag.js`，`enable_spellcheck` 不是 `declare_args` | 0606 |
+| | `mathml` / `xslt` | Tier C | `patch/blinkCoreMisc.js`，两者都在 Blink core | 0705 |
+| | `accessibility` | Tier B | `patch/blinkMisc.js` 裁 `content/browser` 侧序列化与平台桥 | 0605 |
+| 系统能力 | `clipboard` / `drag-drop` / `file-dialog` | Core | 客户端按特性编译系统剪贴板、拖放与文件选择 | 0204 |
+| | `geolocation` / `notification` | Tier B | `patch/blinkMisc.js` 裁 `content/browser` 后端 | 0605 |
+| | `webauthn` / `download` | Tier B | `patch/blinkIdentity.js` 裁 `content/browser` 的 webauth、download 与 `components/webauthn`、`components/download` | 0607 |
+| | `device-bound-session` | Tier A | `enable_device_bound_sessions` 加 `enable_bound_session_credentials`，网络侧与浏览器侧一起开关 | 0607 |
+| 外设与传感器 | `gamepad` / `bluetooth` / `usb` / `hid` / `midi` / `sensor` | Tier B | `patch/blinkDevice.js`，每个特性是一个 Blink 模块加一个设备服务后端；`usb` 含 Web Serial，`sensor` 含方向、唤醒锁、振动等小模块 | 0608 |
+| | `compute-pressure` | Tier A | `enable_compute_pressure`，`services/device` 的计算压力服务 | 0608 |
+| 机器学习 | `webnn` | Tier A + Tier B | `webnn_use_tflite` 等三个后端参数一起翻转；WebNN 服务仍链接 TFLite 与 xnnpack（闭包里 1017 个目标文件），`patch/upstreamFlag.js` 才能摘掉 | 0405, 0606 |
+| | `built-in-ai` | Tier A + Tier B | `use_on_device_model_service` 之外，Blink platform 的语言检测与 `content/utility` 无条件链入 LiteRT，`patch/upstreamFlag.js` 才能摘掉 | 0405, 0606 |
+| 运行诊断 | `crash-reporter` | Core | 客户端按特性链接 `//components/crash/core/app`，content 自身不依赖它 | 0609 |
+| 平台 | `dbus` / `udev` / `gio` | Tier A | `use_dbus` / `use_udev` / `use_gio` | 0802 |
+| | `macos-private-api` | Core | 客户端自己的签名与授权选择 | 0204 |
+<!-- feature:end -->
+
+预设给常见的裁剪组合起名字。预设不含 `jit`：特性无法按目标平台条件启用，而 iOS 禁止 `jit`，需要时显式追加，如 `preset-standard,jit`。预设也不含 `opt-size`：它把代码生成换成体积优先，只求最小时与预设叠加，如 `preset-minimal,opt-size`。默认构建等于 `preset-full,jit`。
+
+<!-- preset:start -->
+| 预设 | 包含 |
+|---|---|
+| `preset-minimal` | `canvas2d`、`img-jpeg`、`img-png`、`net-http`、`storage-local` |
+| `preset-standard` | `preset-minimal`、`brotli`、`clipboard`、`drag-drop`、`file-dialog`、`img-gif`、`img-webp`、`intl-icu`、`storage-cache`、`storage-cookie`、`storage-indexeddb`、`svg`、`wasm`、`web-worker`、`websocket`、`webauthn`、`download`、`zstd` |
+| `preset-full` | `preset-standard`、`accessibility`、`background-sync`、`bluetooth`、`devtools`、`gamepad`、`hid`、`http3-quic`、`img-avif`、`img-bmp`、`img-ico`、`img-jxl`、`kerberos`、`mdns`、`media-audio`、`media-capture`、`media-recorder`、`media-video`、`midi`、`net-reporting`、`pdf`、`printing`、`prerender`、`push`、`sensor`、`service-worker`、`shared-worker`、`storage-opfs`、`usb`、`web-audio`、`webcodecs`、`webgl`、`webgpu`、`webrtc`、`webxr` |
+<!-- preset:end -->
+
+特性之间的蕴含关系统一声明在特性表 `script/featureTable.js`，由 `tool/featureMatrixCheck.js` 与本节对账：
+
+- `http3-quic`、`websocket`、`brotli`、`zstd`、`mdns`、`net-reporting`、`kerberos` 依赖 `net-http`。
+- `webrtc` 依赖 `media-capture`、`media-audio` 与 `media-video`；`media-capture` 与 `webcodecs` 依赖 `media-audio` 与 `media-video`；`media-video` 依赖 `media-audio`；`media-recorder` 依赖 `media-capture`；`media-proprietary` 依赖 `media-audio` 与 `media-video`。
+- `img-ico` 依赖 `img-png` 与 `img-bmp`。
+- `shared-worker`、`service-worker` 依赖 `web-worker`；`push`、`background-sync` 依赖 `service-worker`；`jit-baseline` 依赖 `jit`。
+- `webnn`、`built-in-ai` 与 `crash-reporter` 不进预设：前两个各带一个机器学习能力，最后一个由开发者决定是否接管崩溃。
+- iOS 上游不编译的 `kerberos` 与 `webxr` 登记在特性表的平台约束里，生成器在 iOS 目标上不写与平台默认冲突的值，所以它们可以进预设。
+
+## 五、构建流程与 build_key
+
+1. 确定性 `build_key`：`<chromium_ver>-<target_triple>-<sha256_12(sorted_features)>`。参与散列的是全部激活特性去掉预设与 `macos-private-api`，去重排序后以逗号连接；`<chromium_ver>` 取 `engine/chromium.ver` 钉的发行 tag。由 `script/gnGen.js` 计算，测试向量钉在 `script/build_key_vector.json`。
+2. 三步构建：`bun script/chromiumSync.js --init --sync` 拉源码并建软链；`bun patch.js --apply` 按锚点打补丁；`bun script/build.js --features <列表>` 生成 `args.gn`、跑 `gn gen` 与 `ninja`，两个工具都取源码树自带的版本（0201）。没有预构建产物，每个开发者从源码构建，输出目录按 `build_key` 隔离，同一特性组合增量编译。
+3. `args.gn` 由四部分组成：共享基线与永久剔除清单（`script/baseGn.js`，0401）、每个特性一条 `blink_wv_*`、挂载行 `root_extra_deps`、按目标平台生效的参数。`use_thin_lto` 不写，客户端由 GN 做最终链接，取上游 official 构建的默认值。
+4. 平台约束在生成前执行：目标是 iOS 而激活特性含 `jit`，以数值错误码终止，`jit-baseline` 蕴含 `jit` 所以一并被拒；`wasm` 开而没有 TurboFan 时自动加 `v8_enable_drumbrake`。
+5. 补丁常驻，特性开关只改 `args.gn`，不按特性重新打补丁。同步会清掉补丁，所以每次同步之后都要重新 `--apply`。
+
+## 六、五平台对照
+
+| 平台 | 客户端形态 | 窗口宿主 | 合成路径 | 插件库形态 |
+|---|---|---|---|---|
+| macOS | app bundle | `views::Widget` 承载 `WebContentsView` | IOSurface 加 CAMetalLayer 加 Dawn Metal | `.dylib`；启用 Hardened Runtime 且加载第三方签名的库时，要 `disable-library-validation` 授权 |
+| Windows | `blink_client.exe` 加资源 | `views::Widget` | DirectComposition 加 Dawn D3D | `.dll` |
+| Linux | `blink_client` 加资源 | `views::Widget`，X11 会话，Wayland 待定 | dmabuf 加 Dawn Vulkan | `.so` |
+| Android | APK：一个 Activity 加 `libclient.so` | `ui::ViewAndroid` 加 SurfaceControl | SurfaceControl 直连 Viz | `lib/<abi>/` 下的 `.so`，随 APK 分发 |
+| iOS | App 包：UIKit 外壳加 Blink，无 JIT | `UIView` | Dawn Metal | 随包签名的 framework，不支持裸 `.dylib` |
+
+- 单进程必须同时做两件事：命令行加 `--single-process`，并显式调 `RenderProcessHost::SetRunRendererInProcess(true)`。GPU 随之成为同进程的独立线程，不需要 `--in-process-gpu`。
+- 单进程不是单线程。渲染器在独立的 `Chrome_InProcRendererThread` 上，worker 各有自己的线程与 isolate。插件的函数在渲染线程或 worker 线程上被调，后台线程回到 JS 线程靠任务投递。
+- 退出顺序：先销毁全部 `WebContents`，再 `BrowserMainRunner::Shutdown()`，最后 `ContentMainRunner::Shutdown()`。`ShutDownInProcessRenderer()` 要求此时只剩一个渲染器 host（`./engine/src/content/browser/renderer_host/render_process_host_impl.cc:1860`）。
+- 自定义 scheme 走 `ContentClient::AddAdditionalSchemes`（`./engine/src/content/public/common/content_client.h:168`），content 在初始化内自动注册并锁定，页面因此持有真实 `Origin`。
+- 上游把单进程定位为测试与调试模式，Chrome 与 Android WebView 的正式产品都是多进程。
+- iOS 上 Blink 是上游的非默认形态：`use_blink` 默认关（`./engine/src/build/config/features.gni:41`），单进程只在 tvOS 默认打开（`./engine/src/content/app/content_main.cc:284`），iPhone 分支依附两个受授权保护的系统框架。1101 的真机探针是闸门：去掉这两个框架、无 JIT、进程内 GPU 出图、插件 framework 能加载，结论出来之前其余 iOS 卡不开工。
+
+## 七、`patch.js` 特征自动打补丁与 AtomGit 子仓升级流程
+
+1. 所有脚本遵守 `./skill/js.md`：`#!/usr/bin/env -S bun` 开头，禁用 `class`、`function` 与 `.then()`，用 `import.meta.dirname`、`@1-/read`、`@3-/write`、合并 `const`、列表 `_li` 后缀与数值错误码。
+2. 补丁常驻，按源码特征锚点而非行号编写。每条规则声明 `file`、`anchor`（字面字符串或正则）、`expect`（期望命中次数，默认 `1`）、`op`（`OP_*` 数值常量）与载荷 `with`、`guard` 或 `from`。补丁把上游硬编码改成受 `blink_wv_*` 参数控制，特性开关只改 `args.gn`，不重打补丁。规则登记在 `patch/lib/ruleRegistry.js` 的 `MODULE_LI`，同一文件上的规则按顺序链式套用。
+3. 幂等状态记在 `engine/patch_state.json`：按规则保存打补丁前后的文件 SHA-256 与源码 tag，新增文件的 `before` 与删除文件的 `after` 记为 `null`。不在源码里留标记注释，格式化器会把它清掉。
+4. `--check` 把每条规则判为未打、已打或漂移，整棵树必须全未打或全已打；漂移立即返回非零错误码并打印文件、锚点、实际命中次数与上下文。指纹对不上时靠补丁痕迹判定：`replace` 看 `with` 是否在文件里，`insert` 与 `wrapGuard` 看锚点旁边是否已有插入文本或条件编译行，`remove` 不留痕迹则看文件相对 git HEAD 是否有改动。`--apply` 先在内存里跑完全部规则再统一写入；`--revert` 按 `patch_state.json` 记录的路径 `git checkout` 并删除新建文件。
+5. 被补丁的上游文件可以 `import("//blink_webview/blink_wv.gni")`，所以 `blink_wv.gni` 只放 `declare_args`。`//base` 与 `//v8` 不能依赖 `//blink_webview` 的头文件，这两处的 C++ 补丁由被补丁的 `BUILD.gn` 加一个预处理宏来控制（1101）。
+6. 升级流水线：`script/chromiumBump.js` 查最新 Stable tag，更新 submodule 与 `chromium.ver`，`gclient sync`，跑 `bun patch.js --check`，修漂移规则后 `--apply`，跑通三个预设的构建与回归后合并。
+
+## 八、已核实的不成立假设
+
+以下前提经对照源码核实不成立，规划不再依赖。行号对应 `engine/src` 的发行 tag `161.0.8207.0` 与 `../git` 各参考检出的当前提交。
+
+1. `--turbolev` 默认开启且可物理剥离 Sea-of-Nodes 前端：16.1 里 `turbolev` 默认 `false`（`./engine/src/v8/src/flags/flag-definitions.h:1770`）；CSA 内建函数先建 TurboFan 图再转 Turboshaft，mksnapshot 始终带完整 TurboFan（`./engine/src/v8/BUILD.gn:6340`）。
+2. `v8_enable_ecma402_icu4x` 可替代 ICU4C：只覆盖 `Intl.PluralRules`（`./engine/src/v8/gni/v8.gni:315`），Blink 自身仍需 ICU。
+3. `enable_nacl`、`use_crashpad`、`blink_enable_devtools`、`enable_web_speech`、`enable_webrtc`、`v8_enable_embedded_builtins` 在 161 已不存在；`enable_spellcheck`（`./engine/src/components/spellcheck/spellcheck_build_features.gni:8`）与 `enable_devtools_frontend`（`./engine/src/content/browser/devtools/features.gni:8`）是普通赋值，`args.gn` 设不进去。
+4. QUIC 没有编译开关（`./engine/src/net/BUILD.gn:876`）；BoringSSL 是 `//base` 的无条件依赖（`./engine/src/base/BUILD.gn:1670`）。
+5. WebSQL、AppCache、FTP、PPAPI、NaCl 已在上游删除。
+6. 图像六格式无条件编译（`./engine/src/third_party/blink/renderer/platform/image-decoders/BUILD.gn:18`）；Rust JPEG 是运行期特性且默认关闭。
+7. 改一个参数就能剥掉 Ganesh：`skia_enable_ganesh` 与 `skia_enable_graphite` 是 DEPS 仓库 Skia 的 `declare_args`（`./engine/src/third_party/skia/gn/skia.gni:116`），src 侧不引用它们，Graphite 的 Dawn 后端由 `skia_use_dawn` 选定（`./engine/src/skia/features.gni:11`），GL 后端则是硬编码（`./engine/src/skia/features.gni:28`）。开关虽在，src 侧没有文件导入那份 `skia.gni`，写进 `args.gn` 只得到一句「Build argument has no effect」，两个后端都得走补丁；直接点名 Ganesh 类型的非测试编译单元 `//gpu` 有 61 个、`//cc` 有 21 个、Blink platform 有 5 个。
+8. iOS 上 `use_blink = true` 的 content 路径按多进程写：它硬依赖 BrowserEngineKit 的多进程模型（`./engine/src/content/browser/child_process_launcher_helper_ios.mm:7`），单进程只在 tvOS 默认打开（`./engine/src/content/app/content_main.cc:284`）。
+9. 单进程不是单线程：`DidCreateScriptContext` 是 `RenderFrameObserver` 的回调（`./engine/src/content/public/renderer/render_frame_observer.h:116`），跑在渲染器线程，必须投递回 UI 线程。`ContentRendererClient` 在 161 没有这个方法，worker 的挂载点是 `DidInitializeWorkerContextOnWorkerThread`（`./engine/src/content/public/renderer/content_renderer_client.h:433`）。
+10. 自定义协议钩子的名字是 `CreateNonNetworkNavigationURLLoaderFactory`（`./engine/src/content/public/browser/content_browser_client.h:1851`），不是 `RegisterNonNetworkNavigationURLLoaderFactories`。
+11. `use_on_device_model_service = false` 摘不掉 LiteRT：Blink platform 无条件依赖语言检测（`./engine/src/third_party/blink/renderer/platform/BUILD.gn:1864`），`content/utility` 无条件依赖端侧模型服务（`./engine/src/content/utility/BUILD.gn:62`）。
+12. `enable_pdf = false` 对体积没有意义：`//pdf:pdf` 到 `//content` 没有路径，PDF 查看器是 Chrome 层的插件，`//blink_webview` 的构建闭包里 PDFium 是 0 个目标文件。
+13. `gn gen` 通过不代表参数生效：没声明的参数只得到一句警告，退出码仍是 0，而且一次只报第一个；声明的参数也可能动不了产物，比如 `enable_trace_logging` 全仓无人读取。核对要看 `gn args --list` 与构建闭包。
+14. `media_use_ffmpeg` 不能单独关：`./engine/src/media/media_options.gni:213` 断言它离不开 Symphonia 解码器，`media_use_symphonia` 得一起关。
+15. `wasm` 不能只靠参数关：`v8_enable_webassembly = false` 之后 V8 不编译 WebAssembly 的 JS 胶水（`./engine/src/v8/BUILD.gn:7117` 在开关之内），Blink 的脚本流式加载器却无条件引用 `v8::WasmModuleCompilation`（`./engine/src/third_party/blink/renderer/bindings/core/v8/script_streamer.cc:1880`），链接报未定义符号（2026-12-08 实测）。
+16. V8 快速调用的旧资料不适用于本版：`FastApiCallbackOptions` 没有 `fallback`（`./engine/src/v8/include/v8-fast-api-calls.h:461`）；TypedArray 与 ArrayBuffer 不再直接支持（`./engine/src/v8/include/v8-fast-api-calls.h:223`）；返回值不能是 JS 对象（`./engine/src/v8/include/v8-fast-api-calls.h:514`）；Maglev 不支持快速调用。
+17. `v8::External` 没有终结器（`./engine/src/v8/include/v8-external.h:52`），不能拿它承载 Rust 数据的寿命。
+18. iOS 上不开 JIT 是用自己内核的必要条件，不是全部：`//content` 与 V8 在 iPhoneOS 上链接 BrowserEngineKit（`./engine/src/content/browser/BUILD.gn:2855`、`./engine/src/v8/BUILD.gn:5998`），视图基类、文本输入、按键、上屏与消息泵都依附它，去掉它们要补丁（1101）。部署目标只决定 V8 的代码页写保护是否编入（`./engine/src/v8/src/base/build_config.h:46`），与这几个框架无关。
+19. `websocket` 也不能只靠参数关：`enable_websockets = false` 之后 `//net` 不再编译 `server/` 下的 HTTP 服务端（`./engine/src/net/BUILD.gn:1969` 在开关之内），`//content` 无条件编入的 DevTools HTTP 处理器（`./engine/src/content/browser/BUILD.gn:817`）却整个建立在 `net::HttpServer` 上，链接时这一族的 19 个符号全部未定义（2026-12-08 实测）。`devtools` 特性只裁前端资源（0606），解不开这条依赖。
+20. 构建工具不能混用：`third_party/depot_tools/ninja` 是包装脚本，找不到树内的 CIPD 版就回退到 PATH 上的 ninja。Homebrew 版 1.13.2 写的 `.ninja_log` 是 v7，树内 `third_party/ninja/ninja` 1.12.1 写的是 v6，日志版本对不上时新版本把旧日志整个丢弃，每个目标都查不到命令行记录，一次增量构建变成 41395 步的全量重编（2026-12-08 实测）。构建命令固定用 `engine/src/third_party/ninja/ninja`。
+
+## 九、能力归类
+
+第四节只列可选特性，它的三条判定同样给出几个去处。不在这里的能力属于核心，始终编入。
+
+桌面平台上 `gn gen` 会求值根 `BUILD.gn` 带出的全部目标，其中有无条件依赖的 Chrome 目标。它们文件开头的 `assert()` 和「只有开关开着才存在」的依赖，把一批开关锁在了上游默认值上：这些开关本身是 `declare_args`，却不能从 `args.gn` 关掉。下面两行「被根构建图锁住」说的都是这件事，逐个用真实 `gn gen` 试过（2026-12-08，macOS）。
+
+| 去处 | 能力 | 依据 |
+|---|---|---|
+| 永久关闭，参数可关 | media remoting、GWP-ASan、paint preview、cppgc 对象名、内存协调调试页、harfrust 的 gfx 接入、IAMF、校验型命令解码器；macOS 上的 ANGLE 的 GL 与 Vulkan 后端、Dawn 的 SwiftShader、Tint 的 GLSL 与 HLSL 写出端 | 客户端无从上报或用不上，macOS 只走 Metal，`script/baseGn.js` 写进基线 |
+| 永久关闭，被根构建图锁住 | extensions、supervised users、Safe Browsing 的 0 档 | `chrome/common/BUILD.gn` 与 `chrome/test/BUILD.gn` 断言前两个（`./engine/src/chrome/common/BUILD.gn:327`、`./engine/src/chrome/test/BUILD.gn:71`），下载与反馈目标依赖只在 1、2 档存在的 Safe Browsing 目标；要关先打补丁 |
+| 可选特性，桌面上被根构建图锁住 | `pdf`、`printing`、`software-gpu` | `chrome/browser/pdf/BUILD.gn:9` 断言 `enable_pdf`，打印预览断言 `enable_print_preview`（`./engine/src/chrome/browser/ui/webui/print_preview/BUILD.gn:11`），`content_shell_swiftshader_binaries` 依赖只在开着时存在的 `//ui/gl:swiftshader_vk_library_copy`；Android 与 iOS 上游本来就关着。`pdf` 另有一层：PDF 查看器是 Chrome 层的插件，`//content` 根本不链接 PDFium，特性开启要做的是客户端自己接上查看器 |
+| 永久关闭，需补丁剔除 | Payment Request、FedCM、WebSMS、数字证件、optimization guide 挂钩、Skottie | 前五项依赖账号、支付或短信基础设施，客户端无从实现，0609；Skottie 只服务界面动画，0606 |
+| 永久关闭，需补丁剔除 | 遥测与实验框架（field trial 同步、UMA 与 UKM）、账号体系（Google API 客户端、GCM、sync、signin、policy）、optimization guide 与 update_client、追踪服务 | 都没有开关，经 `content/browser`、`services/network` 与 Blink 的公开头进闭包；0610、0611、0706 |
+| 零补丁摘不掉，等补丁 | LiteRT 与 xnnpack、libwebrtc、libvpx、Perfetto 客户端库 | Blink platform 无条件依赖语言检测（`./engine/src/third_party/blink/renderer/platform/BUILD.gn:1864`），`content/utility` 无条件依赖端侧模型服务（`./engine/src/content/utility/BUILD.gn:62`），`use_on_device_model_service` 管不到它，门槛是 `use_blink`（`./engine/src/services/on_device_model/BUILD.gn:26`）；WebRTC 与 libvpx 经 Blink 的 peerconnection 与 mediarecorder 模块进来；`libperfetto` 是 `//base` 的无条件依赖（`./engine/src/base/BUILD.gn:2623`） |
+| 永久关闭，不进规划 | Widevine 与 PlayReady 等 DRM | 需要商业授权；`enable_library_cdms` 在桌面默认开着，又被 `media/cdm/library_cdm/cdm_paths.gni:8` 的断言锁住 |
+| 跟随所属特性 | Media Source 随 `media-video`，WebTransport 随 `http3-quic`，OpenH264 随 `webrtc`，HEVC、杜比视界与环绕声直通随 `media-proprietary`，Screen AI 随 `accessibility` | 没有所属特性就没有意义 |
+| 跟随上游平台条件 | NFC、智能卡、通讯录选择、直接套接字、本地字体访问、Web Share、画中画、PWA 安装 | 只在个别平台存在或体量很小；应用需要时再由新卡提成特性 |
+| 设了无效 | Skia 自带的开关（`skia_enable_ganesh`、`skia_use_xps` 等）、`use_browser_spellchecker` | 在这个构建里不是 `declare_args`，`gn args --list` 查不到，写进 `args.gn` 只得到一句「Build argument has no effect」 |
+| 设了白设 | `enable_trace_logging`、`enable_harfrust`、`skia_enable_skshaper`、`libyuv_use_absl_flags`、只属于 Chrome 层的 `enable_message_center` 与 `enable_browser_speech_service` | 参数是声明的，单独叠上去之后两个目标的构建闭包与命令行都没有变化 |
+| 设了编不过 | Chrome 级回声消除、点对点端口、`websocket` | `chrome_wide_echo_cancellation_supported = false` 连带关掉 `SYSTEM_LOOPBACK_AS_AEC_REFERENCE`，`./engine/src/media/audio/mac/audio_manager_mac.cc:62` 在保护之外读它；`is_p2p_enabled = false` 之后网络服务不再生成 `p2p.mojom-blink.h`，Blink platform 的 `socket_dispatcher.h:36` 却无条件包含它。两者都通过 `gn gen`，到编译才失败。`enable_websockets = false` 也通过 `gn gen`，到链接才失败，补丁归 0403 |
+
+`gn gen` 每次只报第一个无效参数，所以核对参数名要看 `gn args --list`，不能只看退出码。

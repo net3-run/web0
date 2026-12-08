@@ -1,0 +1,10 @@
+[package]
+name = "blink-plugin-sys"
+homepage = "https://atomgit.com/net3/blink_webview/blob/main/crate/blink_plugin_sys/README.md"
+description = "Raw C ABI declarations of the blink_webview plugin interface, matching embed/include/blink_plugin.h field by field"
+keywords = ["webview", "chromium", "blink", "plugin", "v8"]
+categories = []
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
