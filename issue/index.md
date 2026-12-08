@@ -1,6 +1,6 @@
 # web0 架构与裁剪总纲
 
-`web0` 是一个基于 Chromium `161.0.8207.0` 的 `//content` 的剪裁版浏览器客户端，加一套把 Rust 函数注入 V8 的插件 SDK。客户端加载本地文件或网址就能启动，默认和 Chrome 一样兼容网页，去掉了 Chrome 的界面层与只为浏览器服务的东西；要更小的体积就按特性自己编译。五个平台都是单进程多线程。插件是 Rust 写的动态库，页面里的 JS 直接调用，支持同步直调、异步与零拷贝的二进制。
+`web0` 是一个基于 Chromium `161.0.8207.0` 的 `//content` 的剪裁版浏览器客户端，加一套把 Rust 函数注入 V8 的插件 SDK。客户端加载本地文件或网址就能启动，默认和 Chrome 一样兼容网页，去掉了 Chrome 的界面层与只为浏览器服务的东西；要更小的体积就按特性自己编译。五个平台都是单进程多线程。插件是 Rust 写的动态库，页面里的 JS 直接调用，支持同步直调、异步与零拷贝的二进制。应用的入口是一个主脚本：它跑在自己的 isolate 与线程上，启动后由它创建初始窗口；创建窗口、切形态、拖拽这些函数默认注入到允许的来源，每一次调用都按调用者身份与窗口被授予的能力放行或拒绝（第十节）。
 
 ## 一、目标与度量
 
@@ -9,7 +9,7 @@
 | 进程模型 | 5 平台统一单进程多线程 | UI、IO、进程内渲染线程、进程内 GPU 线程；没有崩溃隔离 |
 | 网页兼容 | 默认构建与 Chrome 一致 | 默认是 `preset-full,jit`；每个可选特性关一个少一个能力，以行为验收 |
 | 插件调用 | 同步直调、异步、零拷贝 | 慢路径不序列化、不分配；桌面与 Android 的热函数走 V8 快速调用；数字以 1202 为准 |
-| 启动 | 加载本地文件或网址 | 配置是可执行文件旁边的 `client.json`；冷启动数据进 1202 |
+| 启动 | 主脚本建初始窗口 | `start` 是脚本时由它建窗口，是页面时隐式开一个；配置是可执行文件旁边的 `client.json`；冷启动数据进 1202 |
 | JIT | 桌面与 Android 开，iOS 禁用 | 三档见第四节；无 JIT 时快速调用不生效，全部走慢路径 |
 | 体积 | 随特性递减 | 基线登记在 0201，每张裁剪卡以产物体积差验收；`opt-size` 再压一档 |
 
@@ -17,12 +17,15 @@
 
 ```mermaid
 flowchart LR
-  subgraph Page["页面 JS，每个 V8 上下文"]
-    NS["import ... from 'web0:<插件>'"]
+  subgraph JS["JS，每条线程有自己的 isolate"]
+    NS["页面 JS：全局 web0，或 import ... from 'web0:<插件>'"]
+    MAIN["主脚本：应用的入口，自己的线程"]
   end
   subgraph Client["客户端 web0，C++，挂成 //web0"]
-    WIN["窗口管理器、原生窗口与页面加载"]
-    HOST["插件宿主：ESM 懒安装、轮询异步与宿主服务"]
+    RT["主脚本运行时：isolate 与 ES 模块加载器"]
+    HOST["插件宿主：注入、轮询异步与宿主服务"]
+    POLICY["策略：调用者身份、能力、窗口类别"]
+    WIN["窗口管理器、原生窗口与页面加载，只在 UI 线程"]
   end
   subgraph Engine["单进程多线程 Chromium 内核"]
     CONTENT["//content 与 Blink"]
@@ -32,9 +35,14 @@ flowchart LR
     SDK["web0_plugin SDK 与过程宏"]
     USER["用户的函数"]
   end
+  MAIN --- RT
   NS -->|V8 回调| HOST
+  RT -->|V8 回调| HOST
   HOST <-->|C ABI，web0_plugin.h| SDK
   USER --- SDK
+  HOST -->|异步投递到 UI 线程| POLICY
+  POLICY --> WIN
+  HOST -->|wake 回原线程| JS
   WIN --> CONTENT --> NET
 ```
 
@@ -46,7 +54,7 @@ web0/
 ├── patch.js                    # Bun CLI 主入口 (--apply / --check / --revert)
 ├── patch/                      # 给 Chromium 打补丁
 │   ├── lib/                    # 引擎: 规则、登记、计划与报告
-│   └── rule/                   # 规则模块, 按上游子系统一个文件 (buildMount.js, wasmTrim.js …)
+│   └── rule/                   # 规则模块, 按上游子系统一个文件 (buildMount.js, contentGn.js, wasmTrim.js …)
 ├── script/                     # 仓库内部的 Chromium 同步、裁剪、基准脚本, 入口在根, 逻辑在 lib/
 ├── tool/                       # 规划、引用与特性矩阵校验的入口, lib/ 是各检查的纯函数
 ├── lib/                        # 全仓脚本共享: path, arg, cmd, md, graph, sha, host, depot
@@ -60,14 +68,15 @@ web0/
 │   │   ├── asset/logo.svg
 │   │   ├── src/                # 插件: sysinfo 的采样与 SDK 绑定
 │   │   └── test/               # 视觉测试脚本与每个目标的基准图
-│   └── pet/                    # 电子宠物: 多窗口、无边框、托盘 (1306)
+│   └── pet/                    # 电子宠物: 主脚本入口、多窗口、无边框、托盘 (1306)
 ├── embed/                      # 客户端与插件宿主 (C++)，挂成 //web0
 │   ├── BUILD.gn                # web0 可执行 / web0_engine 动态库 / web0_engine_static 静态库
 │   ├── web0.gni                # 全部 web0_* 构建参数，只有 declare_args（由特性表生成）
 │   ├── web0_flag.gni           # 同一组参数的 buildflag 字符串
 │   ├── include/                # web0_plugin.h (插件 C ABI), web0_engine.h (引擎库的 C 启动入口)
-│   ├── client/                 # 启动、单进程、开关、配置、协议、离屏、窗口管理
-│   ├── plugin/                 # 插件宿主与宿主服务
+│   ├── client/                 # 启动、单进程、开关、配置、协议、离屏、窗口管理、能力策略
+│   │   └── host/               # 主脚本运行时: 线程、isolate、ES 模块加载器、渲染器预热 (1601)
+│   ├── plugin/                 # 插件宿主、默认注入与宿主服务
 │   ├── patch/                  # add 规则复制进源码树的新文件
 │   ├── res/                    # 资源装载
 │   └── platform/               # mac / linux / win / android / ios 的原生窗口与消息循环
@@ -83,6 +92,7 @@ web0/
 │   │   ├── plugin/             # web0_plugin: SDK
 │   │   └── plugin_derive/      # web0_plugin_derive: 过程宏
 │   ├── builtin/                # 随客户端发布的内置插件
+│   │   ├── app/                # web0_plugin_app: web0:app，主脚本的应用级函数 (1603)
 │   │   ├── window/             # web0_plugin_window: web0:window
 │   │   └── tray/               # web0_plugin_tray: web0:tray
 │   ├── tool/                   # 脚手架工具链，零 Bun 依赖
@@ -104,14 +114,14 @@ web0/
 1. `web0_plugin_sys`（`crate/sdk/plugin_sys`）：只有 `#[repr(C)]` 的类型、两张函数表与状态码，与 `embed/include/web0_plugin.h` 逐字段对应。不依赖其它 crate。
 2. `web0_plugin`（`crate/sdk/plugin`）：安全封装，含 `Env`、值、缓冲、句柄、异步、错误，以及测试用的假宿主。只依赖 `web0_plugin_sys`，不依赖 serde 与 tokio。
 3. `web0_plugin_derive`（`crate/sdk/plugin_derive`）：过程宏，只依赖 `web0_plugin`。
-4. `web0_plugin_window`（`crate/builtin/window`）是随包内置的窗口插件 `web0:window`，`web0_plugin_tray`（`crate/builtin/tray`）是可选的系统托盘演示插件 `web0:tray`，都基于 `web0_plugin` SDK，只依赖 `sdk/`。`web0_plugin_example`（`crate/dev/plugin_example`）是宿主测试用的插件，不随应用发布。
+4. `web0_plugin_window`（`crate/builtin/window`）是随包内置的窗口插件 `web0:window`，`web0_plugin_app`（`crate/builtin/app`）是随包内置的应用模块 `web0:app`（主脚本的参数、路径、保活与生命周期事件），两者是保留的模块名，不用配置，默认注入（1603）；`web0_plugin_tray`（`crate/builtin/tray`）是可选的系统托盘演示插件 `web0:tray`。都基于 `web0_plugin` SDK，只依赖 `sdk/`。`web0_plugin_example`（`crate/dev/plugin_example`）是宿主测试用的插件，不随应用发布。
 5. 脚手架与打包工具链（5 个 crate，收口面向应用开发者的全流程，零 Bun 依赖）：
    - `web0_cfg`（`crate/tool/cfg`）：只负责 NestedText `web0.nt`（`serde_nt`）、10 个跨端目标枚举（`strum`）、`build_key` 与 `client.json`（`sonic-rs`）生成，不依赖图形库与网络库；
    - `web0_icon`（`crate/tool/icon`）：用 `resvg`/`tiny-skia`，纯 Rust 完成 SVG 裁剪与 5 端图标/自定义产品图生成；裁剪参数由调用方从清单取值传入，不依赖 `web0_cfg`，也就不带 serde；
    - `web0_engine`（`crate/tool/engine`）：基于 `web0_cfg`，管理预构建引擎镜像缓存/校验、本地 `--engine-dir` 与 `rebuild` 源码重编桥接；
    - `web0_pack`（`crate/tool/pack`）：编排 `web0_cfg` / `web0_icon` / `web0_engine`，负责 5 端打包签名、静态壳生成与 `docker` + `cargo-zigbuild` 混合调度；
    - `web0_cli`（`crate/tool/cli`，二进制 `web0`）：基于 `clap_args` 串联上述各层并内嵌 `template/` 模板。
-6. `web0_cdp`（`crate/dev/cdp`，二进制 `web0-cdp`）：DevTools 协议客户端（1503），连任何 Chromium 的远程调试端点，发命令、收事件、截图、按脚本走一遍页面（1504）。不依赖 SDK，也不依赖引擎，对着系统里的 Chrome 就能开发。1407 之后它成为 `web0 dev` 的实现。
+6. `web0_cdp`（`crate/dev/cdp`，二进制 `web0-cdp`）：DevTools 协议客户端（1503），连任何 Chromium 的远程调试端点，发命令、收事件、截图、按脚本走一遍页面（1504）。端口与管道两种连接，一个连接一条线程，阻塞读写，不带异步运行时。不依赖 SDK，也不依赖引擎，对着系统里的 Chrome 就能开发。1407 之后它成为 `web0 dev` 的实现。
 7. 应用是一个包：`web0_app_<名字>`（`app/<名字>`），`cdylib` 加 `rlib`，清单、页面、图标与视觉测试并列在包的旁边；一个应用带多个插件时包放在 `plugin/<名字>/` 下（0107）。`app/sysinfo` 是参考应用（1505），`app/pet` 是多窗口与托盘的示例（1306）。
 8. 依赖方向是硬规则：`sdk/` 只在自己内部依赖；`builtin/` 与 `app/` 只依赖 `sdk/`；`tool/` 不依赖 `sdk/`，它构建插件靠调用 cargo；`dev/` 不依赖 `sdk/` 与 `tool/`。
 9. 客户端与插件宿主是 C++，在 GN 构建图里，不经 Rust。仓库内部维护 Chromium（同步、打补丁、GN/Ninja、升级、基准）保留在 Bun `script/`；面向最终用户的脚手架、插件构建、图标裁剪与 5 端打包统一收口到 Rust `web0` CLI。脚本遵守 `./skill/js.md`，Rust 遵守 `./skill/rust.md`，代码注释用英文。页面与插件开发全程纯 JS（不用 TS），构建时产出 JSDoc `.js` 存根供编辑器补全。
@@ -213,15 +223,15 @@ web0/
 
 | 平台 | 客户端形态 | 窗口宿主 | 合成路径 | 插件库形态 | 窗口形态与托盘（P13） |
 |---|---|---|---|---|---|
-| macOS | app bundle | `views::Widget` 承载 `WebContentsView` | IOSurface 加 CAMetalLayer 加 Dawn Metal | `.dylib`；启用 Hardened Runtime 且加载第三方签名的库时，要 `disable-library-validation` 授权 | 多窗口、无边框、透明、置顶、穿透、拖拽；托盘 `NSStatusItem` |
+| macOS | app bundle | `NSWindow` 加页面的原生视图，同 content_shell | IOSurface 加 CAMetalLayer 加 Dawn Metal | `.dylib`；启用 Hardened Runtime 且加载第三方签名的库时，要 `disable-library-validation` 授权 | 多窗口、无边框、透明、置顶、穿透、拖拽；托盘 `NSStatusItem` |
 | Windows | `web0.exe` 加资源 | `views::Widget` | DirectComposition 加 Dawn D3D | `.dll` | 多窗口、无边框、透明（不可缩放）、置顶、不进任务栏、穿透、拖拽；托盘 `Shell_NotifyIconW` |
 | Linux | `web0` 加资源 | `views::Widget`，X11 会话，Wayland 部分受限 | dmabuf 加 Dawn Vulkan | `.so` | X11 支持全部桌面形态；Wayland 不支持全局坐标/置顶/穿透；托盘 D-Bus `StatusNotifierItem` |
 | Android | APK：一个 Activity 加 `libclient.so` | `ui::ViewAndroid` 加 SurfaceControl | SurfaceControl 直连 Viz | `lib/<abi>/` 下的 `.so`，随 APK 分发 | 单 Activity 窗口；不支持桌面级置顶/穿透/托盘，显式拒返 |
 | iOS | App 包：UIKit 外壳加 Blink，无 JIT | `UIView` | Dawn Metal | 随包签名的 framework，不支持裸 `.dylib` | 多 scene（iPad）；不支持桌面级置顶/穿透/托盘，显式拒返 |
 
 - 单进程必须同时做两件事：命令行加 `--single-process`，并显式调 `RenderProcessHost::SetRunRendererInProcess(true)`。GPU 随之成为同进程的独立线程，不需要 `--in-process-gpu`。
-- 单进程不是单线程，但多窗口共享同一渲染线程：渲染器在独立的 `Chrome_InProcRendererThread` 上，所有窗口的页面 JS 与布局共用这条渲染线程（一个窗口的死循环会阻塞其它窗口），仅 worker 各有自己的线程与 isolate。插件的函数在渲染线程或 worker 线程上被调，后台线程与 UI 线程（窗口、托盘）回到 JS 线程靠异步任务投递，重计算放 Web Worker 或 `env.spawn_blocking`。
-- 退出顺序：先销毁全部 `WebContents`，再 `BrowserMainRunner::Shutdown()`，最后 `ContentMainRunner::Shutdown()`。`ShutDownInProcessRenderer()` 要求此时只剩一个渲染器 host（`./engine/src/content/browser/renderer_host/render_process_host_impl.cc:1860`）。
+- 单进程不是单线程，但多窗口共享同一渲染线程：渲染器在独立的 `Chrome_InProcRendererThread` 上，所有窗口的页面 JS 与布局共用这条渲染线程（一个窗口的死循环会阻塞其它窗口），仅 worker 各有自己的线程与 isolate。主脚本另有自己的线程与 isolate，不依赖 Blink，不和页面 JS 共用线程；V8 是渲染线程上的 Blink 初始化的，所以主脚本线程要等渲染器预热之后才起（第十节）。插件的函数在渲染线程、worker 线程或主脚本线程上被调，后台线程与 UI 线程（窗口、托盘）回到 JS 线程靠异步任务投递，重计算放 Web Worker 或 `env.spawn_blocking`。
+- 退出顺序：先销毁全部 `WebContents`，再 `BrowserMainRunner::Shutdown()`，最后 `ContentMainRunner::Shutdown()`。`ShutDownInProcessRenderer()` 要求此时只剩一个渲染器 host（`./engine/src/content/browser/renderer_host/render_process_host_impl.cc:1860`）。P16 在这三步之前加了 `before_quit` 与关闭全部窗口，之后加了主脚本线程的停止，完整的五步见第十节第 6 小节。
 - 自定义 scheme 走 `ContentClient::AddAdditionalSchemes`（`./engine/src/content/public/common/content_client.h:168`），content 在初始化内自动注册并锁定，页面因此持有真实 `Origin`。
 - 上游把单进程定位为测试与调试模式，Chrome 与 Android WebView 的正式产品都是多进程。
 - iOS 上 Blink 是上游的非默认形态：`use_blink` 默认关（`./engine/src/build/config/features.gni:41`），单进程只在 tvOS 默认打开（`./engine/src/content/app/content_main.cc:284`），iPhone 分支依附两个受授权保护的系统框架。1101 的真机探针是闸门：去掉这两个框架、无 JIT、进程内 GPU 出图、插件 framework 能加载，结论出来之前其余 iOS 卡不开工。
@@ -229,7 +239,7 @@ web0/
 ## 七、`patch.js` 特征自动打补丁与 AtomGit 子仓升级流程
 
 1. 所有脚本遵守 `./skill/js.md`：`#!/usr/bin/env -S bun` 开头，禁用 `class`、`function` 与 `.then()`，用 `import.meta.dirname`、`@1-/read`、`@3-/write`、合并 `const`、列表 `_li` 后缀与数值错误码。
-2. 补丁常驻，按源码特征锚点而非行号编写。每条规则声明 `file`、`anchor`（字面字符串或正则）、`expect`（期望命中次数，默认 `1`）、`op`（`OP_*` 数值常量）与载荷 `with`、`guard` 或 `from`。补丁把上游硬编码改成受 `web0_*` 参数控制，特性开关只改 `args.gn`，不重打补丁。规则登记在 `patch/lib/ruleRegistry.js` 的 `MODULE_LI`，同一文件上的规则按顺序链式套用。
+2. 补丁常驻，按源码特征锚点而非行号编写。每条规则声明 `file`、`anchor`（字面字符串或正则）、`expect`（期望命中次数，默认 `1`）、`op`（`OP_*` 数值常量）与载荷 `with`、`guard` 或 `from`。补丁把上游硬编码改成受 `web0_*` 参数控制，特性开关只改 `args.gn`，不重打补丁。规则登记在 `patch/lib/ruleRegistry.js` 的 `MODULE_LI`，同一文件上的规则按顺序链式套用。上游把构建图的 `visibility` 写死的地方也归补丁管：嵌入方包含了一个头文件，就得依赖得到装它的 target，`gn check` 与 `gn gen` 都认这一条；加一条放开可见性的规则（`rule/contentGn.js`，0202），客户端照常包含真头文件，不在代码里抄上游的常量。
 3. 幂等状态记在 `engine/patch_state.json`：按规则保存打补丁前后的文件 SHA-256 与源码 tag，新增文件的 `before` 与删除文件的 `after` 记为 `null`。不在源码里留标记注释，格式化器会把它清掉。
 4. `--check` 把每条规则判为未打、已打或漂移，整棵树必须全未打或全已打；漂移立即返回非零错误码并打印文件、锚点、实际命中次数与上下文。指纹对不上时靠补丁痕迹判定：`replace` 看 `with` 是否在文件里，`insert` 与 `wrapGuard` 看锚点旁边是否已有插入文本或条件编译行，`remove` 不留痕迹则看文件相对 git HEAD 是否有改动。`--apply` 先在内存里跑完全部规则再统一写入；`--revert` 按 `patch_state.json` 记录的路径 `git checkout` 并删除新建文件。
 5. 被补丁的上游文件可以 `import("//web0/web0.gni")`，所以 `web0.gni` 只放 `declare_args`。`//base` 与 `//v8` 不能依赖 `//web0` 的头文件，这两处的 C++ 补丁由被补丁的 `BUILD.gn` 加一个预处理宏来控制（1101）。
@@ -295,5 +305,106 @@ web0/
 | 设了编不过 | Chrome 级回声消除、点对点端口、`websocket` | `chrome_wide_echo_cancellation_supported = false` 连带关掉 `SYSTEM_LOOPBACK_AS_AEC_REFERENCE`，`./engine/src/media/audio/mac/audio_manager_mac.cc:62` 在保护之外读它；`is_p2p_enabled = false` 之后网络服务不再生成 `p2p.mojom-blink.h`，Blink platform 的 `socket_dispatcher.h:36` 却无条件包含它。两者都通过 `gn gen`，到编译才失败。`enable_websockets = false` 也通过 `gn gen`，到链接才失败，补丁归 0403 |
 
 31. `file://` 页面加载不了 ES 模块：`file://` 的源是 null，`<script type="module" src="./main.js">` 与 `import './x.js'` 一律被 CORS 拦下，控制台报 "Cross origin requests are only supported for protocol schemes: http, …"（2026-12-08 用 Chrome 158 的 headless 实测，页面空白）。所以 0203 的 `file://` 加载只保证单文件页面与不带 `type="module"` 的脚本；多文件的应用走 0205 的 `app://`。要让 `file://` 也能用模块，得由客户端给页面打开 `allow_file_access_from_file_urls`（Electron 的做法），代价是页面能 `fetch` 别的本地文件，默认不开。
+32. 应用启动时进程里的 V8 还没初始化：`gin::V8Initializer::Initialize` 是进程级的一次性守卫（`./engine/src/gin/v8_initializer.cc:563`），单进程下它由渲染线程上的 Blink 调用，而渲染线程要到第一个 `RenderProcessHostImpl` 启动时才创建（`./engine/src/content/browser/renderer_host/render_process_host_impl.cc:2113`）。没有窗口就没有 V8，主脚本的 isolate 必须排在渲染器预热之后；客户端也不能抢先初始化，那样 Blink 随后设的 V8 标志会被整段跳过。Chromium 自己有不经 Blink 的 isolate：`gin::IsolateHolder::IsolateType::kUtility` 是 PDFium 与 ProxyResolver 用的（`./engine/src/gin/public/isolate_holder.h:68`），主脚本照这一种建。树里没有现成的裸 isolate 模块运行器（`gin/modules/` 只有 `console`），ES 模块加载要对着 `v8::Module` 自己写（`./engine/src/v8/include/v8-script.h:187`）。
+33. macOS 上没有「`views::Widget` 承载页面」这条路可抄：content_shell 的 mac 平台委托用的是裸 `NSWindow` 加页面的原生视图（`./engine/src/content/shell/browser/shell_platform_delegate_mac.mm:132`、`:222`），`views::Widget` 只在 Linux 与 Windows 的委托里（`./engine/src/content/shell/browser/shell_platform_delegate_views.cc:373`）。这个构建在 macOS 上没有 Aura，`gfx::NativeView` 是 NSView 的包装（`./engine/src/ui/gfx/native_ui_types.h:137`），`WebContentsViewMac` 也不是 `views::View`，只带一个给 Views 宿主用的接口（`./engine/src/content/browser/web_contents/web_contents_view_mac.h:52`）。要走 Views 得挂 `views::NativeViewHost`，并把 `//ui/views` 拉进链接，而 `//web0:web0` 的依赖闭包里现在没有一个 `ui/views` 的目标（12026 个目标，2026-12-09 用 `gn desc` 核实）。所以 macOS 的窗口宿主是 `NSWindow`，形态开关落到 style mask、`setOpaque:`、`setLevel:` 与 `setIgnoresMouseEvents:`；无边框窗口的边缘缩放 AppKit 不自带，要自己做，或者到时候量过体积差再引入 Views（1304）。
 
 `gn gen` 每次只报第一个无效参数，所以核对参数名要看 `gn args --list`，不能只看退出码。
+
+## 十、应用模型：主脚本、默认注入、能力与线程
+
+这一节回答四个问题：应用怎么启动，窗口函数怎么到 JS 手里，谁有权做什么，单进程里这些代码各跑在哪条线程上。对应的卡在 P16 与 P13：运行时 1601、能力模型 1602、默认注入 1603、启动与生命周期 1604、性能 1605、窗口管理器 1301、宿主服务 1302、`web0:window` 1303。
+
+### 1. 线程
+
+| 线程 | 上面跑什么 | 不跑什么 |
+|---|---|---|
+| UI 线程 | 窗口管理器、原生窗口、`WebContents` 的浏览器一侧、托盘、策略判定 | 应用与页面的 JS |
+| 进程内渲染线程 | Blink 的 isolate：所有窗口的 DOM、布局与页面 JS | 主脚本 |
+| Worker 线程 | 各自的 isolate 与脚本 | |
+| 主脚本线程 `Web0Host` | 主脚本的 isolate：应用逻辑、建窗、生命周期 | DOM、页面的 JS |
+| IO 线程、GPU 线程、线程池 | 网络、合成、Rust 的 `spawn_blocking`、V8 的后台任务 | 任何应用的 JS |
+
+规则五条：
+
+1. 原生窗口与 `WebContents` 只在 UI 线程上碰。
+2. 应用代码不上 UI 线程，页面 JS 与主脚本不共用线程。
+3. 没有一条 JS 线程阻塞另一条。跨线程的调用全是异步往返，结果靠唤醒回到原线程（0306、1302）；同步的只有纯数据，即 `cap()`、常量与句柄。
+4. 一条 JS 线程卡住，不拖住 UI 与主脚本。页面的死循环仍然会拖住别的窗口，这是单进程共享渲染线程的既定代价，出口是 Worker 与 `spawn_blocking`。
+5. 跨线程只传值，没有不带序列检查的共享可变状态。
+
+V8 由渲染线程上的 Blink 初始化，应用启动时进程里还没有 V8（第八节第 32 条）。所以启动先预热渲染器，就绪之后才起主脚本线程。
+
+### 2. 启动
+
+1. 读清单，注册 scheme（`app://`、`web0:`），在 content 初始化之前。
+2. 发起渲染器的预热，不等它。
+3. 加载插件动态库，每个进程一次；登记内置模块；建窗口管理器、平台能力表与策略表。
+4. 渲染器就绪之后，起主脚本线程、建 isolate、装内置模块。
+5. 跑入口：`start` 是脚本就跑脚本，由它建窗口；是页面就按清单的 `window` 隐式开一个窗口。命令行里目标之后的参数交给 `web0.app.arg_li`。
+
+第 3 步在第 2 步发起之后立刻做，与渲染器的初始化并行，不等它。`--test` 给页面时不读清单，也不起主脚本线程；给清单时走完整的启动流程。
+
+### 3. 默认注入
+
+| 上下文 | 线程 | 得到什么 |
+|---|---|---|
+| 主脚本 | 主脚本线程 | 全部内置模块与 `plugin_li` 里的全部插件，全部能力 |
+| 白名单来源的主 world（页面与 worker） | 渲染线程、worker 线程 | 只读的全局 `web0`，命名空间按这个窗口被授予的能力裁剪 |
+| 白名单外的来源、跨源子 frame、隔离 world | | 不安装，`web0:` 的加载请求被拒绝 |
+
+- 全局 `web0` 是冻结的对象，每个模块名是一个访问器，第一次访问才绑定。没用到就没有成本。
+- `import { ... } from 'web0:<模块>'` 与全局 `web0.<模块>` 拿到的是同一批函数。
+- 内置模块 `window` 与 `app` 是保留名，不用配置。`open` 这类函数只在被授予时出现。
+- 页面默认有 `win:read` 与 `win:write`，所以 `web0.window.dragStart(web0.window.self())` 与 CSS `-webkit-app-region: drag` 都不用任何配置。
+
+### 4. 能力与窗口类别
+
+| 能力 | 允许的操作 |
+|---|---|
+| `win:read` | 读自己窗口的边界、状态、标题、缩放比与平台能力表 |
+| `win:write` | 改自己窗口的边界、标题与显隐，最小化、最大化、还原、聚焦、拖拽、关闭自己 |
+| `win:shape` | 改自己窗口的形态：无边框、透明、置顶、鼠标穿透、不进任务栏 |
+| `win:create` | 创建窗口；给新窗口的能力必须是自己能力的子集。操作它另需 `win:others` |
+| `win:others` | 按句柄操作别的窗口 |
+| `msg:host` | 与主脚本互发消息 |
+| `app:lifecycle` | 保活与结束进程；生命周期事件只发给主脚本 |
+
+- 身份由宿主从上下文里取，JS 伪造不了。放行与否在宿主服务里判，不在 JS 里判。
+- 默认拒绝：主脚本拥有全部，应用页面默认得到 `win:read` 与 `win:write`，`cap_li` 写的是完整集合。
+- 窗口分两类。应用窗口只加载白名单里的来源，白名单就是 `origin_li`，与导入插件用的是同一张表，可以有特权形态；网页窗口加载任意网址，强制普通形态，页面能力为空。远程内容进不了透明或置顶的窗口。
+- 应用窗口的顶层导航要离开白名单来源时，默认取消并交给系统浏览器。
+- `window.open` 与 `target=_blank`：http(s) 交给系统浏览器，其余拒绝；主脚本可以用 `web0.app.on("new_window", cb)` 接管。
+- `win:create` 只管创建，操作创建出来的窗口要 `win:others`。生命周期事件只发给主脚本。
+- 拒绝统一是 `name` 为 `NotAllowed` 的 `Error`。
+
+### 5. 窗口形态
+
+预设是 `MODE_NORMAL`、`MODE_FRAMELESS`、`MODE_TRANSPARENT`、`MODE_TOOL`、`MODE_PET` 与 `MODE_FULLSCREEN`，再加正交的布尔开关 `decorated`、`transparent`、`on_top`、`skip_taskbar`、`resizable`、`focusable` 与 `accept_events`。平台不支持就拒绝并说明原因，不降级。窗口类别与导航去向也是封闭的枚举，同样是数值常量：`TRUST_APP`、`TRUST_WEB`、`NAV_EXTERNAL`、`NAV_DENY`、`NAV_ALLOW`。
+
+### 6. 生命周期
+
+- 窗口数归零时发 `window_all_closed`。没有保活来源就进退出流程，有就继续。保活来源是托盘里的图标，或主脚本调过的 `web0.app.keepAlive(true)`；清单的 `keep_alive: true` 等价于启动时先调一次。
+- 退出顺序：`before_quit`（最多等 2 秒），关闭全部窗口，销毁全部 `WebContents`，停主脚本线程并释放 isolate，`BrowserMainRunner::Shutdown()`，最后 `ContentMainRunner::Shutdown()`。
+- 页面无响应时发 `unresponsive` 给主脚本，由主脚本决定关不关。生命周期事件都只发给主脚本，页面被授予 `app:lifecycle` 也一样。
+
+### 7. 安全边界
+
+这套模型拦的是网页来源的 JS 对窗口与应用能力的误用。单进程没有沙箱，渲染器被攻破就是整个进程被攻破，这一点和任何单进程浏览器相同。插件是完全信任的原生代码。远程调试端口是完全特权通道，只在 `devtools` 构建里认，并且只绑回环。
+
+### 8. 性能规则
+
+1. 拖拽走 CSS 拖拽区域，由原生完成，不经 JS。
+2. 带可覆盖状态的事件边沿触发：每个窗口每个状态通道至多一条在途，带最新值。顺序类事件不合并，也不丢。
+3. 排队中的边界写入只留最后一条。
+4. 批量接口 `set(win, opts)`，一次往返改多项。
+5. 同步只给纯数据，其余一律异步。
+6. 应用代码不上 UI 线程，`env.run_on_ui` 的闭包限时。
+7. 注入不访问不绑定。
+
+数字由 1605 量出来，记进 1202 的基准。
+
+### 9. 没选的做法
+
+- 主脚本跑在 UI 线程上（Electron 的主进程那样）：接口可以做成同步，但应用逻辑会直接推迟所有窗口的下一帧，违背「应用代码不上 UI 线程」。
+- 主脚本跑在一个隐藏的页面里：不用自己写运行时，但它和全部窗口的页面共用渲染线程，Chromium 还会把隐藏的页面当作后台页面节流，并且要把它从 DevTools 的目标列表与退出计数里摘出去。
+- 客户端自己先初始化 V8：Blink 随后设的 V8 标志会被一次性守卫跳过。

@@ -19,7 +19,7 @@ Rust 有状态对象与 V8 GC 深度融合、写起来像普通 Rust 函数：�
 3. 两阶段终结保证线程安全：`Global::SetWeak` 第一遍回调只调用 `Reset()`（不碰任何 V8 API），并调用 `SetSecondPassCallback`（`./engine/src/v8/include/v8-weak-callback-info.h:53`）；第二遍回调在 JS isolate 线程上安全执行 `Drop` 并释放槽位（禁止在第二遍回调里执行 JS）。
 4. 打破 JS↔Rust 循环引用（`v8::Private` 私有槽）：
    - 宿主提供 `env.attach(target_obj, private_key, js_val)` 与 `env.attached(target_obj, private_key)`，底层使用 `v8::Private::ForApi`（`./engine/src/v8/include/v8-object.h:49`）在 JS 包装对象上挂不可枚举、JS 代码无法枚举访问的隐藏槽。
-   - 当不透明句柄需要绑定 `onClose`/`onMove` 等 JS 回调时，**Rust 侧不持有 `JsFunction` 强句柄**，而是把回调存到该句柄对应的 JS 对象私有槽里，Rust 只通过轻量 ID 触发读取并调用。这样「JS 句柄 -> 回调闭包 -> 捕获 JS 句柄」整条引用环完全留在 V8 堆内，V8 标记清除 GC 原生自动回收整个环，无需 Rust 实现 `Trace` 宏。
+   - 当不透明句柄需要绑定 JS 回调时（比如窗口句柄上的 `move`、`close` 事件，1303 的 `on(win, kind, cb)`），**Rust 侧不持有 `JsFunction` 强句柄**，而是把回调存到该句柄对应的 JS 对象私有槽里，Rust 只通过轻量 ID 触发读取并调用。这样「JS 句柄 -> 回调闭包 -> 捕获 JS 句柄」整条引用环完全留在 V8 堆内，V8 标记清除 GC 原生自动回收整个环，无需 Rust 实现 `Trace` 宏。
 5. 跨调用 JS 值句柄：
    - 强句柄 `Js<T>`：`env.keep(&value)` 在 `PluginContext` 的 O(1) freelist 槽表建 `v8::Global<v8::Value>`，返回带代际校验的整数句柄；`Js<T>` 标记 `!Send`（编译期拦住跨线程误用），Rust 侧 `Drop` 时若上下文未销毁即归还槽位。
    - 弱句柄 `WeakJs<T>`：`env.weak_ref(&value)` 建弱全局句柄，用于观察对象是否仍存活而不阻止 GC。

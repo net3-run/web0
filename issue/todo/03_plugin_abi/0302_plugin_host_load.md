@@ -1,24 +1,24 @@
 # 0302 宿主：加载插件、ESM 懒安装与上下文
 
 目标包: embed
-目标文件: ./embed/plugin/plugin_host.h, ./embed/plugin/plugin_host.cc, ./embed/plugin/plugin_context.h, ./embed/plugin/plugin_context.cc, ./embed/client/renderer_client.h, ./embed/client/renderer_client.cc
+目标文件: ./embed/plugin/plugin_host.h, ./embed/plugin/plugin_host.cc, ./embed/plugin/plugin_context.h, ./embed/plugin/plugin_context.cc, ./embed/client/renderer_client.h, ./embed/client/renderer_client.cc, ./embed/client/browser_main_parts.cc
 前置依赖: 0202, 0301
 
 ## 一、闭环目标
 
-客户端启动后按配置规则把插件动态库加载进渲染线程，调入口完成登记并校验模块名去重；通过 `web0:` 协议向白名单来源的页面提供纯 JS ESM 按需导入（`import { fn } from 'web0:<插件>'`），不向 `globalThis` 挂载全局对象；只有页面实际导入某个插件时才在该上下文懒实例化对应的 `v8::Function`，上下文释放时通知插件并回收它的全部状态。
+客户端启动时在 UI 线程上按配置规则加载插件动态库，调入口完成登记并校验模块名去重；通过 `web0:` 协议向白名单来源的页面提供纯 JS ESM 按需导入（`import { fn } from 'web0:<插件>'`），本卡不向 `globalThis` 挂全局对象（只读的全局 `web0` 是 1603 在这层之上另加的）；只有页面实际导入某个插件时才在该上下文懒实例化对应的 `v8::Function`，上下文释放时通知插件并回收它的全部状态。
 
 ## 二、核心设计与规范要求
 
 1. 插件发现与配置解析规则（字段名遵守无复数规范）：
    - `client.json` 中的 `plugin_li` 每项若为名字（不含路径分隔符与扩展名），按 `<可执行文件目录>/plugin/<名字>/libweb0_<名字>.<后缀>` 查找（Windows 无 `lib` 前缀：`web0_<名字>.dll`；iOS 为随包签名 framework）；若为路径，则相对 `client.json` 所在目录解析。
    - 加载后调 `web0_plugin_main` 取得插件自声明的 `plugin_name`。以库自身声明的 `plugin_name` 为最终模块名；若出现重名插件，拒绝后加载者并打日志，加载失败只跳过不崩溃；进程生命周期内不卸载已加载的库。
-2. 加载时机是 `ContentRendererClient::RenderThreadStarted()`，在渲染线程上做。单进程下渲染器跑在独立的 `Chrome_InProcRendererThread` 上，不是 UI 线程；worker 另有自己的线程和 isolate。库用 `base::LoadNativeLibrary` 加载，每条规范化路径在一个进程里只加载一次。
+2. 加载时机是启动，不是渲染线程起来之后：在 UI 线程上做（`BrowserMainParts::PreMainMessageLoopRun`），每条规范化路径在一个进程里只加载一次，登记表是进程级的。这样它不依赖渲染器什么时候就绪，1601 的主脚本线程与渲染线程读的是同一张表，1604 的启动顺序把它排在第 3 步。单进程下渲染器跑在独立的 `Chrome_InProcRendererThread` 上，不是 UI 线程；worker 另有自己的线程和 isolate。库用 `base::LoadNativeLibrary` 加载。`ContentRendererClient::RenderThreadStarted()` 只做渲染这一侧的准备，不加载库。
 3. 纯 JS ESM 按需导入与零全局污染：
    - 客户端通过 `ContentClient::AddAdditionalSchemes` 注册 `plugin_scheme`（默认 `web0`）为 `standard_schemes`、`secure_schemes`、`cors_enabled_schemes`（`./engine/src/content/public/common/content_client.h:138`、`168`）。
-   - 在 `ContentBrowserClient::RegisterNonNetworkSubresourceURLLoaderFactories`（以及 worker / service worker 对应 factory）拦截 `web0:<插件>` 请求：校验发起方来源命中 `origin_li`（默认放行 `file://`、`app://` 与配置的起始来源，跨源子 frame 拒绝）后，返回由插件登记表动态生成的极薄 ESM 模块源码（只从内部原生加载器按需绑定该插件的导出函数与常量，例如 `const _m = __web0Bind('math'); export const { add, hash } = _m;` 或等价内建绑定机制，绝不往 `globalThis` 写 `web0` 命名空间）。
+   - 在 `ContentBrowserClient::RegisterNonNetworkSubresourceURLLoaderFactories`（以及 worker / service worker 对应 factory）拦截 `web0:<插件>` 请求：校验发起方来源命中 `origin_li`（默认放行 `file://`、`app://` 与配置的起始来源，跨源子 frame 拒绝）后，返回由插件登记表动态生成的极薄 ESM 模块源码（只从内部原生加载器按需绑定该插件的导出函数与常量，例如 `const _m = __web0Bind('math'); export const { add, hash } = _m;` 或等价内建绑定机制，本卡不往 `globalThis` 写 `web0`）。
    - 未被页面 `import` 的插件在当前上下文零 V8 对象分配、零函数实例化开销。
-4. frame 的挂载点是 `RenderFrameObserver::DidCreateScriptContext(context, world_id)`，在 `LocalWindowProxy::Initialize` 内同步触发；worker 的挂载点是 `ContentRendererClient::DidInitializeWorkerContextOnWorkerThread(context)`。默认只向 `world_id == 0` 的主 world 绑定内部原语，跨源子 frame 不安装。释放用 `WillReleaseScriptContext`，换 document 时保证幂等。
+4. frame 的挂载点是 `RenderFrameObserver::DidCreateScriptContext(context, world_id)`，在 `LocalWindowProxy::Initialize` 内同步触发；worker 的挂载点是 `ContentRendererClient::DidInitializeWorkerContextOnWorkerThread(context)`。默认只向 `world_id == 0` 的主 world 绑定内部原语，跨源子 frame 不安装。释放用 `WillReleaseScriptContext`，换 document 时保证幂等。主脚本的 isolate（1601）是第三类挂载点：没有 Blink，上下文由宿主在主脚本线程上直接建立并通知，挂在下面同一种槽上。
 5. worker 的来源判定先核实：钩子触发时 worker 全局上的 `location` 是否已经可用；不可用则由创建它的 frame 把白名单许可带过去。
 6. `PluginContext` 每个 isolate 的每个上下文一个，挂在 `v8::Context::SetAlignedPointerInEmbedderDataV2(slot, ptr, tag)` 上（`./engine/src/v8/include/v8-context.h:324`），槽位编号与 `EmbedderDataTypeTag` 避开 `gin::kEmbedderNativeGin`..`kEmbedderFuchsia` 及 Blink `ScriptState`（`./engine/src/gin/public/gin_embedders.h:18`）。回调里从当前上下文 O(1) 取回 `PluginContext`。它持有该上下文的全部 Rust 状态：强/弱句柄槽、不透明资源槽、闭包槽与挂起的 future；析构时按顺序清理（0304）。
 7. 每个函数描述符对应一个 per-isolate 的 `v8::FunctionTemplate`，缓存在 `PluginIsolateData`（经 `isolate->SetData(slot, ptr)`，同样避开 Gin/Blink 槽位）中，避免 V8 反复建模板导致泄漏；上下文按需导入时只从模板取 `Function` 并返回给 ESM 模块。模板的 `data` 放描述符指针。
@@ -29,7 +29,7 @@
 ## 三、测试
 
 - 宿主测试目标 `//web0:web0_plugin_host_test`：不依赖 Blink，直接建 isolate，加载测试插件，跑 ESM 与绑定片段断言按需实例化、重名拒绝与失败跳过。
-- 页面 `<script type="module">` `import { add } from 'web0:example'` 成功；未导入的插件在本上下文零函数创建；`globalThis.web0` 为 `undefined`。
+- 页面 `<script type="module">` `import { add } from 'web0:example'` 成功；未导入的插件在本上下文零函数创建；`globalThis.web0` 为 `undefined`（本卡阶段如此，1603 之后它存在）。
 - 跨源 iframe 导入 `web0:example` 被拒绝；白名单内 worker 导入成功。
 - 连续导航 100 次，`PluginContext` 计数归零，无 V8 模板或句柄泄漏。
 

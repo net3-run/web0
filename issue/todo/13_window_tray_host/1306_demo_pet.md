@@ -1,34 +1,41 @@
 # 1306 端到端演示：电子宠物与多窗口
 
 目标包: 根工作区
-目标文件: ./app/pet/index.html, ./app/pet/pet.js, ./app/pet/client.json
-前置依赖: 1303, 1304, 1305
+目标文件: ./app/pet/client.json, ./app/pet/main.js, ./app/pet/index.html, ./app/pet/pet.js
+前置依赖: 1303, 1304, 1305, 1604
 
 ## 一、闭环目标
 
-提供完整的端到端电子宠物桌面演示工程：完全使用纯 JS（无 TypeScript、无 `class`）、ESM 按需导入 `web0:window` 与 `web0:tray`，综合验证无边框、透明渲染、置顶、不进任务栏/Dock、CSS 与程序化拖拽、动态鼠标穿透切换、系统托盘控制与多窗口派生，并核实全套工具链开发流。
+提供完整的端到端电子宠物桌面演示工程：入口是一个主脚本，由它创建宠物窗口并接管托盘；宠物页面完全不写 import，靠默认注入的全局 `web0` 拖拽自己。综合验证无边框、透明渲染、置顶、不进任务栏/Dock、CSS 与程序化拖拽、动态鼠标穿透切换、系统托盘控制、多窗口与页面和主脚本之间的消息，并核实全套工具链开发流。
 
 ## 二、核心设计与规范要求
 
-1. 示例配置 `client.json`：
-   - 配置 `plugin_li: ["window", "tray"]`、`plugin_scheme: "web0"`、`start: "index.html"` 与初始 `MODE_PET` 窗口参数；
-   - 展示纯 JS 开发体验：同目录放有 `pluginBuild.js` 生成的 `web0.window.js`、`web0.tray.js` JSDoc 存根，无需构建步骤即被客户端 `app://` / `file://` 原生加载。
-2. 电子宠物主页面 `pet.js`（严格遵守 `./skill/js.md`）：
-   - 按需导入：`import { open, bounds, boundsSet, dragStart, acceptEventsSet, cap, MODE_PET, MODE_NORMAL } from 'web0:window'` 与 `import { create as trayCreate, menuSet, onClick } from 'web0:tray'`；
-   - 展示透明 Canvas/SVG 宠物动画悬浮于桌面，支持两种拖拽体验：拖拽身体区域走 CSS `-webkit-app-region: drag`，功能按钮标 `no-drag`，长按特定部位走程序化 `dragStart`；
-   - 展示鼠标穿透与托盘联动：托盘菜单切换「穿透模式（`acceptEventsSet(win, false)`） / 互动模式」、「打开设置窗口（`open({ url: 'setting.html', mode: MODE_NORMAL })`）」、「喂食动画」、「退出」；
-   - 在不支持穿透或置顶的平台上调用 `cap()` 预先判断，或演示拒绝报错时的友好提示处理。
-3. 验证多窗口与单渲染线程行为：点击托盘打开第二个设置窗口，两窗口通过 `BroadcastChannel` 或共享状态通信，同时重计算示例演示放进 Web Worker 或 Rust `spawn_blocking` 以保证两个窗口 60fps 流畅动画不卡顿。
-4. 顺带验证 `--watch` 开发工作流：修改随演示提供的示例插件 Rust 代码时，`bun script/pluginBuild.js --watch` 自动重编并重启演示客户端。
+1. 示例清单 `client.json`（由 `web0.nt` 生成）：
+   - `plugin_li: ["tray"]`。`window` 是内置模块，不用写；
+   - `start: "main.js"`，入口是脚本；
+   - 不写 `window`，窗口的形态全部由主脚本决定。
+2. 主脚本 `main.js`（严格遵守 `./skill/js.md`）：
+   - `import { open, MODE_PET, MODE_NORMAL, onHostMsg } from 'web0:window'`，托盘同样按需导入；
+   - 创建宠物窗口 `open({ url: "index.html", mode: MODE_PET, cap_li: ["win:read", "win:write", "win:shape", "msg:host"] })`，`win:shape` 是为了演示页面自己切穿透；
+   - 托盘的建立与菜单在主脚本里：切换「穿透模式」与「互动模式」时用 `send` 通知页面，打开设置窗口（`MODE_NORMAL`），喂食动画，退出；
+   - 在不支持穿透或置顶的平台上用 `cap()` 预先判断，或演示被拒绝时的友好提示；
+   - 托盘图标在，应用就常驻（1604 的保活）：关掉设置窗口不影响宠物，托盘菜单「退出」才结束进程。
+3. 宠物页面 `pet.js`：
+   - 不写 import，直接用 `web0.window`：`const { self, dragStart, onMsg, shapeSet } = web0.window`；
+   - 透明 Canvas/SVG 宠物动画悬浮于桌面。两种拖拽：拖拽身体区域走 CSS `-webkit-app-region: drag`，功能按钮标 `no-drag`；长按特定部位走程序化 `dragStart(self())`；
+   - 收主脚本的消息切穿透（`shapeSet(self(), { accept_events: false })`），并演示没有 `win:create` 时 `web0.window.open` 是 `undefined`。
+4. 验证多窗口与单渲染线程行为：托盘打开第二个设置窗口，两个页面用 `BroadcastChannel` 通信，页面与主脚本用 `send` / `postHost` 通信；重计算示例放进 Web Worker 或 Rust `spawn_blocking`，两个窗口 60fps 流畅动画不卡顿。
+5. 顺带验证 `--watch` 开发工作流：修改随演示提供的示例插件 Rust 代码时，`bun script/pluginBuild.js --watch` 自动重编并重启演示客户端。
 
 ## 三、测试
 
-- 客户端以测试模式启动 `./app/pet/client.json`：验证 `web0:window` 与 `web0:tray` 正常导入、`cap()` 返回符合当前宿主机平台、创建第二个窗口、移动边界后 `bounds()` 读回一致、关闭子窗口与退出主窗口时进程干净退出。
-- 人工/截屏验收：macOS 上桌面壁纸透过宠物透明背景完整可见，拖动丝滑，托盘菜单可控。
+- 客户端以 `--test ./app/pet/client.json` 启动：验证主脚本建出的宠物窗口是第一个窗口；`cap()` 返回符合当前宿主机平台；页面上 `web0.window.open` 是 `undefined`；主脚本开第二个窗口，移动边界后 `bounds()` 读回一致；页面与主脚本的消息各往返一次；关掉设置窗口进程不退，托盘「退出」后进程干净退出。
+- 人工或按窗口截屏验收（只截 web0 自己的窗口）：macOS 上桌面壁纸透过宠物透明背景完整可见，拖动丝滑，托盘菜单可控。
 
 ## 四、相对参考路径
 
 - `./app/pet/client.json`
+- `./app/pet/main.js`
 - `./app/pet/pet.js`
 - `./script/pluginBuild.js`
 

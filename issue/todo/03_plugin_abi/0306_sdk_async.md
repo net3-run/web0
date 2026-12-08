@@ -12,7 +12,7 @@
 
 1. future 的 ABI 是 `{ data, poll(data, waker), drop(data) }`，`poll` 返回就绪或挂起，waker 是 `{ ctx, wake(ctx) }`。`wake` 可以从任意线程调。
 2. 立即轮询一次：提交时先在当前调用内 poll，已完成的直接返回已解决或已拒绝的 Promise，省掉一次事件循环往返；挂起的进 `PluginContext` 的待完成表。
-3. 唤醒：`wake` 往上下文所属线程的任务队列投一个任务，frame 是渲染线程，worker 是它自己的线程。任务里进入上下文作用域再 poll，完成后调 `Promise::Resolver`。同一上下文在队列未排空前的多次唤醒合并成单个任务，避免任务队列风暴。
+3. 唤醒：`wake` 往上下文所属线程的任务队列投一个任务，frame 是渲染线程，worker 是它自己的线程。任务里进入上下文作用域再 poll，完成后调 `Promise::Resolver`。同一上下文在队列未排空前的多次唤醒合并成单个任务，避免任务队列风暴。上下文所属线程有三种：frame 是渲染线程，worker 是它自己的线程，主脚本是它的宿主线程（1601）。
 4. 跨线程：插件线程不碰 V8，只 `wake`。不用 `v8::Isolate::RequestInterrupt` 回传结果，它的注释要求回调不得重入。
 5. 取消：上下文销毁时在 JS 线程上 drop 全部挂起的 future 并释放绑定的 `PinnedBuf`，之后迟到的 `wake` 不做事。Promise 被 GC 不触发取消，第一版不做。
 6. 阻塞工作：`env.spawn_blocking(f)` 把闭包投到宿主线程池，返回可 `.await` 的任务，纯 CPU 与同步 I/O 任务不需要 tokio。插件要用 `qio`、`smol` 或 `tokio` 直接在 future 里用，SDK 不替它们绑死进程级运行时。

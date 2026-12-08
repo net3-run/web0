@@ -12,9 +12,10 @@
 
 1. 双轨拖拽体系（页面标记 + 程序化触发）：
    - CSS `-webkit-app-region: drag` / `no-drag`：开启 `WebContents::SetSupportsDraggableRegions(true)` 后，由 Blink 计算出矩形列表经 `WebContentsDelegate::DraggableRegionsChanged` 交给窗口管理器，再分发到当前平台后端更新窗口可拖拽区域；
-   - 程序化触发 `dragStart`：响应页面 `pointerdown` 后调平台原生窗口移动（如 macOS `[NSWindow performWindowDragWithEvent:]`、Windows `WM_NCLBUTTONDOWN + HTCAPTION` / `ReleaseCapture`、Linux `xdg_toplevel_move` / `_NET_WM_MOVERESIZE`），满足自定义手势或像素级透明度命中后才允许拖拽的场景。
+   - 程序化触发 `dragStart`：响应页面 `pointerdown` 后调平台原生窗口移动（如 macOS `[NSWindow performWindowDragWithEvent:]`、Windows `WM_NCLBUTTONDOWN + HTCAPTION` / `ReleaseCapture`、Linux `xdg_toplevel_move` / `_NET_WM_MOVERESIZE`），满足自定义手势或像素级透明度命中后才允许拖拽的场景；
+   - CSS 拖拽区域只管移动，不管缩放。无边框窗口的边缘缩放是另一套机制：Linux 与 Windows 看 `views::Widget` 自带的边缘缩放；macOS 上无边框的 `NSWindow`，AppKit 不自带，要么自己跟踪边缘改 frame，要么量过体积差之后引入 `//ui/views`（总纲第八节第 33 条）。开工时逐个平台核实并写进这一条。
 2. macOS 实现（`window_style_mac.mm`）：
-   - 无边框与透明：`NSWindowStyleMaskBorderless` / `views::Widget::InitParams::TYPE_WINDOW_FRAMELESS` + `WindowOpacity::kTranslucent`，配合 `WebContents::SetPageBaseBackgroundColor(SK_ColorTRANSPARENT)`（`./engine/src/content/public/browser/web_contents.h:690`）与 `RenderWidgetHostView::SetBackgroundColor(SK_ColorTRANSPARENT)`（`./engine/src/content/public/browser/render_widget_host_view.h:183`），以及 `[NSWindow setOpaque:NO]` / `NSColor.clearColor`；
+   - 无边框与透明：`NSWindowStyleMaskBorderless` 与 `setOpaque:NO`。macOS 的窗口宿主是 `NSWindow`（总纲第八节第 33 条），`views::Widget::InitParams` 的 `TYPE_WINDOW_FRAMELESS` 与 `kTranslucent` 是 Linux 与 Windows 的写法。页面一侧配合 `WebContents::SetPageBaseBackgroundColor(SK_ColorTRANSPARENT)`（`./engine/src/content/public/browser/web_contents.h:690`）与 `RenderWidgetHostView::SetBackgroundColor(SK_ColorTRANSPARENT)`（`./engine/src/content/public/browser/render_widget_host_view.h:183`），以及 `[NSWindow setOpaque:NO]` / `NSColor.clearColor`；
    - 拖拽区域：核实并适配 `WebContentsViewCocoa` 的 `mouseDownCanMoveWindow`（`./engine/src/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm:123`、`240`）与不可拖拽区域事件穿透，避免阻塞 `no-drag` 按钮点击；
    - 置顶与穿透：`NSFloatingWindowLevel`（或 `Widget::SetZOrderLevel`），`[NSWindow setIgnoresMouseEvents:]` 控制鼠标穿透；
    - 不进 Dock：确认 macOS 的 `NSApplicationActivationPolicyAccessory` 属于进程/应用级开关而非单窗口级，在 `MODE_PET`/`MODE_TOOL` 能力说明与运行逻辑中明确边界。
