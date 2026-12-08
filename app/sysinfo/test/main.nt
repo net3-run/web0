@@ -1,0 +1,20 @@
+# The panel from top to bottom: the data arrives, a row opens its detail, and
+# the filter narrows the table.
+open: index.html
+size: 1280x800
+dpr: 2
+step_li:
+  - wait: .proc-table tbody tr
+  - wait_ms: 1500
+  - shot: panel.png
+  - eval: document.querySelectorAll('.core').length > 0
+    expect: true
+  - click: .proc-table tbody tr:nth-child(2)
+  - wait: .detail:not([hidden])
+  - shot: detail.png
+  - click: .detail .close
+  - type: "#proc input"
+    text: docker
+  - wait_ms: 300
+  - eval: document.querySelectorAll('.proc-table tbody tr').length
+    expect: 1

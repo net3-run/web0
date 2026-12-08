@@ -1,7 +1,7 @@
 # 0106 工作区重组：删三层封装，特性表成唯一来源
 
 目标包: 根工作区, script, tool, embed
-目标文件: ./Cargo.toml, ./script/lib/featureTable.js, ./script/gnGen.js, ./script/gnGen.test.js, ./script/build_key_vector.json, ./tool/featureMatrixCheck.js, ./tool/check.test.js, ./embed/BUILD.gn, ./crate/plugin_sys/Cargo.toml, ./crate/plugin/Cargo.toml, ./crate/plugin_derive/Cargo.toml
+目标文件: ./Cargo.toml, ./script/lib/featureTable.js, ./script/gnGen.js, ./script/gnGen.test.js, ./script/build_key_vector.json, ./tool/featureMatrixCheck.js, ./tool/check.test.js, ./embed/BUILD.gn, ./crate/sdk/plugin_sys/Cargo.toml, ./crate/sdk/plugin/Cargo.toml, ./crate/sdk/plugin_derive/Cargo.toml
 前置依赖: 0105
 
 ## 一、闭环目标

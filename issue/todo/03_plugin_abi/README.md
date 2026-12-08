@@ -4,7 +4,7 @@
 
 | 编号 | 主题 | 前置依赖 |
 |---|---|---|
-| 0301 | [插件 C ABI 规范与 sys crate](../../ing/03_plugin_abi/0301_plugin_c_abi.md) | 0106 |
+| 0301 | [插件 C ABI 规范与 sys crate](../../done/03_plugin_abi/0301_plugin_c_abi.md) | 0106 |
 | 0302 | [宿主：加载插件、ESM 懒安装与上下文](./0302_plugin_host_load.md) | 0202, 0301 |
 | 0303 | [SDK：值、元组转换、驻留键与同步函数](./0303_sdk_value_function.md) | 0301, 0302 |
 | 0304 | [GC：不透明句柄、私有槽防环与外部内存记账](./0304_sdk_gc_handle.md) | 0303 |

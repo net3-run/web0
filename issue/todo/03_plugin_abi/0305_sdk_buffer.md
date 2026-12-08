@@ -1,7 +1,7 @@
 # 0305 二进制：同步与异步零拷贝缓冲
 
 目标包: embed, web0_plugin
-目标文件: ./embed/plugin/buffer.h, ./embed/plugin/buffer.cc, ./crate/plugin/src/buffer.rs
+目标文件: ./embed/plugin/buffer.h, ./embed/plugin/buffer.cc, ./crate/sdk/plugin/src/buffer.rs
 前置依赖: 0303, 0304
 
 ## 一、闭环目标

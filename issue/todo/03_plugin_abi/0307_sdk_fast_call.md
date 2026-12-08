@@ -1,7 +1,7 @@
 # 0307 快速调用：自动 V8 Fast API 与强制断言
 
 目标包: embed, web0_plugin_derive
-目标文件: ./embed/plugin/fast_call.h, ./embed/plugin/fast_call.cc, ./crate/plugin_derive/src/fast.rs
+目标文件: ./embed/plugin/fast_call.h, ./embed/plugin/fast_call.cc, ./crate/sdk/plugin_derive/src/fast.rs
 前置依赖: 0303, 0306
 
 ## 一、闭环目标

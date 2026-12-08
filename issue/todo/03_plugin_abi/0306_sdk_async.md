@@ -1,7 +1,7 @@
 # 0306 异步：Promise、JS 线程轮询与跨线程完成
 
 目标包: embed, web0_plugin
-目标文件: ./embed/plugin/async_task.h, ./embed/plugin/async_task.cc, ./crate/plugin/src/async_.rs, ./crate/plugin/src/task.rs
+目标文件: ./embed/plugin/async_task.h, ./embed/plugin/async_task.cc, ./crate/sdk/plugin/src/async_.rs, ./crate/sdk/plugin/src/task.rs
 前置依赖: 0304, 0305
 
 ## 一、闭环目标

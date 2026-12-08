@@ -1,11 +1,11 @@
 import read from '@1-/read'
 import reach from '../../lib/graph.js'
 import { backtickLi, mdMarkRowLi, sameLi } from '../../lib/md.js'
-import { GNI_LI } from '../../script/lib/gnArg.js'
+import { GEN_LI } from '../../script/lib/gnArg.js'
 
 // `script/lib/featureTable.js` against `issue/index.md`, against the cards
-// and against the gni files of `embed/`: the feature matrix, the presets,
-// the implications and the generated files agree or the check says where.
+// and against the generated files: the feature matrix, the presets, the
+// implications and what the table generates agree, or the check says where.
 
 const FEATURE_MARK_LI = ['<!-- feature:start -->', '<!-- feature:end -->'],
   PRESET_MARK_LI = ['<!-- preset:start -->', '<!-- preset:end -->'],
@@ -18,7 +18,7 @@ export const ERR_TABLE_FEATURE = 2, // the feature table and the matrix disagree
   ERR_PRESET_MISMATCH = 5, // a preset of the table and the matrix differs
   ERR_PRESET_IOS = 6, // a preset expands into a feature iOS refuses
   ERR_IMPLY = 7, // an implication names an unknown feature or forms a cycle
-  ERR_GNI_STALE = 8, // a gni of embed/ is not what the table generates
+  ERR_GEN_STALE = 8, // a generated file is not what the table generates
   ERR_PRESET_MEMBER = 9, // a preset member is not in the table
   // Every feature of the table is in the matrix of `index_md` once, and
   // the owner cards it lists are the ones the matrix names.
@@ -160,16 +160,26 @@ export const ERR_TABLE_FEATURE = 2, // the feature table and the matrix disagree
     }
     return err_li
   },
-  // The gni files of embed/ are generated: a hand edit is lost at the next
-  // run. `gni_text` is what the file holds, `of` what it should hold.
-  gniCheck = (path, gni_text, of) =>
-    gni_text === of()
+  // The files of `GEN_LI` come out of the table: a hand edit is lost at
+  // the next run. `text` is what a file holds, `of` what it should hold.
+  // The result is a list of error tuples, as every check here returns.
+  genCheck = (path, text, of) =>
+    text === of()
       ? []
-      : [ERR_GNI_STALE, path, 'run bun script/gnGen.js --gni'],
-  // Every generated file of `GNI_LI` against what the table generates now.
-  gniCheckLi = async () =>
+      : [[ERR_GEN_STALE, path, 'run bun script/gnGen.js --gen']],
+  // Every generated file against what the table generates now. A file the
+  // tree does not have is stale too, and the report names it the same way.
+  genCheckLi = async () =>
     (
       await Promise.all(
-        GNI_LI.map(async ([path, of]) => gniCheck(path, await read(path), of))
+        GEN_LI.map(async ([path, of]) => {
+          let text = ''
+          try {
+            text = await read(path)
+          } catch (err) {
+            // Read as empty: stale, like a hand edit.
+          }
+          return genCheck(path, text, of)
+        })
       )
     ).flat()

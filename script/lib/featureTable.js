@@ -86,15 +86,18 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
     {
       feature: 'devtools',
       tier: TIER_B,
-      card_li: ['0606'],
-      module: 'patch/upstreamFlag.js'
+      card_li: ['0606', '1501'],
+      module: 'patch/rule/upstreamFlag.js'
     },
+    // The page renders with no window on the screen: `--offscreen` and
+    // `--screenshot` live in the client, upstream is untouched.
+    { feature: 'offscreen', tier: TIER_CORE, card_li: ['1502'] },
     { feature: 'net-http', tier: TIER_RUN, card_li: ['0701'] },
     {
       feature: 'http3-quic',
       tier: TIER_C,
       card_li: ['0701'],
-      module: 'patch/netTrim.js'
+      module: 'patch/rule/netTrim.js'
     },
     // The transport of //net only, the WebSocket API of Blink stays.
     // `enable_websockets = false` alone does not link: `net/BUILD.gn` keeps
@@ -116,7 +119,7 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'webrtc',
       tier: TIER_B,
       card_li: ['0604'],
-      module: 'patch/blinkMedia.js'
+      module: 'patch/rule/blinkMedia.js'
     },
     // Upstream names the content filters after what is left out.
     {
@@ -155,37 +158,37 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'img-png',
       tier: TIER_B,
       card_li: ['0601'],
-      module: 'patch/imgDecoder.js'
+      module: 'patch/rule/imgDecoder.js'
     },
     {
       feature: 'img-jpeg',
       tier: TIER_B,
       card_li: ['0601'],
-      module: 'patch/imgDecoder.js'
+      module: 'patch/rule/imgDecoder.js'
     },
     {
       feature: 'img-webp',
       tier: TIER_B,
       card_li: ['0601'],
-      module: 'patch/imgDecoder.js'
+      module: 'patch/rule/imgDecoder.js'
     },
     {
       feature: 'img-gif',
       tier: TIER_B,
       card_li: ['0601'],
-      module: 'patch/imgDecoder.js'
+      module: 'patch/rule/imgDecoder.js'
     },
     {
       feature: 'img-bmp',
       tier: TIER_B,
       card_li: ['0601'],
-      module: 'patch/imgDecoder.js'
+      module: 'patch/rule/imgDecoder.js'
     },
     {
       feature: 'img-ico',
       tier: TIER_B,
       card_li: ['0601'],
-      module: 'patch/imgDecoder.js'
+      module: 'patch/rule/imgDecoder.js'
     },
     // Both decoders are on upstream, `enable_av1_decoder` follows the first.
     {
@@ -204,25 +207,25 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'svg',
       tier: TIER_C,
       card_li: ['0702'],
-      module: 'patch/blinkSvg.js'
+      module: 'patch/rule/blinkSvg.js'
     },
     {
       feature: 'canvas2d',
       tier: TIER_C,
       card_li: ['0703'],
-      module: 'patch/blinkCanvas.js'
+      module: 'patch/rule/blinkCanvas.js'
     },
     {
       feature: 'webgl',
       tier: TIER_B,
       card_li: ['0605'],
-      module: 'patch/blinkMisc.js'
+      module: 'patch/rule/blinkMisc.js'
     },
     {
       feature: 'webgpu',
       tier: TIER_B,
       card_li: ['0605'],
-      module: 'patch/blinkMisc.js'
+      module: 'patch/rule/blinkMisc.js'
     },
     // SwiftShader, the software fallback of the GPU stack. The desktop
     // platforms cannot switch it off without a patch, see
@@ -244,49 +247,49 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'web-worker',
       tier: TIER_C,
       card_li: ['0705'],
-      module: 'patch/blinkCoreMisc.js'
+      module: 'patch/rule/blinkCoreMisc.js'
     },
     {
       feature: 'shared-worker',
       tier: TIER_C,
       card_li: ['0705'],
-      module: 'patch/blinkCoreMisc.js'
+      module: 'patch/rule/blinkCoreMisc.js'
     },
     {
       feature: 'service-worker',
       tier: TIER_B,
       card_li: ['0603'],
-      module: 'patch/blinkWorker.js'
+      module: 'patch/rule/blinkWorker.js'
     },
     {
       feature: 'storage-indexeddb',
       tier: TIER_B,
       card_li: ['0602'],
-      module: 'patch/blinkStorage.js'
+      module: 'patch/rule/blinkStorage.js'
     },
     {
       feature: 'storage-local',
       tier: TIER_B,
       card_li: ['0602'],
-      module: 'patch/blinkStorage.js'
+      module: 'patch/rule/blinkStorage.js'
     },
     {
       feature: 'storage-cookie',
       tier: TIER_B,
       card_li: ['0602'],
-      module: 'patch/blinkStorage.js'
+      module: 'patch/rule/blinkStorage.js'
     },
     {
       feature: 'storage-cache',
       tier: TIER_B,
       card_li: ['0602'],
-      module: 'patch/blinkStorage.js'
+      module: 'patch/rule/blinkStorage.js'
     },
     {
       feature: 'storage-opfs',
       tier: TIER_B,
       card_li: ['0602'],
-      module: 'patch/blinkStorage.js'
+      module: 'patch/rule/blinkStorage.js'
     },
     // The background tasks of a service worker, and the pages it may load
     // ahead: none of them is a switch upstream.
@@ -294,25 +297,25 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'push',
       tier: TIER_B,
       card_li: ['0607'],
-      module: 'patch/blinkIdentity.js'
+      module: 'patch/rule/blinkIdentity.js'
     },
     {
       feature: 'background-sync',
       tier: TIER_B,
       card_li: ['0607'],
-      module: 'patch/blinkIdentity.js'
+      module: 'patch/rule/blinkIdentity.js'
     },
     {
       feature: 'prerender',
       tier: TIER_B,
       card_li: ['0607'],
-      module: 'patch/blinkIdentity.js'
+      module: 'patch/rule/blinkIdentity.js'
     },
     {
       feature: 'web-audio',
       tier: TIER_B,
       card_li: ['0604'],
-      module: 'patch/blinkMedia.js'
+      module: 'patch/rule/blinkMedia.js'
     },
     // Software demuxing and decoding of audio and of video is FFmpeg, the
     // audio codecs FFmpeg leaves out are Symphonia, and the VP8 and VP9
@@ -323,14 +326,14 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'media-audio',
       tier: TIER_B,
       card_li: ['0604'],
-      module: 'patch/blinkMedia.js',
+      module: 'patch/rule/blinkMedia.js',
       arg_li: [{ name: 'media_use_ffmpeg' }, { name: 'media_use_symphonia' }]
     },
     {
       feature: 'media-video',
       tier: TIER_B,
       card_li: ['0604'],
-      module: 'patch/blinkMedia.js',
+      module: 'patch/rule/blinkMedia.js',
       arg_li: [
         { name: 'media_use_libvpx' },
         // Android arm has the video decoders of FFmpeg off upstream.
@@ -357,19 +360,19 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'media-capture',
       tier: TIER_B,
       card_li: ['0604'],
-      module: 'patch/blinkMedia.js'
+      module: 'patch/rule/blinkMedia.js'
     },
     {
       feature: 'media-recorder',
       tier: TIER_B,
       card_li: ['0604'],
-      module: 'patch/blinkMedia.js'
+      module: 'patch/rule/blinkMedia.js'
     },
     {
       feature: 'webcodecs',
       tier: TIER_B,
       card_li: ['0604'],
-      module: 'patch/blinkMedia.js'
+      module: 'patch/rule/blinkMedia.js'
     },
     // The Chrome targets that the root build always loads on a desktop assert
     // both flags, and the print preview needs the PDF viewer, so neither can
@@ -389,31 +392,31 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'spellcheck',
       tier: TIER_B,
       card_li: ['0606'],
-      module: 'patch/upstreamFlag.js'
+      module: 'patch/rule/upstreamFlag.js'
     },
     {
       feature: 'speech',
       tier: TIER_B,
       card_li: ['0604'],
-      module: 'patch/blinkMedia.js'
+      module: 'patch/rule/blinkMedia.js'
     },
     {
       feature: 'mathml',
       tier: TIER_C,
       card_li: ['0705'],
-      module: 'patch/blinkCoreMisc.js'
+      module: 'patch/rule/blinkCoreMisc.js'
     },
     {
       feature: 'xslt',
       tier: TIER_C,
       card_li: ['0705'],
-      module: 'patch/blinkCoreMisc.js'
+      module: 'patch/rule/blinkCoreMisc.js'
     },
     {
       feature: 'accessibility',
       tier: TIER_B,
       card_li: ['0605'],
-      module: 'patch/blinkMisc.js'
+      module: 'patch/rule/blinkMisc.js'
     },
     { feature: 'clipboard', tier: TIER_CORE, card_li: ['0204'] },
     { feature: 'drag-drop', tier: TIER_CORE, card_li: ['0204'] },
@@ -422,25 +425,25 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'geolocation',
       tier: TIER_B,
       card_li: ['0605'],
-      module: 'patch/blinkMisc.js'
+      module: 'patch/rule/blinkMisc.js'
     },
     {
       feature: 'notification',
       tier: TIER_B,
       card_li: ['0605'],
-      module: 'patch/blinkMisc.js'
+      module: 'patch/rule/blinkMisc.js'
     },
     {
       feature: 'webauthn',
       tier: TIER_B,
       card_li: ['0607'],
-      module: 'patch/blinkIdentity.js'
+      module: 'patch/rule/blinkIdentity.js'
     },
     {
       feature: 'download',
       tier: TIER_B,
       card_li: ['0607'],
-      module: 'patch/blinkIdentity.js'
+      module: 'patch/rule/blinkIdentity.js'
     },
     // Device Bound Session Credentials: the network side and the browser side
     // are two arguments of upstream that only make sense together.
@@ -458,37 +461,37 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'gamepad',
       tier: TIER_B,
       card_li: ['0608'],
-      module: 'patch/blinkDevice.js'
+      module: 'patch/rule/blinkDevice.js'
     },
     {
       feature: 'bluetooth',
       tier: TIER_B,
       card_li: ['0608'],
-      module: 'patch/blinkDevice.js'
+      module: 'patch/rule/blinkDevice.js'
     },
     {
       feature: 'usb',
       tier: TIER_B,
       card_li: ['0608'],
-      module: 'patch/blinkDevice.js'
+      module: 'patch/rule/blinkDevice.js'
     },
     {
       feature: 'hid',
       tier: TIER_B,
       card_li: ['0608'],
-      module: 'patch/blinkDevice.js'
+      module: 'patch/rule/blinkDevice.js'
     },
     {
       feature: 'midi',
       tier: TIER_B,
       card_li: ['0608'],
-      module: 'patch/blinkDevice.js'
+      module: 'patch/rule/blinkDevice.js'
     },
     {
       feature: 'sensor',
       tier: TIER_B,
       card_li: ['0608'],
-      module: 'patch/blinkDevice.js'
+      module: 'patch/rule/blinkDevice.js'
     },
     // PressureObserver: a Blink module over the compute pressure service.
     {
@@ -517,7 +520,7 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'built-in-ai',
       tier: TIER_B,
       card_li: ['0405', '0606'],
-      module: 'patch/upstreamFlag.js',
+      module: 'patch/rule/upstreamFlag.js',
       arg_li: [{ name: 'use_on_device_model_service' }]
     },
     { feature: 'dbus', tier: TIER_A, card_li: ['0802'] },
@@ -645,6 +648,10 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
   // What a feature pulls in: the members of its preset and the features an
   // implication name, one map for both.
   FEATURE_MAP = new Map([...PRESET_LI, ...IMPLY_LI]),
+  // The features of a build that names none: every preset, and the JIT. The
+  // same for the two entries that write `args.gn`, so that both agree on
+  // what the default build is.
+  DEFAULT_FEATURE = 'preset-full,jit',
   // The feature names of a feature table, its presets among them, and the
   // features iOS refuses in it.
   nameLi = (table_li) => table_li.map((entry) => entry.feature),

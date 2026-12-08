@@ -16,7 +16,7 @@
    - policy（122）：`services/network/BUILD.gn:444` 在 mac 上无条件链接企业平台认证；下载组件又经 Safe Browsing 的文件类型策略依赖它的浏览器侧。
    - optimization guide（205，连带 update_client 约 100）：`content/public/browser/BUILD.gn:637` 的语言检测模型服务。autofill 与密码管理的公共部分随它进来。
 2. WebAuthn 的浏览器侧去掉对 sync 与 signin 的依赖：通行密钥的同步第一版不做，本地认证保留。与 0607 的 `webauthn` 特性改同一个文件，按登记顺序链式套用。
-3. `safe_browsing_mode = 0` 与 `build_with_model_execution = false` 是声明的参数，被根构建图的 Chrome 目标锁住，后者由 `chrome/browser/ai/BUILD.gn:10` 断言。0201 的 `patch/buildMount.js` 解锁之后先实测这两个参数各能摘多少，能摘的按 0401 的办法写进基线，摘不动的再打补丁。
+3. `safe_browsing_mode = 0` 与 `build_with_model_execution = false` 是声明的参数，被根构建图的 Chrome 目标锁住，后者由 `chrome/browser/ai/BUILD.gn:10` 断言。0201 的 `patch/rule/buildMount.js` 解锁之后先实测这两个参数各能摘多少，能摘的按 0401 的办法写进基线，摘不动的再打补丁。
 4. Safe Browsing 设成 0 档之后，上游自己断开了下载组件到文件类型策略的链，判定条件在 `components/download/internal/common/BUILD.gn:94`。
 5. 企业平台认证从网络服务摘掉之后，受管理的认证行为会变，`kerberos` 特性（0405）的用例要复测。
 6. `//components/prefs` 与 `//components/keyed_service` 保留，客户端的配置与特性开关要用。

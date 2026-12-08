@@ -1,7 +1,7 @@
 # 1302 宿主服务 ABI：窗口原语与 UI 线程投递
 
 目标包: embed, web0_plugin_sys, web0_plugin
-目标文件: ./embed/plugin/host_service.h, ./embed/plugin/host_service.cc, ./crate/plugin/src/host.rs
+目标文件: ./embed/plugin/host_service.h, ./embed/plugin/host_service.cc, ./crate/sdk/plugin/src/host.rs
 前置依赖: 0301, 0306, 1301
 
 ## 一、闭环目标

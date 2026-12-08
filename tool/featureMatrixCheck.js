@@ -13,7 +13,7 @@ import {
 } from '../script/lib/featureTable.js'
 import { cardScan } from './lib/issueCard.js'
 import {
-  gniCheckLi,
+  genCheckLi,
   implyCheck,
   presetCheck,
   tableCheck
@@ -35,7 +35,7 @@ if (import.meta.main) {
         name_set
       ),
       ...implyCheck(IMPLY_LI, name_set, new Set(presetNameLi(FEATURE_LI))),
-      ...(await gniCheckLi())
+      ...(await genCheckLi())
     ],
     code = errLiShow(err_li)
   console.log('feature: errors ' + err_li.length)

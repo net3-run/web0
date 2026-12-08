@@ -1,5 +1,5 @@
 #!/usr/bin/env -S bun
-import { argTake } from '../lib/arg.js'
+import { argTake, errExit } from '../lib/arg.js'
 import { ENGINE_DIR } from '../lib/path.js'
 import {
   OPT_INIT,
@@ -28,8 +28,5 @@ const USAGE =
 if (import.meta.main) {
   const [opt_li] = argTake(SPEC, USAGE)
   const [code, out] = await syncRun(ENGINE_DIR, opt_li)
-  if (code !== 0) {
-    console.error('✗ [' + code + '] ' + [].concat(out).join(': '))
-    process.exit(code)
-  }
+  if (code !== 0) errExit(code, out, ': ')
 }

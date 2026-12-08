@@ -12,7 +12,12 @@ import {
 // Patch modules in the order their rules apply; a module exports `rule_li`.
 // Rules of one file anchor on the result of the rules before them.
 
-const MODULE_LI = ['buildMount.js'],
+// The rule modules of `patch/rule/`, in the order their rules apply.
+const MODULE_LI = [
+    'rule/buildMount.js',
+    'rule/contentGn.js',
+    'rule/singleProcess.js'
+  ],
   ID_RE = /^[a-z][a-z0-9_]*$/,
   // A build file leaves the tree only when the rule says `force: true`.
   KEEP_EXT_RE = /\.(gni?|grd|grdp|isolate|pydeps)$/,

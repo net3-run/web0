@@ -1,7 +1,7 @@
 # 1405 5 端组包、静态壳与签名（web0_pack）
 
 目标包: web0_pack
-目标文件: ./crate/pack/Cargo.toml, ./crate/pack/src/lib.rs, ./crate/pack/src/desktop.rs, ./crate/pack/src/mobile.rs, ./crate/pack/src/static_shell.rs
+目标文件: ./crate/tool/pack/Cargo.toml, ./crate/tool/pack/src/lib.rs, ./crate/tool/pack/src/desktop.rs, ./crate/tool/pack/src/mobile.rs, ./crate/tool/pack/src/static_shell.rs
 前置依赖: 0309, 1401, 1403, 1404
 
 ## 一、闭环目标
@@ -21,6 +21,8 @@
    - **Android (`aarch64-linux-android` / `x86_64-linux-android`)**：生成 Gradle / `aapt2` 工程，注入 `mipmap-*`、Adaptive Icon、启动图与 `assets/app/` + `assets/client.json`；插件 `.so` 置入 `lib/<abi>/` 并强制校验 ELF `LOAD` 段 16 KB 页对齐（Android 15+ 要求）；支持输出多 ABI 合并 APK 与 AAB；
    - **iOS (`aarch64-apple-ios` / `aarch64-apple-ios-sim`)**：生成 Xcode/`rules.gni` 工程与 `Info.plist`/`entitlements.plist`（不含 `web-browser-engine` 与 JIT 授权），注入无透明 `AppIcon.appiconset` 与启动图；`dylib` 模式打包签名插件 framework，`static` 模式直连单二进制；复用 `ios_app_ipa.gni` / `package_ipa.py` 规范输出 `.app` 与 `.ipa`。
 4. 通用优化：静态前端与资源按文件时间戳 + SHA-256 增量拷贝；外部签名工具调用失败给出清晰上下文与修复建议（如缺少 Xcode 证书或 Android keystore）。
+5. 对标 Tauri（2026-12-08 对照 tauri 2.13 与 tauri-bundler 2.11 的源码）：`tauri-bundler`、`tauri-utils`、`cargo-mobile2`、`tauri-macos-sign` 只当参考，不链接。它们全部直接依赖 `serde_json`，多数还依赖 `anyhow`，并且绑在 Tauri 自己的配置模型上。各端格式的做法照它的源码核对：macOS 的 entitlements 与 `codesign`、`ditto` 的调用在 `crates/tauri-bundler/src/bundle/macos/`，NSIS 的脚本模板在 `windows/nsis/`，AppImage 的 linuxdeploy 下载在 `linux/appimage/linuxdeploy.rs`，iOS 的组包它自己标着 experimental。能直接复用的只有 `tauri-winres`：构建期把 `.ico` 与版本信息写进 PE 资源，1403 产出的 `AppIcon.ico` 由它进 `web0.exe`。
+6. macOS 的双架构照 Tauri 的 `universal-apple-darwin` 做：两个架构各编一遍再 `lipo` 合并。它是 10 个目标之外的可选目标，本卡不做，记在这里备查。
 
 ## 三、测试
 
@@ -29,6 +31,8 @@
 
 ## 四、相对参考路径
 
+- https://github.com/tauri-apps/tauri/blob/dev/crates/tauri-bundler/src/bundle/
+- https://github.com/tauri-apps/tauri/blob/dev/crates/tauri-build/src/lib.rs
 - `./engine/src/build/config/apple/codesign.py:305`
 - `./engine/src/build/config/apple/codesign.py:700`
 - `./engine/src/build/config/android/rules.gni:3622`

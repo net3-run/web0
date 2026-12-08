@@ -1,7 +1,7 @@
 # 1305 托盘演示插件：web0:tray
 
 目标包: web0_plugin_tray
-目标文件: ./crate/plugin_tray/Cargo.toml, ./crate/plugin_tray/src/lib.rs
+目标文件: ./crate/builtin/tray/Cargo.toml, ./crate/builtin/tray/src/lib.rs
 前置依赖: 0309, 1302
 
 ## 一、闭环目标
@@ -10,7 +10,7 @@
 
 ## 二、核心设计与规范要求
 
-1. 不内置原则：客户端 `embed/` 零托盘代码，也不链接 `//chrome/browser/status_icons`；所有托盘逻辑全部封装在 `crate/plugin_tray` 动态库中，由应用按需在 `client.json` 的 `plugin_li` 中启用。
+1. 不内置原则：客户端 `embed/` 零托盘代码，也不链接 `//chrome/browser/status_icons`；所有托盘逻辑全部封装在 `crate/builtin/tray` 动态库中，由应用按需在 `client.json` 的 `plugin_li` 中启用。
 2. 纯 JS ESM 函数式接口（契合 `./skill/js.md`）：
    - 页面导入：`import { create, iconSet, menuSet, onClick, rm } from 'web0:tray'`；
    - 不透明托盘句柄 `Tray`（实现 `Resource`）：`create(opts) -> Promise<Own<Tray>>`，`rm(tray: Take<Tray>)` 显式移除并销毁托盘图标，不调用则在页面关闭或 GC 时自动移除托盘图标；
@@ -31,7 +31,7 @@
 
 ## 四、相对参考路径
 
-- `./crate/plugin/src/lib.rs`
+- `./crate/sdk/plugin/src/lib.rs`
 - `./script/pluginBuild.js`
 
 ## 五、验收标准与执行命令

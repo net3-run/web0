@@ -1,7 +1,7 @@
 # 1407 统一脚手架 CLI（web0_cli / clap_args）
 
 目标包: web0_cli
-目标文件: ./crate/cli/Cargo.toml, ./crate/cli/src/main.rs, ./crate/cli/src/cmd/mod.rs, ./template/app/web0.nt, ./template/app/ui/index.html, ./template/app/ui/main.js
+目标文件: ./crate/tool/cli/Cargo.toml, ./crate/tool/cli/src/main.rs, ./crate/tool/cli/src/cmd/mod.rs, ./template/app/web0.nt, ./template/app/ui/index.html, ./template/app/ui/main.js
 前置依赖: 1405, 1406
 
 ## 一、闭环目标
@@ -22,7 +22,8 @@
 2. 内置精简项目模板 `./template/app/`：
    - `web0.nt`：带详细中文/英文注释的 NestedText 默认配置，默认 `link_mode: dylib`、`engine_preset: preset-standard`；
    - `ui/index.html` + `ui/main.js`：纯 JS（无 TS、无 `class`）、ESM 按需导入示例，开箱即带 `ui/.web0/` JSDoc 补全存根指引。
-3. 清晰报错与零静默降级：退出码常量化，参数冲突（如 iOS 启用 `jit` 或无签名证书做 `ipa`）在启动构建前第一时间拦截并打印原因。
+3. 分层照 Tauri 的 CLI：一个 `enum Commands` 列出全部子命令，每个子命令一个文件，只管参数与打印；跨子命令共用的逻辑放 `helpers/`，对 cargo 的调用单独包一层（Tauri 叫 `interface/rust`），换构建后端时只改这一处。`web0 dev` 吸收 `web0-cdp` 的 `run`（1504）之后，也是这样一个子命令文件。
+4. 清晰报错与零静默降级：退出码常量化，参数冲突（如 iOS 启用 `jit` 或无签名证书做 `ipa`）在启动构建前第一时间拦截并打印原因。
 
 ## 三、测试
 
@@ -31,10 +32,11 @@
 
 ## 四、相对参考路径
 
-- `./crate/cfg/src/lib.rs`
-- `./crate/icon/src/lib.rs`
-- `./crate/engine/src/lib.rs`
-- `./crate/pack/src/lib.rs`
+- https://github.com/tauri-apps/tauri/blob/dev/crates/tauri-cli/src/lib.rs
+- `./crate/tool/cfg/src/lib.rs`
+- `./crate/tool/icon/src/lib.rs`
+- `./crate/tool/engine/src/lib.rs`
+- `./crate/tool/pack/src/lib.rs`
 - `./skill/rust.md`
 
 ## 五、验收标准与执行命令

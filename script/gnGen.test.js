@@ -23,7 +23,7 @@ import {
   targetLi
 } from './lib/gnArg.js'
 
-const tmpMake = testOf('/tmp/blink-gn-'),
+const tmpMake = testOf('/tmp/web0-gn-'),
   VER = '161.0.8207.0',
   MAC = 'aarch64-apple-darwin',
   KEY = '161.0.8207.0-aarch64-apple-darwin-091198ef58ba',
@@ -436,10 +436,10 @@ test('the two gni of embed/ are what the table generates', async () => {
       return '  "' + name.toUpperCase() + '=$' + name + '",'
     })
   )
-  // The command line writes both and names them.
-  expect(await cli('--gni')).toEqual([
+  // The command line writes the three and names them.
+  expect(await cli('--gen')).toEqual([
     0,
-    'gni: embed/web0.gni, embed/web0_flag.gni\n'
+    'gen: embed/web0.gni, embed/web0_flag.gni, crate/tool/cfg/src/table.rs\n'
   ])
 })
 
@@ -607,6 +607,13 @@ test('the command line reports the build key and rejects what it does not know',
   expect(again).toContain('cc_wrapper = "sccache"')
 })
 
+test('no feature given is the default build, here as in build.js', async () => {
+  // The two entries that write `args.gn` name the same build as the default.
+  expect(await cli('--dry-run')).toEqual(
+    await cli('--dry-run', '--features', 'preset-full,jit')
+  )
+})
+
 test('a run writes args.gn under its build key and names the compiler cache', async () => {
   const base = await tmpMake()
   // A gn of the host would fail on the empty source dir beside the output.
@@ -665,8 +672,9 @@ test('gn checks the arguments once it generated the directory', async () => {
   await mkdir(bin_dir)
   await mkdir(src_dir)
   // A stub of `gn gen <out>` and `gn args <out> --list`: it fails on a
-  // `fail` file beside it, and declares every name args.gn starts with,
-  // less the lines of a `forget` file in the output directory.
+  // `fail` file beside it and prints the lines of it, and declares every
+  // name args.gn starts with, less the lines of a `forget` file in the
+  // output directory.
   const stub = join(bin_dir, 'gn')
   await writeFile(
     stub,
@@ -675,7 +683,7 @@ test('gn checks the arguments once it generated the directory', async () => {
       '# $1 is `gen` or `args`, $2 the output directory.',
       'echo "$2" > "' + join(base, 'called') + '"',
       'if [ -f "' + join(base, 'fail') + '" ]; then',
-      '  echo "ERROR at build arg file:1:1: made up"',
+      '  cat "' + join(base, 'fail') + '" >&2',
       '  exit 1',
       'fi',
       'grep -o "^[a-z0-9_]*" "$2/args.gn" | {',
@@ -710,9 +718,50 @@ test('gn checks the arguments once it generated the directory', async () => {
   await writeFile(join(key_dir, 'forget'), 'web0_net_http\n')
   expect((await run())[0]).toBe(0)
   // A `gn gen` that fails is reported in the words of `gn`.
-  await writeFile(join(base, 'fail'), '')
+  const fail = join(base, 'fail'),
+    said = (text) => '✗ [5] ' + text + '\n'
+  await writeFile(fail, 'ERROR at build arg file:1:1: made up\n')
+  expect(await run()).toEqual([5, said('ERROR at build arg file:1:1: made up')])
+  // What an error says, without the chain of the files `gn` included.
+  await writeFile(
+    fail,
+    [
+      'ERROR at //web0/BUILD.gn:154:7: Undefined identifier',
+      '  if (enable_vr) {',
+      '      ^--------',
+      'See build arg file (use "gn args <out_dir>" to edit):141:21: which caused the file to be included.',
+      'root_extra_deps = [ "//web0:web0" ]',
+      '                    ^------------',
+      ''
+    ].join('\n')
+  )
   expect(await run()).toEqual([
     5,
-    '✗ [5] ERROR at build arg file:1:1: made up\n'
+    said(
+      'ERROR at //web0/BUILD.gn:154:7: Undefined identifier\n' +
+        '  if (enable_vr) {\n' +
+        '      ^--------'
+    )
   ])
+  // The traceback of a script that failed is long: the first lines and the
+  // last ones stay.
+  const trace_li = Array.from({ length: 30 }, (_, idx) => 'line ' + idx)
+  await writeFile(fail, trace_li.join('\n') + '\n')
+  expect(await run()).toEqual([
+    5,
+    said([...trace_li.slice(0, 5), '…', ...trace_li.slice(-5)].join('\n'))
+  ])
+  // An output that starts with the chain has no error in front of it:
+  // nothing to cut, the line stays whole.
+  await writeFile(
+    fail,
+    'See build arg file (use "gn args <out>" to edit):1:21:\n'
+  )
+  expect(await run()).toEqual([
+    5,
+    said('See build arg file (use "gn args <out>" to edit):1:21:')
+  ])
+  // An output of no line: the code of the failure is all there is.
+  await writeFile(fail, '')
+  expect(await run()).toEqual([5, said('')])
 })

@@ -1,0 +1,394 @@
+//! What the host measures, turned into what the page reads. `sysinfo` does the
+//! reading and keeps what a difference needs from the read before; the
+//! arithmetic on its readings, the rates, the memory and the order of the
+//! process table, stands apart in plain functions, so it is tested on numbers
+//! and not on the machine that runs the test.
+
+use std::{
+  cmp::Reverse,
+  path::Path,
+  thread,
+  time::{Duration, Instant},
+};
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use sysinfo::Components;
+use sysinfo::{Disks, MINIMUM_CPU_UPDATE_INTERVAL, Networks, System};
+
+use crate::error::Result;
+
+/// The system as the page names it in its header. Read once.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Info {
+  pub name: String,
+  pub kernel: String,
+  pub os_version: String,
+  pub host_name: String,
+  pub arch: String,
+  /// Seconds since the epoch.
+  pub boot_time: u64,
+  pub cpu: String,
+  pub core_count: usize,
+}
+
+/// Bytes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Memory {
+  pub total: u64,
+  pub used: u64,
+  pub available: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Disk {
+  pub name: String,
+  pub mount: String,
+  pub kind: String,
+  /// Bytes.
+  pub total: u64,
+  pub available: u64,
+  /// Bytes a second, between the last two reads. Zero where the platform
+  /// counts none.
+  pub read_rate: u64,
+  pub write_rate: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Net {
+  pub name: String,
+  /// Bytes a second, between the last two reads.
+  pub recv_rate: u64,
+  pub send_rate: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Temperature {
+  pub label: String,
+  pub temperature: Option<f32>,
+  pub max: Option<f32>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Proc {
+  pub pid: u32,
+  pub name: String,
+  /// A share of the whole machine, 0 to 1.
+  pub cpu: f32,
+  /// Bytes.
+  pub memory: u64,
+  pub status: String,
+  /// Seconds.
+  pub run_time: u64,
+}
+
+/// What the table leaves out, of one process. A path is empty where the
+/// platform does not show it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProcDetail {
+  pub pid: u32,
+  pub name: String,
+  pub status: String,
+  /// The command line, its parts joined by a space.
+  pub cmd: String,
+  pub exe: String,
+  pub cwd: String,
+  pub parent_pid: Option<u32>,
+  /// Bytes a second, between the last two reads.
+  pub read_rate: u64,
+  pub write_rate: u64,
+  /// Bytes.
+  pub virtual_memory: u64,
+  /// Seconds since the epoch.
+  pub start_time: u64,
+  /// Seconds of every core together.
+  pub accumulated_cpu_time: u64,
+}
+
+/// The lists a platform leaves out, by the name the page knows them by. The
+/// lists are there all the same and come back empty.
+pub const UNAVAILABLE_LI: &[&str] = if cfg!(target_os = "ios") {
+  // A phone app sees its own processes only, and reads no sensor.
+  &["process_li", "temperature_li", "fan_li"]
+} else if cfg!(target_os = "android") {
+  &["temperature_li", "fan_li"]
+} else {
+  // `sysinfo` reads no fan.
+  &["fan_li"]
+};
+
+/// One round of readings.
+#[derive(Debug, Default)]
+pub struct Sample {
+  /// The usage of every core, 0 to 1.
+  pub cpu_li: Vec<f32>,
+  /// The usage of the whole machine, 0 to 1.
+  pub cpu: f32,
+  /// The load averages of the last 1, 5 and 15 minutes. Zero where the system
+  /// has none.
+  pub load: [f32; 3],
+  pub memory: Memory,
+  pub swap: Memory,
+  pub disk_li: Vec<Disk>,
+  pub net_li: Vec<Net>,
+  pub temperature_li: Vec<Temperature>,
+  /// Every process the page may show, the heaviest in memory first.
+  pub proc_li: Vec<Proc>,
+}
+
+/// The page never needs more rows than this in one round.
+pub const PROC_MAX: usize = 400;
+
+/// Reads the host. Kept between the reads: CPU usage and the rates are
+/// differences between two of them.
+pub struct Sampler {
+  system: System,
+  disk_li: Disks,
+  net_li: Networks,
+  /// Read through IOKit and WMI, which an app on a phone is not given.
+  #[cfg(not(any(target_os = "android", target_os = "ios")))]
+  component_li: Components,
+  info: Info,
+  at: Option<Instant>,
+  /// The time the rates of the last read were taken over.
+  elapsed: Duration,
+}
+
+impl Sampler {
+  /// Reads everything once, so that the first sample has a baseline.
+  pub fn new() -> Result<Self> {
+    let mut system = System::new()?;
+    system.refresh_cpu_usage();
+    system.refresh_memory();
+    Ok(Self {
+      info: Info::read(&system),
+      system,
+      disk_li: Disks::new_with_refreshed_list()?,
+      net_li: Networks::new_with_refreshed_list()?,
+      #[cfg(not(any(target_os = "android", target_os = "ios")))]
+      component_li: Components::new_with_refreshed_list()?,
+      at: None,
+      elapsed: Duration::ZERO,
+    })
+  }
+
+  /// What does not change while the client runs.
+  pub fn info(&self) -> &Info {
+    &self.info
+  }
+
+  /// What the table leaves out of a process, as of the last read. `None`
+  /// when the process is gone, or is not one the platform lets be seen.
+  pub fn process_detail(&self, pid: u32) -> Option<ProcDetail> {
+    let proc = self.system.process(sysinfo::Pid::from_u32(pid))?;
+    let path = |path: Option<&Path>| {
+      path.map_or_else(String::new, |path| path.to_string_lossy().into_owned())
+    };
+    let mut cmd = String::new();
+    for part in proc.cmd() {
+      if !cmd.is_empty() {
+        cmd.push(' ');
+      }
+      cmd.push_str(&part.to_string_lossy());
+    }
+    let usage = proc.disk_usage();
+    Some(ProcDetail {
+      pid,
+      name: proc.name().to_string_lossy().into_owned(),
+      status: proc.status().to_string(),
+      cmd,
+      exe: path(proc.exe()),
+      cwd: path(proc.cwd()),
+      parent_pid: proc.parent().map(|pid| pid.as_u32()),
+      read_rate: rate(usage.read_bytes, self.elapsed),
+      write_rate: rate(usage.written_bytes, self.elapsed),
+      virtual_memory: proc.virtual_memory(),
+      start_time: proc.start_time(),
+      accumulated_cpu_time: proc.accumulated_cpu_time(),
+    })
+  }
+
+  /// Reads the host again. CPU usage and the rates are taken over the time
+  /// since the read before.
+  pub fn sample(&mut self) -> Sample {
+    // CPU usage is a difference over an interval, and `sysinfo` keeps its old
+    // numbers for a read that comes too soon: every read waits the interval
+    // out, so the numbers mean something from the first sample on.
+    let elapsed = self.at.map_or(Duration::ZERO, |at| at.elapsed());
+    if elapsed < MINIMUM_CPU_UPDATE_INTERVAL {
+      thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL - elapsed);
+    }
+    let now = Instant::now();
+    // The first read has nothing behind it: its rates are zero.
+    let elapsed = self.at.map_or(Duration::ZERO, |at| now - at);
+    self.at = Some(now);
+    self.elapsed = elapsed;
+
+    self.system.refresh_cpu_usage();
+    self.system.refresh_memory();
+    self
+      .system
+      .refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    self.disk_li.refresh(true);
+    self.net_li.refresh(false);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    self.component_li.refresh(false);
+
+    let core_count = self.info.core_count;
+    let mut proc_li: Vec<Proc> = self
+      .system
+      .processes()
+      .values()
+      .map(|proc| Proc {
+        pid: proc.pid().as_u32(),
+        name: proc.name().to_string_lossy().into_owned(),
+        cpu: machine_share(proc.cpu_usage(), core_count),
+        memory: proc.memory(),
+        status: proc.status().to_string(),
+        run_time: proc.run_time(),
+      })
+      .collect();
+    proc_li.sort_by_key(|proc| Reverse(proc.memory));
+    proc_li.truncate(PROC_MAX);
+
+    let load = System::load_average().unwrap_or_default();
+    Sample {
+      cpu_li: self
+        .system
+        .cpus()
+        .iter()
+        .map(|cpu| machine_share(cpu.usage(), 1))
+        .collect(),
+      cpu: machine_share(self.system.global_cpu_usage(), 1),
+      load: [load.one as f32, load.five as f32, load.fifteen as f32],
+      memory: memory(self.system.total_memory(), self.system.available_memory()),
+      swap: memory(self.system.total_swap(), self.system.free_swap()),
+      disk_li: self
+        .disk_li
+        .iter()
+        .map(|disk| Disk {
+          name: disk.name().to_string_lossy().into_owned(),
+          mount: disk.mount_point().to_string_lossy().into_owned(),
+          kind: format!("{:?}", disk.kind()),
+          total: disk.total_space(),
+          available: disk.available_space(),
+          read_rate: rate(disk.usage().read_bytes, elapsed),
+          write_rate: rate(disk.usage().written_bytes, elapsed),
+        })
+        .collect(),
+      net_li: self
+        .net_li
+        .iter()
+        .map(|(name, data)| Net {
+          name: name.to_string_lossy().into_owned(),
+          recv_rate: rate(data.received(), elapsed),
+          send_rate: rate(data.transmitted(), elapsed),
+        })
+        .collect(),
+      temperature_li: self.temperature_li(),
+      proc_li,
+    }
+  }
+
+  #[cfg(not(any(target_os = "android", target_os = "ios")))]
+  fn temperature_li(&self) -> Vec<Temperature> {
+    self
+      .component_li
+      .iter()
+      .map(|component| Temperature {
+        label: component.label().to_owned(),
+        temperature: component.temperature(),
+        max: component.max(),
+      })
+      .collect()
+  }
+
+  #[cfg(any(target_os = "android", target_os = "ios"))]
+  fn temperature_li(&self) -> Vec<Temperature> {
+    Vec::new()
+  }
+}
+
+impl Info {
+  fn read(system: &System) -> Self {
+    Self {
+      name: System::name().unwrap_or_default(),
+      kernel: System::kernel_version().unwrap_or_default(),
+      os_version: System::os_version().unwrap_or_default(),
+      host_name: System::host_name().unwrap_or_default(),
+      arch: System::cpu_arch(),
+      boot_time: System::boot_time().unwrap_or(0),
+      cpu: system
+        .cpus()
+        .first()
+        .map_or_else(String::new, |cpu| cpu.brand().to_owned()),
+      core_count: system.cpus().len().max(1),
+    }
+  }
+}
+
+/// A count over a time, per second. Nothing when no time went by.
+pub fn rate(count: u64, elapsed: Duration) -> u64 {
+  if elapsed.is_zero() {
+    return 0;
+  }
+  (count as f64 / elapsed.as_secs_f64()) as u64
+}
+
+/// Memory out of what the host counts: what is not available is used, so the
+/// three agree whatever the host rounds.
+pub fn memory(total: u64, available: u64) -> Memory {
+  let available = available.min(total);
+  Memory {
+    total,
+    used: total - available,
+    available,
+  }
+}
+
+/// A usage of `sysinfo`, in percent of one core, as a share of a machine of
+/// `core_count` cores.
+fn machine_share(usage: f32, core_count: usize) -> f32 {
+  usage / 100.0 / core_count as f32
+}
+
+/// The column the process table is sorted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcSort {
+  Cpu,
+  Memory,
+  Name,
+  Pid,
+}
+
+/// Whether `hay` carries `needle`, already in lower case, without regard to
+/// the case of `hay`. The names are short: no table of shifts is worth it.
+fn ci_contains(hay: &str, needle: &str) -> bool {
+  hay.char_indices().any(|(at, _)| {
+    let mut part = hay[at..].chars().flat_map(char::to_lowercase);
+    needle.chars().all(|want| part.next() == Some(want))
+  })
+}
+
+/// The rows whose name or pid carries `text`, in the order of `by`: the heavy
+/// ones first, the names from A.
+pub fn proc_li<'a>(proc_li: &'a [Proc], by: ProcSort, text: &str) -> Vec<&'a Proc> {
+  let text = text.trim().to_lowercase();
+  let mut out: Vec<&Proc> = proc_li
+    .iter()
+    .filter(|proc| {
+      text.is_empty() || ci_contains(&proc.name, &text) || proc.pid.to_string().contains(&text)
+    })
+    .collect();
+  match by {
+    ProcSort::Cpu => out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu)),
+    ProcSort::Memory => out.sort_by_key(|proc| Reverse(proc.memory)),
+    ProcSort::Name => out.sort_by(|a, b| {
+      a.name
+        .chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.name.chars().flat_map(char::to_lowercase))
+    }),
+    ProcSort::Pid => out.sort_by_key(|proc| proc.pid),
+  }
+  out
+}

@@ -20,11 +20,14 @@ export const BASE_LI = [
   // objects, the Vulkan backend of ANGLE 161, media remoting 104, IAMF 84,
   // the GL backend of ANGLE 44, the HLSL and GLSL writers of Tint 32 and 20.
   //
-  // Not in the list on purpose: `gn gen` loads every target of the root
-  // BUILD.gn, and on the desktop platforms they include the Chrome targets
-  // that assert or depend on the flags below. `patch/buildMount.js` takes
-  // those targets out of an embedding build; until it is applied they stay
-  // at the upstream default.
+  // Not in the list on purpose: `gn gen` reads every BUILD.gn of the tree,
+  // not only the ones an embedding build reaches. 5,031 files and 37,511
+  // targets here, with or without `--root-target`, so the Chrome files are
+  // parsed and their asserts fire whatever the root groups depend on.
+  // `patch/rule/buildMount.js` empties the root groups, which keeps `ninja` from
+  // building the tests by default; it does not keep those files from being
+  // read. These flags need a patch on the asserts themselves, not a
+  // narrower graph:
   //   enable_extensions, enable_supervised_users
   //       assert() in chrome/common and chrome/test.
   //   enable_pdf, enable_printing
@@ -60,6 +63,18 @@ export const BASE_LI = [
     ['enable_harfrust_gfx', false],
     // Immersive audio in MP4, behind a flag of upstream that is off.
     ['media_use_iamf_tools', false],
+    // The preloaded HSTS list is 0.75 MB of data for the first visit to a
+    // domain the client was never configured for: 0203 starts a page from
+    // `app://` or from a file. An app that loads arbitrary sites takes the
+    // upstream default back.
+    ['include_transport_security_state_preload_list', false],
+    // Blink picks a few renderer processes to compile every script from
+    // source and record which functions it compiled, for the optimization
+    // guide that a client without an account does not have.
+    ['produce_v8_compile_hints', false],
+    // `about:credits` is not part of the client: the license list ships with
+    // the package (1203), the resource is a build step here.
+    ['generate_about_credits', false],
     // macOS draws through Metal in ANGLE and in Dawn, the other backends are
     // dead code there. Tint writes the shaders of Dawn for one backend each
     // and Metal reads MSL alone. The CGL and the SwiftShader switch of ANGLE

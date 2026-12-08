@@ -12,7 +12,7 @@
 
 1. 矩阵：`aarch64-apple-ios` 真机与 `aarch64-apple-ios-sim` 模拟器；主构型为 1101 探针的结论构型：`v8_enable_lite_mode = true`、无授权、无 JIT、单进程。
 2. 回归项：页面渲染与滚动、多点触控、软键盘中文输入、前后台切换、横竖屏与安全区、连续启停。
-3. 插件端到端：`crate/plugin_example` 编两个 iOS 目标的 cdylib，经 1103 的 `script/iosFramework.js` 包 framework 进包；测试页 `plugin_e2e.html` 依次调同步函数、异步 Promise 与零拷贝缓冲三项，结果打到标准输出（0309 的客户端测试模式）由脚本比对。快速调用只验慢路径：只有 TurboFan 优化过的调用点才走快速路径，无 JIT 下永远走慢路径（0307 第 1 条）。
+3. 插件端到端：`crate/dev/plugin_example` 编两个 iOS 目标的 cdylib，经 1103 的 `script/iosFramework.js` 包 framework 进包；测试页 `plugin_e2e.html` 依次调同步函数、异步 Promise 与零拷贝缓冲三项，结果打到标准输出（0309 的客户端测试模式）由脚本比对。快速调用只验慢路径：只有 TurboFan 优化过的调用点才走快速路径，无 JIT 下永远走慢路径（0307 第 1 条）。
 4. Wasm 可选验证：`v8_enable_drumbrake` 加 `v8_enable_webassembly` 构型加运行期 `--wasm-jitless`（0502 闭环；反向蕴含只在 tvOS 编译，`flag-definitions.h:2350-2355`），跑一次 Wasm 计算并用 `vmmap` 复查无 RWX 匿名映射。
 5. 基线：IPA 体积、可执行文件体积、冷启动、首帧耗时、插件单次调用开销写 `./issue/baseline_ios.md`，口径对齐 1202 的基准台，与 Android、macOS 基线并列。
 

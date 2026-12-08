@@ -1,7 +1,7 @@
 #!/usr/bin/env -S bun
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { argTake, optOf } from './lib/arg.js'
+import { argTake, errExit, errLiShow, optOf } from './lib/arg.js'
 import {
   SRC_DIR,
   STATE_PATH,
@@ -58,15 +58,11 @@ if (import.meta.main) {
       if (code === 0) {
         out.forEach((file) => console.log('- ' + file))
         console.log('patch: reverted ' + out.length)
-      } else
-        for (const [, file, reason] of out)
-          console.log('✗ [' + code + '] ' + file + ': ' + reason)
+      } else errLiShow(out)
       process.exit(code)
     }
     const [rule_li, err_li] = await ruleLi(moduleLi(module_li))
-    for (const [code, id, reason] of err_li)
-      console.log('✗ [' + code + '] ' + id + ': ' + reason)
-    if (err_li.length) process.exit(ERR_RULE)
+    if (errLiShow(err_li)) process.exit(ERR_RULE)
     if (optOf(opt_li, CMD, CMD_CHECK) === CMD_CHECK) {
       const [code, line_li] = await patchCheck(
         rule_li,
@@ -99,7 +95,6 @@ if (import.meta.main) {
     )
     process.exit(code)
   } catch (err) {
-    console.error('✗ [' + ERR_IO + '] ' + err.message)
-    process.exit(ERR_IO)
+    errExit(ERR_IO, err.message)
   }
 }

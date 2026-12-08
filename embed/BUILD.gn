@@ -1,9 +1,14 @@
 # The embedding layer of web0 in the build graph of Chromium. The
 # link engine/src/web0, made by script/chromiumSync.js, puts this
 # directory at //web0, and `root_extra_deps` in args.gn adds the
-# group at the bottom to the root target of the build.
+# client target at the bottom to the root target of the build.
 
 import("//build/buildflag_header.gni")
+import("//build/config/mac/rules.gni")
+import("//device/vr/buildflags/buildflags.gni")
+import("//third_party/icu/config.gni")
+import("//tools/grit/repack.gni")
+import("//tools/v8_context_snapshot/v8_context_snapshot.gni")
 import("web0.gni")
 import("web0_flag.gni")
 
@@ -15,7 +20,6 @@ buildflag_header("web0_buildflags") {
 }
 
 # The engine behind the layer: what the C++ of the layer includes and links.
-# The sources of the layer join it with the cards after 0201.
 source_set("web0_core") {
   public_deps = [
     "//content/public/app",
@@ -50,7 +54,196 @@ source_set("web0_core") {
   ]
 }
 
-group("web0") {
-  # The client target `web0` is added by 0201.
-  deps = [ ":web0_buildflags" ]
+# The C++ of the client beside its entry, see client/: the delegate of the
+# startup, the clients that answer for the browser process, the windows and
+# what they share. The window of each platform is in platform/.
+source_set("web0_client") {
+  sources = [
+    "client/browser_client.cc",
+    "client/browser_client.h",
+    "client/browser_main_parts.cc",
+    "client/browser_main_parts.h",
+    "client/content_client.cc",
+    "client/content_client.h",
+    "client/content_main_delegate.cc",
+    "client/content_main_delegate.h",
+    "client/profile.cc",
+    "client/profile.h",
+    "client/window.cc",
+    "client/window.h",
+    "platform/native_window.h",
+  ]
+
+  # Public: the headers of the client include the public headers of these,
+  # and `gn check` accepts that only along public deps.
+  public_deps = [
+    ":web0_core",
+    "//base",
+    "//content/public/app",
+    "//content/public/browser",
+    "//content/public/common",
+    "//third_party/blink/public/common",
+    "//ui/base",
+    "//ui/gfx:native_ui_types",
+    "//url",
+  ]
+
+  deps = [
+    "//components/embedder_support:user_agent",
+    "//components/keyed_service/content",
+    "//components/keyed_service/core",
+    "//content/public/common:switches",
+    "//net",
+    "//ui/display",
+  ]
+
+  if (is_mac) {
+    sources += [
+      "platform/mac/application_mac.h",
+      "platform/mac/application_mac.mm",
+      "platform/mac/window_mac.mm",
+    ]
+    deps += [ "//components/remote_cocoa/app_shim" ]
+  }
+}
+
+# The one pak of the client, as the one of content_shell: the data and the
+# English strings of //content and of the modules under it. The pages of a
+# feature are in the pak only while the feature is on. Left out of the list
+# of content_shell: the pages of UKM, //components/ukm/debug is not linked.
+# The name is the one ContentMainDelegate::PreSandboxStartup() looks for.
+repack("pak") {
+  sources = [
+    "$root_gen_dir/base/tracing/protos/tracing_proto_resources.pak",
+    "$root_gen_dir/content/browser/resources/media/media_internals_resources.pak",
+    "$root_gen_dir/content/content_resources.pak",
+    "$root_gen_dir/content/gpu_resources.pak",
+    "$root_gen_dir/content/histograms_resources.pak",
+    "$root_gen_dir/content/process_resources.pak",
+    "$root_gen_dir/content/quota_internals_resources.pak",
+    "$root_gen_dir/content/service_worker_resources.pak",
+    "$root_gen_dir/mojo/public/js/mojo_bindings_resources.pak",
+    "$root_gen_dir/net/net_resources.pak",
+    "$root_gen_dir/third_party/blink/public/resources/blink_resources.pak",
+    "$root_gen_dir/third_party/blink/public/resources/blink_scaled_resources_100_percent.pak",
+    "$root_gen_dir/third_party/blink/public/strings/blink_strings_en-US.pak",
+    "$root_gen_dir/third_party/blink/public/strings/permission_element_generated_strings.pak",
+    "$root_gen_dir/third_party/blink/public/strings/permission_element_strings_en-US.pak",
+    "$root_gen_dir/ui/resources/ui_lottie_resources.pak",
+    "$root_gen_dir/ui/resources/ui_resources_100_percent.pak",
+    "$root_gen_dir/ui/strings/app_locale_settings_en-US.pak",
+    "$root_gen_dir/ui/strings/auto_image_annotation_strings_en-US.pak",
+    "$root_gen_dir/ui/strings/ax_strings_en-US.pak",
+    "$root_gen_dir/ui/strings/ui_strings_en-US.pak",
+    "$root_gen_dir/ui/webui/resources/webui_resources.pak",
+  ]
+
+  deps = [
+    "//base/tracing/protos:chrome_track_event_resources",
+    "//content:content_resources",
+    "//content/browser/resources",
+    "//content/browser/resources/media:resources",
+    "//mojo/public/js:resources",
+    "//net:net_resources",
+    "//third_party/blink/public:resources",
+    "//third_party/blink/public:scaled_resources_100_percent",
+    "//third_party/blink/public/strings",
+    "//third_party/blink/public/strings:permission_element_generated_strings",
+    "//third_party/blink/public/strings:permission_element_strings",
+    "//ui/resources",
+    "//ui/strings",
+    "//ui/webui/resources",
+  ]
+
+  # The pages of the developer tools, on the platforms where upstream packs
+  # them too.
+  if (web0_devtools && !is_android && !is_fuchsia && !is_ios) {
+    sources += [
+      "$root_gen_dir/content/browser/devtools/devtools_resources.pak",
+      "$root_gen_dir/third_party/blink/public/resources/inspector_overlay_resources.pak",
+    ]
+    deps += [
+      "//content/browser/devtools:devtools_resources",
+      "//third_party/blink/public:devtools_inspector_resources",
+    ]
+  }
+
+  if (web0_webrtc) {
+    sources += [
+      "$root_gen_dir/content/browser/webrtc/resources/webrtc_internals_resources.pak",
+    ]
+    deps += [ "//content/browser/webrtc/resources" ]
+  }
+
+  # The pages of the internals, tools of a debug build of the engine.
+  if (!is_android && !is_ios) {
+    sources += [
+      "$root_gen_dir/content/browser/tracing/tracing_resources.pak",
+      "$root_gen_dir/content/traces_internals_resources.pak",
+    ]
+    deps += [ "//content/browser/tracing:resources" ]
+  }
+
+  if (enable_vr) {
+    sources += [ "$root_gen_dir/content/webxr_internals_resources.pak" ]
+  }
+
+  output = "$root_out_dir/web0.pak"
+}
+
+if (is_mac) {
+  # What the client reads at run time, in Resources/ of its bundle. //content
+  # looks for the ICU data and for the snapshot of V8 in the bundle and
+  # nowhere else (base/i18n/icu_util.cc, gin/v8_initializer.cc).
+  bundle_data("web0_resources") {
+    visibility = [ ":web0" ]
+
+    sources = [ "$root_out_dir/web0.pak" ]
+    public_deps = [ ":pak" ]
+
+    if (icu_use_data_file) {
+      sources += [ "$root_out_dir/icudtl.dat" ]
+
+      # Public: the bundle that copies the sources of this target checks
+      # that a dependency path made of public ones generates each of them.
+      public_deps += [ "//third_party/icu:icudata" ]
+    }
+
+    if (v8_use_external_startup_data) {
+      public_deps += [ "//v8" ]
+      if (use_v8_context_snapshot) {
+        sources += [ "$root_out_dir/$v8_context_snapshot_filename" ]
+        public_deps += [ "//tools/v8_context_snapshot" ]
+      }
+      if (!use_v8_context_snapshot || include_both_v8_snapshots) {
+        sources += [ "$root_out_dir/snapshot_blob.bin" ]
+        public_deps += [ "//v8:run_mksnapshot_default" ]
+      }
+    }
+
+    outputs = [ "{{bundle_resources_dir}}/{{source_file_part}}" ]
+  }
+
+  # The client of macOS: one bundle, one executable that holds the whole
+  # engine. There is no framework and no helper: the client runs in a
+  # single process (0202).
+  mac_app_bundle("web0") {
+    output_name = "web0"
+    sources = [ "client/main.cc" ]
+
+    deps = [
+      ":web0_client",
+      "//base",
+      "//content/public/app",
+      "//sandbox/mac:seatbelt",
+    ]
+
+    info_plist = "platform/mac/Info.plist"
+    bundle_deps = [ ":web0_resources" ]
+  }
+} else {
+  # Linux, Windows, Android and iOS take their shape from their own cards.
+  group("web0") {
+    deps = [ ":web0_buildflags" ]
+  }
 }

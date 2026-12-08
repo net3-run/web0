@@ -1,7 +1,7 @@
 # 0308 回调、资源方法与跨线程通道
 
 目标包: embed, web0_plugin, web0_plugin_derive
-目标文件: ./embed/plugin/callback.h, ./embed/plugin/callback.cc, ./crate/plugin/src/function.rs, ./crate/plugin/src/class.rs
+目标文件: ./embed/plugin/callback.h, ./embed/plugin/callback.cc, ./crate/sdk/plugin/src/function.rs, ./crate/sdk/plugin/src/class.rs
 前置依赖: 0304, 0306
 
 ## 一、闭环目标

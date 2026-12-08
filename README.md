@@ -4,6 +4,8 @@
 
 把 Chromium 剪成一个客户端：去掉地址栏、书签这些只属于浏览器的东西，加载本地文件或网址就能启动，网页表现和 Chrome 一致。五个平台都是单进程多线程。
 
+单进程是定下的取舍，代价是没有崩溃隔离：页面内核或插件崩溃，客户端跟着崩溃。
+
 再给 V8 配一套插件接口。用 Rust 写函数，编译成动态库，页面里的 JS 直接调用：同步直调，支持异步，二进制零拷贝，Rust 侧的对象交给 V8 的垃圾回收。
 
 内核钉在一个 Chromium 发行 tag 上，每项网页能力是一个特性。默认全部打开，要更小的体积，就关掉不要的特性自己编译。
@@ -15,6 +17,8 @@
 - [同步内核源码](#同步内核源码)
 - [打补丁](#打补丁)
 - [生成构建参数](#生成构建参数)
+- [构建客户端](#构建客户端)
+- [运行客户端](#运行客户端)
 
 ## 仓库布局
 
@@ -22,8 +26,9 @@
 |---|---|
 | `embed/` | 客户端与插件宿主，挂进内核构建图的 C++ 层 |
 | `engine/` | 内核版本、同步配置与源码树 |
-| `crate/` | 插件 SDK 的三个 Rust 包：`web0_plugin_sys`、`web0_plugin`、`web0_plugin_derive` |
-| `patch/` | 补丁规则，`patch.js` 是入口 |
+| `crate/` | Rust 包，按给谁用分组：`sdk/` 是插件 SDK（`web0_plugin_sys`、`web0_plugin`、`web0_plugin_derive`），`tool/` 是应用脚手架的工具链（`web0_cfg`、`web0_icon`） |
+| `app/` | 应用，一个目录一个包：`sysinfo` 是参考应用，包旁边是清单 `web0.nt`、页面 `ui/`、图标 `asset/` |
+| `patch/` | 补丁：`patch.js` 是入口，`rule/` 里一个上游子系统一个规则文件，`lib/` 是引擎 |
 | `script/` | 源码同步与构建参数生成器 |
 | `tool/` | 规划、引用与特性的校验工具 |
 | `lib/` | 各处脚本共用的代码 |
@@ -98,14 +103,53 @@ bun patch.js --apply
 特性与预设的定义见 [issue/index.md](./issue/index.md) 第四节，默认构建是 `preset-full,jit`。
 
 ```bash
-bun script/gnGen.js --gni
+bun script/gnGen.js --gen
 bun script/gnGen.js --features preset-full,jit --dry-run
 ```
 
-- `--gni`：按特性表重新生成 `embed/web0.gni` 与 `embed/web0_flag.gni`。
-- `--features <a,b,...>`：激活的特性，预设与蕴含自动展开。
+- `--gen`：按特性表重新生成 `embed/web0.gni`、`embed/web0_flag.gni` 与 Rust 侧的特性表 `crate/tool/cfg/src/table.rs`。
+- `--features <a,b,...>`：激活的特性，默认 `preset-full,jit`，预设与蕴含自动展开。
 - `--target <triple>`：目标三元组，默认主机。
 - `--dry-run`：只打印构建键与 `args.gn`。不带则写入 `engine/out/<构建键>/args.gn`，随后用源码树自带的 `gn gen` 核对参数，有对不上的以退出码 `5` 结束；源码树未同步时跳过核对。
 - `--cc-wrapper <name>`、`--no-cc-wrapper`：指定编译器缓存，或不写。
 - `--ver <tag>`、`--out <dir>`、`--src <dir>`：覆盖内核版本、输出目录与源码根。
+
+## 构建客户端
+
+```bash
+bun script/build.js
+```
+
+一条命令走完三步：写 `args.gn`、`gn gen` 核对参数、调 ninja 编客户端 `web0`。产物在 `engine/out/<构建键>/web0.app`。目前只有 macOS 有客户端目标，其余平台随各自的卡加入。
+
+首次是全量编译，以小时计；之后同一特性组合只重编改动的部分。
+
+编译前要装 Xcode 的 Metal 工具链，ANGLE 编着色器要用，Xcode 默认不带：
+
+```bash
+xcodebuild -downloadComponent MetalToolchain
+```
+
+- `--features <a,b,...>`：激活的特性，默认 `preset-full,jit`。
+- `--target <triple>`：目标三元组，默认主机。
+- `--dry-run`：打印构建键、`args.gn` 的路径与 ninja 的完整命令行，不编译。
+- `ninja_target...`：客户端之外还要编的 ninja 目标，多个用逗号分开。
+- `--cc-wrapper <name>`、`--no-cc-wrapper`：指定编译器缓存，或不写。
+- `--ver <tag>`、`--out <dir>`、`--src <dir>`：覆盖内核版本、输出目录与源码根。
+
+`gn` 与 `ninja` 都取源码树里的版本。PATH 上的 ninja 写出的构建日志版本不同，新旧日志对不上时，一次增量会变成全量。宿主导出的 `GOROOT`、`GOTOOLCHAIN` 在调 ninja 前被清掉，Dawn 生成源码用的是树内的 Go。
+
+退出码 `5` 是 `gn gen` 没过，报错取 `gn` 输出里出错的那几行；`6` 是源码树里没有 ninja，即还没同步；`7` 是 ninja 失败；`8` 是写 `args.gn` 或拉起命令失败。
+
+macOS 上的客户端是一个 `web0.app`：可执行文件在 `Contents/MacOS/`，pak、ICU 数据与 V8 快照在 `Contents/Resources/`。后两样 `//content` 只在 bundle 里找，直接从构建目录启动即可，挪动要整个 bundle 一起挪。
+
+## 运行客户端
+
+每个位置参数开一个窗口：是网址就照开，否则当作文件路径，相对路径从工作目录算起。没有参数时开一个空白页。其余开关原样交给 Chromium。
+
+```bash
+engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./index.html https://example.com
+```
+
+最后一个窗口关掉，客户端就退出；Dock 上的退出也是先关窗口。退出时先销毁全部页面，再走 `//content` 的关停顺序。
 

@@ -128,7 +128,7 @@ typedef struct web0_pl_slot_t {
 // by the tags of the descriptor, the entry reads them, writes the return
 // value into `ret` and returns the status. No host call sits in between.
 typedef web0_pl_status_t (*web0_pl_fn_t)(web0_pl_env_t env,
-                                         const web0_pl_slot_t* args,
+                                         const web0_pl_slot_t* arg_li,
                                          uint32_t argc,
                                          web0_pl_slot_t* ret);
 

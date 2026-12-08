@@ -29,7 +29,7 @@ import {
   patchRevert
 } from './lib/patchPlan.js'
 
-const tmpMake = testOf('/tmp/blink-patch-'),
+const tmpMake = testOf('/tmp/web0-patch-'),
   // One include block and two functions.
   CC = [
     '#include "a.h"',
@@ -783,7 +783,7 @@ test('the CLI loads a module, reports and exits with the matching code', async (
       ', with: \'#include "web0.h"\\n\' }]\n'
   )
   // The listed module loads as well, so the tree carries its anchors.
-  const mount_li = (await import('./buildMount.js')).rule_li,
+  const mount_li = (await import('./rule/buildMount.js')).rule_li,
     mount_n = mount_li.length
   await write(join(root_dir, 'BUILD.gn'), ROOT_GN)
   expect(await run('--check')).toEqual([
@@ -851,7 +851,7 @@ test('the CLI loads a module, reports and exits with the matching code', async (
 
 test('the mount module keeps the Chrome groups out of an embedding build', async () => {
   const { root_dir, embed_dir, state_path } = await setup(),
-    { rule_li } = await import('./buildMount.js')
+    { rule_li } = await import('./rule/buildMount.js')
   await write(join(root_dir, 'BUILD.gn'), ROOT_GN)
   await gitInit(root_dir)
   const plan = await patchPlan(rule_li, root_dir, embed_dir, {

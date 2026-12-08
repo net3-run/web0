@@ -1,7 +1,7 @@
 # 1204 多语言文档、clippy 与收尾
 
 目标包: 根工作区, web0_plugin
-目标文件: ./README.mdt, ./i18n/zh/README.md, ./crate/plugin/README.mdt, ./crate/plugin/i18n/zh/README.md
+目标文件: ./README.mdt, ./i18n/zh/README.md, ./crate/sdk/plugin/README.mdt, ./crate/sdk/plugin/i18n/zh/README.md
 前置依赖: 1201, 1202, 1203
 
 ## 一、闭环目标

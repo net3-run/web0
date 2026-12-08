@@ -6,7 +6,7 @@ import { depotFind } from '../../lib/depot.js'
 import reach from '../../lib/graph.js'
 import { optOf } from '../../lib/arg.js'
 import { OUT_DIR, SRC_DIR, verRead } from '../../lib/path.js'
-import { FEATURE_LI, FEATURE_MAP } from './featureTable.js'
+import { DEFAULT_FEATURE, FEATURE_LI, FEATURE_MAP } from './featureTable.js'
 import { argsLi, buildKey, targetLi } from './gnArg.js'
 
 // One build of one feature set: the `args.gn` of its build directory, and
@@ -15,14 +15,30 @@ import { argsLi, buildKey, targetLi } from './gnArg.js'
 const ERR_TARGET = 2, // unknown target triple
   ERR_FEATURE = 3, // a feature that is not in the table
   ERR_IOS = 4, // iOS refuses the feature
-  GN_ERR_LINE_N = 5, // last lines of a `gn` failure that reach the report
+  GN_ERR_LINE_N = 10, // the lines of a `gn` failure that reach the report
   // The first compiler cache on PATH, '' when there is none.
   ccWrapperFind = () =>
     ['sccache', 'ccache'].find((name) => Bun.which(name)) ?? '',
+  // What a `gn` failure says, for the report. An error ends with the chain
+  // of the files `gn` included to reach the failing one, down to the build
+  // arg file: the chain tells where the file came from, not what went
+  // wrong, and is cut at its first `See` line. A `See` on the first line
+  // has no error to keep in front of it, so the whole output stays. A
+  // script that failed prints its traceback at the end: longer than
+  // GN_ERR_LINE_N, the output keeps its first lines and its last ones.
+  gnErrText = (text) => {
+    const line_li = text.trim().split('\n'),
+      chain_i = line_li.findIndex((line) => line.startsWith('See ')),
+      err_li = line_li.slice(0, chain_i > 0 ? chain_i : undefined),
+      half_n = Math.ceil(GN_ERR_LINE_N / 2)
+    return err_li.length <= GN_ERR_LINE_N
+      ? err_li.join('\n')
+      : [...err_li.slice(0, half_n), '…', ...err_li.slice(-half_n)].join('\n')
+  },
   // Names of the build arguments `gn` declares for an output directory.
   // `gn args --list` answers once `gn gen` wrote the directory, and that is
   // the first step of the build anyway. Returns [0, names], [0, null] when
-  // there is nothing to check against, or [ERR_GN, last lines] when the
+  // there is nothing to check against, or [ERR_GN, what `gn` said] when the
   // generation failed.
   gnNameLi = async (out_dir, src_dir) => {
     // The tree carries its own `gn` once DEPS brought depot_tools. Without
@@ -30,11 +46,7 @@ const ERR_TARGET = 2, // unknown target triple
     const gn = depotFind(dirname(src_dir), 'gn')
     if (!gn || !existsSync(src_dir)) return [0, null]
     const [gen_code, gen_out] = await cmdRun([gn, 'gen', out_dir], src_dir)
-    if (gen_code !== 0)
-      return [
-        ERR_GN,
-        gen_out.trim().split('\n').slice(-GN_ERR_LINE_N).join('\n')
-      ]
+    if (gen_code !== 0) return [ERR_GN, gnErrText(gen_out)]
     const [code, out] = await cmdRun([gn, 'args', out_dir, '--list'], src_dir)
     // `gn args --list` prints a name on its own line, its details indented.
     return [
@@ -65,7 +77,7 @@ const ERR_TARGET = 2, // unknown target triple
 
 export const ERR_GN = 5, // `gn` failed, or does not declare an argument
   // Options of a run, given as [OPT_* constant, value].
-  OPT_IS_GNI = 1, // write the two gni files of embed/ and stop
+  OPT_IS_GEN = 1, // write what the feature table generates, and stop
   OPT_TARGET_TRIPLE = 2, // the host by default
   OPT_FEATURES = 3, // comma separated, the presets and the implications expand
   OPT_CC_WRAPPER = 4, // name written as `cc_wrapper`, '' leaves it out
@@ -73,6 +85,28 @@ export const ERR_GN = 5, // `gn` failed, or does not declare an argument
   OPT_VER = 6, // Chromium tag, `engine/chromium.ver` by default
   OPT_OUT_DIR = 7, // where `<build_key>/args.gn` goes
   OPT_SRC_DIR = 8, // the source root `gn` checks the arguments in
+  // The options of the two entries that write `args.gn`, gnGen.js and
+  // build.js: one table, so the two cannot drift apart.
+  GN_SPEC = {
+    '--dry-run': [OPT_IS_DRY, true],
+    '--no-cc-wrapper': [OPT_CC_WRAPPER, ''],
+    '--target': [OPT_TARGET_TRIPLE],
+    '--features': [OPT_FEATURES],
+    '--cc-wrapper': [OPT_CC_WRAPPER],
+    '--ver': [OPT_VER],
+    '--out': [OPT_OUT_DIR],
+    '--src': [OPT_SRC_DIR]
+  },
+  // The option lines of the usage of both, to follow the name of the entry.
+  GN_USAGE_OPT =
+    ' [--dry-run] [--target <triple>]\n' +
+    '                        [--features <a,b,...>] [--cc-wrapper <name>] [--no-cc-wrapper]\n' +
+    '                        [--ver <tag>] [--out <dir>] [--src <dir>]',
+  // The features of a run: the ones of the command line, the default build
+  // when the line names none. One parse for the two entries that write
+  // `args.gn`, gnGen.js and build.js, so both name the same default build.
+  featureLi = (opt_li) =>
+    (optOf(opt_li, OPT_FEATURES) ?? DEFAULT_FEATURE).split(',').filter(Boolean),
   // One build of one feature set. Returns [0, { build_key, text, out_dir }]
   // or an error tuple; `out_dir` is empty for a dry run.
   gnRun = async (target_triple, name_li, opt_li = []) => {

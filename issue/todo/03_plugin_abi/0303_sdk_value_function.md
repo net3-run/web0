@@ -1,7 +1,7 @@
 # 0303 SDK：值、元组转换、驻留键与同步函数
 
 目标包: web0_plugin, web0_plugin_derive
-目标文件: ./crate/plugin/Cargo.toml, ./crate/plugin/src/lib.rs, ./crate/plugin/src/env.rs, ./crate/plugin/src/value.rs, ./crate/plugin/src/convert.rs, ./crate/plugin/src/error.rs, ./crate/plugin_derive/Cargo.toml, ./crate/plugin_derive/src/lib.rs
+目标文件: ./crate/sdk/plugin/Cargo.toml, ./crate/sdk/plugin/src/lib.rs, ./crate/sdk/plugin/src/env.rs, ./crate/sdk/plugin/src/value.rs, ./crate/sdk/plugin/src/convert.rs, ./crate/sdk/plugin/src/error.rs, ./crate/sdk/plugin_derive/Cargo.toml, ./crate/sdk/plugin_derive/src/lib.rs
 前置依赖: 0301, 0302
 
 ## 一、闭环目标

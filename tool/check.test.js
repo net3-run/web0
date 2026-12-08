@@ -8,14 +8,14 @@ import { HEAD_KEY_LI, SECTION_LI, cardScan } from './lib/issueCard.js'
 import { planCheck, summaryCheck } from './lib/planCheck.js'
 import { issueRefCheck, refScan } from './lib/refCheck.js'
 import {
-  ERR_GNI_STALE,
-  gniCheck,
-  gniCheckLi,
+  ERR_GEN_STALE,
+  genCheck,
+  genCheckLi,
   implyCheck,
   presetCheck,
   tableCheck
 } from './lib/featureCheck.js'
-import { GNI_LI } from '../script/lib/gnArg.js'
+import { GEN_LI } from '../script/lib/gnArg.js'
 import {
   FEATURE_LI,
   IMPLY_LI,
@@ -120,12 +120,12 @@ const tmpMake = testOf(),
   codeLi = (err_li) => err_li.map(([code]) => code)
 
 test('planCheck accepts cards across states', async () => {
-  const base = await setup('/tmp/blink-plan-', VALID_TREE_LI)
+  const base = await setup('/tmp/web0-plan-', VALID_TREE_LI)
   expect(planCheck(await cardScan(join(base, 'issue')))).toEqual([])
 })
 
 test('planCheck reports id, header, section, dependency and loop errors', async () => {
-  const base = await setup('/tmp/blink-plan-', [
+  const base = await setup('/tmp/web0-plan-', [
     [
       'todo',
       '02_phase',
@@ -154,10 +154,7 @@ test('planCheck reports id, header, section, dependency and loop errors', async 
 })
 
 test('summaryCheck follows the tree, then reports a stale count and row', async () => {
-  const issue_dir = join(
-    await setup('/tmp/blink-plan-', VALID_TREE_LI),
-    'issue'
-  )
+  const issue_dir = join(await setup('/tmp/web0-plan-', VALID_TREE_LI), 'issue')
   await readmeWrite(dirname(issue_dir), [PHASE_ROW], CARD_ROW_LI)
   expect(await summaryCheck(await cardScan(issue_dir), issue_dir)).toEqual([])
   await readmeWrite(
@@ -170,7 +167,7 @@ test('summaryCheck follows the tree, then reports a stale count and row', async 
 })
 
 test('refScan tells a broken reference from a pending local path', async () => {
-  const base = await setup('/tmp/blink-ref-', VALID_TREE_LI),
+  const base = await setup('/tmp/web0-ref-', VALID_TREE_LI),
     root_dir = join(base, 'repo'),
     ref_dir = join(base, 'git'),
     src_dir = join(root_dir, 'engine', 'src')
@@ -232,7 +229,7 @@ test('refScan tells a broken reference from a pending local path', async () => {
 })
 
 test('issueRefCheck walks markdown files and strict mode fails on pending', async () => {
-  const root_dir = join(await setup('/tmp/blink-ref-', []), 'repo')
+  const root_dir = join(await setup('/tmp/web0-ref-', []), 'repo')
   await mkdir(join(root_dir, 'issue', 'todo', '02_phase'), { recursive: true })
   await writeFile(
     join(root_dir, 'issue', 'todo', '02_phase', '0101.md'),
@@ -433,7 +430,7 @@ test('implyCheck reports unknown features, preset names, duplicates and cycles',
   ).toEqual(['jit-baseline', 'jit'])
 })
 
-test('the real matrix, the presets and the gni of the repo agree', async () => {
+test('the real matrix, the presets and the generated files agree', async () => {
   const index_md = await read(join(ISSUE_DIR, 'index.md')),
     name_set = new Set(nameLi(FEATURE_LI))
   expect(tableCheck(index_md, FEATURE_LI, await cardScan())).toEqual([])
@@ -450,13 +447,14 @@ test('the real matrix, the presets and the gni of the repo agree', async () => {
     implyCheck(IMPLY_LI, name_set, new Set(presetNameLi(FEATURE_LI)))
   ).toEqual([])
   // The generated files on disk are what the table generates.
-  expect(await gniCheckLi()).toEqual([])
-  const [gni_path, gniText] = GNI_LI[0]
-  expect(gniCheck(gni_path, '', gniText)).toEqual([
-    ERR_GNI_STALE,
-    gni_path,
-    'run bun script/gnGen.js --gni'
+  expect(await genCheckLi()).toEqual([])
+  const [gen_path, genText] = GEN_LI[0]
+  // A list of error tuples, as `errLiShow` reads it: a bare tuple in the
+  // list was taken apart there, and the check crashed instead of reporting.
+  expect(genCheck(gen_path, '', genText)).toEqual([
+    [ERR_GEN_STALE, gen_path, 'run bun script/gnGen.js --gen']
   ])
+  expect((await genCheckLi()).every(Array.isArray)).toBe(true)
   // The command line joins the lists into its report.
   const [code, out] = await scriptRun('tool/featureMatrixCheck.js')
   expect([code, out.trim()]).toEqual([0, 'feature: errors 0'])

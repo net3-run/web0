@@ -1,7 +1,7 @@
 # 1306 端到端演示：电子宠物与多窗口
 
 目标包: 根工作区
-目标文件: ./example/pet/index.html, ./example/pet/pet.js, ./example/pet/client.json
+目标文件: ./app/pet/index.html, ./app/pet/pet.js, ./app/pet/client.json
 前置依赖: 1303, 1304, 1305
 
 ## 一、闭环目标
@@ -23,15 +23,15 @@
 
 ## 三、测试
 
-- 客户端以测试模式启动 `./example/pet/client.json`：验证 `web0:window` 与 `web0:tray` 正常导入、`cap()` 返回符合当前宿主机平台、创建第二个窗口、移动边界后 `bounds()` 读回一致、关闭子窗口与退出主窗口时进程干净退出。
+- 客户端以测试模式启动 `./app/pet/client.json`：验证 `web0:window` 与 `web0:tray` 正常导入、`cap()` 返回符合当前宿主机平台、创建第二个窗口、移动边界后 `bounds()` 读回一致、关闭子窗口与退出主窗口时进程干净退出。
 - 人工/截屏验收：macOS 上桌面壁纸透过宠物透明背景完整可见，拖动丝滑，托盘菜单可控。
 
 ## 四、相对参考路径
 
-- `./example/pet/client.json`
-- `./example/pet/pet.js`
+- `./app/pet/client.json`
+- `./app/pet/pet.js`
 - `./script/pluginBuild.js`
 
 ## 五、验收标准与执行命令
 
-- `web0 ./example/pet/client.json` 正常启动并跑通全套交互与自动化端到端断言。
+- `web0 ./app/pet/client.json` 正常启动并跑通全套交互与自动化端到端断言。

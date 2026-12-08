@@ -15,7 +15,7 @@
 3. 动客户端库是 Tier C：`TRACE_EVENT` 宏散布全仓，改它等于改 `//base`。`tracing_buildflags` 只有两个开关，`USE_PERFETTO_TRACE_PROCESSOR` 与 `OPTIONAL_TRACE_EVENTS_ENABLED`，都关不掉客户端库本身。
 4. 协议部分按 Perfetto 自己的清单机制裁剪，不改生成器。清单的位置与格式先核实。
 5. 摘掉追踪服务之后 DevTools 的性能面板拿不到 trace，文档里写明。
-6. 量的方法：用链接映射按目标文件归因，或者对比打开与关闭客户端库的两次构建，数字进 1202。
+6. 量的方法：用链接映射按目标文件归因，或者对比打开与关闭客户端库的两次构建，数字进 1202。2026-12-08 已按链接映射量过：Perfetto 的存活符号 1.4 MB（宽匹配 3.1 MB），其中 trace processor 0.72 MB、sqlite 0.39 MB。依赖路径是 `//web0` → `//base:base` → `//third_party/perfetto:libperfetto` → `//third_party/perfetto/src/trace_processor:storage_minimal`；`enable_perfetto_trace_processor = false` 被 Perfetto 自己的断言拒绝（`./engine/src/third_party/perfetto/src/trace_processor/BUILD.gn:23`，「防止被嵌入方的构建误带进来」），所以这一项必须走补丁，不是参数。
 
 ## 三、测试
 

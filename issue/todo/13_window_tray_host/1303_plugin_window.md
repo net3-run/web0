@@ -1,7 +1,7 @@
 # 1303 窗口插件：web0:window 与模式预设
 
 目标包: web0_plugin_window
-目标文件: ./crate/plugin_window/Cargo.toml, ./crate/plugin_window/src/lib.rs
+目标文件: ./crate/builtin/window/Cargo.toml, ./crate/builtin/window/src/lib.rs
 前置依赖: 0308, 0309, 1302
 
 ## 一、闭环目标
@@ -39,7 +39,7 @@
 
 ## 四、相对参考路径
 
-- `./crate/plugin/src/lib.rs`
+- `./crate/sdk/plugin/src/lib.rs`
 - `./script/pluginBuild.js`
 
 ## 五、验收标准与执行命令

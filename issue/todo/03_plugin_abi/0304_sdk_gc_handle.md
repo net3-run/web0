@@ -1,7 +1,7 @@
 # 0304 GC：不透明句柄、私有槽防环与外部内存记账
 
 目标包: embed, web0_plugin
-目标文件: ./embed/plugin/handle.h, ./embed/plugin/handle.cc, ./crate/plugin/src/handle.rs
+目标文件: ./embed/plugin/handle.h, ./embed/plugin/handle.cc, ./crate/sdk/plugin/src/handle.rs
 前置依赖: 0303
 
 ## 一、闭环目标

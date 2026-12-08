@@ -25,7 +25,7 @@ import {
   tagCheck
 } from './lib/syncRun.js'
 
-const tmpMake = testOf('/tmp/blink-sync-'),
+const tmpMake = testOf('/tmp/web0-sync-'),
   TAG = '161.0.8207.0',
   HOST_OS = { darwin: 'mac', linux: 'linux', win32: 'win' }[process.platform],
   TITLE_LI = [

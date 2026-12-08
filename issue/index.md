@@ -38,51 +38,62 @@ flowchart LR
   WIN --> CONTENT --> NET
 ```
 
-仓库目录不使用英文复数，多值集合用 `_li` 后缀：
+仓库目录不使用英文复数，多值集合用 `_li` 后缀。目录按「给谁用」分层：应用与插件开发者只碰 `crate/sdk/`、`app/` 与将来的 `web0` CLI；脚手架工具链在 `crate/tool/`；Chromium 的维护（补丁、同步、参数、构建）在 `patch/` 与 `script/`；给 AI 用的开发闭环（离屏出图、协议驱动、视觉测试）在 `crate/dev/` 与每个应用的 `test/`。
 
 ```text
 web0/
-├── Cargo.toml                  # workspace 成员: crate/*（插件 SDK 4 个 + 脚手架/打包 CLI 5 个 + 内置/示例插件）
+├── Cargo.toml                  # workspace 成员: crate/*/* 与 app/*（应用自带的插件包）
 ├── patch.js                    # Bun CLI 主入口 (--apply / --check / --revert)
-├── patch/                      # 特征锚点补丁模块 (*.js)，lib/ 是规则引擎
-├── script/                     # 仓库内部 Chromium 同步/裁剪/基准脚本 (chromiumSync.js, gnGen.js, build.js 等)
-├── tool/                       # 规划、引用与特性矩阵校验工具的入口，lib/ 是各检查的纯函数
+├── patch/                      # 给 Chromium 打补丁
+│   ├── lib/                    # 引擎: 规则、登记、计划与报告
+│   └── rule/                   # 规则模块, 按上游子系统一个文件 (buildMount.js, wasmTrim.js …)
+├── script/                     # 仓库内部的 Chromium 同步、裁剪、基准脚本, 入口在根, 逻辑在 lib/
+├── tool/                       # 规划、引用与特性矩阵校验的入口, lib/ 是各检查的纯函数
 ├── lib/                        # 全仓脚本共享: path, arg, cmd, md, graph, sha, host, depot
 ├── template/
-│   ├── plugin/                 # 独立插件工程模板
-│   └── app/                    # 应用脚手架模板 (web0.nt, ui/, cross/Dockerfile, cross/ci.yml)
-├── example/pet/                # 电子宠物端到端演示（ESM + 无边框透明拖拽 + 托盘）
-├── embed/                      # 客户端与插件宿主，挂成 //web0
+│   ├── app/                    # 应用模板: web0.nt, ui/, AGENTS.md, test/ (视觉测试), cross/ (Dockerfile, ci.yml)
+│   └── plugin/                 # 独立插件工程模板
+├── app/                        # 示例与参考应用: 清单、页面、自带的插件包
+│   ├── sysinfo/                # 系统信息面板, 跨 10 个目标的参考应用 (1505)
+│   │   ├── web0.nt
+│   │   ├── ui/                 # 页面, 纯 JS 的 ESM
+│   │   ├── asset/logo.svg
+│   │   ├── src/                # 插件: sysinfo 的采样与 SDK 绑定
+│   │   └── test/               # 视觉测试脚本与每个目标的基准图
+│   └── pet/                    # 电子宠物: 多窗口、无边框、托盘 (1306)
+├── embed/                      # 客户端与插件宿主 (C++)，挂成 //web0
 │   ├── BUILD.gn                # web0 可执行 / web0_engine 动态库 / web0_engine_static 静态库
-│   ├── web0.gni            # 全部 web0_* 构建参数，只有 declare_args
-│   ├── web0_flag.gni       # 同一组参数的 buildflag 字符串
-│   ├── include/
-│   │   ├── web0_plugin.h       # 插件 C ABI
-│   │   └── web0_engine.h       # 引擎库统一 C 启动入口 (dylib / static)
-│   ├── client/                 # 启动、单进程、engine_entry、窗口管理器 (window_mgr)、配置、协议、界面处理
-│   ├── plugin/                 # 插件宿主与宿主服务 (host_service)
+│   ├── web0.gni                # 全部 web0_* 构建参数，只有 declare_args（由特性表生成）
+│   ├── web0_flag.gni           # 同一组参数的 buildflag 字符串
+│   ├── include/                # web0_plugin.h (插件 C ABI), web0_engine.h (引擎库的 C 启动入口)
+│   ├── client/                 # 启动、单进程、开关、配置、协议、离屏、窗口管理
+│   ├── plugin/                 # 插件宿主与宿主服务
 │   ├── patch/                  # add 规则复制进源码树的新文件
 │   ├── res/                    # 资源装载
-│   └── platform/               # mac / linux / win / android / ios
-├── engine/                     # Chromium 源码与同步配置
+│   └── platform/               # mac / linux / win / android / ios 的原生窗口与消息循环
+├── engine/                     # Chromium 源码与同步配置（源码不进本仓库）
 │   ├── .gclient
 │   ├── chromium.ver            # 钉 Chromium 发行 tag
-│   ├── src/                    # Chromium 源码检出（不进本仓库），远端为 AtomGit net3 fork
-│   │   └── web0 -> ../../embed   # 软链，使 embed 成为 //web0
+│   ├── src/                    # 源码检出，远端为 AtomGit net3 fork；src/web0 软链到 ../../embed
 │   ├── patch_state.json        # patch.js 的内容指纹状态
 │   └── out/                    # 按 <build_key> 隔离的 GN/Ninja 构建目录
-├── crate/                      # 包名带 web0_ 前缀，目录名不带
-│   ├── plugin_sys/             # 插件 C ABI 的 Rust 声明
-│   ├── plugin/                 # 插件 SDK
-│   ├── plugin_derive/          # 过程宏
-│   ├── plugin_example/         # 示例插件，兼测试插件
-│   ├── plugin_window/          # 内置窗口插件 (web0:window)
-│   ├── plugin_tray/            # 可选系统托盘演示插件 (web0:tray)
-│   ├── cfg/                    # web0.nt (serde_nt) 配置、10 目标、build_key 与 client.json 模型
-│   ├── icon/                   # 纯 Rust SVG 智能裁剪与 5 端图标/产品图生成
-│   ├── engine/                 # 预构建引擎镜像缓存、校验、源码重编桥接与打包
-│   ├── pack/                   # 5 端组包签名、静态薄壳生成与 Docker + zigbuild 混合调度
-│   └── cli/                    # 基于 clap_args 的统一脚手架与打包 CLI (web0)
+├── crate/                      # Rust 工作区，包名带 web0_ 前缀，目录名不带；按读者分四组
+│   ├── sdk/                    # 应用与插件开发者链接的
+│   │   ├── plugin_sys/         # web0_plugin_sys: 插件 C ABI 的 Rust 声明
+│   │   ├── plugin/             # web0_plugin: SDK
+│   │   └── plugin_derive/      # web0_plugin_derive: 过程宏
+│   ├── builtin/                # 随客户端发布的内置插件
+│   │   ├── window/             # web0_plugin_window: web0:window
+│   │   └── tray/               # web0_plugin_tray: web0:tray
+│   ├── tool/                   # 脚手架工具链，零 Bun 依赖
+│   │   ├── cfg/                # web0_cfg: web0.nt、10 个目标、build_key、client.json
+│   │   ├── icon/               # web0_icon: SVG 智能裁剪与 5 端图标与产品图
+│   │   ├── engine/             # web0_engine: 预构建引擎的缓存、校验与源码重编
+│   │   ├── pack/               # web0_pack: 5 端组包、签名与交叉编译调度
+│   │   └── cli/                # web0_cli: 统一脚手架 CLI，二进制 web0
+│   └── dev/                    # 开发自动化，不随应用发布
+│       ├── cdp/                # web0_cdp: DevTools 协议客户端，二进制 web0-cdp (1503, 1504)
+│       └── plugin_example/     # web0_plugin_example: 宿主测试用的插件
 └── issue/                      # 开发规划总纲与任务卡片
 ```
 
@@ -90,17 +101,20 @@ web0/
 
 ## 三、Rust Crate 边界与依赖规则
 
-1. `web0_plugin_sys`（`crate/plugin_sys`）：只有 `#[repr(C)]` 的类型、两张函数表与状态码，与 `embed/include/web0_plugin.h` 逐字段对应。不依赖其它 crate。
-2. `web0_plugin`（`crate/plugin`）：安全封装，含 `Env`、值、缓冲、句柄、异步、错误，以及测试用的假宿主。只依赖 `web0_plugin_sys`，不依赖 serde 与 tokio。
-3. `web0_plugin_derive`（`crate/plugin_derive`）：过程宏，只依赖 `web0_plugin`。
-4. `web0_plugin_example`（`crate/plugin_example`）：示例插件，同时是宿主测试的测试插件；`web0_plugin_window`（`crate/plugin_window`）为随包内置窗口插件 `web0:window`；`web0_plugin_tray`（`crate/plugin_tray`）为可选系统托盘演示插件 `web0:tray`，三者均基于同一套 `web0_plugin` SDK。
+1. `web0_plugin_sys`（`crate/sdk/plugin_sys`）：只有 `#[repr(C)]` 的类型、两张函数表与状态码，与 `embed/include/web0_plugin.h` 逐字段对应。不依赖其它 crate。
+2. `web0_plugin`（`crate/sdk/plugin`）：安全封装，含 `Env`、值、缓冲、句柄、异步、错误，以及测试用的假宿主。只依赖 `web0_plugin_sys`，不依赖 serde 与 tokio。
+3. `web0_plugin_derive`（`crate/sdk/plugin_derive`）：过程宏，只依赖 `web0_plugin`。
+4. `web0_plugin_window`（`crate/builtin/window`）是随包内置的窗口插件 `web0:window`，`web0_plugin_tray`（`crate/builtin/tray`）是可选的系统托盘演示插件 `web0:tray`，都基于 `web0_plugin` SDK，只依赖 `sdk/`。`web0_plugin_example`（`crate/dev/plugin_example`）是宿主测试用的插件，不随应用发布。
 5. 脚手架与打包工具链（5 个 crate，收口面向应用开发者的全流程，零 Bun 依赖）：
-   - `web0_cfg`（`crate/cfg`）：只负责 NestedText `web0.nt`（`serde_nt`）、10 个跨端目标枚举（`strum`）、`build_key` 与 `client.json`（`sonic-rs`）生成，不依赖图形库与网络库；
-   - `web0_icon`（`crate/icon`）：基于 `web0_cfg` 与 `resvg`/`tiny-skia`，纯 Rust 完成 SVG 裁剪与 5 端图标/自定义产品图生成；
-   - `web0_engine`（`crate/engine`）：基于 `web0_cfg`，管理预构建引擎镜像缓存/校验、本地 `--engine-dir` 与 `rebuild` 源码重编桥接；
-   - `web0_pack`（`crate/pack`）：编排 `web0_cfg` / `web0_icon` / `web0_engine`，负责 5 端打包签名、静态壳生成与 `docker` + `cargo-zigbuild` 混合调度；
-   - `web0_cli`（`crate/cli`，二进制 `web0`）：基于 `clap_args` 串联上述各层并内嵌 `template/` 模板。
-6. 客户端与插件宿主是 C++，在 GN 构建图里，不经 Rust。仓库内部维护 Chromium（同步、打补丁、GN/Ninja、升级、基准）保留在 Bun `script/`；面向最终用户的脚手架、插件构建、图标裁剪与 5 端打包统一收口到 Rust `web0` CLI。脚本遵守 `./skill/js.md`，Rust 遵守 `./skill/rust.md`，代码注释用英文。页面与插件开发全程纯 JS（不用 TS），构建时产出 JSDoc `.js` 存根供编辑器补全。
+   - `web0_cfg`（`crate/tool/cfg`）：只负责 NestedText `web0.nt`（`serde_nt`）、10 个跨端目标枚举（`strum`）、`build_key` 与 `client.json`（`sonic-rs`）生成，不依赖图形库与网络库；
+   - `web0_icon`（`crate/tool/icon`）：用 `resvg`/`tiny-skia`，纯 Rust 完成 SVG 裁剪与 5 端图标/自定义产品图生成；裁剪参数由调用方从清单取值传入，不依赖 `web0_cfg`，也就不带 serde；
+   - `web0_engine`（`crate/tool/engine`）：基于 `web0_cfg`，管理预构建引擎镜像缓存/校验、本地 `--engine-dir` 与 `rebuild` 源码重编桥接；
+   - `web0_pack`（`crate/tool/pack`）：编排 `web0_cfg` / `web0_icon` / `web0_engine`，负责 5 端打包签名、静态壳生成与 `docker` + `cargo-zigbuild` 混合调度；
+   - `web0_cli`（`crate/tool/cli`，二进制 `web0`）：基于 `clap_args` 串联上述各层并内嵌 `template/` 模板。
+6. `web0_cdp`（`crate/dev/cdp`，二进制 `web0-cdp`）：DevTools 协议客户端（1503），连任何 Chromium 的远程调试端点，发命令、收事件、截图、按脚本走一遍页面（1504）。不依赖 SDK，也不依赖引擎，对着系统里的 Chrome 就能开发。1407 之后它成为 `web0 dev` 的实现。
+7. 应用是一个包：`web0_app_<名字>`（`app/<名字>`），`cdylib` 加 `rlib`，清单、页面、图标与视觉测试并列在包的旁边；一个应用带多个插件时包放在 `plugin/<名字>/` 下（0107）。`app/sysinfo` 是参考应用（1505），`app/pet` 是多窗口与托盘的示例（1306）。
+8. 依赖方向是硬规则：`sdk/` 只在自己内部依赖；`builtin/` 与 `app/` 只依赖 `sdk/`；`tool/` 不依赖 `sdk/`，它构建插件靠调用 cargo；`dev/` 不依赖 `sdk/` 与 `tool/`。
+9. 客户端与插件宿主是 C++，在 GN 构建图里，不经 Rust。仓库内部维护 Chromium（同步、打补丁、GN/Ninja、升级、基准）保留在 Bun `script/`；面向最终用户的脚手架、插件构建、图标裁剪与 5 端打包统一收口到 Rust `web0` CLI。脚本遵守 `./skill/js.md`，Rust 遵守 `./skill/rust.md`，代码注释用英文。页面与插件开发全程纯 JS（不用 TS），构建时产出 JSDoc `.js` 存根供编辑器补全。
 
 ## 四、原子化特性总矩阵
 
@@ -108,7 +122,7 @@ web0/
 
 - Core：只改 `embed/`，不动上游。
 - Tier A：上游 `declare_args` 的 GN 参数，零补丁。
-- Tier B：`patch/*.js` 把上游硬编码改成受 `web0_*` 参数控制，或改静态模块清单。
+- Tier B：`patch/rule/*.js` 把上游硬编码改成受 `web0_*` 参数控制，或改静态模块清单。
 - Tier C：深入 Blink core、`//net` 或 Skia 的补丁。
 - Tier A + Tier B：参数是上游的，但单独设了链接不过，要配一个补丁才生效，见第八节第 15、19 条（`wasm`、`websocket`）。
 - 运行期：客户端的策略，不影响编译产物。
@@ -124,42 +138,43 @@ web0/
 | | `temporal` | Tier A | `v8_enable_temporal_support` | 0403 |
 | 执行引擎 | `jit` | Tier A | `v8_enable_lite_mode = !jit`，`v8_jitless` 与 Sparkplug/Maglev/TurboFan 随之推导 | 0403, 0502 |
 | | `jit-baseline` | Tier A | `v8_enable_turbofan = false`，只留 Sparkplug | 0501 |
-| | `wasm` | Tier A + Tier B | `v8_enable_webassembly`，无 TurboFan 时加 `v8_enable_drumbrake`；Blink 的脚本流式加载器无条件引用 V8 的流式编译类，参数关掉后链接失败，`patch/wasmTrim.js` 把引用包进开关 | 0403, 0502 |
-| | `devtools` | Tier B | `patch/upstreamFlag.js` 只裁前端资源，CDP 后端无条件编译 | 0606 |
+| | `wasm` | Tier A + Tier B | `v8_enable_webassembly`，无 TurboFan 时加 `v8_enable_drumbrake`；Blink 的脚本流式加载器无条件引用 V8 的流式编译类，参数关掉后链接失败，`patch/rule/wasmTrim.js` 把引用包进开关 | 0403, 0502 |
+| 开发与自动化 | `devtools` | Tier B | 前端资源包 4.45 MB 随开关进不进 pak，远程调试端口与管道只在这种构建里认；按符号名归属到后端的代码约 1.7 MB，留在产物里 | 0606, 1501 |
+| | `offscreen` | Core | 窗口不上屏照样出帧，`--screenshot` 落盘；macOS 用 `//content` 自带的「视图没有窗口」形态，零补丁 | 1502 |
 | 网络协议 | `net-http` | 运行期 | 客户端拒绝 `http(s)` scheme；BoringSSL 是 `//base` 硬依赖，无法编译期剔除 | 0701 |
-| | `http3-quic` | Tier C | `patch/netTrim.js`，上游没有 QUIC 编译开关，WebTransport 随它进退 | 0701 |
-| | `websocket` | Tier A + Tier B | `enable_websockets` 只关 `//net` 传输，Blink API 仍在；DevTools 的 HTTP 处理器无条件用 `net::HttpServer`，参数关掉后链接失败，`patch/websocketTrim.js` 把 `//net` 的服务端源文件挪到开关之外 | 0403 |
-| | `webrtc` | Tier B | `patch/blinkMedia.js`，上游已无 `enable_webrtc`；蕴含 `media-capture` | 0604 |
+| | `http3-quic` | Tier C | `patch/rule/netTrim.js`，上游没有 QUIC 编译开关，WebTransport 随它进退 | 0701 |
+| | `websocket` | Tier A + Tier B | `enable_websockets` 只关 `//net` 传输，Blink API 仍在；DevTools 的 HTTP 处理器无条件用 `net::HttpServer`，参数关掉后链接失败，`patch/rule/websocketTrim.js` 把 `//net` 的服务端源文件挪到开关之外 | 0403 |
+| | `webrtc` | Tier B | `patch/rule/blinkMedia.js`，上游已无 `enable_webrtc`；蕴含 `media-capture` | 0604 |
 | | `brotli` / `zstd` | Tier A | `disable_brotli_filter` / `disable_zstd_filter` | 0403 |
 | | `mdns` / `net-reporting` / `kerberos` | Tier A | `enable_mdns` / `enable_reporting` / `use_kerberos`，三个上游在桌面默认开启的网页能力 | 0405 |
-| 图像解码 | `img-png` / `img-jpeg` / `img-webp` / `img-gif` / `img-bmp` / `img-ico` | Tier B | `patch/imgDecoder.js`，六种格式上游无条件编译 | 0601 |
+| 图像解码 | `img-png` / `img-jpeg` / `img-webp` / `img-gif` / `img-bmp` / `img-ico` | Tier B | `patch/rule/imgDecoder.js`，六种格式上游无条件编译 | 0601 |
 | | `img-avif` / `img-jxl` | Tier A | `enable_dav1d_decoder` / `enable_jxl_decoder` | 0402 |
-| | `svg` | Tier C | `patch/blinkSvg.js` | 0702 |
-| 图形渲染 | `canvas2d` | Tier C | `patch/blinkCanvas.js` | 0703 |
-| | `webgl` / `webgpu` | Tier B | `patch/blinkMisc.js` | 0605 |
+| | `svg` | Tier C | `patch/rule/blinkSvg.js` | 0702 |
+| 图形渲染 | `canvas2d` | Tier C | `patch/rule/blinkCanvas.js` | 0703 |
+| | `webgl` / `webgpu` | Tier B | `patch/rule/blinkMisc.js` | 0605 |
 | | `software-gpu` | Tier A | `enable_swiftshader`，桌面上被根构建图锁住，见第九节 | 0503 |
 | | `webxr` | Tier A | `enable_vr` | 0405 |
-| Worker 存储 | `web-worker` / `shared-worker` | Tier C | `patch/blinkCoreMisc.js`，两者都在 Blink core 的 workers | 0705 |
-| | `service-worker` | Tier B | `patch/blinkWorker.js` | 0603 |
-| | `storage-indexeddb` / `storage-local` / `storage-cookie` / `storage-cache` / `storage-opfs` | Tier B | `patch/blinkStorage.js` | 0602 |
-| | `push` / `background-sync` | Tier B | `patch/blinkIdentity.js` 裁 `content/browser` 的 push_messaging、background_sync、background_fetch 与对应模块 | 0607 |
-| | `prerender` | Tier B | `patch/blinkIdentity.js` 裁 `content/browser/preloading` | 0607 |
-| 音视频 | `web-audio` / `media-audio` / `media-video` | Tier B | `media-audio` 关 `media_use_ffmpeg` 与 `media_use_symphonia`，`media-video` 关 `media_use_libvpx`、`enable_ffmpeg_video_decoders` 与 `enable_libaom`；`patch/blinkMedia.js` 再裁元素与 Web Audio | 0604 |
+| Worker 存储 | `web-worker` / `shared-worker` | Tier C | `patch/rule/blinkCoreMisc.js`，两者都在 Blink core 的 workers | 0705 |
+| | `service-worker` | Tier B | `patch/rule/blinkWorker.js` | 0603 |
+| | `storage-indexeddb` / `storage-local` / `storage-cookie` / `storage-cache` / `storage-opfs` | Tier B | `patch/rule/blinkStorage.js` | 0602 |
+| | `push` / `background-sync` | Tier B | `patch/rule/blinkIdentity.js` 裁 `content/browser` 的 push_messaging、background_sync、background_fetch 与对应模块 | 0607 |
+| | `prerender` | Tier B | `patch/rule/blinkIdentity.js` 裁 `content/browser/preloading` | 0607 |
+| 音视频 | `web-audio` / `media-audio` / `media-video` | Tier B | `media-audio` 关 `media_use_ffmpeg` 与 `media_use_symphonia`，`media-video` 关 `media_use_libvpx`、`enable_ffmpeg_video_decoders` 与 `enable_libaom`；`patch/rule/blinkMedia.js` 再裁元素与 Web Audio | 0604 |
 | | `media-proprietary` | Tier A | `proprietary_codecs` 加 `ffmpeg_branding = "Chrome"` | 0402 |
-| | `media-capture` / `media-recorder` / `webcodecs` | Tier B | `patch/blinkMedia.js`，采集、录制与编解码是播放之外的三个独立能力 | 0604 |
-| | `speech` | Tier B | `patch/blinkMedia.js`，上游没有 `enable_web_speech` | 0604 |
+| | `media-capture` / `media-recorder` / `webcodecs` | Tier B | `patch/rule/blinkMedia.js`，采集、录制与编解码是播放之外的三个独立能力 | 0604 |
+| | `speech` | Tier B | `patch/rule/blinkMedia.js`，上游没有 `enable_web_speech` | 0604 |
 | 文档系统 | `pdf` / `printing` | Tier A | 暂无参数：PDFium 本来就不在 `//content` 的链接图里，`enable_pdf` 与 `enable_printing` 在桌面上被根构建图锁住，见第九节 | 0402 |
-| | `spellcheck` | Tier B | `patch/upstreamFlag.js`，`enable_spellcheck` 不是 `declare_args` | 0606 |
-| | `mathml` / `xslt` | Tier C | `patch/blinkCoreMisc.js`，两者都在 Blink core | 0705 |
-| | `accessibility` | Tier B | `patch/blinkMisc.js` 裁 `content/browser` 侧序列化与平台桥 | 0605 |
+| | `spellcheck` | Tier B | `patch/rule/upstreamFlag.js`，`enable_spellcheck` 不是 `declare_args` | 0606 |
+| | `mathml` / `xslt` | Tier C | `patch/rule/blinkCoreMisc.js`，两者都在 Blink core | 0705 |
+| | `accessibility` | Tier B | `patch/rule/blinkMisc.js` 裁 `content/browser` 侧序列化与平台桥 | 0605 |
 | 系统能力 | `clipboard` / `drag-drop` / `file-dialog` | Core | 客户端按特性编译系统剪贴板、拖放与文件选择 | 0204 |
-| | `geolocation` / `notification` | Tier B | `patch/blinkMisc.js` 裁 `content/browser` 后端 | 0605 |
-| | `webauthn` / `download` | Tier B | `patch/blinkIdentity.js` 裁 `content/browser` 的 webauth、download 与 `components/webauthn`、`components/download` | 0607 |
+| | `geolocation` / `notification` | Tier B | `patch/rule/blinkMisc.js` 裁 `content/browser` 后端 | 0605 |
+| | `webauthn` / `download` | Tier B | `patch/rule/blinkIdentity.js` 裁 `content/browser` 的 webauth、download 与 `components/webauthn`、`components/download` | 0607 |
 | | `device-bound-session` | Tier A | `enable_device_bound_sessions` 加 `enable_bound_session_credentials`，网络侧与浏览器侧一起开关 | 0607 |
-| 外设与传感器 | `gamepad` / `bluetooth` / `usb` / `hid` / `midi` / `sensor` | Tier B | `patch/blinkDevice.js`，每个特性是一个 Blink 模块加一个设备服务后端；`usb` 含 Web Serial，`sensor` 含方向、唤醒锁、振动等小模块 | 0608 |
+| 外设与传感器 | `gamepad` / `bluetooth` / `usb` / `hid` / `midi` / `sensor` | Tier B | `patch/rule/blinkDevice.js`，每个特性是一个 Blink 模块加一个设备服务后端；`usb` 含 Web Serial，`sensor` 含方向、唤醒锁、振动等小模块 | 0608 |
 | | `compute-pressure` | Tier A | `enable_compute_pressure`，`services/device` 的计算压力服务 | 0608 |
-| 机器学习 | `webnn` | Tier A + Tier B | `webnn_use_tflite` 等三个后端参数一起翻转；WebNN 服务仍链接 TFLite 与 xnnpack（闭包里 1017 个目标文件），`patch/upstreamFlag.js` 才能摘掉 | 0405, 0606 |
-| | `built-in-ai` | Tier A + Tier B | `use_on_device_model_service` 之外，Blink platform 的语言检测与 `content/utility` 无条件链入 LiteRT，`patch/upstreamFlag.js` 才能摘掉 | 0405, 0606 |
+| 机器学习 | `webnn` | Tier A + Tier B | `webnn_use_tflite` 等三个后端参数一起翻转；WebNN 服务仍链接 TFLite 与 xnnpack（闭包里 1017 个目标文件），`patch/rule/upstreamFlag.js` 才能摘掉 | 0405, 0606 |
+| | `built-in-ai` | Tier A + Tier B | `use_on_device_model_service` 之外，Blink platform 的语言检测与 `content/utility` 无条件链入 LiteRT，`patch/rule/upstreamFlag.js` 才能摘掉 | 0405, 0606 |
 | 运行诊断 | `crash-reporter` | Core | 客户端按特性链接 `//components/crash/core/app`，content 自身不依赖它 | 0609 |
 | 平台 | `dbus` / `udev` / `gio` | Tier A | `use_dbus` / `use_udev` / `use_gio` | 0802 |
 | | `macos-private-api` | Core | 客户端自己的签名与授权选择 | 0204 |
@@ -192,6 +207,7 @@ web0/
 4. `args.gn` 由四部分组成：共享基线与永久剔除清单（`script/lib/baseGn.js`，0401）、每个特性一条 `web0_*`、挂载行 `root_extra_deps`、按目标平台生效的参数。`use_thin_lto` 不写，客户端由 GN 做最终链接，取上游 official 构建的默认值。
 5. 平台约束在生成前执行：目标是 iOS 而激活特性含 `jit`，以数值错误码终止，`jit-baseline` 蕴含 `jit` 所以一并被拒；`wasm` 开而没有 TurboFan 时自动加 `v8_enable_drumbrake`。
 6. 补丁常驻，特性开关只改 `args.gn`，不按特性重新打补丁。同步会清掉补丁，所以每次同步之后都要重新 `--apply`。
+7. AI 开发闭环（P15）：页面改完不用开窗口。客户端带 `offscreen` 时不上屏照样出帧，`web0-cdp run <脚本>` 以 `--offscreen` 起客户端、按 NestedText 脚本走一遍页面、截图并与基准图比对，AI 读图自检（1504）。`web0_cdp` 只依赖 DevTools 协议，页面开发阶段用系统 Chrome 的 headless 顶替客户端。多机出 10 个目标的图由 `rs.test` 调度（1506）。
 
 ## 六、五平台对照
 
@@ -218,6 +234,9 @@ web0/
 4. `--check` 把每条规则判为未打、已打或漂移，整棵树必须全未打或全已打；漂移立即返回非零错误码并打印文件、锚点、实际命中次数与上下文。指纹对不上时靠补丁痕迹判定：`replace` 看 `with` 是否在文件里，`insert` 与 `wrapGuard` 看锚点旁边是否已有插入文本或条件编译行，`remove` 不留痕迹则看文件相对 git HEAD 是否有改动。`--apply` 先在内存里跑完全部规则再统一写入；`--revert` 按 `patch_state.json` 记录的路径 `git checkout` 并删除新建文件。
 5. 被补丁的上游文件可以 `import("//web0/web0.gni")`，所以 `web0.gni` 只放 `declare_args`。`//base` 与 `//v8` 不能依赖 `//web0` 的头文件，这两处的 C++ 补丁由被补丁的 `BUILD.gn` 加一个预处理宏来控制（1101）。
 6. 升级流水线：`script/chromiumBump.js` 查最新 Stable tag，更新 `chromium.ver`，`gclient sync`，跑 `bun patch.js --check`，修漂移规则后 `--apply`，跑通三个预设的构建与回归后合并。
+7. 规则少而稳，是跟进 Chromium 的根本：能加文件就不改上游，新逻辑都放在 `embed/` 或 `OP_ADD` 加进去的文件里，上游文件只留一行钩子，钩子由 `web0_*` 参数控制；锚点钉在很少变的行上（函数签名、`#include` 列表、GN 目标的头一行），不钉在函数体中间；每条规则在 `patch/patch.test.js` 里有一段取自真实源码的夹具，升级时夹具与规则一起改，改没改对一跑便知。
+8. 升级时的三件工具（1201）：`bun patch.js --check` 报漂移时给出最接近的候选行，对锚点所在的文件做相似度匹配，不只报命中 0 次；`bun patch.js --upstream-diff <旧 tag>` 只列被补丁的那些文件在两个 tag 之间的上游改动，这是升级时真正要读的东西；`bun tool/featureMatrixCheck.js` 多一步参数生效的核对，每个带 `arg_li` 的特性至少被源码树里一个 `BUILD.gn` 或 `.gni` 读取，读不到的在矩阵里标成设了白设。
+9. 提交按卡切：一张卡一个提交，标题沿用 `<类型>: <摘要>`，卡号写在摘要后面的括号里；纯搬家的提交（0107）单独成一个，不混功能改动；补丁规则的提交带上夹具的更新；基线数字的提交只改 `issue/baseline_*.md`。升级 Chromium 时 `git log -- patch/rule/` 就是要复习的全部历史。
 
 ## 八、已核实的不成立假设
 
@@ -244,6 +263,15 @@ web0/
 19. `websocket` 也不能只靠参数关：`enable_websockets = false` 之后 `//net` 不再编译 `server/` 下的 HTTP 服务端（`./engine/src/net/BUILD.gn:1969` 在开关之内），`//content` 无条件编入的 DevTools HTTP 处理器（`./engine/src/content/browser/BUILD.gn:817`）却整个建立在 `net::HttpServer` 上，链接时这一族的 19 个符号全部未定义（2026-12-08 实测）。`devtools` 特性只裁前端资源（0606），解不开这条依赖。
 20. 构建工具不能混用：`third_party/depot_tools/ninja` 是包装脚本，找不到树内的 CIPD 版就回退到 PATH 上的 ninja。Homebrew 版 1.13.2 写的 `.ninja_log` 是 v7，树内 `third_party/ninja/ninja` 1.12.1 写的是 v6，日志版本对不上时新版本把旧日志整个丢弃，每个目标都查不到命令行记录，一次增量构建变成 41395 步的全量重编（2026-12-08 实测）。构建命令固定用 `engine/src/third_party/ninja/ninja`。
 21. `bun test` 不能带目录过滤：位置参数是子串匹配，源码树同步之后 `script/`、`tool/`、`patch/` 会扫进 Chromium 自带的测试文件，一次多出 71 个假失败。测试入口只有 `./test.sh`，它带 `--path-ignore-patterns='engine/**'`。
+22. 单可执行文件的入口不能照抄 content_shell 的 `EarlyMallocZoneRegistration()`：PartitionAlloc 自带 `__attribute__((constructor(0)))`（`./engine/src/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_override_apple_default_zone.h:346`），静态初始化时已是默认 malloc zone，`main()` 里再调会报 "The PartitionAlloc default zone has unexpectedly already been registered." 并中止（2026-12-08 实测）。content_shell 与 Chrome 调它，是因为它们的入口是极小启动器，引擎在之后加载的框架里。
+23. official 构建里 `CHECK` 不留一个字：`CHECK_WILL_STREAM()` 为 false（`./engine/src/base/check.h:253`），条件串与消息都被剥掉，只剩一个 `SIGTRAP`（2026-12-08 实测，缺 pak 的客户端无输出退出）。要让人看懂启动失败用 `LOG(FATAL)`，日志还没起来的地方用 `fputs` 加 `abort()`。
+24. macOS 上 ICU 数据与 V8 快照只在 bundle 的 `Contents/Resources/` 里找（`./engine/src/base/i18n/icu_util.cc:180`、`./engine/src/gin/v8_initializer.cc:165`），没有 `DIR_EXE` 回退。客户端必须是 app bundle，三个文件缺一个都起不来：缺 pak 或 ICU 数据立即中止；缺快照时每个子进程一起来就死，网络服务陷入重启循环（2026-12-08 实测）。
+25. `//content` 不替嵌入方引导子进程的沙箱：被沙箱的子进程必须在 `ContentMain` 之前自己跑完 `SeatbeltExecServer`，否则过不了 `./engine/src/content/app/content_main_runner_impl.cc:1143` 的检查。Chrome 靠预先注入的 aperitif，content_shell 靠入口里的一小段，`//web0` 的 `main()` 照后一种写。
+26. 关掉一个特性会不会改变产物，取决于它带不带上游参数。81 个特性里：Tier A 25 个，19 个带 `arg_li`、6 个没有（`software-gpu`、`pdf`、`printing`、`dbus`、`udev`、`gio`）；Tier B 39 个，只有 `media-audio`、`media-video`、`built-in-ai` 带参数，其余 36 个只有补丁模块；Tier C 7 个全是补丁。`web0_*` 目前只写进 buildflag 头文件，没有任何上游文件读它。所以 `preset-full,jit` 的 146 MB 基本等于上游 `//content` 的默认闭包，裁剪的实绩要等补丁落地（2026-12-08 实测，见 `issue/baseline_mac.md` 的体积归因）。
+27. 产物构成（2026-12-08，重链加 `-Wl,-map` 按符号归因）：`__text` 129.1 MB、`__const` 11.4 MB、`__cstring` 4.0 MB，其余 2.4 MB。命名空间上 `blink` 34.9、`v8` 16.7、`content` 7.4、`std` 3.6、`net` 3.4、`webrtc` 3.3、`base` 2.6、`mojo` 2.3、`tint` 2.1，剩下 51.8 MB 是 C 库与匿名命名空间的长尾。ThinLTO 抹掉了按目标文件的归属，只能按符号名。
+28. SwiftShader 的 1182 个目标文件（146.8 MB）在链接后全部被 `-dead_strip` 掉，存活符号为 0：`enable_swiftshader = false` 省的是构建时间与磁盘，不是产物体积。同理，`//content` 里 Chrome 专属组件的对象文件很大（`optimization_guide` 19.2 MB、`litert` 19.2 MB），存活下来的只有 2.2 MB 与 0.1 MB。
+29. 零补丁能设、但还没设的参数（2026-12-08 逐条在本构建上跑 `gn gen`）：`include_transport_security_state_preload_list = false`（HSTS 预载表 0.75 MB）、`produce_v8_compile_hints = false`（Electron 也关，没有 UKM 后端时它只让首屏变慢）、`generate_about_credits = false`（只省构建时间，许可清单由打包环节给）。同一次实验里被拒的：`enable_swiftshader`、`safe_browsing_mode`、`enable_pdf`、`enable_printing`、`enable_extensions` 被根构建图锁住（等 0201 的 `patch/rule/buildMount.js`）；`enable_perfetto_trace_processor = false` 撞 Perfetto 自己的断言（`./engine/src/third_party/perfetto/src/trace_processor/BUILD.gn:23`）；`enable_resource_allowlist_generation = true` 撞工具链断言（`./engine/src/build/toolchain/gcc_toolchain.gni:46`，Electron 用一条补丁放开 macOS 与 Linux，再按实际引用重打 pak）。
+30. `gn gen` 读整棵树的 BUILD.gn，与根目标无关：本树 5,031 个文件、37,511 个目标，加不加 `--root-target=//web0:web0` 都是这个数（2026-12-08 实测）。所以 chrome/ 里那些 `assert()` 无论根分组依赖什么都照旧执行，`patch/rule/buildMount.js` 只是把根分组清空、让 `ninja` 默认不再编测试，并不能把被断言的开关放出来。`enable_pdf`、`enable_printing`、`enable_extensions`、`safe_browsing_mode`、`enable_swiftshader` 要关，必须在断言处打补丁，不靠窄图；`enable_resource_allowlist_generation` 同理。
 
 ## 九、能力归类
 
@@ -265,5 +293,7 @@ web0/
 | 设了无效 | Skia 自带的开关（`skia_enable_ganesh`、`skia_use_xps` 等）、`use_browser_spellchecker` | 在这个构建里不是 `declare_args`，`gn args --list` 查不到，写进 `args.gn` 只得到一句「Build argument has no effect」 |
 | 设了白设 | `enable_trace_logging`、`enable_harfrust`、`skia_enable_skshaper`、`libyuv_use_absl_flags`、只属于 Chrome 层的 `enable_message_center` 与 `enable_browser_speech_service` | 参数是声明的，单独叠上去之后两个目标的构建闭包与命令行都没有变化 |
 | 设了编不过 | Chrome 级回声消除、点对点端口、`websocket` | `chrome_wide_echo_cancellation_supported = false` 连带关掉 `SYSTEM_LOOPBACK_AS_AEC_REFERENCE`，`./engine/src/media/audio/mac/audio_manager_mac.cc:62` 在保护之外读它；`is_p2p_enabled = false` 之后网络服务不再生成 `p2p.mojom-blink.h`，Blink platform 的 `socket_dispatcher.h:36` 却无条件包含它。两者都通过 `gn gen`，到编译才失败。`enable_websockets = false` 也通过 `gn gen`，到链接才失败，补丁归 0403 |
+
+31. `file://` 页面加载不了 ES 模块：`file://` 的源是 null，`<script type="module" src="./main.js">` 与 `import './x.js'` 一律被 CORS 拦下，控制台报 "Cross origin requests are only supported for protocol schemes: http, …"（2026-12-08 用 Chrome 158 的 headless 实测，页面空白）。所以 0203 的 `file://` 加载只保证单文件页面与不带 `type="module"` 的脚本；多文件的应用走 0205 的 `app://`。要让 `file://` 也能用模块，得由客户端给页面打开 `allow_file_access_from_file_urls`（Electron 的做法），代价是页面能 `fetch` 别的本地文件，默认不开。
 
 `gn gen` 每次只报第一个无效参数，所以核对参数名要看 `gn args --list`，不能只看退出码。
