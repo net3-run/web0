@@ -63,6 +63,8 @@ source_set("web0_client") {
     "client/browser_client.h",
     "client/browser_main_parts.cc",
     "client/browser_main_parts.h",
+    "client/config.cc",
+    "client/config.h",
     "client/content_client.cc",
     "client/content_client.h",
     "client/content_main_delegate.cc",
@@ -84,16 +86,20 @@ source_set("web0_client") {
     "//content/public/common",
     "//third_party/blink/public/common",
     "//ui/base",
+    "//ui/gfx/geometry:geometry",
     "//ui/gfx:native_ui_types",
     "//url",
   ]
 
   deps = [
+    "//base:compiler_specific",
     "//components/embedder_support:user_agent",
+    "//components/input",
     "//components/keyed_service/content",
     "//components/keyed_service/core",
     "//content/public/common:switches",
     "//net",
+    "//third_party/blink/public/mojom:mojom_platform",
     "//ui/display",
   ]
 
@@ -101,6 +107,9 @@ source_set("web0_client") {
     sources += [
       "platform/mac/application_mac.h",
       "platform/mac/application_mac.mm",
+      "platform/mac/menu_mac.h",
+      "platform/mac/menu_mac.mm",
+      "platform/mac/window_mac.h",
       "platform/mac/window_mac.mm",
     ]
     deps += [ "//components/remote_cocoa/app_shim" ]

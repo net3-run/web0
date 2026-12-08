@@ -35,12 +35,14 @@ class BrowserMainParts : public content::BrowserMainParts,
 
  private:
   // content::BrowserMainParts:
+  void PreCreateMainMessageLoop() override;
   int PreMainMessageLoopRun() override;
   void WillRunMainMessageLoop(
       std::unique_ptr<base::RunLoop>& run_loop) override;
   void PostMainMessageLoopRun() override;
 
   // Window::Observer:
+  void WindowOpened(std::unique_ptr<Window> window) override;
   void WindowClosed(Window* window) override;
 
   // Lets a closed window go, and ends the loop after the last one.

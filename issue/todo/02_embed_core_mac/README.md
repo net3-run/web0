@@ -5,7 +5,7 @@
 | 编号 | 主题 | 前置依赖 |
 |---|---|---|
 | 0201 | [挂载、客户端目标与基线构建](../../done/02_embed_core_mac/0201_embed_build_gn.md) | 0103, 0104, 0105, 0106 |
-| 0202 | [单进程多线程启动与退出](../../ing/02_embed_core_mac/0202_single_process_pump.md) | 0201 |
-| 0203 | [原生窗口与页面加载：本地文件或网址](./0203_native_window_load.md) | 0202 |
+| 0202 | [单进程多线程启动与退出](../../done/02_embed_core_mac/0202_single_process_pump.md) | 0201 |
+| 0203 | [原生窗口与页面加载：本地文件或网址](../../done/02_embed_core_mac/0203_native_window_load.md) | 0202 |
 | 0204 | [嵌入方必须实现的界面处理](./0204_embedder_ui.md) | 0203 |
 | 0205 | [应用目录与自定义协议](./0205_app_protocol.md) | 0202 |

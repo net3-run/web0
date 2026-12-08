@@ -1,5 +1,9 @@
 #include "web0/client/content_main_delegate.h"
 
+#include <cstdio>
+#include <optional>
+#include <utility>
+
 #include "build/build_config.h"
 
 #if BUILDFLAG(IS_APPLE)
@@ -16,7 +20,9 @@
 #include "content/public/browser/render_process_host.h"
 #include "content/public/common/content_switches.h"
 #include "ui/base/resource/resource_bundle.h"
+#include "ui/base/ui_base_switches.h"
 #include "web0/client/browser_client.h"
+#include "web0/client/config.h"
 #include "web0/client/content_client.h"
 
 #if BUILDFLAG(IS_MAC)
@@ -86,6 +92,26 @@ std::optional<int> ContentMainDelegate::PreBrowserMain() {
   if (exit_code.has_value()) {
     return exit_code;
   }
+
+  // The config of the process, for the browser process alone: the command
+  // line over the file of the config. What went wrong ends the client here,
+  // before a window is there to say it.
+  Config config = LoadConfig(*base::CommandLine::ForCurrentProcess());
+  if (!config.error.empty()) {
+    fprintf(stderr, "web0: %s\n", config.error.c_str());
+    return 2;
+  }
+  if (config.test) {
+    // A window that opens on a space the user is not looking at counts as
+    // occluded, and //content throttles the page until it draws nothing
+    // (0202). A test reads what a real window draws: no throttling.
+    base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+    command_line->AppendSwitch(
+        switches::kDisableBackgroundingOccludedWindowsForTesting);
+    command_line->AppendSwitch(switches::kDisableRendererBackgrounding);
+  }
+  SetConfig(std::move(config));
+
 #if BUILDFLAG(IS_MAC)
   // The NSApplication of the process comes to be here, before the main
   // message loop makes its pump.

@@ -4,7 +4,10 @@
 #include "build/build_config.h"
 
 #if BUILDFLAG(IS_MAC)
+#include <unistd.h>
+
 #include <cstdlib>
+#include <utility>
 
 #include "base/base_paths.h"
 #include "base/check.h"
@@ -15,6 +18,7 @@
 #endif
 
 #include "content/public/app/content_main.h"
+#include "web0/client/config.h"
 #include "web0/client/content_main_delegate.h"
 
 // PartitionAlloc becomes the default malloc zone on its own, in a static
@@ -29,21 +33,25 @@ int main(int argc, const char** argv) {
   base::FilePath exe_path;
   CHECK(base::PathService::Get(base::FILE_EXE, &exe_path));
   sandbox::SeatbeltExecServer::CreateFromArgumentsResult seatbelt =
-      sandbox::SeatbeltExecServer::CreateFromArguments(
-          exe_path.value().c_str(), argc, argv);
+      sandbox::SeatbeltExecServer::CreateFromArguments(exe_path.value().c_str(),
+                                                       argc, argv);
   if (seatbelt.sandbox_required &&
       (!seatbelt.server || !seatbelt.server->InitializeSandbox())) {
     // By hand, not CHECK(): logging is not up yet, and an official build
     // stops a CHECK without a word.
     base::WriteFileDescriptor(
-        STDERR_FILENO, "web0: the sandbox of a child process was not entered\n");
+        STDERR_FILENO,
+        "web0: the sandbox of a child process was not entered\n");
     std::abort();
   }
 #endif
 
+  // Before anything reads the command line: the config takes what stood
+  // right after a switch off the arguments as they came.
+  web0::SetArgv(argc, argv);
   web0::ContentMainDelegate delegate;
-  content::ContentMainParams params(&delegate);
-  params.argc = argc;
-  params.argv = argv;
-  return content::ContentMain(std::move(params));
+  content::ContentMainParams startup(&delegate);
+  startup.argc = argc;
+  startup.argv = argv;
+  return content::ContentMain(std::move(startup));
 }

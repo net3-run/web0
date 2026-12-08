@@ -20,7 +20,7 @@ import {
   ST_DRIFT,
   ST_NONE
 } from './lib/ruleApply.js'
-import { ERR_RULE, ruleCheck, ruleLi } from './lib/ruleRegistry.js'
+import { ERR_RULE, moduleLi, ruleCheck, ruleLi } from './lib/ruleRegistry.js'
 import {
   ERR_MIXED,
   patchApply,
@@ -176,6 +176,28 @@ const tmpMake = testOf('/tmp/web0-patch-'),
     'group("all_rust") {',
     '  testonly = true',
     '}',
+    ''
+  ].join('\n'),
+  // The target the visibility rule opens, as upstream writes it.
+  COMMON_GN = [
+    '# This target allowing depending on content_switches without depending on the',
+    '# rest of common_sources and its dependencies. Note that unlike the targets',
+    '# above, this is for use inside of content/ only and does not link statically.',
+    'source_set("switches") {',
+    '  visibility = [ "//content/*" ]',
+    '  public = [ "content_switches.h" ]',
+    '  sources = [',
+    '    "//content/common/content_export.h",',
+    '    "content_switches.cc",',
+    '  ]',
+    '',
+    '  # Deps required by the above header.',
+    '  deps = [',
+    '    "//media:media_buildflags",',
+    '    "//tools/v8_context_snapshot:buildflags",',
+    '  ]',
+    '',
+    '  public_deps = [ ":buildflags" ]',
     ''
   ].join('\n'),
   // A source tree of two files beside an empty embed directory.
@@ -782,35 +804,50 @@ test('the CLI loads a module, reports and exits with the matching code', async (
       OP_INSERT_AFTER +
       ', with: \'#include "web0.h"\\n\' }]\n'
   )
-  // The listed module loads as well, so the tree carries its anchors.
-  const mount_li = (await import('./rule/buildMount.js')).rule_li,
-    mount_n = mount_li.length
+  // The registered modules load as well, so the tree carries their anchors:
+  // a file of the literal anchor of each rule. An added file is unapplied
+  // while absent and a removed one while present, both start out that way.
+  const [reg_li] = await ruleLi(moduleLi()),
+    reg_n = reg_li.length
   await write(join(root_dir, 'BUILD.gn'), ROOT_GN)
+  for (const rule of reg_li) {
+    if (
+      rule.file === 'BUILD.gn' ||
+      rule.op === OP_ADD ||
+      rule.op === OP_REMOVE_FILE
+    ) {
+      continue
+    }
+    if (typeof rule.anchor !== 'string') {
+      throw new Error('this tree carries literal anchors only: ' + rule.id)
+    }
+    await write(join(root_dir, rule.file), rule.anchor)
+  }
   expect(await run('--check')).toEqual([
     0,
-    'patch: ' + mount_n + ' rules, unapplied ' + mount_n + ', applied 0\n'
+    'patch: ' + reg_n + ' rules, unapplied ' + reg_n + ', applied 0\n'
   ])
   expect(await run('--check', '--module', module_path)).toEqual([
     0,
     'patch: ' +
-      (mount_n + 1) +
+      (reg_n + 1) +
       ' rules, unapplied ' +
-      (mount_n + 1) +
+      (reg_n + 1) +
       ', applied 0\n'
   ])
   expect(await run('--apply', '--module', module_path)).toEqual([
     0,
-    mount_li.map((rule) => '+ ' + rule.id + '\n').join('') +
+    reg_li.map((rule) => '+ ' + rule.id + '\n').join('') +
       '+ x_add_include\npatch: applied ' +
-      (mount_n + 1) +
+      (reg_n + 1) +
       ', kept 0\n'
   ])
   expect(await run('--check', '--module', module_path)).toEqual([
     0,
     'patch: ' +
-      (mount_n + 1) +
+      (reg_n + 1) +
       ' rules, unapplied 0, applied ' +
-      (mount_n + 1) +
+      (reg_n + 1) +
       '\n'
   ])
   // A drifted module stops the apply before anything is written.
@@ -922,4 +959,51 @@ test('the mount module keeps the Chrome groups out of an embedding build', async
     [first, ...rest_li] = stateLi(real_plan)
   expect([ST_NONE, ST_DONE]).toContain(first)
   expect(rest_li.every((state) => state === first)).toBe(true)
+})
+
+test('the visibility rule lets the client reach the switch constants', async () => {
+  const { root_dir, embed_dir, state_path } = await setup(),
+    { rule_li } = await import('./rule/contentGn.js'),
+    file = join(root_dir, 'content/public/common/BUILD.gn')
+  await write(file, COMMON_GN)
+  await gitInit(root_dir)
+  const plan = await patchPlan(rule_li, root_dir, embed_dir, {
+    tag: '',
+    rule_map: {}
+  })
+  expect(stateLi(plan)).toEqual([ST_NONE])
+  const [code] = await patchApply(
+    rule_li,
+    root_dir,
+    embed_dir,
+    state_path,
+    '161.0.8207.0'
+  )
+  // The rest of the target is as it was.
+  expect([code, await read(file)]).toEqual([
+    0,
+    COMMON_GN.replace(
+      '  visibility = [ "//content/*" ]',
+      '  visibility = [ "//content/*", "//web0/*" ]'
+    )
+  ])
+  expect(await patchCheck(rule_li, root_dir, embed_dir, state_path)).toEqual([
+    0,
+    ['patch: 1 rules, unapplied 0, applied 1']
+  ])
+  expect(await patchRevert(root_dir, state_path)).toEqual([
+    0,
+    ['content/public/common/BUILD.gn']
+  ])
+  expect(await read(file)).toBe(COMMON_GN)
+  // In a synced tree the anchor is there once, or already patched.
+  const src = join(ROOT, 'engine/src')
+  if (!existsSync(join(src, 'content/public/common/BUILD.gn'))) return
+  const [state] = stateLi(
+    await patchPlan(rule_li, src, join(ROOT, 'embed/patch'), {
+      tag: '',
+      rule_map: {}
+    })
+  )
+  expect([ST_NONE, ST_DONE]).toContain(state)
 })

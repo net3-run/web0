@@ -1,24 +1,40 @@
 #include "web0/client/browser_client.h"
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 
+#include "base/strings/string_util.h"
 #include "components/embedder_support/user_agent_utils.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "web0/client/browser_main_parts.h"
+#include "web0/client/config.h"
 
 namespace web0 {
 
 namespace {
 
-// The client as pages read it. The version is the one of the engine build,
-// until the manifest of an app gives it.
-constexpr char kBrand[] = "web0";
+// The version of the client in its user agent, until the manifest of an app
+// gives it.
 constexpr char kBrandVersion[] = "0.1.0";
 constexpr char kBrandMajorVersion[] = "0";
+// The name of the client where its config has none that a user agent takes.
+constexpr char kDefaultBrand[] = "web0";
 // The product token of the engine in the string of its user agent.
 constexpr std::string_view kEngineToken = "Chrome/";
+
+// The name of the client as the brand of its user agent: the name of the
+// config as a product token, with every other character left out.
+std::string Brand() {
+  std::string brand;
+  for (const char c : GetConfig().name) {
+    if (base::IsAsciiAlphaNumeric(c) || c == '.' || c == '_' || c == '-') {
+      brand.push_back(c);
+    }
+  }
+  return brand.empty() ? kDefaultBrand : brand;
+}
 
 }  // namespace
 
@@ -40,7 +56,7 @@ std::string BrowserClient::GetUserAgent() {
   }
   const size_t at = user_agent.rfind(kEngineToken);
   if (at != std::string::npos) {
-    user_agent.insert(at, std::string(kBrand) + "/" + kBrandVersion + " ");
+    user_agent.insert(at, Brand() + "/" + kBrandVersion + " ");
   }
   return user_agent;
 }
@@ -51,12 +67,12 @@ blink::UserAgentMetadata BrowserClient::GetUserAgentMetadata() {
     return metadata;
   }
   // One brand more in both lists: the engine puts it in its order itself.
+  const blink::UserAgentBrandVersion brand(Brand(), kBrandMajorVersion);
   metadata.brand_version_list =
-      embedder_support::GetUserAgentBrandMajorVersionList(
-          blink::UserAgentBrandVersion(kBrand, kBrandMajorVersion));
+      embedder_support::GetUserAgentBrandMajorVersionList(brand);
   metadata.brand_full_version_list =
       embedder_support::GetUserAgentBrandFullVersionList(
-          blink::UserAgentBrandVersion(kBrand, kBrandVersion));
+          blink::UserAgentBrandVersion(Brand(), kBrandVersion));
   return metadata;
 }
 

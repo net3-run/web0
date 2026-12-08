@@ -1,25 +1,24 @@
 #include "web0/client/browser_main_parts.h"
 
-#include <optional>
-#include <string>
+#include <cstddef>
+#include <memory>
 #include <utility>
 #include <vector>
 
-#include "base/command_line.h"
-#include "base/files/file_path.h"
-#include "base/files/file_util.h"
+#include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/task/single_thread_task_runner.h"
 #include "build/build_config.h"
 #include "content/public/browser/render_process_host.h"
-#include "net/base/filename_util.h"
 #include "ui/display/screen.h"
 #include "url/gurl.h"
 #include "url/url_constants.h"
+#include "web0/client/config.h"
 #include "web0/client/profile.h"
 
 #if BUILDFLAG(IS_MAC)
 #include "web0/platform/mac/application_mac.h"
+#include "web0/platform/mac/menu_mac.h"
 #endif
 
 namespace web0 {
@@ -33,26 +32,12 @@ BrowserMainParts*& Parts() {
   return parts;
 }
 
-// What a positional argument of the command line names: a URL as it stands,
-// a file otherwise, taken from the working directory. An invalid URL when
-// the argument names neither.
-GURL UrlOf(const std::string& arg) {
-  const GURL url(arg);
-  if (url.is_valid() && url.has_scheme()) {
-    return url;
-  }
-  const std::optional<base::FilePath> path =
-      base::MakeAbsoluteFilePathNoResolveSymbolicLinks(
-          base::FilePath::FromUTF8Unsafe(arg));
-  return path ? net::FilePathToFileURL(*path) : GURL();
-}
-
 // The render process hosts alive. Single process keeps it at one: every
 // window shares it.
 size_t HostCount() {
   size_t count = 0;
-  for (auto it = content::RenderProcessHost::AllHostsIterator();
-       !it.IsAtEnd(); it.Advance()) {
+  for (auto it = content::RenderProcessHost::AllHostsIterator(); !it.IsAtEnd();
+       it.Advance()) {
     ++count;
   }
   return count;
@@ -78,29 +63,29 @@ void BrowserMainParts::RequestQuit() {
   }
 }
 
+void BrowserMainParts::PreCreateMainMessageLoop() {
+#if BUILDFLAG(IS_MAC)
+  // The menu bar is what gives ⌘Q, ⌘W and the rest to the pages.
+  BuildMainMenu();
+#endif
+}
+
 int BrowserMainParts::PreMainMessageLoopRun() {
   // The displays are read from the first WebContents on.
   screen_ = std::make_unique<display::ScopedNativeScreen>();
   profile_ = std::make_unique<Profile>();
 
-  // Every positional argument of the command line is a page to open. With
-  // none, one window on an empty page: the client is there to be seen.
-  std::vector<GURL> url_li;
-  for (const std::string& arg :
-       base::CommandLine::ForCurrentProcess()->GetArgs()) {
-    const GURL url = UrlOf(arg);
-    if (!url.is_valid()) {
-      LOG(WARNING) << "web0: the argument names neither a URL nor a file: "
-                   << arg;
-      continue;
+  // A window for every page the command line or the config names. With none,
+  // one window on an empty page: the client is there to be seen.
+  const Config& config = GetConfig();
+  if (config.start_li.empty()) {
+    window_li_.push_back(Window::Create(
+        profile_.get(), GURL(url::kAboutBlankURL), config.window, this));
+  } else {
+    for (const GURL& url : config.start_li) {
+      window_li_.push_back(
+          Window::Create(profile_.get(), url, config.window, this));
     }
-    url_li.push_back(url);
-  }
-  if (url_li.empty()) {
-    url_li.emplace_back(url::kAboutBlankURL);
-  }
-  for (const GURL& url : url_li) {
-    window_li_.push_back(Window::Create(profile_.get(), url, this));
   }
   return 0;
 }
@@ -112,6 +97,10 @@ void BrowserMainParts::WillRunMainMessageLoop(
   // The quit of the application closes the windows: the loop ends by itself.
   SetQuitHandler(base::BindRepeating(&BrowserMainParts::RequestQuit));
 #endif
+}
+
+void BrowserMainParts::WindowOpened(std::unique_ptr<Window> window) {
+  window_li_.push_back(std::move(window));
 }
 
 void BrowserMainParts::WindowClosed(Window* window) {
@@ -132,9 +121,8 @@ void BrowserMainParts::WindowDrop(Window* window) {
   LOG(INFO) << "web0: a window closed, " << host_count
             << " render process host alive, " << window_li_.size()
             << " window(s) left";
-  LOG_IF(ERROR, host_count > 1)
-      << "web0: single process, and " << host_count
-      << " render process hosts are alive";
+  LOG_IF(ERROR, host_count > 1) << "web0: single process, and " << host_count
+                                << " render process hosts are alive";
   // The last window is gone: the loop ends, and //content shuts down.
   if (window_li_.empty() && quit_) {
     std::move(quit_).Run();
@@ -144,10 +132,11 @@ void BrowserMainParts::WindowDrop(Window* window) {
 void BrowserMainParts::PostMainMessageLoopRun() {
   // The application can quit with its windows open. The pages go first,
   // their host after them.
-  window_li_.clear();
 #if BUILDFLAG(IS_MAC)
+  // Before the windows go: nothing is left to quit from while they do.
   SetQuitHandler(base::RepeatingClosure());
 #endif
+  window_li_.clear();
   // Its loop is over: the closure would not reach it.
   quit_.Reset();
 
