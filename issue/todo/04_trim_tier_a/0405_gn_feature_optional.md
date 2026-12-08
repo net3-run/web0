@@ -1,7 +1,7 @@
 # 0405 Tier A 可选能力的原生开关
 
 目标包: script
-目标文件: ./script/featureTable.js, ./script/gnGen.js, ./script/gnGen.test.js
+目标文件: ./script/lib/featureTable.js, ./script/gnGen.js, ./script/gnGen.test.js
 前置依赖: 0105, 0401, 0402
 
 ## 一、闭环目标
@@ -45,4 +45,4 @@
 
 ## 五、验收标准与执行命令
 
-- `bun test script/` 全绿；`bun script/gnGen.js --features preset-full,webnn,built-in-ai` 写出的 `args.gn` 经源码树自带的 `gn gen` 校验，无未声明参数。
+- `./test.sh` 全绿；`bun script/gnGen.js --features preset-full,webnn,built-in-ai` 写出的 `args.gn` 经源码树自带的 `gn gen` 校验，无未声明参数。

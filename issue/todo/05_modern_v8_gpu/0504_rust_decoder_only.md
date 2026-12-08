@@ -1,7 +1,7 @@
 # 0504 Rust 解码器设为默认并裁除 C 回退
 
 目标包: patch, script
-目标文件: ./patch/rustDecoder.js, ./script/featureTable.js
+目标文件: ./patch/rustDecoder.js, ./script/lib/featureTable.js
 前置依赖: 0402
 
 ## 一、闭环目标

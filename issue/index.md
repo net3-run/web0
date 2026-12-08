@@ -44,9 +44,10 @@ flowchart LR
 blink_webview/
 ├── Cargo.toml                  # workspace 成员: crate/blink_plugin_sys, crate/blink_plugin, crate/blink_plugin_derive, crate/plugin_example
 ├── patch.js                    # Bun CLI 主入口 (--apply / --check / --revert)
-├── patch/                      # 按模块拆分的特征锚点补丁 (*.js)，lib/ 为引擎
-├── script/                     # 同步、构建、升级脚本，如 featureTable.js, gnGen.js, build.js
-├── tool/                       # 规划、引用与特性矩阵校验工具
+├── patch/                      # 特征锚点补丁模块 (*.js)，lib/ 是规则引擎
+├── script/                     # 同步与构建脚本的入口 (chromiumSync.js, gnGen.js, build.js)，lib/ 是特性表与它们的函数
+├── tool/                       # 规划、引用与特性矩阵校验工具的入口，lib/ 是各检查的纯函数
+├── lib/                        # 全仓脚本共享: path, arg, cmd, md, graph, sha, host, depot
 ├── template/plugin/            # 插件工程模板
 ├── embed/                      # 客户端与插件宿主，挂成 //blink_webview
 │   ├── BUILD.gn
@@ -72,6 +73,8 @@ blink_webview/
 │   └── plugin_example/         # 示例插件，兼测试插件
 └── issue/                      # 开发规划总纲与任务卡片
 ```
+
+脚本只有入口放在各目录的根上，入口只管命令行与打印；其余代码都在该目录的 `lib/` 里，按职责一个文件，纯函数与读写文件的函数分开。跨目录共用的代码放仓库根的 `lib/`：`path` 是仓库路径，`arg` 是命令行与错误打印，`cmd` 执行命令，`md` 解析 Markdown 的表格与引用，`graph` 求可达集，另有 `sha`、`host`、`depot`。新脚本先看这里有没有现成的，再写新的。
 
 ## 三、Rust Crate 边界与依赖规则
 
@@ -154,7 +157,7 @@ blink_webview/
 | `preset-full` | `preset-standard`、`accessibility`、`background-sync`、`bluetooth`、`devtools`、`gamepad`、`hid`、`http3-quic`、`img-avif`、`img-bmp`、`img-ico`、`img-jxl`、`kerberos`、`mdns`、`media-audio`、`media-capture`、`media-recorder`、`media-video`、`midi`、`net-reporting`、`pdf`、`printing`、`prerender`、`push`、`sensor`、`service-worker`、`shared-worker`、`storage-opfs`、`usb`、`web-audio`、`webcodecs`、`webgl`、`webgpu`、`webrtc`、`webxr` |
 <!-- preset:end -->
 
-特性之间的蕴含关系统一声明在特性表 `script/featureTable.js`，由 `tool/featureMatrixCheck.js` 与本节对账：
+特性之间的蕴含关系统一声明在特性表 `script/lib/featureTable.js`，由 `tool/featureMatrixCheck.js` 与本节对账：
 
 - `http3-quic`、`websocket`、`brotli`、`zstd`、`mdns`、`net-reporting`、`kerberos` 依赖 `net-http`。
 - `webrtc` 依赖 `media-capture`、`media-audio` 与 `media-video`；`media-capture` 与 `webcodecs` 依赖 `media-audio` 与 `media-video`；`media-video` 依赖 `media-audio`；`media-recorder` 依赖 `media-capture`；`media-proprietary` 依赖 `media-audio` 与 `media-video`。
@@ -167,7 +170,7 @@ blink_webview/
 
 1. 确定性 `build_key`：`<chromium_ver>-<target_triple>-<sha256_12(sorted_features)>`。参与散列的是全部激活特性去掉预设与 `macos-private-api`，去重排序后以逗号连接；`<chromium_ver>` 取 `engine/chromium.ver` 钉的发行 tag。由 `script/gnGen.js` 计算，测试向量钉在 `script/build_key_vector.json`。
 2. 三步构建：`bun script/chromiumSync.js --init --sync` 拉源码并建软链；`bun patch.js --apply` 按锚点打补丁；`bun script/build.js --features <列表>` 生成 `args.gn`、跑 `gn gen` 与 `ninja`，两个工具都取源码树自带的版本（0201）。没有预构建产物，每个开发者从源码构建，输出目录按 `build_key` 隔离，同一特性组合增量编译。
-3. `args.gn` 由四部分组成：共享基线与永久剔除清单（`script/baseGn.js`，0401）、每个特性一条 `blink_wv_*`、挂载行 `root_extra_deps`、按目标平台生效的参数。`use_thin_lto` 不写，客户端由 GN 做最终链接，取上游 official 构建的默认值。
+3. `args.gn` 由四部分组成：共享基线与永久剔除清单（`script/lib/baseGn.js`，0401）、每个特性一条 `blink_wv_*`、挂载行 `root_extra_deps`、按目标平台生效的参数。`use_thin_lto` 不写，客户端由 GN 做最终链接，取上游 official 构建的默认值。
 4. 平台约束在生成前执行：目标是 iOS 而激活特性含 `jit`，以数值错误码终止，`jit-baseline` 蕴含 `jit` 所以一并被拒；`wasm` 开而没有 TurboFan 时自动加 `v8_enable_drumbrake`。
 5. 补丁常驻，特性开关只改 `args.gn`，不按特性重新打补丁。同步会清掉补丁，所以每次同步之后都要重新 `--apply`。
 
@@ -221,6 +224,8 @@ blink_webview/
 18. iOS 上不开 JIT 是用自己内核的必要条件，不是全部：`//content` 与 V8 在 iPhoneOS 上链接 BrowserEngineKit（`./engine/src/content/browser/BUILD.gn:2855`、`./engine/src/v8/BUILD.gn:5998`），视图基类、文本输入、按键、上屏与消息泵都依附它，去掉它们要补丁（1101）。部署目标只决定 V8 的代码页写保护是否编入（`./engine/src/v8/src/base/build_config.h:46`），与这几个框架无关。
 19. `websocket` 也不能只靠参数关：`enable_websockets = false` 之后 `//net` 不再编译 `server/` 下的 HTTP 服务端（`./engine/src/net/BUILD.gn:1969` 在开关之内），`//content` 无条件编入的 DevTools HTTP 处理器（`./engine/src/content/browser/BUILD.gn:817`）却整个建立在 `net::HttpServer` 上，链接时这一族的 19 个符号全部未定义（2026-12-08 实测）。`devtools` 特性只裁前端资源（0606），解不开这条依赖。
 20. 构建工具不能混用：`third_party/depot_tools/ninja` 是包装脚本，找不到树内的 CIPD 版就回退到 PATH 上的 ninja。Homebrew 版 1.13.2 写的 `.ninja_log` 是 v7，树内 `third_party/ninja/ninja` 1.12.1 写的是 v6，日志版本对不上时新版本把旧日志整个丢弃，每个目标都查不到命令行记录，一次增量构建变成 41395 步的全量重编（2026-12-08 实测）。构建命令固定用 `engine/src/third_party/ninja/ninja`。
+21. 关掉递归进子模块的开关不能随仓库分发：`fetchRecurseSubmodules = false` 写进 `.gitmodules`，对 `git fetch` 与 `git pull` 都不起作用。有效的只有父仓库本地配置里的 `fetch.recurseSubmodules` 与命令行的 `--no-recurse-submodules`（2026-12-08 用 git 2.56.0 在临时仓库实测，八种配置各一份全新克隆）。默认的按需递归会伤到浅检出的源码树：取回的提交指向一个本地没有的子模块指针时，git 去 Chromium 的远端取它。`./init.sh` 与 `chromiumSync.js --init` 负责写这条本地配置。
+22. `bun test` 不能带目录过滤：位置参数是子串匹配，源码树同步之后 `script/`、`tool/`、`patch/` 会扫进 Chromium 自带的测试文件，一次多出 71 个假失败。测试入口只有 `./test.sh`，它带 `--path-ignore-patterns='engine/**'`。
 
 ## 九、能力归类
 
@@ -230,7 +235,7 @@ blink_webview/
 
 | 去处 | 能力 | 依据 |
 |---|---|---|
-| 永久关闭，参数可关 | media remoting、GWP-ASan、paint preview、cppgc 对象名、内存协调调试页、harfrust 的 gfx 接入、IAMF、校验型命令解码器；macOS 上的 ANGLE 的 GL 与 Vulkan 后端、Dawn 的 SwiftShader、Tint 的 GLSL 与 HLSL 写出端 | 客户端无从上报或用不上，macOS 只走 Metal，`script/baseGn.js` 写进基线 |
+| 永久关闭，参数可关 | media remoting、GWP-ASan、paint preview、cppgc 对象名、内存协调调试页、harfrust 的 gfx 接入、IAMF、校验型命令解码器；macOS 上的 ANGLE 的 GL 与 Vulkan 后端、Dawn 的 SwiftShader、Tint 的 GLSL 与 HLSL 写出端 | 客户端无从上报或用不上，macOS 只走 Metal，`script/lib/baseGn.js` 写进基线 |
 | 永久关闭，被根构建图锁住 | extensions、supervised users、Safe Browsing 的 0 档 | `chrome/common/BUILD.gn` 与 `chrome/test/BUILD.gn` 断言前两个（`./engine/src/chrome/common/BUILD.gn:327`、`./engine/src/chrome/test/BUILD.gn:71`），下载与反馈目标依赖只在 1、2 档存在的 Safe Browsing 目标；要关先打补丁 |
 | 可选特性，桌面上被根构建图锁住 | `pdf`、`printing`、`software-gpu` | `chrome/browser/pdf/BUILD.gn:9` 断言 `enable_pdf`，打印预览断言 `enable_print_preview`（`./engine/src/chrome/browser/ui/webui/print_preview/BUILD.gn:11`），`content_shell_swiftshader_binaries` 依赖只在开着时存在的 `//ui/gl:swiftshader_vk_library_copy`；Android 与 iOS 上游本来就关着。`pdf` 另有一层：PDF 查看器是 Chrome 层的插件，`//content` 根本不链接 PDFium，特性开启要做的是客户端自己接上查看器 |
 | 永久关闭，需补丁剔除 | Payment Request、FedCM、WebSMS、数字证件、optimization guide 挂钩、Skottie | 前五项依赖账号、支付或短信基础设施，客户端无从实现，0609；Skottie 只服务界面动画，0606 |

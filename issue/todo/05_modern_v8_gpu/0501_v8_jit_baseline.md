@@ -1,7 +1,7 @@
 # 0501 V8 分层裁剪：jit-baseline 与体积基线
 
 目标包: script, embed
-目标文件: ./script/featureTable.js, ./script/gnGen.test.js, ./embed/client/runtime_flags.cc
+目标文件: ./script/lib/featureTable.js, ./script/gnGen.test.js, ./embed/client/runtime_flags.cc
 前置依赖: 0403
 
 ## 一、闭环目标
@@ -45,4 +45,4 @@
 
 ## 五、验收标准与执行命令
 
-- `bun test script/` 全绿；三档体积差数据随卡归档；开启 `jit-baseline` 的单进程产物跑通客户端，`bun patch.js --check` 通过。
+- `./test.sh` 全绿；三档体积差数据随卡归档；开启 `jit-baseline` 的单进程产物跑通客户端，`bun patch.js --check` 通过。

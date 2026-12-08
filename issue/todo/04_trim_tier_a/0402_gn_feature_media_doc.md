@@ -1,7 +1,7 @@
 # 0402 Tier A 媒体与文档原生 GN 开关
 
 目标包: script
-目标文件: ./script/featureTable.js, ./script/gnGen.test.js
+目标文件: ./script/lib/featureTable.js, ./script/gnGen.test.js
 前置依赖: 0105, 0401
 
 ## 一、闭环目标
@@ -47,4 +47,4 @@
 
 ## 五、验收标准与执行命令
 
-- `bun test script/` 全绿；关闭上述全部特性后客户端编译通过且页面正常。
+- `./test.sh` 全绿；关闭上述全部特性后客户端编译通过且页面正常。

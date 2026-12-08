@@ -1,7 +1,7 @@
 # 0403 Tier A 网络与 V8 原生 GN 开关
 
 目标包: script, patch
-目标文件: ./script/featureTable.js, ./embed/client/runtime_flags.cc, ./patch/wasmTrim.js, ./patch/websocketTrim.js
+目标文件: ./script/lib/featureTable.js, ./embed/client/runtime_flags.cc, ./patch/wasmTrim.js, ./patch/websocketTrim.js
 前置依赖: 0105, 0401
 
 ## 一、闭环目标
@@ -54,4 +54,4 @@
 
 ## 五、验收标准与执行命令
 
-- `bun patch.js --check` 通过，wasmTrim 与 websocketTrim 的规则全部处于同一状态；特性组合编出的客户端满足 JS 能力探针矩阵预期，`bun test script/` 与 `./test.sh` 通过。
+- `bun patch.js --check` 通过，wasmTrim 与 websocketTrim 的规则全部处于同一状态；特性组合编出的客户端满足 JS 能力探针矩阵预期，`./test.sh` 通过。

@@ -1,7 +1,7 @@
 # 0802 dbus、udev 与 gio 可选化
 
 目标包: script
-目标文件: ./script/featureTable.js
+目标文件: ./script/lib/featureTable.js
 前置依赖: 0801
 
 ## 一、闭环目标
@@ -10,7 +10,7 @@
 
 ## 二、核心设计与规范要求
 
-1. 特性接入：`script/featureTable.js` 在 Linux 下登记 `dbus` → `use_dbus`、`udev` → `use_udev`、`gio` → `use_gio`（Tier A，默认全 `false`）。上游默认值在 Linux 上是 `true`（`features.gni:35`、`features.gni:37`、`features.gni:39`），所以生成的 `args.gn` 必须显式写 `false`，不能省略。
+1. 特性接入：`script/lib/featureTable.js` 在 Linux 下登记 `dbus` → `use_dbus`、`udev` → `use_udev`、`gio` → `use_gio`（Tier A，默认全 `false`）。上游默认值在 Linux 上是 `true`（`features.gni:35`、`features.gni:37`、`features.gni:39`），所以生成的 `args.gn` 必须显式写 `false`，不能省略。
 2. 关 `use_dbus`：`ui/linux` 的 `portal_settings` 源码集不编（`ui/linux/BUILD.gn:156`），客户端不再读 `org.freedesktop.portal.Settings`，NativeTheme 的系统配色与强调色跟随失效；`content/browser` 少掉 `//dbus` 依赖（`content/browser/BUILD.gn:3575`）。字体匹配与渲染不受影响：走 fontconfig（`fontconfig_util.cc:44`），不经过 dbus。
 3. 关 `use_udev`：`device/udev_linux` 不编（`device/udev_linux/BUILD.gn:8-10`），`content/browser` 少掉对应依赖（`content/browser/BUILD.gn:3091`）；音频设备热插拔监视（`media/device_monitors/BUILD.gn:23`）与手柄枚举（`device/gamepad/BUILD.gn:112`）退化：已插设备仍可用，插拔不再被发现。
 4. 关 `use_gio`：`ui/gtk` 无法编译（`ui/gtk/BUILD.gn:17` 的 `assert`），`LinuxUi` 回落 `FallbackLinuxUi`（`linux_ui_factory.cc:114`），系统默认字体设置与主题不走 GTK；`net` 不挂 gio 的代理解析（`net/BUILD.gn:2208`）。输入法连锁反应：GTK 提供的输入法上下文（`gtk_ui.h:80`）不可用，X11 退到 `X11InputMethodContext`，它只处理死键与 compose 序列（`x11_input_method_context.h:16-18`），中文输入法不可用；要中文输入就必须开 `gio`。

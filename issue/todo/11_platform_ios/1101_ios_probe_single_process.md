@@ -21,7 +21,7 @@
 2. 补丁形态：`patch/iosBlink.js` 的全部规则受一个 `blink_wv_*` 构建参数控制（由 `embed/blink_wv.gni` 声明、生成器写出）；GN 站点把 iphoneos 条件改成同时判断该参数取 tvOS 分支；`//base` 与 `//v8` 不能依赖 `//blink_webview` 的 buildflag 头（依赖方向相反），由被补丁的 BUILD.gn 直接加预处理宏，C++ 站点把 `BUILDFLAG(IS_IOS_TVOS)` 条件改成同时判断该宏。`IS_IOS_TVOS` 是 `build/build_config.h` 的平台宏而非 GN 生成物，所以逐站点改。真机验证 `otool -L` 的链接表无两个框架，不带任何 `web-browser-engine` 授权也能启动（对照上游扩展授权模板 `content_process.appex.entitlements:7` 的 web-browser-engine 与 `:9` 的 cs.allow-jit）。
 3. 文本输入走 iPhone 这套：`render_widget_host_view_ios_uiview.mm`（1440 行）已实现完整 `UITextInput`，对框架的依附只有几个钩子——`render_widget_host_view_ios_uiview.h:23` 的 `BETextInput` 协议、`:26` 的 `id<BETextInputDelegate>`、`:27` 的 `BETextInteraction` 成员、实现文件 `:132` 的创建与 `:735` 的 `handleKeyEntry:`（`BEKeyEntry`）。文件里的 `BETextPosition`、`BETextRange`、`BETextSelectionHandles`、`BETextSelectionRect` 是本地类（`:27`、`:45`、`:80`、`:107` 的 `@interface`），不是框架类型，原样保留。补丁摘掉钩子协议与成员，让它成为普通 `UIView<UITextInput>`，按键改走 UIKit 入口；`ios_extended_text_input_traits.*`（`BEExtendedTextInputTraits`）随协议一起去掉，不采用 tvOS 的 `UITextField` 取巧路径。摘钩子后软键盘、中文输入法候选上屏与选区手柄的逐项真机验证是探针风险一。
 4. 单进程：默认只有 tvOS 追加 `--single-process`（`content_main.cc:284-291`），探针自行注入 `switches::kSingleProcess` 并显式调 `RenderProcessHost::SetRunRendererInProcess(true)`；渲染线程是 `Chrome_InProcRendererThread`（`in_process_renderer_thread.cc:30`）。`//content` 依赖只在 `use_blink = true` 下合法（`build/config/features.gni:41`、`content/BUILD.gn:13`；`use_blink` 关闭时被 `ios_assert_no_deps` 拦截，`ios/build/config.gni:11`、`:30-31`）。
-5. 无 JIT：`args.gn` 显式写 `v8_enable_lite_mode = true`（iphoneos 上游默认 `!use_blink`，`v8/gni/v8.gni:177-193`；全局默认 `v8.gni:116`）；`jit` 特性由生成器按 `is_ios_ban` 拒绝并报数值错误码（`./script/featureTable.js:75`）。Wasm 关闭；或开 `v8_enable_drumbrake` 加 `v8_enable_webassembly` 并运行期传 `--wasm-jitless`（0502 的闭环；反向蕴含只在 tvOS 编译，`flag-definitions.h:2350-2355`）。真机用 `vmmap` 断言进程无可写可执行的匿名映射。
+5. 无 JIT：`args.gn` 显式写 `v8_enable_lite_mode = true`（iphoneos 上游默认 `!use_blink`，`v8/gni/v8.gni:177-193`；全局默认 `v8.gni:116`）；`jit` 特性由生成器按 `is_ios_ban` 拒绝并报数值错误码（`./script/lib/featureTable.js:66`）。Wasm 关闭；或开 `v8_enable_drumbrake` 加 `v8_enable_webassembly` 并运行期传 `--wasm-jitless`（0502 的闭环；反向蕴含只在 tvOS 编译，`flag-definitions.h:2350-2355`）。真机用 `vmmap` 断言进程无可写可执行的匿名映射。
 6. 进程内 GPU 线程在 iOS 上走 Metal（0503 的 Graphite + Dawn）能否正常出图，是探针要回答的独立一项；tvOS 分支的上屏与按键代码上游只给 tvOS 编过，在 iPhoneOS SDK 上能否编过、跑通是探针风险二。
 7. 插件：一个 Rust cdylib（`aarch64-apple-ios`）包成 framework 放进探针 App，`base::LoadNativeLibrary`（`native_library.h:73`，apple 实现走 dlopen，`native_library_apple.mm:33`）加载并按名调到 `blink_plugin_main`。快速调用在无 JIT 下永远走慢路径（只有 TurboFan 优化过的调用点才走，0307 第 1 条），iOS 只验慢路径。
 
@@ -77,7 +77,7 @@
 - `./engine/src/v8/src/flags/flag-definitions.h:2350-2355`
 - `./engine/src/base/native_library.h:73`
 - `./engine/src/base/native_library_apple.mm:33`
-- `./script/featureTable.js:75`
+- `./script/lib/featureTable.js:66`
 
 ## 五、验收标准与执行命令
 

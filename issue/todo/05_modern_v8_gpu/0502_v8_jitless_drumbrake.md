@@ -1,7 +1,7 @@
 # 0502 无 JIT 纯 Ignition 与 DrumBrake Wasm 闭环
 
 目标包: embed, script
-目标文件: ./script/featureTable.js, ./embed/client/runtime_flags.cc
+目标文件: ./script/lib/featureTable.js, ./embed/client/runtime_flags.cc
 前置依赖: 0403
 
 ## 一、闭环目标
@@ -39,4 +39,4 @@
 
 ## 五、验收标准与执行命令
 
-- 两档无 `jit` 构型在 macOS 跑通客户端与 Wasm 计算验证，进程内存映射无 `PROT_EXEC` 匿名 JIT 区域；`bun test script/` 通过。
+- 两档无 `jit` 构型在 macOS 跑通客户端与 Wasm 计算验证，进程内存映射无 `PROT_EXEC` 匿名 JIT 区域；`./test.sh` 通过。

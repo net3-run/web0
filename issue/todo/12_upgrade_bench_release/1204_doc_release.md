@@ -20,7 +20,7 @@
 ## 三、测试
 
 - 文档链接检查与 `mdt` 生成一致性检查。
-- `./sh/clippy.sh` 零警告；`bun test` 与 `tool/` 全套校验通过。
+- `./sh/clippy.sh` 零警告；`./test.sh` 与 `tool/` 全套校验通过。
 
 ## 四、相对参考路径
 
@@ -31,4 +31,4 @@
 
 ## 五、验收标准与执行命令
 
-- `./sh/clippy.sh`、`bun test`、`bun tool/issuePlanCheck.js`、`bun tool/issueRefCheck.js`、`bun tool/featureMatrixCheck.js` 全绿；根与 `blink-plugin` 的中英 README 全部生成。
+- `./sh/clippy.sh`、`./test.sh`、`bun tool/issuePlanCheck.js`、`bun tool/issueRefCheck.js`、`bun tool/featureMatrixCheck.js` 全绿；根与 `blink-plugin` 的中英 README 全部生成。

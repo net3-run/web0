@@ -1,7 +1,7 @@
 # 0401 永久剔除与构建基线
 
 目标包: script, embed
-目标文件: ./script/baseGn.js, ./script/gnGen.test.js, ./embed/BUILD.gn
+目标文件: ./script/lib/baseGn.js, ./script/gnGen.test.js, ./embed/BUILD.gn
 前置依赖: 0105, 0201
 
 ## 一、闭环目标
@@ -10,7 +10,7 @@
 
 ## 二、核心设计与规范要求
 
-1. `script/baseGn.js` 导出两组常量供 `gnGen.js`（0105）拼装 `args.gn`：
+1. `script/lib/baseGn.js` 导出两组常量供 `gnGen.js`（0105）拼装 `args.gn`：
    - 构建基线 `BASE_LI`：`is_official_build = true`、`is_component_build = false`、`symbol_level = 0`、`blink_symbol_level = 0`、`v8_symbol_level = 0`、`chrome_pgo_phase = 0`、`dcheck_always_on = false`、`treat_warnings_as_errors = false`。
    - 永久剔除清单 `PURGE_LI`：media remoting、校验型命令解码器、GWP-ASan、cppgc 对象名、内存协调调试页、paint preview、harfrust 的 gfx 接入、IAMF；macOS 专用一组：ANGLE 的 GL 与 Vulkan 后端及其 Vulkan 信息工具、Dawn 的 SwiftShader、Tint 的 GLSL 与 HLSL 写出端。
    - 清单逐项量过（2026-12-08，把一项打开后数 `//blink_webview:blink_webview_core` 闭包多出的目标文件）：Dawn 的 SwiftShader 514 个、ANGLE 的 Vulkan 161 个、media remoting 104 个、IAMF 84 个、ANGLE 的 GL 44 个、Tint 的 HLSL 与 GLSL 写出端 32 与 20 个。`enable_remoting`、`angle_enable_cgl` 与 `angle_enable_swiftshader` 在这个构建里毫无变化，不进清单：第一个只属于 Chrome 层，后两个在 GL 与 Vulkan 关掉之后没有读者。
@@ -67,5 +67,5 @@
 
 ## 五、验收标准与执行命令
 
-- `bun test script/` 全绿；`bun script/gnGen.js --target aarch64-apple-darwin --features preset-minimal --dry-run` 输出含两组基线常量。
+- `./test.sh` 全绿；`bun script/gnGen.js --target aarch64-apple-darwin --features preset-minimal --dry-run` 输出含两组基线常量。
 - `engine/src/third_party/ninja/ninja -C engine/out/<build_key> blink_webview:blink_client` 编译通过且客户端能加载页面。

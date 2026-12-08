@@ -1,7 +1,7 @@
 # 0503 Skia Graphite + Dawn 纯净图形栈
 
 目标包: patch, script, embed
-目标文件: ./patch/skiaGraphite.js, ./script/featureTable.js, ./embed/client/runtime_flags.cc
+目标文件: ./patch/skiaGraphite.js, ./script/lib/featureTable.js, ./embed/client/runtime_flags.cc
 前置依赖: 0204, 0401
 
 ## 一、闭环目标

@@ -30,5 +30,5 @@
 
 ## 五、验收标准与执行命令
 
-- `bun test script/` 全绿；`bun script/chromiumBump.js --check-only` 可正常产出版本比对与补丁检查报告。
+- `./test.sh` 全绿；`bun script/chromiumBump.js --check-only` 可正常产出版本比对与补丁检查报告。
 - 无漂移的升级分支上 `bun script/build.js --features preset-minimal` 编出 `blink_client` 且冒烟回归通过，其余两档预设与默认构建同路径验证。
