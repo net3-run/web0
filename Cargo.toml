@@ -2,11 +2,7 @@ cargo-features = ["panic-immediate-abort"]
 
 [workspace]
 resolver = "3"
-members = [
-  "crate/web0_plugin_sys",
-  "crate/web0_plugin",
-  "crate/web0_plugin_derive"
-]
+members = ["crate/plugin_sys", "crate/plugin", "crate/plugin_derive"]
 
 [workspace.package]
 version = "0.1.0"

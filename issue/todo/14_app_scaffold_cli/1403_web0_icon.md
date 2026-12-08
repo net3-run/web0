@@ -1,7 +1,7 @@
-# 1403 SVG 智能裁剪与 5 端图标/产品图（web0-icon）
+# 1403 SVG 智能裁剪与 5 端图标/产品图（web0_icon）
 
-目标包: web0-icon
-目标文件: ./crate/web0_icon/Cargo.toml, ./crate/web0_icon/src/lib.rs, ./crate/web0_icon/src/svg.rs, ./crate/web0_icon/src/platform.rs, ./crate/web0_icon/src/product.rs
+目标包: web0_icon
+目标文件: ./crate/icon/Cargo.toml, ./crate/icon/src/lib.rs, ./crate/icon/src/svg.rs, ./crate/icon/src/platform.rs, ./crate/icon/src/product.rs
 前置依赖: 1402
 
 ## 一、闭环目标
@@ -26,13 +26,13 @@
 
 ## 三、测试
 
-- `cargo test -p web0-icon`：使用内置测试 SVG，验证带 `crop` 与 `radius` 渲染输出有效 `.icns` 头/块结构、`.ico` 目录项数、Android `mipmap` 目录与 XML、iOS `AppIcon` 全部 PNG 为不透明 RGB（无 Alpha）、以及产物缓存命中跳过。
+- `cargo test -p web0_icon`：使用内置测试 SVG，验证带 `crop` 与 `radius` 渲染输出有效 `.icns` 头/块结构、`.ico` 目录项数、Android `mipmap` 目录与 XML、iOS `AppIcon` 全部 PNG 为不透明 RGB（无 Alpha）、以及产物缓存命中跳过。
 
 ## 四、相对参考路径
 
-- `./crate/web0_cfg/src/manifest.rs`
+- `./crate/cfg/src/manifest.rs`
 - `./skill/rust.md`
 
 ## 五、验收标准与执行命令
 
-- `cargo test -p web0-icon` 全绿，`./sh/clippy.sh` 零警告。
+- `cargo test -p web0_icon` 全绿，`./sh/clippy.sh` 零警告。

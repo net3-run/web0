@@ -1,7 +1,7 @@
 # 0301 插件 C ABI 规范与 sys crate
 
-目标包: embed, web0-plugin-sys
-目标文件: ./embed/include/web0_plugin.h, ./crate/web0_plugin_sys/Cargo.toml, ./crate/web0_plugin_sys/src/lib.rs, ./crate/web0_plugin_sys/tests/layout.rs
+目标包: embed, web0_plugin_sys
+目标文件: ./embed/include/web0_plugin.h, ./crate/plugin_sys/Cargo.toml, ./crate/plugin_sys/src/lib.rs, ./crate/plugin_sys/tests/layout.rs
 前置依赖: 0106
 
 ## 一、闭环目标
@@ -32,12 +32,12 @@
     - 插件交给宿主保管的 future、闭包与不透明资源，在 JS 线程上用插件给的 drop 函数归还。
     - 宿主用 PartitionAlloc，插件用 Rust 的分配器，两边不互相释放。
 11. 只用基本整数类型与指针，全部 `extern "C"` 与 `#[repr(C)]`，不出现 C++ 类型、STL、`Vec`、`String`。所有回调都经函数表传入，插件不引用宿主导出的任何符号，Windows 上因此不需要导入库。
-12. `web0-plugin-sys` 的声明手写，发布物不靠 bindgen 生成。测试里用源码树自带的 clang 跑一次 bindgen，与手写声明逐类型比对大小、对齐与字段偏移。
+12. `web0_plugin_sys` 的声明手写，发布物不靠 bindgen 生成。测试里用源码树自带的 clang 跑一次 bindgen，与手写声明逐类型比对大小、对齐与字段偏移。
 13. 命名：C 侧前缀 `web0_pl_`，Rust 侧宏入口是 `#[web0_plugin::export]`、`#[web0_plugin::plugin]` 与 `web0_plugin::plugin!`，JS 侧按需导入模块名是 `web0:<插件>`（0302）。
 
 ## 三、测试
 
-- `cargo test -p web0-plugin-sys`：bindgen 对照全部类型与两张表，大小、对齐、偏移逐项相等；主版本不同、表长不足的拒绝分支各一例。
+- `cargo test -p web0_plugin_sys`：bindgen 对照全部类型与两张表，大小、对齐、偏移逐项相等；主版本不同、表长不足的拒绝分支各一例。
 - 头文件单独用 C 编译器以 C99 编译通过，不依赖任何 C++ 头。
 
 ## 四、相对参考路径
@@ -48,4 +48,4 @@
 
 ## 五、验收标准与执行命令
 
-- `cargo test -p web0-plugin-sys` 全绿，`./test.sh` 通过。
+- `cargo test -p web0_plugin_sys` 全绿，`./test.sh` 通过。

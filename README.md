@@ -22,7 +22,7 @@
 |---|---|
 | `embed/` | 客户端与插件宿主，挂进内核构建图的 C++ 层 |
 | `engine/` | 内核版本、同步配置与源码树 |
-| `crate/` | 插件 SDK 的三个 Rust 包：`web0-plugin-sys`、`web0-plugin`、`web0-plugin-derive` |
+| `crate/` | 插件 SDK 的三个 Rust 包：`web0_plugin_sys`、`web0_plugin`、`web0_plugin_derive` |
 | `patch/` | 补丁规则，`patch.js` 是入口 |
 | `script/` | 源码同步与构建参数生成器 |
 | `tool/` | 规划、引用与特性的校验工具 |

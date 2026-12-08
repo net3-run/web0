@@ -5,9 +5,9 @@
 | 编号 | 主题 | 前置依赖 |
 |---|---|---|
 | 1401 | [引擎库形态与 C 启动入口（dylib / static）](./1401_engine_lib_entry.md) | 0203, 0302 |
-| 1402 | [应用配置与目标模型（web0-cfg / serde_nt）](../../ing/14_app_scaffold_cli/1402_web0_cfg.md) | 0106 |
-| 1403 | [SVG 智能裁剪与 5 端图标/产品图（web0-icon）](./1403_web0_icon.md) | 1402 |
-| 1404 | [引擎缓存、镜像下载与源码重编（web0-engine）](./1404_web0_engine.md) | 1401, 1402 |
-| 1405 | [5 端组包、静态壳与签名（web0-pack）](./1405_web0_pack.md) | 0309, 1401, 1403, 1404 |
+| 1402 | [应用配置与目标模型（web0_cfg / serde_nt）](../../ing/14_app_scaffold_cli/1402_web0_cfg.md) | 0106 |
+| 1403 | [SVG 智能裁剪与 5 端图标/产品图（web0_icon）](./1403_web0_icon.md) | 1402 |
+| 1404 | [引擎缓存、镜像下载与源码重编（web0_engine）](./1404_web0_engine.md) | 1401, 1402 |
+| 1405 | [5 端组包、静态壳与签名（web0_pack）](./1405_web0_pack.md) | 0309, 1401, 1403, 1404 |
 | 1406 | [Docker + cargo-zigbuild 交叉编译模板](./1406_cross_docker_zigbuild.md) | 1405 |
-| 1407 | [统一脚手架 CLI（web0-cli / clap_args）](./1407_web0_cli.md) | 1405, 1406 |
+| 1407 | [统一脚手架 CLI（web0_cli / clap_args）](./1407_web0_cli.md) | 1405, 1406 |

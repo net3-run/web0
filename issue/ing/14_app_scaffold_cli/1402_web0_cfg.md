@@ -1,12 +1,12 @@
-# 1402 应用配置与目标模型（web0-cfg / serde_nt）
+# 1402 应用配置与目标模型（web0_cfg / serde_nt）
 
-目标包: web0-cfg
-目标文件: ./crate/web0_cfg/Cargo.toml, ./crate/web0_cfg/src/lib.rs, ./crate/web0_cfg/src/target.rs, ./crate/web0_cfg/src/manifest.rs, ./crate/web0_cfg/src/build_key.rs
+目标包: web0_cfg
+目标文件: ./crate/cfg/Cargo.toml, ./crate/cfg/src/lib.rs, ./crate/cfg/src/target.rs, ./crate/cfg/src/manifest.rs, ./crate/cfg/src/build_key.rs
 前置依赖: 0106
 
 ## 一、闭环目标
 
-交付脚手架与打包体系的纯模型基础 crate `web0-cfg`：使用 `serde_nt` 解析 NestedText 格式的应用清单 `web0.nt`，建模 5 端 × x86/arm 共 10 个目标与 `dylib`/`static`/`rebuild` 三模式、SVG 与产品图裁剪参数、原子裁剪特性表及与 `script/build_key_vector.json` 字节级一致的 `build_key` 算法，并能编译生成客户端运行期所需的精简 `client.json`。
+交付脚手架与打包体系的纯模型基础 crate `web0_cfg`：使用 `serde_nt` 解析 NestedText 格式的应用清单 `web0.nt`，建模 5 端 × x86/arm 共 10 个目标与 `dylib`/`static`/`rebuild` 三模式、SVG 与产品图裁剪参数、原子裁剪特性表及与 `script/build_key_vector.json` 字节级一致的 `build_key` 算法，并能编译生成客户端运行期所需的精简 `client.json`。
 
 ## 二、核心设计与规范要求
 
@@ -30,7 +30,7 @@
 
 ## 三、测试
 
-- `cargo test -p web0-cfg`：对照 `./script/build_key_vector.json` 全部 7 组测试向量逐字校验 `build_key` 一致。
+- `cargo test -p web0_cfg`：对照 `./script/build_key_vector.json` 全部 7 组测试向量逐字校验 `build_key` 一致。
 - 解析完整与最小两份 `web0.nt` 测试样例，断言默认值回填、非法目标/iOS JIT 报错、以及生成的 `client.json` 结构正确。
 
 ## 四、相对参考路径
@@ -41,4 +41,4 @@
 
 ## 五、验收标准与执行命令
 
-- `cargo test -p web0-cfg` 全绿，`./sh/clippy.sh` 零警告。
+- `cargo test -p web0_cfg` 全绿，`./sh/clippy.sh` 零警告。

@@ -1,12 +1,12 @@
 # 1303 窗口插件：web0:window 与模式预设
 
-目标包: plugin-window
+目标包: web0_plugin_window
 目标文件: ./crate/plugin_window/Cargo.toml, ./crate/plugin_window/src/lib.rs
 前置依赖: 0308, 0309, 1302
 
 ## 一、闭环目标
 
-交付随客户端一起发布的内置扩展插件 `web0:window`（`window` 为保留插件模块名），完全基于公开的 `web0-plugin` SDK 编写，面向页面提供极简纯 JS ESM 按需导入接口，支持创建多窗口、切换模式预设、设置边界、程序化拖拽、监听窗口事件与查询当前平台能力。
+交付随客户端一起发布的内置扩展插件 `web0:window`（`window` 为保留插件模块名），完全基于公开的 `web0_plugin` SDK 编写，面向页面提供极简纯 JS ESM 按需导入接口，支持创建多窗口、切换模式预设、设置边界、程序化拖拽、监听窗口事件与查询当前平台能力。
 
 ## 二、核心设计与规范要求
 
@@ -33,13 +33,13 @@
 
 ## 三、测试
 
-- 假宿主测试 `cargo test -p plugin-window`：验证全部模式预设标志位映射、边界元组转换与 `Win` 资源释放。
+- 假宿主测试 `cargo test -p web0_plugin_window`：验证全部模式预设标志位映射、边界元组转换与 `Win` 资源释放。
 - 端到端测试（macOS 客户端 `--test`）：ESM 导入 `web0:window`，创建子窗口、设置边界移动、监听 `onMove`、调用 `close` 后句柄二次操作报 `resource closed`。
 - 无多窗口能力模拟下调用 `MODE_PET` 验证明确 reject 而非静默降级。
 
 ## 四、相对参考路径
 
-- `./crate/web0_plugin/src/lib.rs`
+- `./crate/plugin/src/lib.rs`
 - `./script/pluginBuild.js`
 
 ## 五、验收标准与执行命令

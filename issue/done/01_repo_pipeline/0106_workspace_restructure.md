@@ -1,7 +1,7 @@
 # 0106 工作区重组：删三层封装，特性表成唯一来源
 
 目标包: 根工作区, script, tool, embed
-目标文件: ./Cargo.toml, ./script/lib/featureTable.js, ./script/gnGen.js, ./script/gnGen.test.js, ./script/build_key_vector.json, ./tool/featureMatrixCheck.js, ./tool/check.test.js, ./embed/BUILD.gn, ./crate/web0_plugin_sys/Cargo.toml, ./crate/web0_plugin/Cargo.toml, ./crate/web0_plugin_derive/Cargo.toml
+目标文件: ./Cargo.toml, ./script/lib/featureTable.js, ./script/gnGen.js, ./script/gnGen.test.js, ./script/build_key_vector.json, ./tool/featureMatrixCheck.js, ./tool/check.test.js, ./embed/BUILD.gn, ./crate/plugin_sys/Cargo.toml, ./crate/plugin/Cargo.toml, ./crate/plugin_derive/Cargo.toml
 前置依赖: 0105
 
 ## 一、闭环目标
@@ -11,7 +11,7 @@
 ## 二、核心设计与规范要求
 
 1. 删三个 crate：`blink-sys`、`blink-view`、`tauri-runtime-blink`，连同它们的文档、示例与测试。
-2. 新建三个 crate 的骨架，只放清单、空库与文档：`web0-plugin-sys`、`web0-plugin`、`web0-plugin-derive`。内容从 0301 起填。根 `Cargo.toml` 的 workspace 成员随之更新。
+2. 新建三个 crate 的骨架，只放清单、空库与文档：`web0_plugin_sys`、`web0_plugin`、`web0_plugin_derive`。内容从 0301 起填。根 `Cargo.toml` 的 workspace 成员随之更新。
 3. 特性表是唯一来源。`FEATURE_LI` 去掉 `static` 与 `dynamic`；三个预设的定义从 `Cargo.toml` 搬进 `script/lib/featureTable.js` 的 `PRESET_LI`；特性之间的蕴含关系（如 `webrtc` 依赖 `media-capture`）搬进 `IMPLY_LI`。`gnGen.js` 展开预设时用它们。
 4. `build_key` 变成 `<chromium_ver>-<target_triple>-<sha256_12>`。参与散列的是激活特性去掉预设与 `macos-private-api`，去重排序后以逗号连接。Rust 那份实现随 `blink-sys` 删除，测试向量只留给 JS 用。
 5. `gnGen.js` 去掉 `--link`、两个链接模式参数，以及随链接模式写的 `use_thin_lto`。客户端由 GN 做最终链接，ThinLTO 取上游 official 构建的默认值。iOS 的平台约束里只留 `jit`。

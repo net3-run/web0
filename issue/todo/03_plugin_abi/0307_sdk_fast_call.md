@@ -1,7 +1,7 @@
 # 0307 快速调用：自动 V8 Fast API 与强制断言
 
-目标包: embed, web0-plugin-derive
-目标文件: ./embed/plugin/fast_call.h, ./embed/plugin/fast_call.cc, ./crate/web0_plugin_derive/src/fast.rs
+目标包: embed, web0_plugin_derive
+目标文件: ./embed/plugin/fast_call.h, ./embed/plugin/fast_call.cc, ./crate/plugin_derive/src/fast.rs
 前置依赖: 0303, 0306
 
 ## 一、闭环目标
@@ -51,4 +51,4 @@
 
 ## 五、验收标准与执行命令
 
-- `cargo test -p web0-plugin-derive` 与宿主测试目标里上述用例全绿，基准数据已登记。
+- `cargo test -p web0_plugin_derive` 与宿主测试目标里上述用例全绿，基准数据已登记。

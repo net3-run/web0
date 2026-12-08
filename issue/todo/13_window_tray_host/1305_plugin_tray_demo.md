@@ -1,6 +1,6 @@
 # 1305 托盘演示插件：web0:tray
 
-目标包: plugin-tray
+目标包: web0_plugin_tray
 目标文件: ./crate/plugin_tray/Cargo.toml, ./crate/plugin_tray/src/lib.rs
 前置依赖: 0309, 1302
 
@@ -26,14 +26,14 @@
 
 ## 三、测试
 
-- 假宿主测试 `cargo test -p plugin-tray`：验证菜单项结构转换、句柄释放、点击事件路由与不支持平台错误返回。
+- 假宿主测试 `cargo test -p web0_plugin_tray`：验证菜单项结构转换、句柄释放、点击事件路由与不支持平台错误返回。
 - macOS 端到端验证：页面创建托盘图标、设置菜单并模拟菜单点击回调触发 JS 函数、`rm(tray)` 与页面导航退出后状态栏图标立即消失，无孤立图标残留。
 
 ## 四、相对参考路径
 
-- `./crate/web0_plugin/src/lib.rs`
+- `./crate/plugin/src/lib.rs`
 - `./script/pluginBuild.js`
 
 ## 五、验收标准与执行命令
 
-- `bun script/pluginBuild.js` 构建 `plugin_tray` 通过，`cargo test -p plugin-tray` 与 macOS 端到端验证通过。
+- `bun script/pluginBuild.js` 构建 `plugin_tray` 通过，`cargo test -p web0_plugin_tray` 与 macOS 端到端验证通过。

@@ -1,6 +1,6 @@
 # 1401 引擎库形态与 C 启动入口（dylib / static）
 
-目标包: embed, web0-plugin-sys
+目标包: embed, web0_plugin_sys
 目标文件: ./embed/include/web0_engine.h, ./embed/client/engine_entry.cc, ./embed/BUILD.gn
 前置依赖: 0203, 0302
 

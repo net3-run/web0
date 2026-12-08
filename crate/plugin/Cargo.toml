@@ -1,6 +1,6 @@
 [package]
-name = "web0-plugin"
-homepage = "https://atomgit.com/net3/web0/blob/main/crate/web0_plugin/README.md"
+name = "web0_plugin"
+homepage = "https://atomgit.com/net3/web0/blob/main/crate/plugin/README.md"
 description = "Plugin SDK of web0: write functions in Rust, build a dynamic library, and the JavaScript of the page calls them directly"
 keywords = ["webview", "chromium", "blink", "plugin", "v8"]
 categories = []
@@ -10,4 +10,4 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-web0-plugin-sys = { path = "../web0_plugin_sys" }
+web0_plugin_sys = { path = "../plugin_sys" }

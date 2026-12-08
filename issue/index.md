@@ -29,7 +29,7 @@ flowchart LR
     NET["//net、存储、媒体"]
   end
   subgraph Plugin["插件动态库，Rust"]
-    SDK["web0-plugin SDK 与过程宏"]
+    SDK["web0_plugin SDK 与过程宏"]
     USER["用户的函数"]
   end
   NS -->|V8 回调| HOST
@@ -71,18 +71,18 @@ web0/
 │   │   └── web0 -> ../../embed   # 软链，使 embed 成为 //web0
 │   ├── patch_state.json        # patch.js 的内容指纹状态
 │   └── out/                    # 按 <build_key> 隔离的 GN/Ninja 构建目录
-├── crate/
-│   ├── web0_plugin_sys/       # 插件 C ABI 的 Rust 声明
-│   ├── web0_plugin/           # 插件 SDK
-│   ├── web0_plugin_derive/    # 过程宏
-│   ├── plugin_example/        # 示例插件，兼测试插件
-│   ├── plugin_window/         # 内置窗口插件 (web0:window)
-│   ├── plugin_tray/           # 可选系统托盘演示插件 (web0:tray)
-│   ├── web0_cfg/              # web0.nt (serde_nt) 配置、10 目标、build_key 与 client.json 模型
-│   ├── web0_icon/             # 纯 Rust SVG 智能裁剪与 5 端图标/产品图生成
-│   ├── web0_engine/           # 预构建引擎镜像缓存、校验、源码重编桥接与打包
-│   ├── web0_pack/             # 5 端组包签名、静态薄壳生成与 Docker + zigbuild 混合调度
-│   └── web0_cli/              # 基于 clap_args 的统一脚手架与打包 CLI (web0)
+├── crate/                      # 包名带 web0_ 前缀，目录名不带
+│   ├── plugin_sys/             # 插件 C ABI 的 Rust 声明
+│   ├── plugin/                 # 插件 SDK
+│   ├── plugin_derive/          # 过程宏
+│   ├── plugin_example/         # 示例插件，兼测试插件
+│   ├── plugin_window/          # 内置窗口插件 (web0:window)
+│   ├── plugin_tray/            # 可选系统托盘演示插件 (web0:tray)
+│   ├── cfg/                    # web0.nt (serde_nt) 配置、10 目标、build_key 与 client.json 模型
+│   ├── icon/                   # 纯 Rust SVG 智能裁剪与 5 端图标/产品图生成
+│   ├── engine/                 # 预构建引擎镜像缓存、校验、源码重编桥接与打包
+│   ├── pack/                   # 5 端组包签名、静态薄壳生成与 Docker + zigbuild 混合调度
+│   └── cli/                    # 基于 clap_args 的统一脚手架与打包 CLI (web0)
 └── issue/                      # 开发规划总纲与任务卡片
 ```
 
@@ -90,16 +90,16 @@ web0/
 
 ## 三、Rust Crate 边界与依赖规则
 
-1. `web0-plugin-sys`（`crate/web0_plugin_sys`）：只有 `#[repr(C)]` 的类型、两张函数表与状态码，与 `embed/include/web0_plugin.h` 逐字段对应。不依赖其它 crate。
-2. `web0-plugin`（`crate/web0_plugin`）：安全封装，含 `Env`、值、缓冲、句柄、异步、错误，以及测试用的假宿主。只依赖 `web0-plugin-sys`，不依赖 serde 与 tokio。
-3. `web0-plugin-derive`（`crate/web0_plugin_derive`）：过程宏，只依赖 `web0-plugin`。
-4. `plugin_example`（`crate/plugin_example`）：示例插件，同时是宿主测试的测试插件；`plugin_window`（`crate/plugin_window`）为随包内置窗口插件 `web0:window`；`plugin_tray`（`crate/plugin_tray`）为可选系统托盘演示插件 `web0:tray`，三者均基于同一套 `web0-plugin` SDK。
+1. `web0_plugin_sys`（`crate/plugin_sys`）：只有 `#[repr(C)]` 的类型、两张函数表与状态码，与 `embed/include/web0_plugin.h` 逐字段对应。不依赖其它 crate。
+2. `web0_plugin`（`crate/plugin`）：安全封装，含 `Env`、值、缓冲、句柄、异步、错误，以及测试用的假宿主。只依赖 `web0_plugin_sys`，不依赖 serde 与 tokio。
+3. `web0_plugin_derive`（`crate/plugin_derive`）：过程宏，只依赖 `web0_plugin`。
+4. `web0_plugin_example`（`crate/plugin_example`）：示例插件，同时是宿主测试的测试插件；`web0_plugin_window`（`crate/plugin_window`）为随包内置窗口插件 `web0:window`；`web0_plugin_tray`（`crate/plugin_tray`）为可选系统托盘演示插件 `web0:tray`，三者均基于同一套 `web0_plugin` SDK。
 5. 脚手架与打包工具链（5 个 crate，收口面向应用开发者的全流程，零 Bun 依赖）：
-   - `web0-cfg`（`crate/web0_cfg`）：只负责 NestedText `web0.nt`（`serde_nt`）、10 个跨端目标枚举（`strum`）、`build_key` 与 `client.json`（`sonic-rs`）生成，不依赖图形库与网络库；
-   - `web0-icon`（`crate/web0_icon`）：基于 `web0-cfg` 与 `resvg`/`tiny-skia`，纯 Rust 完成 SVG 裁剪与 5 端图标/自定义产品图生成；
-   - `web0-engine`（`crate/web0_engine`）：基于 `web0-cfg`，管理预构建引擎镜像缓存/校验、本地 `--engine-dir` 与 `rebuild` 源码重编桥接；
-   - `web0-pack`（`crate/web0_pack`）：编排 `web0-cfg` / `web0-icon` / `web0-engine`，负责 5 端打包签名、静态壳生成与 `docker` + `cargo-zigbuild` 混合调度；
-   - `web0-cli`（`crate/web0_cli`，二进制 `web0`）：基于 `clap_args` 串联上述各层并内嵌 `template/` 模板。
+   - `web0_cfg`（`crate/cfg`）：只负责 NestedText `web0.nt`（`serde_nt`）、10 个跨端目标枚举（`strum`）、`build_key` 与 `client.json`（`sonic-rs`）生成，不依赖图形库与网络库；
+   - `web0_icon`（`crate/icon`）：基于 `web0_cfg` 与 `resvg`/`tiny-skia`，纯 Rust 完成 SVG 裁剪与 5 端图标/自定义产品图生成；
+   - `web0_engine`（`crate/engine`）：基于 `web0_cfg`，管理预构建引擎镜像缓存/校验、本地 `--engine-dir` 与 `rebuild` 源码重编桥接；
+   - `web0_pack`（`crate/pack`）：编排 `web0_cfg` / `web0_icon` / `web0_engine`，负责 5 端打包签名、静态壳生成与 `docker` + `cargo-zigbuild` 混合调度；
+   - `web0_cli`（`crate/cli`，二进制 `web0`）：基于 `clap_args` 串联上述各层并内嵌 `template/` 模板。
 6. 客户端与插件宿主是 C++，在 GN 构建图里，不经 Rust。仓库内部维护 Chromium（同步、打补丁、GN/Ninja、升级、基准）保留在 Bun `script/`；面向最终用户的脚手架、插件构建、图标裁剪与 5 端打包统一收口到 Rust `web0` CLI。脚本遵守 `./skill/js.md`，Rust 遵守 `./skill/rust.md`，代码注释用英文。页面与插件开发全程纯 JS（不用 TS），构建时产出 JSDoc `.js` 存根供编辑器补全。
 
 ## 四、原子化特性总矩阵

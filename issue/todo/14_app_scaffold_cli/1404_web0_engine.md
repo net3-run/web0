@@ -1,7 +1,7 @@
-# 1404 引擎缓存、镜像下载与源码重编（web0-engine）
+# 1404 引擎缓存、镜像下载与源码重编（web0_engine）
 
-目标包: web0-engine
-目标文件: ./crate/web0_engine/Cargo.toml, ./crate/web0_engine/src/lib.rs, ./crate/web0_engine/src/cache.rs, ./crate/web0_engine/src/fetch.rs, ./crate/web0_engine/src/rebuild.rs
+目标包: web0_engine
+目标文件: ./crate/engine/Cargo.toml, ./crate/engine/src/lib.rs, ./crate/engine/src/cache.rs, ./crate/engine/src/fetch.rs, ./crate/engine/src/rebuild.rs
 前置依赖: 1401, 1402
 
 ## 一、闭环目标
@@ -25,7 +25,7 @@
 
 ## 三、测试
 
-- `cargo test -p web0-engine`：构造临时本地 HTTP mock 服务与夹具引擎目录，测通拉取、SHA-256 校验成功与篡改拒绝、`--engine-dir` 挂载、以及 `pack` 打包再解包校验全流程（`rebuild` 调度在 mock 命令下验证参数与 ninja 路径拼装）。
+- `cargo test -p web0_engine`：构造临时本地 HTTP mock 服务与夹具引擎目录，测通拉取、SHA-256 校验成功与篡改拒绝、`--engine-dir` 挂载、以及 `pack` 打包再解包校验全流程（`rebuild` 调度在 mock 命令下验证参数与 ninja 路径拼装）。
 
 ## 四、相对参考路径
 
@@ -35,4 +35,4 @@
 
 ## 五、验收标准与执行命令
 
-- `cargo test -p web0-engine` 全绿，`./sh/clippy.sh` 零警告。
+- `cargo test -p web0_engine` 全绿，`./sh/clippy.sh` 零警告。

@@ -1,7 +1,7 @@
 # 0308 回调、资源方法与跨线程通道
 
-目标包: embed, web0-plugin, web0-plugin-derive
-目标文件: ./embed/plugin/callback.h, ./embed/plugin/callback.cc, ./crate/web0_plugin/src/function.rs, ./crate/web0_plugin/src/class.rs
+目标包: embed, web0_plugin, web0_plugin_derive
+目标文件: ./embed/plugin/callback.h, ./embed/plugin/callback.cc, ./crate/plugin/src/function.rs, ./crate/plugin/src/class.rs
 前置依赖: 0304, 0306
 
 ## 一、闭环目标
@@ -35,4 +35,4 @@
 
 ## 五、验收标准与执行命令
 
-- `cargo test -p web0-plugin -p web0-plugin-derive` 与宿主测试目标里上述用例全绿。
+- `cargo test -p web0_plugin -p web0_plugin_derive` 与宿主测试目标里上述用例全绿。

@@ -1,7 +1,7 @@
 # 0304 GC：不透明句柄、私有槽防环与外部内存记账
 
-目标包: embed, web0-plugin
-目标文件: ./embed/plugin/handle.h, ./embed/plugin/handle.cc, ./crate/web0_plugin/src/handle.rs
+目标包: embed, web0_plugin
+目标文件: ./embed/plugin/handle.h, ./embed/plugin/handle.cc, ./crate/plugin/src/handle.rs
 前置依赖: 0303
 
 ## 一、闭环目标
@@ -50,4 +50,4 @@ Rust 有状态对象与 V8 GC 深度融合、写起来像普通 Rust 函数：�
 
 ## 五、验收标准与执行命令
 
-- `cargo test -p web0-plugin` 与宿主测试目标里上述用例全绿。
+- `cargo test -p web0_plugin` 与宿主测试目标里上述用例全绿。

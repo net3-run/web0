@@ -1,7 +1,7 @@
 # 0305 二进制：同步与异步零拷贝缓冲
 
-目标包: embed, web0-plugin
-目标文件: ./embed/plugin/buffer.h, ./embed/plugin/buffer.cc, ./crate/web0_plugin/src/buffer.rs
+目标包: embed, web0_plugin
+目标文件: ./embed/plugin/buffer.h, ./embed/plugin/buffer.cc, ./crate/plugin/src/buffer.rs
 前置依赖: 0303, 0304
 
 ## 一、闭环目标
@@ -35,4 +35,4 @@ JS 的 `Uint8Array` / `ArrayBuffer` 进 Rust 是零拷贝借用；Rust 的 `Vec<
 
 ## 五、验收标准与执行命令
 
-- `cargo test -p web0-plugin` 与宿主测试目标里上述用例全绿。
+- `cargo test -p web0_plugin` 与宿主测试目标里上述用例全绿。

@@ -1,7 +1,7 @@
-# 1405 5 端组包、静态壳与签名（web0-pack）
+# 1405 5 端组包、静态壳与签名（web0_pack）
 
-目标包: web0-pack
-目标文件: ./crate/web0_pack/Cargo.toml, ./crate/web0_pack/src/lib.rs, ./crate/web0_pack/src/desktop.rs, ./crate/web0_pack/src/mobile.rs, ./crate/web0_pack/src/static_shell.rs
+目标包: web0_pack
+目标文件: ./crate/pack/Cargo.toml, ./crate/pack/src/lib.rs, ./crate/pack/src/desktop.rs, ./crate/pack/src/mobile.rs, ./crate/pack/src/static_shell.rs
 前置依赖: 0309, 1401, 1403, 1404
 
 ## 一、闭环目标
@@ -24,7 +24,7 @@
 
 ## 三、测试
 
-- `cargo test -p web0-pack`：验证 `static_shell` 静态薄壳代码生成（插件入口表、JSDoc 存根、cargo 配置）、macOS `.app` / Linux AppDir / Android 清单与布局树生成正确，以及 ELF 16 KB 对齐校验函数测试。
+- `cargo test -p web0_pack`：验证 `static_shell` 静态薄壳代码生成（插件入口表、JSDoc 存根、cargo 配置）、macOS `.app` / Linux AppDir / Android 清单与布局树生成正确，以及 ELF 16 KB 对齐校验函数测试。
 - 宿主机 macOS 真机/本地端到端：`dylib` 与 `static` 两种模式各自打包示例应用（含插件与 SVG 图标），启动校验画面、图标及 `web0:` ESM 插件调用均正常。
 
 ## 四、相对参考路径
@@ -38,4 +38,4 @@
 
 ## 五、验收标准与执行命令
 
-- `cargo test -p web0-pack` 全绿，`./sh/clippy.sh` 零警告。
+- `cargo test -p web0_pack` 全绿，`./sh/clippy.sh` 零警告。

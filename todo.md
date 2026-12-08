@@ -45,7 +45,7 @@
 
 ### 6. 小清理，低优先
 
-- `./test.sh` 里 nextest 报 `crate/web0_plugin_derive/Cargo.toml` 声明的 `web0-plugin` 依赖没用到。等 0303 的宏生成代码用到它就消失，届时再决定留不留。
+- `./test.sh` 里 nextest 报 `crate/plugin_derive/Cargo.toml` 声明的 `web0_plugin` 依赖没用到。等 0303 的宏生成代码用到它就消失，届时再决定留不留。
 - 审查子代理留了三条结构建议，没做：`script/lib/syncRun.js` 把计划展示、执行、软链维护揉在一起；`patch/lib/patchPlan.js` 的 `patchPlan` 兼了判态、记录、结算三个职责；`tool/lib/featureCheck.js` 跨目录依赖 `script/lib/gnArg.js` 的 `GNI_LI`。
 - 本地的 `refs/backup/main-before-reset` 是重置历史前的备份，用户可以删。
 - 三个 crate 的 `README.md` 还是 0106 的骨架。根 README 在 `script/build.js` 做出来之前没有「构建客户端」一节。

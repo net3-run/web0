@@ -1,7 +1,7 @@
 # 0303 SDK：值、元组转换、驻留键与同步函数
 
-目标包: web0-plugin, web0-plugin-derive
-目标文件: ./crate/web0_plugin/Cargo.toml, ./crate/web0_plugin/src/lib.rs, ./crate/web0_plugin/src/env.rs, ./crate/web0_plugin/src/value.rs, ./crate/web0_plugin/src/convert.rs, ./crate/web0_plugin/src/error.rs, ./crate/web0_plugin_derive/Cargo.toml, ./crate/web0_plugin_derive/src/lib.rs
+目标包: web0_plugin, web0_plugin_derive
+目标文件: ./crate/plugin/Cargo.toml, ./crate/plugin/src/lib.rs, ./crate/plugin/src/env.rs, ./crate/plugin/src/value.rs, ./crate/plugin/src/convert.rs, ./crate/plugin/src/error.rs, ./crate/plugin_derive/Cargo.toml, ./crate/plugin_derive/src/lib.rs
 前置依赖: 0301, 0302
 
 ## 一、闭环目标
@@ -30,7 +30,7 @@
 9. `JsError` 带种类（`Error`、`TypeError`、`RangeError` 或自定义类名）、消息与可选数值错误码/数据，实现 `std::error::Error` 的错误自动转成 `Error`。
 10. 入口包 `catch_unwind`，panic 转成 JS 的 `Error`。插件以 `panic = "abort"` 构建时不做转换。
 11. 属性：`#[export(js_name = "...")]`、`#[export(fast)]`（0307 强制快速调用编译期断言）、`#[export(skip)]`；末尾 `Rest<Value>` / `Vec<Value>` 收多余参数，中间 `Option<T>` 允许省略。必填参数缺失报 `TypeError`，消息带上函数名与参数名。
-12. `web0-plugin` 只依赖 `web0-plugin-sys`，不依赖 serde 与 tokio；严格遵守 `./skill/rust.md`，回调擦除一律用泛型单态化函数指针加 `void*`，禁止 `dyn`。
+12. `web0_plugin` 只依赖 `web0_plugin_sys`，不依赖 serde 与 tokio；严格遵守 `./skill/rust.md`，回调擦除一律用泛型单态化函数指针加 `void*`，禁止 `dyn`。
 
 ## 三、测试
 
@@ -50,4 +50,4 @@
 
 ## 五、验收标准与执行命令
 
-- `cargo test -p web0-plugin -p web0-plugin-derive` 全绿；宿主测试目标里同步函数的用例全绿。
+- `cargo test -p web0_plugin -p web0_plugin_derive` 全绿；宿主测试目标里同步函数的用例全绿。
