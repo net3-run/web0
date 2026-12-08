@@ -5,20 +5,20 @@
 ## 路线
 
 1. **工具台与重组（P01）**：工作区、校验工具、Chromium fork 子仓、`patch.js` 与特性生成器是按旧方向建起来的，0106 把工作区重组到新方向。
-2. **macOS 客户端与插件 SDK（P02–P03）**：先在宿主机 macOS 上跑通客户端，即单进程、原生窗口、加载本地文件或网址；再交付插件 C ABI 与 Rust SDK，依次是同步直调、GC 管理、零拷贝、异步、快速调用、回调与对象，最后收尾脚手架与测试台。
+2. **macOS 客户端与插件 SDK（P02–P03）**：先在宿主机 macOS 上跑通客户端，即单进程、原生窗口、加载本地文件或网址；再交付插件 C ABI 与 Rust SDK，依次是纯 JS ESM 按需导入、`web0:` 懒绑定、同步直调与元组/驻留键、不透明 GC 句柄与 `v8::Private` 防环、零拷贝缓冲、异步与 `PinnedBuf`、自动快速调用、回调与跨线程通道，最后收尾跨平台构建、JSDoc 存根、`--watch` 热重建与三层测试台。
 3. **分层裁剪（P04–P07）**：Tier A 原生 GN 裁剪与资源内嵌、V8 三档与 Graphite 加 Dawn、Tier B 特征补丁、Tier C 深水区。默认构建像 Chrome，每关一个特性，以行为与体积差验收。
-4. **扩面与收尾（P08–P12）**：Linux、Windows、Android 依次适配；iOS 以真机探针为闸门，无 JIT、去掉两个受授权保护的系统框架、插件做成 framework；最后是 Chrome 自动升级、基准台、客户端发布打包与文档收尾。
+4. **扩面、窗口、脚手架与收尾（P08–P14）**：Linux、Windows、Android 依次适配；iOS 以真机探针为闸门，无 JIT、去掉两个受授权保护的系统框架、插件做成 framework；P12 完成 Chrome 自动升级、基准台、客户端发布打包与文档收尾；P13 交付内核窗口管理器、UI 线程宿主服务 ABI、`web0:window` 与 `web0:tray` 插件、跨平台无边框/透明/拖拽及电子宠物端到端演示；P14 交付基于 `clap_args` 与 `serde_nt` 的跨 5 端（10 架构）应用脚手架 CLI、SVG 智能裁剪与图标/产品图生成、`dylib`/`static`/`rebuild` 三模式引擎供给，以及 Docker + `cargo-zigbuild` 交叉编译模板。
 
 ## 工期
 
-共 12 个工期、64 张卡。
+共 14 个工期、77 张卡。
 
 <!-- plan:phase start -->
 | 工期 | 名称 | 卡数 | 待开发 | 进行中 | 待审查 | 已归档 |
 |---|---|---|---|---|---|---|
-| P01 | [骨架、同步与工具台](./01_repo_pipeline/README.md) | 6 | 1 | 0 | 0 | 5 |
-| P02 | [macOS 客户端内核](./02_embed_core_mac/README.md) | 5 | 5 | 0 | 0 | 0 |
-| P03 | [插件 C ABI 与 Rust SDK](./03_plugin_abi/README.md) | 9 | 9 | 0 | 0 | 0 |
+| P01 | [骨架、同步与工具台](./01_repo_pipeline/README.md) | 6 | 0 | 0 | 1 | 5 |
+| P02 | [macOS 客户端内核](./02_embed_core_mac/README.md) | 5 | 4 | 1 | 0 | 0 |
+| P03 | [插件 C ABI 与 Rust SDK](./03_plugin_abi/README.md) | 9 | 8 | 1 | 0 | 0 |
 | P04 | [Tier A 原生 GN 裁剪与资源内嵌](./04_trim_tier_a/README.md) | 5 | 5 | 0 | 0 | 0 |
 | P05 | [V8 分层裁剪与 Graphite + Dawn](./05_modern_v8_gpu/README.md) | 4 | 4 | 0 | 0 | 0 |
 | P06 | [Tier B 特征补丁原子裁剪](./06_trim_tier_b_img_blink/README.md) | 11 | 11 | 0 | 0 | 0 |
@@ -28,6 +28,8 @@
 | P10 | [Android 客户端](./10_platform_android/README.md) | 4 | 4 | 0 | 0 | 0 |
 | P11 | [iOS 客户端（无 JIT）](./11_platform_ios/README.md) | 4 | 4 | 0 | 0 | 0 |
 | P12 | [升级、基准与客户端发布](./12_upgrade_bench_release/README.md) | 4 | 4 | 0 | 0 | 0 |
+| P13 | [窗口服务、托盘与跨平台形态](./13_window_tray_host/README.md) | 6 | 6 | 0 | 0 | 0 |
+| P14 | [应用脚手架、SVG 图标裁剪与跨 5 端 CLI](./14_app_scaffold_cli/README.md) | 7 | 6 | 1 | 0 | 0 |
 <!-- plan:phase end -->
 
 ## 卡片格式与编号

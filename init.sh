@@ -25,7 +25,3 @@ else
 fi
 
 mise trust || true
-
-# fetch and pull stay out of the shallow source tree, see --init of
-# script/chromiumSync.js
-git config --local fetch.recurseSubmodules false

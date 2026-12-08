@@ -57,9 +57,7 @@ bun script/chromiumSync.js --init --sync
 
 首次同步要求 PATH 上有 `gclient`（depot_tools）。DEPS 会把发行 tag 钉住的 depot_tools 拉进源码树，同步的最后一步给它补上引导程序，之后的同步直接用 `engine/src/third_party/depot_tools`，不依赖外部副本。
 
-源码树登记为子模块 `engine/src`，设了 `update = none`：完整历史有几十 GB，`git submodule update` 会跳过它，只由同步脚本按发行 tag 浅取一层。
-
-`git fetch` 与 `git pull` 默认会递归进子模块。源码树是浅检出，取回的提交指向一个它没有的指针时，git 会去 Chromium 的远端取那个提交，能卡上几分钟。`./init.sh` 与 `--init` 把本仓库的 `fetch.recurseSubmodules` 设为 `false`，这个开关只认本地配置，写进 `.gitmodules` 无效。
+源码树不进本仓库：`engine/src/` 在 `.gitignore` 里，只由同步脚本按 `engine/chromium.ver` 的发行 tag 浅取一层，完整历史有几十 GB。也因此不要在仓库根跑 `git clean -fdx`，它会连这棵树一起删。
 
 - `--init`：建源码树、远端、源码根里指向 `embed/` 的软链 `src/web0` 与 `engine/.gclient`。
 - `--sync`：五步，按 `engine/chromium.ver` 的 tag 浅取，同步依赖，清理残留，跑 hook，初始化树内的 depot_tools；结束时补建软链，`git clean` 会删掉它。

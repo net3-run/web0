@@ -16,9 +16,9 @@
    - `name`：客户端名，进 User-Agent。
    - `start`：相对配置文件的本地路径，或一个网址。
    - `app`：映射成 `app://` 的本地目录（0205）。
-   - `plugins`：插件目录或库路径的列表。
-   - `js_namespace`：插件命名空间的根名字，默认 `blink`。
-   - `origins`：可以调用插件的来源列表。
+   - `plugin_li`：插件名称或库路径列表。写插件名按 `<可执行文件目录>/plugin/<名字>/libweb0_<名字>.<后缀>` 查找（Windows 无 `lib` 前缀，iOS 为随包 framework）；写路径则相对 `client.json`。
+   - `plugin_scheme`：ESM 按需导入的协议名，默认 `web0`（页面以 `import { ... } from 'web0:<插件>'` 导入，不向 `globalThis` 挂全局命名空间）。
+   - `origin_li`：允许导入插件的来源列表。
    - `window`：尺寸、全屏、无边框。
    命令行参数优先于配置。
 4. 本地文件走 `file://` 直接加载，默认遵守 Chromium 的同源策略，页面不能 `fetch` 别的本地文件。要当站点用就走 0205 的 `app://`。

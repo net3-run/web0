@@ -153,6 +153,8 @@ test('--init creates the source tree, the link and .gclient without a network', 
   expect(await read(join(engine_dir, '.gclient'))).toBe(
     gclientText(CHROMIUM_GIT, [HOST_OS, 'android', 'ios'])
   )
+  // A second run with the same remote leaves the tree alone.
+  expect(await syncRun(engine_dir, [[OPT_INIT, true]])).toEqual([0, ''])
   // A second run keeps the tree and only follows a new remote.
   expect(
     await syncRun(engine_dir, [
@@ -161,30 +163,6 @@ test('--init creates the source tree, the link and .gclient without a network', 
     ])
   ).toEqual([0, ''])
   expect(await gitOf(src_dir)('remote', 'get-url', 'origin')).toEqual([0, fork])
-})
-
-test('--init keeps fetch and pull out of the submodule', async () => {
-  const { base, engine_dir } = await setup(),
-    get = () =>
-      gitOf(base)('config', '--local', '--get', 'fetch.recurseSubmodules')
-  await gitOf(base)('init', '--quiet')
-  // Without the submodule the directory of `engine/` is no superproject.
-  expect(
-    await syncRun(engine_dir, [
-      [OPT_INIT, true],
-      [OPT_REMOTE, 'https://chromium.googlesource.com/chromium/src']
-    ])
-  ).toEqual([0, ''])
-  expect(await get()).toEqual([1, ''])
-  // With it, a run of `--init` writes the key, whatever the tree is.
-  await write(
-    join(base, '.gitmodules'),
-    '[submodule "engine/src"]\n\tpath = engine/src\n'
-  )
-  expect(await syncRun(engine_dir, [[OPT_INIT, true]])).toEqual([0, ''])
-  expect(await get()).toEqual([0, 'false'])
-  expect(await syncRun(engine_dir, [[OPT_INIT, true]])).toEqual([0, ''])
-  expect(await get()).toEqual([0, 'false'])
 })
 
 test('a sync brings the link of the source root back', async () => {
@@ -337,10 +315,6 @@ test('the command line prints the plan and touches nothing', async () => {
   TITLE_LI.forEach((title) => expect(out).toContain(title))
   expect(out).toContain(
     '(src) $ git fetch --depth=1 --force origin +refs/tags/' + TAG
-  )
-  // fetch and pull stay out of the shallow tree, see initCmdLi.
-  expect(out).toContain(
-    '# --init\n(..) $ git config --local fetch.recurseSubmodules false\n'
   )
   // Both --init and --sync leave the link in the source root.
   expect(out).toContain('(src) link web0 -> ../../embed')

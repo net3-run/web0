@@ -28,34 +28,19 @@ const // `embed/` becomes //web0 of the build graph through this link in
   // directory relative to `engine/`. A checkout keeps its history, only the
   // remote follows `--remote`.
   initCmdLi = async (engine_dir, remote) => {
-    const src_dir = join(engine_dir, 'src'),
-      // `git fetch` and `git pull` recurse into a submodule by default. The
-      // tree is shallow: a commit of the history that points at a commit the
-      // tree lacks sends them to the remote of the whole Chromium history.
-      // Only the local config of the superproject stops that, the key is not
-      // read from `.gitmodules`. `--local` keeps it out of the global config.
-      no_recurse = [
-        ['git', 'config', '--local', 'fetch.recurseSubmodules', 'false'],
-        '..'
-      ],
-      // The directory of `engine/` is the superproject of the tree where it
-      // carries the submodule.
-      super_li = existsSync(join(engine_dir, '..', '.gitmodules'))
-        ? [no_recurse]
-        : []
+    const src_dir = join(engine_dir, 'src')
     if (!existsSync(join(src_dir, '.git')))
       return [
         [['git', '-c', 'init.defaultBranch=main', 'init', '--quiet'], 'src'],
-        [['git', 'remote', 'add', 'origin', remote], 'src'],
-        ...super_li
+        [['git', 'remote', 'add', 'origin', remote], 'src']
       ]
     const [code, url] = await cmdRun(
       ['git', 'remote', 'get-url', 'origin'],
       src_dir
     )
     return code === 0 && url.trim() === remote
-      ? super_li
-      : [[['git', 'remote', 'set-url', 'origin', remote], 'src'], ...super_li]
+      ? []
+      : [[['git', 'remote', 'set-url', 'origin', remote], 'src']]
   },
   // The link of the source root to `embed/`. `git clean` of a sync removes an
   // untracked link, so a sync puts it back. A path of that name which is not

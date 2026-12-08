@@ -18,11 +18,11 @@
 ```mermaid
 flowchart LR
   subgraph Page["页面 JS，每个 V8 上下文"]
-    NS["blink.<插件>.<函数>"]
+    NS["import ... from 'web0:<插件>'"]
   end
   subgraph Client["客户端 web0，C++，挂成 //web0"]
-    WIN["原生窗口与页面加载"]
-    HOST["插件宿主：加载、安装上下文、轮询异步任务"]
+    WIN["窗口管理器、原生窗口与页面加载"]
+    HOST["插件宿主：ESM 懒安装、轮询异步与宿主服务"]
   end
   subgraph Engine["单进程多线程 Chromium 内核"]
     CONTENT["//content 与 Blink"]
@@ -42,27 +42,32 @@ flowchart LR
 
 ```text
 web0/
-├── Cargo.toml                  # workspace 成员: crate/web0_plugin_sys, crate/web0_plugin, crate/web0_plugin_derive, crate/plugin_example
+├── Cargo.toml                  # workspace 成员: crate/*（插件 SDK 4 个 + 脚手架/打包 CLI 5 个 + 内置/示例插件）
 ├── patch.js                    # Bun CLI 主入口 (--apply / --check / --revert)
 ├── patch/                      # 特征锚点补丁模块 (*.js)，lib/ 是规则引擎
-├── script/                     # 同步与构建脚本的入口 (chromiumSync.js, gnGen.js, build.js)，lib/ 是特性表与它们的函数
+├── script/                     # 仓库内部 Chromium 同步/裁剪/基准脚本 (chromiumSync.js, gnGen.js, build.js 等)
 ├── tool/                       # 规划、引用与特性矩阵校验工具的入口，lib/ 是各检查的纯函数
 ├── lib/                        # 全仓脚本共享: path, arg, cmd, md, graph, sha, host, depot
-├── template/plugin/            # 插件工程模板
+├── template/
+│   ├── plugin/                 # 独立插件工程模板
+│   └── app/                    # 应用脚手架模板 (web0.nt, ui/, cross/Dockerfile, cross/ci.yml)
+├── example/pet/                # 电子宠物端到端演示（ESM + 无边框透明拖拽 + 托盘）
 ├── embed/                      # 客户端与插件宿主，挂成 //web0
-│   ├── BUILD.gn
+│   ├── BUILD.gn                # web0 可执行 / web0_engine 动态库 / web0_engine_static 静态库
 │   ├── web0.gni            # 全部 web0_* 构建参数，只有 declare_args
 │   ├── web0_flag.gni       # 同一组参数的 buildflag 字符串
-│   ├── include/web0_plugin.h  # 插件 C ABI
-│   ├── client/                 # 启动、单进程、窗口、配置、协议、界面处理
-│   ├── plugin/                 # 插件宿主
+│   ├── include/
+│   │   ├── web0_plugin.h       # 插件 C ABI
+│   │   └── web0_engine.h       # 引擎库统一 C 启动入口 (dylib / static)
+│   ├── client/                 # 启动、单进程、engine_entry、窗口管理器 (window_mgr)、配置、协议、界面处理
+│   ├── plugin/                 # 插件宿主与宿主服务 (host_service)
 │   ├── patch/                  # add 规则复制进源码树的新文件
 │   ├── res/                    # 资源装载
 │   └── platform/               # mac / linux / win / android / ios
 ├── engine/                     # Chromium 源码与同步配置
 │   ├── .gclient
 │   ├── chromium.ver            # 钉 Chromium 发行 tag
-│   ├── src/                    # git submodule，指向 AtomGit net3 上的 Chromium fork
+│   ├── src/                    # Chromium 源码检出（不进本仓库），远端为 AtomGit net3 fork
 │   │   └── web0 -> ../../embed   # 软链，使 embed 成为 //web0
 │   ├── patch_state.json        # patch.js 的内容指纹状态
 │   └── out/                    # 按 <build_key> 隔离的 GN/Ninja 构建目录
@@ -70,7 +75,14 @@ web0/
 │   ├── web0_plugin_sys/       # 插件 C ABI 的 Rust 声明
 │   ├── web0_plugin/           # 插件 SDK
 │   ├── web0_plugin_derive/    # 过程宏
-│   └── plugin_example/         # 示例插件，兼测试插件
+│   ├── plugin_example/        # 示例插件，兼测试插件
+│   ├── plugin_window/         # 内置窗口插件 (web0:window)
+│   ├── plugin_tray/           # 可选系统托盘演示插件 (web0:tray)
+│   ├── web0_cfg/              # web0.nt (serde_nt) 配置、10 目标、build_key 与 client.json 模型
+│   ├── web0_icon/             # 纯 Rust SVG 智能裁剪与 5 端图标/产品图生成
+│   ├── web0_engine/           # 预构建引擎镜像缓存、校验、源码重编桥接与打包
+│   ├── web0_pack/             # 5 端组包签名、静态薄壳生成与 Docker + zigbuild 混合调度
+│   └── web0_cli/              # 基于 clap_args 的统一脚手架与打包 CLI (web0)
 └── issue/                      # 开发规划总纲与任务卡片
 ```
 
@@ -81,8 +93,14 @@ web0/
 1. `web0-plugin-sys`（`crate/web0_plugin_sys`）：只有 `#[repr(C)]` 的类型、两张函数表与状态码，与 `embed/include/web0_plugin.h` 逐字段对应。不依赖其它 crate。
 2. `web0-plugin`（`crate/web0_plugin`）：安全封装，含 `Env`、值、缓冲、句柄、异步、错误，以及测试用的假宿主。只依赖 `web0-plugin-sys`，不依赖 serde 与 tokio。
 3. `web0-plugin-derive`（`crate/web0_plugin_derive`）：过程宏，只依赖 `web0-plugin`。
-4. `plugin_example`（`crate/plugin_example`）：示例插件，同时是宿主测试的测试插件。
-5. 客户端与插件宿主是 C++，在 GN 构建图里，不经 Rust。脚本遵守 `./skill/js.md`，Rust 遵守 `./skill/rust.md`，代码注释用英文。
+4. `plugin_example`（`crate/plugin_example`）：示例插件，同时是宿主测试的测试插件；`plugin_window`（`crate/plugin_window`）为随包内置窗口插件 `web0:window`；`plugin_tray`（`crate/plugin_tray`）为可选系统托盘演示插件 `web0:tray`，三者均基于同一套 `web0-plugin` SDK。
+5. 脚手架与打包工具链（5 个 crate，收口面向应用开发者的全流程，零 Bun 依赖）：
+   - `web0-cfg`（`crate/web0_cfg`）：只负责 NestedText `web0.nt`（`serde_nt`）、10 个跨端目标枚举（`strum`）、`build_key` 与 `client.json`（`sonic-rs`）生成，不依赖图形库与网络库；
+   - `web0-icon`（`crate/web0_icon`）：基于 `web0-cfg` 与 `resvg`/`tiny-skia`，纯 Rust 完成 SVG 裁剪与 5 端图标/自定义产品图生成；
+   - `web0-engine`（`crate/web0_engine`）：基于 `web0-cfg`，管理预构建引擎镜像缓存/校验、本地 `--engine-dir` 与 `rebuild` 源码重编桥接；
+   - `web0-pack`（`crate/web0_pack`）：编排 `web0-cfg` / `web0-icon` / `web0-engine`，负责 5 端打包签名、静态壳生成与 `docker` + `cargo-zigbuild` 混合调度；
+   - `web0-cli`（`crate/web0_cli`，二进制 `web0`）：基于 `clap_args` 串联上述各层并内嵌 `template/` 模板。
+6. 客户端与插件宿主是 C++，在 GN 构建图里，不经 Rust。仓库内部维护 Chromium（同步、打补丁、GN/Ninja、升级、基准）保留在 Bun `script/`；面向最终用户的脚手架、插件构建、图标裁剪与 5 端打包统一收口到 Rust `web0` CLI。脚本遵守 `./skill/js.md`，Rust 遵守 `./skill/rust.md`，代码注释用英文。页面与插件开发全程纯 JS（不用 TS），构建时产出 JSDoc `.js` 存根供编辑器补全。
 
 ## 四、原子化特性总矩阵
 
@@ -169,23 +187,24 @@ web0/
 ## 五、构建流程与 build_key
 
 1. 确定性 `build_key`：`<chromium_ver>-<target_triple>-<sha256_12(sorted_features)>`。参与散列的是全部激活特性去掉预设与 `macos-private-api`，去重排序后以逗号连接；`<chromium_ver>` 取 `engine/chromium.ver` 钉的发行 tag。由 `script/gnGen.js` 计算，测试向量钉在 `script/build_key_vector.json`。
-2. 三步构建：`bun script/chromiumSync.js --init --sync` 拉源码并建软链；`bun patch.js --apply` 按锚点打补丁；`bun script/build.js --features <列表>` 生成 `args.gn`、跑 `gn gen` 与 `ninja`，两个工具都取源码树自带的版本（0201）。没有预构建产物，每个开发者从源码构建，输出目录按 `build_key` 隔离，同一特性组合增量编译。
-3. `args.gn` 由四部分组成：共享基线与永久剔除清单（`script/lib/baseGn.js`，0401）、每个特性一条 `web0_*`、挂载行 `root_extra_deps`、按目标平台生效的参数。`use_thin_lto` 不写，客户端由 GN 做最终链接，取上游 official 构建的默认值。
-4. 平台约束在生成前执行：目标是 iOS 而激活特性含 `jit`，以数值错误码终止，`jit-baseline` 蕴含 `jit` 所以一并被拒；`wasm` 开而没有 TurboFan 时自动加 `v8_enable_drumbrake`。
-5. 补丁常驻，特性开关只改 `args.gn`，不按特性重新打补丁。同步会清掉补丁，所以每次同步之后都要重新 `--apply`。
+2. 仓库内三步构建：`bun script/chromiumSync.js --init --sync` 拉源码并建软链；`bun patch.js --apply` 按锚点打补丁；`bun script/build.js --features <列表>` 生成 `args.gn`、跑 `gn gen` 与 `ninja`，两个工具都取源码树自带的版本（0201）。输出目录按 `build_key` 隔离，同一特性组合增量编译。
+3. 应用脚手架三模式（P14）：面向应用开发者提供 `dylib`（预构建引擎动态库 + 插件动态库）、`static`（预构建引擎静态库 + 插件静态直连编成单文件可执行程序）与 `rebuild`（源码按 `web0.nt` 原子特性裁剪重编引擎）三种模式；预构建引擎支持本地缓存、可配远端镜像、`--engine-dir` 本地目录与 `web0 engine pack` 自建分发包；交叉编译提供基于 `ghcr.io/rust-cross/cargo-zigbuild:latest` 叠加 `cargo-xwin` 与 Android NDK 的混合容器模板（macOS 宿主机本机出 macOS/iOS，Linux/Win/Android 走容器）。
+4. `args.gn` 由四部分组成：共享基线与永久剔除清单（`script/lib/baseGn.js`，0401）、每个特性一条 `web0_*`、挂载行 `root_extra_deps`、按目标平台生效的参数。`use_thin_lto` 不写，客户端由 GN 做最终链接，取上游 official 构建的默认值。
+5. 平台约束在生成前执行：目标是 iOS 而激活特性含 `jit`，以数值错误码终止，`jit-baseline` 蕴含 `jit` 所以一并被拒；`wasm` 开而没有 TurboFan 时自动加 `v8_enable_drumbrake`。
+6. 补丁常驻，特性开关只改 `args.gn`，不按特性重新打补丁。同步会清掉补丁，所以每次同步之后都要重新 `--apply`。
 
 ## 六、五平台对照
 
-| 平台 | 客户端形态 | 窗口宿主 | 合成路径 | 插件库形态 |
-|---|---|---|---|---|
-| macOS | app bundle | `views::Widget` 承载 `WebContentsView` | IOSurface 加 CAMetalLayer 加 Dawn Metal | `.dylib`；启用 Hardened Runtime 且加载第三方签名的库时，要 `disable-library-validation` 授权 |
-| Windows | `web0.exe` 加资源 | `views::Widget` | DirectComposition 加 Dawn D3D | `.dll` |
-| Linux | `web0` 加资源 | `views::Widget`，X11 会话，Wayland 待定 | dmabuf 加 Dawn Vulkan | `.so` |
-| Android | APK：一个 Activity 加 `libclient.so` | `ui::ViewAndroid` 加 SurfaceControl | SurfaceControl 直连 Viz | `lib/<abi>/` 下的 `.so`，随 APK 分发 |
-| iOS | App 包：UIKit 外壳加 Blink，无 JIT | `UIView` | Dawn Metal | 随包签名的 framework，不支持裸 `.dylib` |
+| 平台 | 客户端形态 | 窗口宿主 | 合成路径 | 插件库形态 | 窗口形态与托盘（P13） |
+|---|---|---|---|---|---|
+| macOS | app bundle | `views::Widget` 承载 `WebContentsView` | IOSurface 加 CAMetalLayer 加 Dawn Metal | `.dylib`；启用 Hardened Runtime 且加载第三方签名的库时，要 `disable-library-validation` 授权 | 多窗口、无边框、透明、置顶、穿透、拖拽；托盘 `NSStatusItem` |
+| Windows | `web0.exe` 加资源 | `views::Widget` | DirectComposition 加 Dawn D3D | `.dll` | 多窗口、无边框、透明（不可缩放）、置顶、不进任务栏、穿透、拖拽；托盘 `Shell_NotifyIconW` |
+| Linux | `web0` 加资源 | `views::Widget`，X11 会话，Wayland 部分受限 | dmabuf 加 Dawn Vulkan | `.so` | X11 支持全部桌面形态；Wayland 不支持全局坐标/置顶/穿透；托盘 D-Bus `StatusNotifierItem` |
+| Android | APK：一个 Activity 加 `libclient.so` | `ui::ViewAndroid` 加 SurfaceControl | SurfaceControl 直连 Viz | `lib/<abi>/` 下的 `.so`，随 APK 分发 | 单 Activity 窗口；不支持桌面级置顶/穿透/托盘，显式拒返 |
+| iOS | App 包：UIKit 外壳加 Blink，无 JIT | `UIView` | Dawn Metal | 随包签名的 framework，不支持裸 `.dylib` | 多 scene（iPad）；不支持桌面级置顶/穿透/托盘，显式拒返 |
 
 - 单进程必须同时做两件事：命令行加 `--single-process`，并显式调 `RenderProcessHost::SetRunRendererInProcess(true)`。GPU 随之成为同进程的独立线程，不需要 `--in-process-gpu`。
-- 单进程不是单线程。渲染器在独立的 `Chrome_InProcRendererThread` 上，worker 各有自己的线程与 isolate。插件的函数在渲染线程或 worker 线程上被调，后台线程回到 JS 线程靠任务投递。
+- 单进程不是单线程，但多窗口共享同一渲染线程：渲染器在独立的 `Chrome_InProcRendererThread` 上，所有窗口的页面 JS 与布局共用这条渲染线程（一个窗口的死循环会阻塞其它窗口），仅 worker 各有自己的线程与 isolate。插件的函数在渲染线程或 worker 线程上被调，后台线程与 UI 线程（窗口、托盘）回到 JS 线程靠异步任务投递，重计算放 Web Worker 或 `env.spawn_blocking`。
 - 退出顺序：先销毁全部 `WebContents`，再 `BrowserMainRunner::Shutdown()`，最后 `ContentMainRunner::Shutdown()`。`ShutDownInProcessRenderer()` 要求此时只剩一个渲染器 host（`./engine/src/content/browser/renderer_host/render_process_host_impl.cc:1860`）。
 - 自定义 scheme 走 `ContentClient::AddAdditionalSchemes`（`./engine/src/content/public/common/content_client.h:168`），content 在初始化内自动注册并锁定，页面因此持有真实 `Origin`。
 - 上游把单进程定位为测试与调试模式，Chrome 与 Android WebView 的正式产品都是多进程。
@@ -198,7 +217,7 @@ web0/
 3. 幂等状态记在 `engine/patch_state.json`：按规则保存打补丁前后的文件 SHA-256 与源码 tag，新增文件的 `before` 与删除文件的 `after` 记为 `null`。不在源码里留标记注释，格式化器会把它清掉。
 4. `--check` 把每条规则判为未打、已打或漂移，整棵树必须全未打或全已打；漂移立即返回非零错误码并打印文件、锚点、实际命中次数与上下文。指纹对不上时靠补丁痕迹判定：`replace` 看 `with` 是否在文件里，`insert` 与 `wrapGuard` 看锚点旁边是否已有插入文本或条件编译行，`remove` 不留痕迹则看文件相对 git HEAD 是否有改动。`--apply` 先在内存里跑完全部规则再统一写入；`--revert` 按 `patch_state.json` 记录的路径 `git checkout` 并删除新建文件。
 5. 被补丁的上游文件可以 `import("//web0/web0.gni")`，所以 `web0.gni` 只放 `declare_args`。`//base` 与 `//v8` 不能依赖 `//web0` 的头文件，这两处的 C++ 补丁由被补丁的 `BUILD.gn` 加一个预处理宏来控制（1101）。
-6. 升级流水线：`script/chromiumBump.js` 查最新 Stable tag，更新 submodule 与 `chromium.ver`，`gclient sync`，跑 `bun patch.js --check`，修漂移规则后 `--apply`，跑通三个预设的构建与回归后合并。
+6. 升级流水线：`script/chromiumBump.js` 查最新 Stable tag，更新 `chromium.ver`，`gclient sync`，跑 `bun patch.js --check`，修漂移规则后 `--apply`，跑通三个预设的构建与回归后合并。
 
 ## 八、已核实的不成立假设
 
@@ -219,13 +238,12 @@ web0/
 13. `gn gen` 通过不代表参数生效：没声明的参数只得到一句警告，退出码仍是 0，而且一次只报第一个；声明的参数也可能动不了产物，比如 `enable_trace_logging` 全仓无人读取。核对要看 `gn args --list` 与构建闭包。
 14. `media_use_ffmpeg` 不能单独关：`./engine/src/media/media_options.gni:213` 断言它离不开 Symphonia 解码器，`media_use_symphonia` 得一起关。
 15. `wasm` 不能只靠参数关：`v8_enable_webassembly = false` 之后 V8 不编译 WebAssembly 的 JS 胶水（`./engine/src/v8/BUILD.gn:7117` 在开关之内），Blink 的脚本流式加载器却无条件引用 `v8::WasmModuleCompilation`（`./engine/src/third_party/blink/renderer/bindings/core/v8/script_streamer.cc:1880`），链接报未定义符号（2026-12-08 实测）。
-16. V8 快速调用的旧资料不适用于本版：`FastApiCallbackOptions` 没有 `fallback`（`./engine/src/v8/include/v8-fast-api-calls.h:461`）；TypedArray 与 ArrayBuffer 不再直接支持（`./engine/src/v8/include/v8-fast-api-calls.h:223`）；返回值不能是 JS 对象（`./engine/src/v8/include/v8-fast-api-calls.h:514`）；Maglev 不支持快速调用。
-17. `v8::External` 没有终结器（`./engine/src/v8/include/v8-external.h:52`），不能拿它承载 Rust 数据的寿命。
+16. V8 快速调用的旧资料不适用于本版：`FastApiCallbackOptions` 没有 `fallback`（`./engine/src/v8/include/v8-fast-api-calls.h:461`）；TypedArray 与 ArrayBuffer 不再直接支持（`./engine/src/v8/include/v8-fast-api-calls.h:223`）；返回值不能是 JS 对象（`./engine/src/v8/include/v8-fast-api-calls.h:514`），因此 `async fn`（返回 Promise）不能走快速路径；Maglev 不支持快速调用。另外在 Turboshaft 降级路径（`./engine/src/v8/src/compiler/turboshaft/fast-api-call-lowering-reducer.h:120`）中，参数类型不符在进入 C 函数前就回退慢路径，而一旦进入快速入口并抛出异常则直接 `PropagateException`，**不再回退调用慢路径**，不存在副作用执行两次的风险。
+17. `v8::External` 没有终结器（`./engine/src/v8/include/v8-external.h:52`），不能拿它承载 Rust 数据的寿命；跨语言回调防环靠 `v8::Private`（`./engine/src/v8/include/v8-object.h:49`）挂回 JS 对象私有槽，外部内存压力靠 `v8::ExternalMemoryAccounter`（`./engine/src/v8/include/v8-external-memory-accounter.h:38`）。
 18. iOS 上不开 JIT 是用自己内核的必要条件，不是全部：`//content` 与 V8 在 iPhoneOS 上链接 BrowserEngineKit（`./engine/src/content/browser/BUILD.gn:2855`、`./engine/src/v8/BUILD.gn:5998`），视图基类、文本输入、按键、上屏与消息泵都依附它，去掉它们要补丁（1101）。部署目标只决定 V8 的代码页写保护是否编入（`./engine/src/v8/src/base/build_config.h:46`），与这几个框架无关。
 19. `websocket` 也不能只靠参数关：`enable_websockets = false` 之后 `//net` 不再编译 `server/` 下的 HTTP 服务端（`./engine/src/net/BUILD.gn:1969` 在开关之内），`//content` 无条件编入的 DevTools HTTP 处理器（`./engine/src/content/browser/BUILD.gn:817`）却整个建立在 `net::HttpServer` 上，链接时这一族的 19 个符号全部未定义（2026-12-08 实测）。`devtools` 特性只裁前端资源（0606），解不开这条依赖。
 20. 构建工具不能混用：`third_party/depot_tools/ninja` 是包装脚本，找不到树内的 CIPD 版就回退到 PATH 上的 ninja。Homebrew 版 1.13.2 写的 `.ninja_log` 是 v7，树内 `third_party/ninja/ninja` 1.12.1 写的是 v6，日志版本对不上时新版本把旧日志整个丢弃，每个目标都查不到命令行记录，一次增量构建变成 41395 步的全量重编（2026-12-08 实测）。构建命令固定用 `engine/src/third_party/ninja/ninja`。
-21. 关掉递归进子模块的开关不能随仓库分发：`fetchRecurseSubmodules = false` 写进 `.gitmodules`，对 `git fetch` 与 `git pull` 都不起作用。有效的只有父仓库本地配置里的 `fetch.recurseSubmodules` 与命令行的 `--no-recurse-submodules`（2026-12-08 用 git 2.56.0 在临时仓库实测，八种配置各一份全新克隆）。默认的按需递归会伤到浅检出的源码树：取回的提交指向一个本地没有的子模块指针时，git 去 Chromium 的远端取它。`./init.sh` 与 `chromiumSync.js --init` 负责写这条本地配置。
-22. `bun test` 不能带目录过滤：位置参数是子串匹配，源码树同步之后 `script/`、`tool/`、`patch/` 会扫进 Chromium 自带的测试文件，一次多出 71 个假失败。测试入口只有 `./test.sh`，它带 `--path-ignore-patterns='engine/**'`。
+21. `bun test` 不能带目录过滤：位置参数是子串匹配，源码树同步之后 `script/`、`tool/`、`patch/` 会扫进 Chromium 自带的测试文件，一次多出 71 个假失败。测试入口只有 `./test.sh`，它带 `--path-ignore-patterns='engine/**'`。
 
 ## 九、能力归类
 

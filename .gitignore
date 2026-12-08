@@ -6,12 +6,12 @@ target/
 /sh/
 /skill/*
 
-# engine: the contents of the Chromium tree (a submodule, patch.js works
-# inside it and only its HEAD reaches this repository), build output, the
+# engine: the Chromium tree is a checkout of the release tag named by
+# engine/chromium.ver, script/chromiumSync.js fetches it; build output, the
 # state of patch.js and what gclient writes next to .gclient: its
 # bookkeeping files, the package cache, the GCS index and the quarantine of a
 # failed sync
-/engine/src/**
+/engine/src/
 /engine/out/
 /engine/patch_state.json
 /engine/.gclient_*

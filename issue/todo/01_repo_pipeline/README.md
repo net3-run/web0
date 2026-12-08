@@ -9,4 +9,4 @@
 | 0103 | [Chromium 源码同步与子仓挂载](../../reviewed/01_repo_pipeline/0103_chromium_fork_sync.md) | 0101 |
 | 0104 | [特征自动打补丁引擎 patch.js](../../reviewed/01_repo_pipeline/0104_patch_engine.md) | 无 |
 | 0105 | [特性到 build_key 与 args.gn 生成器](../../reviewed/01_repo_pipeline/0105_gn_feature_gen.md) | 0101, 0102 |
-| 0106 | [工作区重组：删三层封装，特性表成唯一来源](./0106_workspace_restructure.md) | 0105 |
+| 0106 | [工作区重组：删三层封装，特性表成唯一来源](../../done/01_repo_pipeline/0106_workspace_restructure.md) | 0105 |
