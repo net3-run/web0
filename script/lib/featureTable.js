@@ -1,6 +1,6 @@
 // The single source from a feature to the Chromium build. Later cards
 // extend `FEATURE_LI`, `PRESET_LI`, `IMPLY_LI` and `LINK_LI`;
-// `tool/featureMatrixCheck.js` keeps the feature and preset names equal to
+// `tool/lib/featureCheck.js` keeps the feature and preset names equal to
 // `issue/index.md`.
 //
 // An entry of `FEATURE_LI`:
@@ -225,8 +225,9 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       module: 'patch/blinkMisc.js'
     },
     // SwiftShader, the software fallback of the GPU stack. The desktop
-    // platforms cannot switch it off without a patch, see script/baseGn.js;
-    // where upstream has it off the feature waits for a switch as well.
+    // platforms cannot switch it off without a patch, see
+    // script/lib/baseGn.js; where upstream has it off the feature waits for
+    // a switch as well.
     {
       feature: 'software-gpu',
       tier: TIER_A,
@@ -372,7 +373,7 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
     },
     // The Chrome targets that the root build always loads on a desktop assert
     // both flags, and the print preview needs the PDF viewer, so neither can
-    // be switched off from here yet: see script/baseGn.js. Upstream has both
+    // be switched off from here yet: see script/lib/baseGn.js. Upstream has both
     // off on iOS and Android, the derived switches follow them there.
     {
       feature: 'pdf',
@@ -640,4 +641,14 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
     ['push', ['service-worker']],
     ['background-sync', ['service-worker']],
     ['jit-baseline', ['jit']]
-  ]
+  ],
+  // What a feature pulls in: the members of its preset and the features an
+  // implication name, one map for both.
+  FEATURE_MAP = new Map([...PRESET_LI, ...IMPLY_LI]),
+  // The feature names of a feature table, its presets among them, and the
+  // features iOS refuses in it.
+  nameLi = (table_li) => table_li.map((entry) => entry.feature),
+  presetNameLi = (table_li) =>
+    table_li.filter((entry) => entry.is_preset).map((entry) => entry.feature),
+  iosBanNameLi = (table_li) =>
+    table_li.filter((entry) => entry.is_ios_ban).map((entry) => entry.feature)

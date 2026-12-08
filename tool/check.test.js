@@ -1,21 +1,31 @@
-import { afterEach, expect, test } from 'bun:test'
-import cmdRun from './lib/cmdRun.js'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { expect, test } from 'bun:test'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import read from '@1-/read'
-import { cardScan, HEAD_KEY_LI, SECTION_LI } from './issueCard.js'
-import { planCheck, summaryCheck } from './issuePlanCheck.js'
-import { issueRefCheck, scanRef } from './issueRefCheck.js'
+import { ISSUE_DIR } from '../lib/path.js'
+import { scriptRun, testOf } from '../lib/test.js'
+import { HEAD_KEY_LI, SECTION_LI, cardScan } from './lib/issueCard.js'
+import { planCheck, summaryCheck } from './lib/planCheck.js'
+import { issueRefCheck, refScan } from './lib/refCheck.js'
 import {
+  ERR_GNI_STALE,
   gniCheck,
+  gniCheckLi,
   implyCheck,
   presetCheck,
   tableCheck
-} from './featureMatrixCheck.js'
-import { FEATURE_LI, IMPLY_LI, PRESET_LI } from '../script/featureTable.js'
-import { flagGniText, gniText } from '../script/gnGen.js'
+} from './lib/featureCheck.js'
+import { GNI_LI } from '../script/lib/gnArg.js'
+import {
+  FEATURE_LI,
+  IMPLY_LI,
+  PRESET_LI,
+  iosBanNameLi,
+  nameLi,
+  presetNameLi
+} from '../script/lib/featureTable.js'
 
-const tmp_li = [],
+const tmpMake = testOf(),
   // A card is given as [file name without extension, dependency text, extra
   // lines, header keys]; every other part of the format is filled in as valid.
   cardText = (name, dep_text = '无', extra_li = [], key_li = HEAD_KEY_LI) =>
@@ -32,8 +42,7 @@ const tmp_li = [],
       ''
     ].join('\n'),
   setup = async (prefix, tree_li) => {
-    const base = await mkdtemp(prefix)
-    tmp_li.push(base)
+    const base = await tmpMake(prefix)
     for (const [state, dir_name, card_li] of tree_li) {
       const dir = join(base, 'issue', state, dir_name)
       await mkdir(dir, { recursive: true })
@@ -94,7 +103,7 @@ const tmp_li = [],
     '| 预设 | 包含 |',
     '|---|---|',
     '| `preset-minimal` | `jit` |',
-    '| `preset-standard` | `jit`、`preset-minimal`、`svg` |',
+    '| `preset-standard` | `jit`、`preset-minimal`、`jit-baseline` |',
     '<!-- preset:end -->',
     ''
   ].join('\n'),
@@ -105,15 +114,10 @@ const tmp_li = [],
   ],
   PRESET_FIX_LI = [
     ['preset-minimal', ['jit']],
-    ['preset-standard', ['preset-minimal', 'svg']]
+    ['preset-standard', ['preset-minimal', 'jit-baseline']]
   ],
   CARD_LI = [{ id: '0403' }, { id: '0501' }],
   codeLi = (err_li) => err_li.map(([code]) => code)
-
-afterEach(async () => {
-  for (const dir of tmp_li) await rm(dir, { recursive: true, force: true })
-  tmp_li.length = 0
-})
 
 test('planCheck accepts cards across states', async () => {
   const base = await setup('/tmp/blink-plan-', VALID_TREE_LI)
@@ -165,7 +169,7 @@ test('summaryCheck follows the tree, then reports a stale count and row', async 
   expect(codeLi(err_li)).toEqual([7, 8])
 })
 
-test('scanRef tells a broken reference from a pending local path', async () => {
+test('refScan tells a broken reference from a pending local path', async () => {
   const base = await setup('/tmp/blink-ref-', VALID_TREE_LI),
     root_dir = join(base, 'repo'),
     ref_dir = join(base, 'git'),
@@ -178,7 +182,7 @@ test('scanRef tells a broken reference from a pending local path', async () => {
     writeFile(join(root_dir, 'issue', 'index.md'), 'ok')
   ])
   // Without the source tree its paths wait for the sync.
-  const before = await scanRef(
+  const before = await refScan(
     '- `./engine/src/soon.cc`\n',
     root_dir,
     join(root_dir, 'issue')
@@ -190,7 +194,7 @@ test('scanRef tells a broken reference from a pending local path', async () => {
   })
   await mkdir(src_dir, { recursive: true })
   await writeFile(join(src_dir, 'a.cc'), 'x\ny\n')
-  const { bad_li, pending_li, total } = await scanRef(
+  const { bad_li, pending_li, total } = await refScan(
     [
       '- `../git/v8/a.cc:2`',
       '- `../git/v8/a.cc:3`',
@@ -295,24 +299,35 @@ test('tableCheck ties the feature table to the matrix of index.md', () => {
 })
 
 test('presetCheck ties PRESET_LI to the preset table of index.md', () => {
-  expect(presetCheck(INDEX_MD, PRESET_FIX_LI, new Set())).toEqual([])
+  const name_set = new Set(['jit', 'jit-baseline', 'preset-minimal']),
+    preset_set = new Set(['preset-minimal'])
+  expect(presetCheck(INDEX_MD, PRESET_FIX_LI, [], new Set(), name_set)).toEqual(
+    []
+  )
   // A member the expansion does not produce.
   expect(
     presetCheck(
-      INDEX_MD.replace('`jit`、`preset-minimal`、`svg`', '`preset-minimal`'),
+      INDEX_MD.replace(
+        '`jit`、`preset-minimal`、`jit-baseline`',
+        '`preset-minimal`'
+      ),
       PRESET_FIX_LI,
-      new Set()
+      [],
+      new Set(),
+      name_set
     )
   ).toEqual([[5, 'preset-standard', 'the members differ']])
   // A preset of the table the matrix does not have, and the reverse.
   expect(
     presetCheck(
       INDEX_MD.replace(
-        '| `preset-standard` | `jit`、`preset-minimal`、`svg` |\n',
+        '| `preset-standard` | `jit`、`preset-minimal`、`jit-baseline` |\n',
         ''
       ),
       PRESET_FIX_LI,
-      new Set()
+      [],
+      new Set(),
+      name_set
     ).map(([, name]) => name)
   ).toEqual(['preset-standard'])
   expect(
@@ -322,21 +337,89 @@ test('presetCheck ties PRESET_LI to the preset table of index.md', () => {
         '| `preset-small` | `svg` |\n<!-- preset:end -->'
       ),
       PRESET_FIX_LI,
-      new Set()
+      [],
+      new Set(),
+      name_set
     )
   ).toEqual([[5, 'preset-small', 'the matrix names it, the table does not']])
   // A preset must not expand into a feature iOS refuses.
-  expect(presetCheck(INDEX_MD, PRESET_FIX_LI, new Set(['jit']))).toEqual([
+  expect(
+    presetCheck(INDEX_MD, PRESET_FIX_LI, [], new Set(['jit']), name_set)
+  ).toEqual([
     [6, 'preset-minimal', 'expands into jit'],
     [6, 'preset-standard', 'expands into jit']
   ])
+  // The implications close before the check: jit-baseline pulls the JIT in.
+  expect(
+    presetCheck(
+      INDEX_MD.replace(
+        '| `preset-minimal` | `jit` |',
+        '| `preset-minimal` | `jit-baseline` |'
+      ),
+      [['preset-minimal', ['jit-baseline']], PRESET_FIX_LI[1]],
+      [['jit-baseline', ['jit']]],
+      new Set(['jit']),
+      name_set
+    )
+  ).toEqual([
+    [6, 'preset-minimal', 'expands into jit'],
+    [6, 'preset-standard', 'expands into jit']
+  ])
+  // A member that is neither a feature nor a preset of the table.
+  expect(
+    presetCheck(
+      INDEX_MD.replace(
+        '| `preset-standard` | `jit`、`preset-minimal`、`jit-baseline` |',
+        '| `preset-standard` | `jit`、`preset-minimal`、`nope` |'
+      ),
+      [
+        ['preset-minimal', ['jit']],
+        ['preset-standard', ['preset-minimal', 'nope']]
+      ],
+      [],
+      new Set(),
+      name_set
+    )
+  ).toEqual([[9, 'preset-standard', 'nope is not in the table']])
+  // A preset named twice in the table.
+  expect(
+    presetCheck(
+      INDEX_MD,
+      [...PRESET_FIX_LI, PRESET_FIX_LI[0]],
+      [],
+      new Set(),
+      name_set
+    )
+  ).toEqual([[5, 'preset-minimal', 'is listed twice in the table']])
 })
 
-test('implyCheck reports unknown features and cycles', () => {
-  const name_set = new Set(['jit', 'jit-baseline'])
-  expect(implyCheck([['jit-baseline', ['jit']]], name_set)).toEqual([])
-  expect(implyCheck([['jit-baseline', ['jit', 'nope']]], name_set)).toEqual([
-    [7, 'jit-baseline -> jit, nope', 'not a feature: nope']
+test('implyCheck reports unknown features, preset names, duplicates and cycles', () => {
+  const name_set = new Set(['jit', 'jit-baseline', 'preset-minimal']),
+    preset_set = new Set(['preset-minimal'])
+  expect(implyCheck([['jit-baseline', ['jit']]], name_set, preset_set)).toEqual(
+    []
+  )
+  expect(
+    implyCheck([['jit-baseline', ['jit', 'nope']]], name_set, preset_set)
+  ).toEqual([[7, 'jit-baseline -> jit, nope', 'not a feature: nope']])
+  // An implication on a preset would shadow the members of the preset in
+  // the expansion map of gnGen.js.
+  expect(
+    implyCheck([['jit-baseline', ['preset-minimal']]], name_set, preset_set)
+  ).toEqual([[7, 'jit-baseline', 'names the preset preset-minimal']])
+  // A feature named twice, the second entry would silently win.
+  expect(
+    implyCheck(
+      [
+        ['jit-baseline', ['jit']],
+        ['jit-baseline', ['preset-minimal']]
+      ],
+      name_set,
+      preset_set
+    )
+  ).toEqual([
+    [7, 'jit-baseline', 'is named twice'],
+    [7, 'jit-baseline', 'names the preset preset-minimal']
   ])
   expect(
     implyCheck(
@@ -344,44 +427,37 @@ test('implyCheck reports unknown features and cycles', () => {
         ['jit-baseline', ['jit']],
         ['jit', ['jit-baseline']]
       ],
-      name_set
+      name_set,
+      preset_set
     ).map(([code, what]) => what)
   ).toEqual(['jit-baseline', 'jit'])
 })
 
 test('the real matrix, the presets and the gni of the repo agree', async () => {
-  const root_dir = resolve(import.meta.dirname, '..'),
-    index_md = await read(join(root_dir, 'issue', 'index.md')),
-    card_li = await cardScan(join(root_dir, 'issue')),
-    ios_ban_set = new Set(
-      FEATURE_LI.filter((entry) => entry.is_ios_ban).map(
-        (entry) => entry.feature
-      )
-    ),
-    name_set = new Set(FEATURE_LI.map((entry) => entry.feature))
-  expect(tableCheck(index_md, FEATURE_LI, card_li)).toEqual([])
-  expect(presetCheck(index_md, PRESET_LI, ios_ban_set)).toEqual([])
-  expect(implyCheck(IMPLY_LI, name_set)).toEqual([])
-  // The generated files on disk are what the table generates.
-  const gni_path = join(root_dir, 'embed', 'blink_wv.gni'),
-    flag_gni_path = join(root_dir, 'embed', 'blink_wv_flag.gni')
+  const index_md = await read(join(ISSUE_DIR, 'index.md')),
+    name_set = new Set(nameLi(FEATURE_LI))
+  expect(tableCheck(index_md, FEATURE_LI, await cardScan())).toEqual([])
   expect(
-    await Promise.all(
-      [
-        [gni_path, gniText],
-        [flag_gni_path, flagGniText]
-      ].map(async ([path, of]) => gniCheck(path, await read(path), of))
+    presetCheck(
+      index_md,
+      PRESET_LI,
+      IMPLY_LI,
+      new Set(iosBanNameLi(FEATURE_LI)),
+      name_set
     )
-  ).toEqual([[], []])
+  ).toEqual([])
+  expect(
+    implyCheck(IMPLY_LI, name_set, new Set(presetNameLi(FEATURE_LI)))
+  ).toEqual([])
+  // The generated files on disk are what the table generates.
+  expect(await gniCheckLi()).toEqual([])
+  const [gni_path, gniText] = GNI_LI[0]
   expect(gniCheck(gni_path, '', gniText)).toEqual([
-    8,
+    ERR_GNI_STALE,
     gni_path,
     'run bun script/gnGen.js --gni'
   ])
   // The command line joins the lists into its report.
-  const [code, out] = await cmdRun(
-    [process.execPath, join(root_dir, 'tool/featureMatrixCheck.js')],
-    root_dir
-  )
+  const [code, out] = await scriptRun('tool/featureMatrixCheck.js')
   expect([code, out.trim()]).toEqual([0, 'feature: errors 0'])
 })

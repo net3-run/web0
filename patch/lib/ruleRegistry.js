@@ -11,7 +11,8 @@ import {
 
 // Patch modules in the order their rules apply; a module exports `rule_li`.
 // Rules of one file anchor on the result of the rules before them.
-export const MODULE_LI = ['buildMount.js'],
+
+const MODULE_LI = ['buildMount.js'],
   ID_RE = /^[a-z][a-z0-9_]*$/,
   // A build file leaves the tree only when the rule says `force: true`.
   KEEP_EXT_RE = /\.(gni?|grd|grdp|isolate|pydeps)$/,
@@ -19,14 +20,15 @@ export const MODULE_LI = ['buildMount.js'],
     OP_LI.filter((op) => op !== OP_ADD && op !== OP_REMOVE_FILE)
   ),
   WITH_OP_SET = new Set([OP_REPLACE, OP_INSERT_BEFORE, OP_INSERT_AFTER]),
-  ERR_RULE = 2, // a rule is malformed
   isInside = (path) =>
     typeof path === 'string' &&
     path.length > 0 &&
     !path.startsWith('/') &&
     !path.split('/').includes('..'),
   isAnchor = (anchor) =>
-    typeof anchor === 'string' ? anchor.length > 0 : anchor instanceof RegExp,
+    typeof anchor === 'string' ? anchor.length > 0 : anchor instanceof RegExp
+
+export const ERR_RULE = 2, // a rule is malformed
   ruleCheck = (rule_li) => {
     const err_li = [],
       id_set = new Set(),

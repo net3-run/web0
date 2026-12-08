@@ -1,5 +1,5 @@
-// The `args.gn` lines every feature set shares. `script/gnGen.js` puts them
-// together with the lines of the features.
+// The `args.gn` lines every feature set shares. `script/lib/gnArg.js` puts
+// them together with the lines of the features.
 
 // An official build rewrites `chrome_pgo_phase` and a Chromium build that is
 // not official turns `dcheck_always_on` on, so both are written out.

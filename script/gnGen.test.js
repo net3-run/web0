@@ -1,27 +1,29 @@
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
-import { afterEach, expect, test } from 'bun:test'
+import { chmod, mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { expect, test } from 'bun:test'
 import read from '@1-/read'
-import cmdRun from '../tool/lib/cmdRun.js'
+import reach from '../lib/graph.js'
+import { scriptRun, testOf } from '../lib/test.js'
+import { ROOT } from '../lib/path.js'
 import {
   FEATURE_LI,
+  FEATURE_MAP,
   IMPLY_LI,
   LINK_LI,
   PRESET_LI,
   TIER_B,
   TIER_C
-} from './featureTable.js'
-import { BASE_LI, PURGE_LI } from './baseGn.js'
+} from './lib/featureTable.js'
+import { BASE_LI, PURGE_LI } from './lib/baseGn.js'
 import {
   argsLi,
   buildKey,
-  featureExpand,
   flagGniText,
   gniText,
   targetLi
-} from './gnGen.js'
+} from './lib/gnArg.js'
 
-const ROOT = resolve(import.meta.dirname, '..'),
+const tmpMake = testOf('/tmp/blink-gn-'),
   VER = '161.0.8207.0',
   MAC = 'aarch64-apple-darwin',
   KEY = '161.0.8207.0-aarch64-apple-darwin-091198ef58ba',
@@ -29,31 +31,18 @@ const ROOT = resolve(import.meta.dirname, '..'),
   VECTOR_LI = JSON.parse(
     await read(join(import.meta.dirname, 'build_key_vector.json'))
   ),
-  // Presets and implications come from the feature table.
-  FEATURE_MAP = Object.fromEntries([...PRESET_LI, ...IMPLY_LI]),
-  tmp_li = [],
   path_backup = process.env.PATH,
-  activeOf = (name_li) => featureExpand(name_li, FEATURE_MAP),
+  activeOf = (name_li) => reach(name_li, FEATURE_MAP),
   // The lines of `args.gn` after the baseline.
   linesOf = (name_li, triple = MAC) => {
     const [head_li, ...rest_li] = argsLi(targetLi(triple), activeOf(name_li))
     return rest_li
   },
   // `gnGen.js` on the command line, with the Chromium tag of the vectors.
-  run = async (...arg_li) =>
-    cmdRun(
-      [process.execPath, 'script/gnGen.js', '--ver', VER, ...arg_li],
-      ROOT
-    ),
+  run = (...arg_li) => scriptRun('script/gnGen.js', '--ver', VER, ...arg_li),
   // The same without the compiler cache of the host.
   cli = (...arg_li) => run('--no-cc-wrapper', ...arg_li),
   hasLine = (line_li, line) => line_li.includes(line)
-
-afterEach(async () => {
-  for (const dir of tmp_li) await rm(dir, { recursive: true, force: true })
-  tmp_li.length = 0
-  process.env.PATH = path_backup
-})
 
 test('build_key equals the pinned vectors', () => {
   for (const {
@@ -74,6 +63,13 @@ test('the build key has no link mode segment', () => {
   expect(key).toBe(VER + '-' + MAC + '-' + key.split('-').at(-1))
   expect(key.split('-').at(-1)).toMatch(/^[0-9a-f]{12}$/)
   expect(key.includes('static') || key.includes('dynamic')).toBe(false)
+})
+
+test('the build key skips every preset of the table', () => {
+  for (const [preset] of PRESET_LI)
+    expect(buildKey(VER, MAC, ['jit', preset])).toBe(
+      buildKey(VER, MAC, ['jit'])
+    )
 })
 
 test('a preset and an implication expand from the table', () => {
@@ -210,7 +206,7 @@ test('args.gn carries the baseline, the target and every feature argument', () =
   expect(hasLine(rest_li, 'v8_enable_webassembly = true')).toBe(true)
   // The purge, one build argument per feature, then the mount.
   const purge_at = rest_li.indexOf(
-      '# Off in every feature set, see script/baseGn.js.'
+      '# Off in every feature set, see script/lib/baseGn.js.'
     ),
     gni_at = rest_li.indexOf(
       '# The build arguments of blink_webview, see embed/blink_wv.gni.'
@@ -298,7 +294,7 @@ test('an argument follows its shape in the table', async () => {
         arg_li: [{ name: 'up_desktop', no_os_li: ['ios'] }]
       }
     ],
-    purgeHead = '# Off in every feature set, see script/baseGn.js.',
+    purgeHead = '# Off in every feature set, see script/lib/baseGn.js.',
     // What a platform gets of the purge.
     purgeOf = (line_li) =>
       line_li.slice(
@@ -314,7 +310,7 @@ test('an argument follows its shape in the table', async () => {
     run = (name_li, triple = MAC) => {
       const [head_li, ...rest_li] = argsLi(
         targetLi(triple),
-        featureExpand(name_li, {}),
+        reach(name_li, new Map()),
         feature_li,
         []
       )
@@ -614,8 +610,7 @@ test('the command line reports the build key and rejects what it does not know',
 })
 
 test('a run writes args.gn under its build key and names the compiler cache', async () => {
-  const base = await mkdtemp('/tmp/blink-gn-')
-  tmp_li.push(base)
+  const base = await tmpMake()
   // A gn of the host would fail on the empty source dir beside the output.
   await mkdir(join(base, 'bin'))
   process.env.PATH = join(base, 'bin')
@@ -644,8 +639,7 @@ test('a run writes args.gn under its build key and names the compiler cache', as
 })
 
 test('a missing source root skips the gn check even with a gn on PATH', async () => {
-  const base = await mkdtemp('/tmp/blink-gn-')
-  tmp_li.push(base)
+  const base = await tmpMake()
   const bin_dir = join(base, 'bin')
   await mkdir(bin_dir)
   // The check would fail the run if it ever reached this gn.
@@ -666,8 +660,7 @@ test('a missing source root skips the gn check even with a gn on PATH', async ()
 })
 
 test('gn checks the arguments once it generated the directory', async () => {
-  const base = await mkdtemp('/tmp/blink-gn-')
-  tmp_li.push(base)
+  const base = await tmpMake()
   const bin_dir = join(base, 'bin'),
     src_dir = join(base, 'src'),
     out_dir = join(base, 'out')

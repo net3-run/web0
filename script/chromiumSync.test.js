@@ -1,15 +1,17 @@
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readdir, readlink, rm } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
-import { afterEach, expect, test } from 'bun:test'
+import { chmod, mkdir, readdir, readlink, rm } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { expect, test } from 'bun:test'
 import read from '@1-/read'
 import write from '@3-/write'
-import cmdRun from '../tool/lib/cmdRun.js'
+import cmdRun from '../lib/cmd.js'
+import { ROOT } from '../lib/path.js'
+import { gitOf, scriptRun, testOf } from '../lib/test.js'
+import { ERR_OS, gclientText, stepLi, targetOsLi } from './lib/syncPlan.js'
 import {
   CHROMIUM_GIT,
   ERR_LINK,
   ERR_NO_GCLIENT,
-  ERR_OS,
   ERR_TAG,
   ERR_VER,
   OPT_INIT,
@@ -19,14 +21,11 @@ import {
   OPT_SYNC,
   OPT_TAG,
   gclientFind,
-  gclientText,
-  stepLi,
   syncRun,
-  tagCheck,
-  targetOsLi
-} from './chromiumSync.js'
+  tagCheck
+} from './lib/syncRun.js'
 
-const ROOT = resolve(import.meta.dirname, '..'),
+const tmpMake = testOf('/tmp/blink-sync-'),
   TAG = '161.0.8207.0',
   HOST_OS = { darwin: 'mac', linux: 'linux', win32: 'win' }[process.platform],
   TITLE_LI = [
@@ -36,33 +35,15 @@ const ROOT = resolve(import.meta.dirname, '..'),
     '[4/5] gclient runhooks',
     '[5/5] bootstrap depot_tools'
   ],
-  tmp_li = [],
   path_backup = process.env.PATH,
   // An `engine/` directory in the shape of the repository, outside of it.
   setup = async () => {
-    const base = await mkdtemp('/tmp/blink-sync-')
-    tmp_li.push(base)
+    const base = await tmpMake()
     const engine_dir = join(base, 'engine')
     await Promise.all([mkdir(base + '/embed'), mkdir(engine_dir)])
     await write(join(engine_dir, 'chromium.ver'), TAG + '\n')
     return { base, engine_dir, src_dir: join(engine_dir, 'src') }
-  },
-  gitOf =
-    (cwd) =>
-    async (...arg_li) => {
-      const [code, out] = await cmdRun(
-        ['git', '-c', 'user.name=t', '-c', 'user.email=t@t', ...arg_li],
-        cwd
-      )
-      expect(out).not.toContain('fatal')
-      return [code, out.trim()]
-    }
-
-afterEach(async () => {
-  for (const base of tmp_li) await rm(base, { recursive: true, force: true })
-  tmp_li.length = 0
-  process.env.PATH = path_backup
-})
+  }
 
 test('target_os is the host plus the extra systems', () => {
   expect(targetOsLi('mac', 'android, iOS ,android,,')).toEqual([
@@ -182,6 +163,30 @@ test('--init creates the source tree, the link and .gclient without a network', 
   expect(await gitOf(src_dir)('remote', 'get-url', 'origin')).toEqual([0, fork])
 })
 
+test('--init keeps fetch and pull out of the submodule', async () => {
+  const { base, engine_dir } = await setup(),
+    get = () =>
+      gitOf(base)('config', '--local', '--get', 'fetch.recurseSubmodules')
+  await gitOf(base)('init', '--quiet')
+  // Without the submodule the directory of `engine/` is no superproject.
+  expect(
+    await syncRun(engine_dir, [
+      [OPT_INIT, true],
+      [OPT_REMOTE, 'https://chromium.googlesource.com/chromium/src']
+    ])
+  ).toEqual([0, ''])
+  expect(await get()).toEqual([1, ''])
+  // With it, a run of `--init` writes the key, whatever the tree is.
+  await write(
+    join(base, '.gitmodules'),
+    '[submodule "engine/src"]\n\tpath = engine/src\n'
+  )
+  expect(await syncRun(engine_dir, [[OPT_INIT, true]])).toEqual([0, ''])
+  expect(await get()).toEqual([0, 'false'])
+  expect(await syncRun(engine_dir, [[OPT_INIT, true]])).toEqual([0, ''])
+  expect(await get()).toEqual([0, 'false'])
+})
+
 test('a sync brings the link of the source root back', async () => {
   const { base, engine_dir, src_dir } = await setup(),
     bin_dir = join(base, 'bin'),
@@ -271,7 +276,7 @@ test('the tree carries its own gclient once DEPS brought it', async () => {
         [
           process.execPath,
           '-e',
-          'const m = await import("./script/chromiumSync.js"); console.log(m.gclientFind(process.argv[1]))',
+          'const m = await import("./script/lib/syncRun.js"); console.log(m.gclientFind(process.argv[1]))',
           engine_dir
         ],
         ROOT
@@ -323,8 +328,7 @@ test('the tag is four numbers and --tag pins it', async () => {
 })
 
 test('the command line prints the plan and touches nothing', async () => {
-  const run = (...arg_li) =>
-      cmdRun([process.execPath, 'script/chromiumSync.js', ...arg_li], ROOT),
+  const run = (...arg_li) => scriptRun('script/chromiumSync.js', ...arg_li),
     engine_dir = join(ROOT, 'engine'),
     before_li = (await readdir(engine_dir)).sort(),
     [code, out] = await run('--dry-run')
@@ -333,6 +337,10 @@ test('the command line prints the plan and touches nothing', async () => {
   TITLE_LI.forEach((title) => expect(out).toContain(title))
   expect(out).toContain(
     '(src) $ git fetch --depth=1 --force origin +refs/tags/' + TAG
+  )
+  // fetch and pull stay out of the shallow tree, see initCmdLi.
+  expect(out).toContain(
+    '# --init\n(..) $ git config --local fetch.recurseSubmodules false\n'
   )
   // Both --init and --sync leave the link in the source root.
   expect(out).toContain('(src) link blink_webview -> ../../embed')

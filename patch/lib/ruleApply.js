@@ -2,28 +2,9 @@
 // engine reads a file once, threads its text through the rules of that file
 // and writes the result only after every rule passed.
 
-export const OP_REPLACE = 1, // `with` replaces the hit
-  OP_INSERT_BEFORE = 2, // `with` goes in front of the hit, the hit stays
-  OP_INSERT_AFTER = 3, // `with` goes behind the hit, the hit stays
-  OP_WRAP_GUARD = 4, // the lines of the hit go inside `if (guard)` or `#if guard`
-  OP_REMOVE = 5, // the hit is deleted
-  OP_ADD = 6, // `embed/patch/<from>` becomes a new `file`
-  OP_REMOVE_FILE = 7, // the whole file is deleted
-  OP_LI = [
-    OP_REPLACE,
-    OP_INSERT_BEFORE,
-    OP_INSERT_AFTER,
-    OP_WRAP_GUARD,
-    OP_REMOVE,
-    OP_ADD,
-    OP_REMOVE_FILE
-  ],
-  // State of a rule in a source tree.
-  ST_NONE = 0, // unapplied: the anchor is there and the patch is not
-  ST_DONE = 1, // applied
-  ST_DRIFT = 2, // neither: the source moved under the anchor
-  sha = (text) => new Bun.CryptoHasher('sha256').update(text).digest('hex'),
-  // Every hit of an anchor, a literal string or a regex, global or not.
+import sha from '../../lib/sha.js'
+
+const // Every hit of an anchor, a literal string or a regex, global or not.
   hitLi = (text, anchor) => {
     if (typeof anchor === 'string') {
       const out_li = []
@@ -52,8 +33,8 @@ export const OP_REPLACE = 1, // `with` replaces the hit
     const from = text.lastIndexOf('\n', hit.index - 1) + 1,
       // The search starts at the last character: a hit that ends with a
       // newline ends its own line there.
-      end = text.indexOf('\n', hit.index + hit.length - 1)
-    const to = end < 0 ? text.length : end + 1
+      end = text.indexOf('\n', hit.index + hit.length - 1),
+      to = end < 0 ? text.length : end + 1
     return { index: from, length: to - from }
   },
   // What takes the place of one hit.
@@ -134,7 +115,29 @@ export const OP_REPLACE = 1, // `with` replaces the hit
       ? is_patched
       : (rule.op === OP_WRAP_GUARD &&
           text.includes(guardLi(rule.file, rule.guard)[0])) ||
-        (rule.op === OP_REPLACE && text.includes(rule.with)),
+        (rule.op === OP_REPLACE && text.includes(rule.with))
+
+export const OP_REPLACE = 1, // `with` replaces the hit
+  OP_INSERT_BEFORE = 2, // `with` goes in front of the hit, the hit stays
+  OP_INSERT_AFTER = 3, // `with` goes behind the hit, the hit stays
+  OP_WRAP_GUARD = 4, // the lines of the hit go inside `if (guard)` or `#if guard`
+  OP_REMOVE = 5, // the hit is deleted
+  OP_ADD = 6, // `embed/patch/<from>` becomes a new `file`
+  OP_REMOVE_FILE = 7, // the whole file is deleted
+  OP_LI = [
+    OP_REPLACE,
+    OP_INSERT_BEFORE,
+    OP_INSERT_AFTER,
+    OP_WRAP_GUARD,
+    OP_REMOVE,
+    OP_ADD,
+    OP_REMOVE_FILE
+  ],
+  // State of a rule in a source tree.
+  ST_NONE = 0, // unapplied: the anchor is there and the patch is not
+  ST_DONE = 1, // applied
+  ST_DRIFT = 2, // neither: the source moved under the anchor
+  ERR_DRIFT = 3, // the exit code once a rule drifted
   // One rule against the current text of its file, given its record of the
   // last run and whether git sees the file as patched. An unapplied rule
   // returns the text with itself applied, so the next rule of the file can

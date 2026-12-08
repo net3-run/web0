@@ -2,57 +2,23 @@ import { existsSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import read from '@1-/read'
-import { ISSUE_DIR } from './lib/repo.js'
+import { MD_EXT, README, idLi } from '../../lib/md.js'
+import { ISSUE_DIR } from '../../lib/path.js'
 
-const README = 'README.md',
-  MD_EXT = '.md',
-  // A card file is `PPMM_topic.md` and lives in `<state>/<PP_topic>/`.
+// The format of a card: its file name, its header and its five sections.
+
+const // A card file is `PPMM_topic.md` and lives in `<state>/<PP_topic>/`.
   ID_RE = /^(\d{4})_/,
   PHASE_DIR_RE = /^\d{2}_/,
   TITLE_RE = /^# (.+)$/,
   KEY_RE = /^([\u4e00-\u9fff]+):/,
   SECTION_RE = /^## (.+)$/,
-  DEP_RE = /\b(\d{4})\b/g,
   valueOf = (line_li, key) =>
     line_li
       .find((line) => line.startsWith(key + ':'))
       ?.slice(key.length + 1)
-      .trim() ?? ''
-
-// The five sections of a card, in order, and the three header fields.
-export const SECTION_LI = [
-    '一、闭环目标',
-    '二、核心设计与规范要求',
-    '三、测试',
-    '四、相对参考路径',
-    '五、验收标准与执行命令'
-  ],
-  HEAD_KEY_LI = ['目标包', '目标文件', '前置依赖'],
-  // A card moves todo -> ing -> done -> reviewed.
-  ISSUE_STATE_LI = ['todo', 'ing', 'done', 'reviewed'],
+      .trim() ?? '',
   idOf = (name) => name.match(ID_RE)?.[1] ?? '',
-  // `| a | [t](./x.md) | c |` -> ['a', './x.md', 'c']: a link target
-  // replaces its cell so a row can be followed to what it names.
-  mdRowLi = (md_text, head) => {
-    const line_li = md_text.split('\n'),
-      start = line_li.findIndex((line) => line.startsWith(head)),
-      row_li = []
-    if (start < 0) return row_li
-    for (let idx = start + 2; idx < line_li.length; ++idx) {
-      const line = line_li[idx]
-      if (!line.startsWith('|')) break
-      row_li.push(
-        line
-          .slice(1, -1)
-          .split('|')
-          .map((cell) => {
-            const link = cell.match(/\[[^\]]*\]\(([^)]+)\)/)
-            return (link ? link[1] : cell).trim()
-          })
-      )
-    }
-    return row_li
-  },
   cardMeta = (md_text) => {
     const line_li = md_text.split('\n'),
       head = line_li.findIndex((line) => line.startsWith('# ')),
@@ -65,13 +31,25 @@ export const SECTION_LI = [
       pkg_text: valueOf(field_li, HEAD_KEY_LI[0]),
       file_text: valueOf(field_li, HEAD_KEY_LI[1]),
       dep_text,
-      dep_li: [...dep_text.matchAll(DEP_RE)].map((hit) => hit[1]),
+      dep_li: idLi(dep_text),
       key_li: field_li.flatMap((line) => line.match(KEY_RE)?.slice(1) ?? []),
       section_li: line_li.flatMap(
         (line) => line.match(SECTION_RE)?.slice(1) ?? []
       )
     }
-  },
+  }
+
+export const // The five sections of a card, in order, and the three header fields.
+  SECTION_LI = [
+    '一、闭环目标',
+    '二、核心设计与规范要求',
+    '三、测试',
+    '四、相对参考路径',
+    '五、验收标准与执行命令'
+  ],
+  HEAD_KEY_LI = ['目标包', '目标文件', '前置依赖'],
+  // A card moves todo -> ing -> done -> reviewed.
+  ISSUE_STATE_LI = ['todo', 'ing', 'done', 'reviewed'],
   // Every state is scanned so a dependency may point at a card that already
   // left `todo/`, and so the phase README tables can follow cards around.
   cardScan = async (issue_dir = ISSUE_DIR) => {

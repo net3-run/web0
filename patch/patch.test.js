@@ -1,10 +1,14 @@
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { afterEach, expect, test } from 'bun:test'
+import { expect, test } from 'bun:test'
 import read from '@1-/read'
 import write from '@3-/write'
+import sha from '../lib/sha.js'
+import { ROOT } from '../lib/path.js'
+import { gitOf, scriptRun, testOf } from '../lib/test.js'
 import {
+  ERR_DRIFT,
   OP_ADD,
   OP_INSERT_AFTER,
   OP_INSERT_BEFORE,
@@ -14,22 +18,18 @@ import {
   OP_WRAP_GUARD,
   ST_DONE,
   ST_DRIFT,
-  ST_NONE,
-  sha
+  ST_NONE
 } from './lib/ruleApply.js'
 import { ERR_RULE, ruleCheck, ruleLi } from './lib/ruleRegistry.js'
 import {
-  ERR_DRIFT,
   ERR_MIXED,
   patchApply,
   patchCheck,
   patchPlan,
   patchRevert
-} from '../patch.js'
-import cmdRun from '../tool/lib/cmdRun.js'
+} from './lib/patchPlan.js'
 
-const ROOT = resolve(import.meta.dirname, '..'),
-  tmp_li = [],
+const tmpMake = testOf('/tmp/blink-patch-'),
   // One include block and two functions.
   CC = [
     '#include "a.h"',
@@ -180,9 +180,8 @@ const ROOT = resolve(import.meta.dirname, '..'),
   ].join('\n'),
   // A source tree of two files beside an empty embed directory.
   setup = async () => {
-    const base = await mkdtemp('/tmp/blink-patch-')
-    tmp_li.push(base)
-    const root_dir = join(base, 'src'),
+    const base = await tmpMake(),
+      root_dir = join(base, 'src'),
       embed_dir = join(base, 'embed')
     await mkdir(root_dir)
     await Promise.all([
@@ -194,26 +193,7 @@ const ROOT = resolve(import.meta.dirname, '..'),
   // Puts the source tree under git, as a checkout of a Chromium tag is,
   // and returns a runner that fails the test on a git error.
   gitInit = async (root_dir) => {
-    const git = async (...arg_li) => {
-      const [code, out] = await cmdRun(
-        [
-          'git',
-          '-c',
-          'user.name=t',
-          '-c',
-          'user.email=t@t',
-          '-c',
-          'commit.gpgsign=false',
-          ...arg_li
-        ],
-        root_dir
-      )
-      expect([arg_li[0], out]).toEqual([
-        arg_li[0],
-        expect.not.stringContaining('fatal')
-      ])
-      return code
-    }
+    const git = gitOf(root_dir)
     await git('init', '-q')
     await git('add', '-A')
     await git('commit', '-q', '-m', 'init')
@@ -222,13 +202,7 @@ const ROOT = resolve(import.meta.dirname, '..'),
   stateOf = async (state_path) => JSON.parse(await read(state_path)),
   stateLi = (plan) => plan.item_li.map((item) => item.state),
   idStateLi = (plan) => plan.item_li.map((item) => [item.rule.id, item.state]),
-  cli = (arg_li, cwd = ROOT) =>
-    cmdRun([process.execPath, 'patch.js', ...arg_li], cwd)
-
-afterEach(async () => {
-  for (const base of tmp_li) await rm(base, { recursive: true, force: true })
-  tmp_li.length = 0
-})
+  cli = (...arg_li) => scriptRun('patch.js', ...arg_li)
 
 test('apply patches the exact hit, chains the records and writes nothing twice', async () => {
   const { root_dir, embed_dir, state_path } = await setup(),
@@ -793,7 +767,7 @@ test('the CLI loads a module, reports and exits with the matching code', async (
   const { base, root_dir, embed_dir, state_path } = await setup(),
     module_path = join(base, 'demo.js'),
     run = (...arg_li) =>
-      cli([
+      cli(
         '--root',
         root_dir,
         '--state',
@@ -801,7 +775,7 @@ test('the CLI loads a module, reports and exits with the matching code', async (
         '--embed',
         embed_dir,
         ...arg_li
-      ])
+      )
   await write(
     module_path,
     "export const rule_li = [{ id: 'x_add_include', file: 'x.cc', anchor: '#include \"b.h\"\\n', op: " +
