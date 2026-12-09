@@ -8,6 +8,6 @@
 | 0202 | [单进程多线程启动与退出](../../done/02_embed_core_mac/0202_single_process_pump.md) | 0201 |
 | 0203 | [原生窗口与页面加载：本地文件或网址](../../done/02_embed_core_mac/0203_native_window_load.md) | 0202 |
 | 0204 | [嵌入方必须实现的界面处理](../../done/02_embed_core_mac/0204_embedder_ui.md) | 0203, 0206 |
-| 0205 | [应用目录与自定义协议](./0205_app_protocol.md) | 0202 |
+| 0205 | [应用目录与自定义协议](../../done/02_embed_core_mac/0205_app_protocol.md) | 0202 |
 | 0206 | [策略引擎：来源通配符与规则表](../../done/02_embed_core_mac/0206_policy_rust.md) | 0202 |
 | 0207 | [配置读取迁到 Rust](./0207_config_rust.md) | 0205, 0206 |

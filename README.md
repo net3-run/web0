@@ -156,7 +156,7 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./index.html https://example
 窗口只有内容区，没有地址栏与标签页。页面调用 `window.open` 也开新窗口：带标题栏，尺寸取页面要的，页面没写的那一边取配置里的窗口尺寸。最后一个窗口关掉，客户端就退出；⌘Q、⌘W 与 Dock 上的退出都先关窗口。退出时先销毁全部页面，再走 `//content` 的关停顺序。
 
 - 默认的 `navigator.userAgent` 在 `Chrome/` 之前带 `<name>/<版本>`，`name` 取自配置文件，缺省是 `web0/0.1.0`；品牌列表多一项。给了 `--user-agent` 就原样用。
-- 本地文件按 `file://` 直接加载，遵守同源策略，页面取不到别的本地文件。多文件的应用走 `app://`（0205）。
+- 本地文件按 `file://` 直接加载，遵守同源策略，页面取不到别的本地文件。多文件的应用走 `app://localhost/`：配置里 `app` 指向应用的目录，站点只有这一个来源，页面是安全上下文，可以 `fetch` 相对路径、开 Worker 与 Service Worker。路径不许跑出目录，符号链接指出去的一律拒绝。
 - 加载失败时窗口显示错误页，带重试链接，日志里有一行 `web0: <网址> did not load: <错误>`。
 - 配置文件读不了或有错时不起窗口，退出码是 `2`，原因写在标准错误输出里的一行 `web0: <文件>: <原因>`。
 - 退出不经过 AppKit。脚本用 `osascript -e 'tell application id "org.web0.client" to quit'` 结束客户端时，它向脚本报「用户已取消」（-128），进程照常退出，等进程结束就行，不要重试。
@@ -187,21 +187,21 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./index.html https://example
 ```json
 {
   "name": "Pet Demo",
-  "start": "./index.html",
+  "app": "../app",
   "window": { "width": 1024, "height": 768 },
   "policy": { "rule_li": [ { "origin": "app://*", "allow": ["*"] } ] }
 }
 ```
 
 - `name`：客户端名，是窗口标题的缺省值，也进 User-Agent。进 User-Agent 时只留下字母、数字、`.`、`_` 与 `-`，删完为空时用 `web0`。
-- `start`：启动时打开的页面，是相对配置文件的本地路径，或者一个网址。命令行上给了位置参数时以位置参数为准。
+- `start`：启动时打开的页面，是相对配置文件的本地路径，或者一个网址。给了 `app` 时是从站点根算起的路径，不写就开站点的根。命令行上给了位置参数时以位置参数为准。
 - `new_window`：页面能否开新窗口，缺省为真。为假时 `window.open` 返回 `null`。
 - `window`：启动窗口的形态。`width` 与 `height` 是内容区尺寸，`frameless` 与 `fullscreen` 同上面的开关，取值是 `true` 或 `false`。
 - `policy`：权限与模块导入的规则表。`rule_li` 里每条是一个 `origin` 模式加一份 `allow` 名单，比如 `{ "origin": "https://*.example.com", "allow": ["camera", "plugin:sysinfo"] }`。规则只写允许，默认拒绝；写错的规则是配置错误，原因里说是第几条。模式的写法与权限名见 `embed/rust/policy/README.md`。
-- `app`：映射成 `app://` 的本地目录。
+- `app`：应用的目录，映射成站点 `app://localhost/`。相对配置文件；不是目录是配置错误。
 - `plugin_li`：插件列表，写插件名或库路径。写名时按 `<可执行文件目录>/plugin/<名字>/libweb0_<名字>.<后缀>` 查找，写路径时相对配置文件。
 - `plugin_scheme`：页面导入插件的协议名，缺省是 `web0`。
 - `origin_li`：允许导入插件的来源列表。
 
-`app`、`plugin_li`、`plugin_scheme`、`origin_li` 四项客户端现在只读取与保存，0205 与 0302 接入之后才生效。
+`plugin_li`、`plugin_scheme`、`origin_li` 三项客户端现在只读取与保存，0302 接入之后才生效。
 

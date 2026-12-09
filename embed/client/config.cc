@@ -56,14 +56,8 @@ void Fail(Config* config, std::string_view what) {
   config->error.append(what);
 }
 
-// What the name of a page comes to: a URL as it stands, else a file, a
-// relative one from `dir`. A file that is not there is a URL all the same:
-// the window says what went wrong.
-GURL Page(const std::string& name, const base::FilePath& dir) {
-  const GURL url(name);
-  if (url.is_valid() && url.has_scheme()) {
-    return url;
-  }
+// What the name of a file comes to: a file, a relative one from `dir`.
+GURL FilePage(const std::string& name, const base::FilePath& dir) {
   base::FilePath path = base::FilePath::FromUTF8Unsafe(name);
   if (!path.IsAbsolute()) {
     path = dir.Append(path);
@@ -71,6 +65,24 @@ GURL Page(const std::string& name, const base::FilePath& dir) {
   const std::optional<base::FilePath> absolute =
       base::MakeAbsoluteFilePathNoResolveSymbolicLinks(path);
   return absolute ? net::FilePathToFileURL(*absolute) : GURL();
+}
+
+// What the `start` of the config names: a URL as it stands, a path of the
+// site where the config has one, else a file relative to the config. A file
+// that is not there is a URL all the same: the window says what went wrong.
+GURL Page(const std::string& name, const base::FilePath& dir, bool has_site) {
+  const GURL url(name);
+  if (url.is_valid() && url.has_scheme()) {
+    return url;
+  }
+  if (has_site) {
+    // A path of the site, from its root.
+    const std::string text = name.starts_with('/') ? name : "/" + name;
+    GURL::Replacements path;
+    path.SetPathStr(std::string_view(text));
+    return GURL(kAppUrl).ReplaceComponents(path);
+  }
+  return FilePage(name, dir);
 }
 
 // The page a positional argument of the command line names (0202): a URL as
@@ -325,13 +337,23 @@ void ReadFile(const base::FilePath& path, Config* config) {
           config->name = *name;
         }
       }
-      if (const std::optional<std::string> start =
-              Take<std::string>(*root, "start", "a string", config)) {
-        config->start_li = {Page(*start, dir)};
-      }
+      // The site of the application, before the page that opens in it: the
+      // directory is relative to the file of the config.
       if (const std::optional<std::string> app =
               Take<std::string>(*root, "app", "a string", config)) {
-        config->app_dir = dir.Append(base::FilePath::FromUTF8Unsafe(*app));
+        std::string why;
+        config->site =
+            Site::Open(dir.Append(base::FilePath::FromUTF8Unsafe(*app)), &why);
+        if (!config->site) {
+          Fail(config, "`app` is no site: " + why);
+        }
+      }
+      if (const std::optional<std::string> start =
+              Take<std::string>(*root, "start", "a string", config)) {
+        config->start_li = {Page(*start, dir, config->site != nullptr)};
+      } else if (config->site) {
+        // The site is what a window opens where the config names no page.
+        config->start_li = {GURL(kAppUrl)};
       }
       if (const std::optional<bool> new_window =
               Take<bool>(*root, "new_window", "true or false", config)) {
@@ -425,7 +447,7 @@ Config LoadConfig(const base::CommandLine& command_line) {
   base::FilePath cwd;
   std::ignore = base::GetCurrentDirectory(&cwd);
   if (is_test && !test_is_config && !test.empty()) {
-    config.start_li = {Page(test, cwd)};
+    config.start_li = {Page(test, cwd, /*has_site=*/false)};
   } else if (!arg_li.empty()) {
     config.start_li.clear();
     for (const std::string& arg : arg_li) {

@@ -3,6 +3,7 @@
 #include "base/memory/ref_counted_memory.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/resource/resource_bundle.h"
+#include "web0/client/site.h"
 
 namespace web0 {
 
@@ -12,6 +13,17 @@ ContentClient::~ContentClient() = default;
 
 // Everything comes out of the one pak of the client, which
 // ContentMainDelegate::PreSandboxStartup() put into the resource bundle.
+
+void ContentClient::AddAdditionalSchemes(Schemes* schemes) {
+  // The site of an application (0205): a standard scheme with a host, so that
+  // its pages have an origin; a secure one, so that a page of it is a secure
+  // context; and one whose pages may register service workers. It is
+  // registered whether the config names a site or not: the registry locks
+  // here, and a scheme is not added to it after.
+  schemes->standard_schemes.push_back(kAppScheme);
+  schemes->secure_schemes.push_back(kAppScheme);
+  schemes->service_worker_schemes.push_back(kAppScheme);
+}
 
 std::u16string ContentClient::GetLocalizedString(int message_id) {
   return l10n_util::GetStringUTF16(message_id);

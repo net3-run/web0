@@ -8,11 +8,13 @@
 
 namespace content {
 class ContentClient;
-}
+class ContentRendererClient;
+}  // namespace content
 
 namespace web0 {
 
 class BrowserClient;
+class RendererClient;
 
 // The places of the startup of //content that the client fills: which
 // clients answer for it, the one process it runs in, and where its
@@ -25,6 +27,7 @@ class ContentMainDelegate : public content::ContentMainDelegate {
   ~ContentMainDelegate() override;
 
   content::ContentClient* CreateContentClient() override;
+  content::ContentRendererClient* CreateContentRendererClient() override;
   std::optional<int> BasicStartupComplete() override;
   void PreSandboxStartup() override;
   std::optional<int> PreBrowserMain() override;
@@ -34,6 +37,7 @@ class ContentMainDelegate : public content::ContentMainDelegate {
   // They live as long as the process: //content keeps the raw pointers.
   std::unique_ptr<content::ContentClient> content_client_;
   std::unique_ptr<BrowserClient> browser_client_;
+  std::unique_ptr<RendererClient> renderer_client_;
 };
 
 }  // namespace web0

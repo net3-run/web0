@@ -24,6 +24,7 @@
 #include "web0/client/browser_client.h"
 #include "web0/client/config.h"
 #include "web0/client/content_client.h"
+#include "web0/client/renderer_client.h"
 
 #if BUILDFLAG(IS_MAC)
 #include "web0/platform/mac/application_mac.h"
@@ -58,6 +59,14 @@ ContentMainDelegate::~ContentMainDelegate() = default;
 content::ContentClient* ContentMainDelegate::CreateContentClient() {
   content_client_ = std::make_unique<ContentClient>();
   return content_client_.get();
+}
+
+content::ContentRendererClient*
+ContentMainDelegate::CreateContentRendererClient() {
+  // In the one process this is called on the thread of the renderer, before
+  // it locks the lists of Blink (0202).
+  renderer_client_ = std::make_unique<RendererClient>();
+  return renderer_client_.get();
 }
 
 std::optional<int> ContentMainDelegate::BasicStartupComplete() {

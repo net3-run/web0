@@ -2,16 +2,24 @@
 #define WEB0_CLIENT_BROWSER_CLIENT_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "content/public/browser/browser_main_parts.h"
 #include "content/public/browser/content_browser_client.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+#include "url/origin.h"
 
 namespace content {
 class ClipboardEndpoint;
 struct DropData;
 }  // namespace content
+
+namespace network {
+namespace mojom {
+class URLLoaderFactory;
+}  // namespace mojom
+}  // namespace network
 
 namespace web0 {
 
@@ -38,6 +46,29 @@ class BrowserClient : public content::ContentBrowserClient {
   bool IsDragAllowedByPolicy(
       const content::ClipboardEndpoint& source,
       const struct content::DropData& drop_data) override;
+  // The loaders of `app://localhost/` (0205). A navigation is answered by the
+  // site wherever it comes from; a subresource and the main script of a
+  // worker only for a page or a worker of the site, so that a page of another
+  // origin is given no loader of the scheme at all; the update of a service
+  // worker is answered for the same reason: only a page of the site can
+  // register one.
+  mojo::PendingRemote<network::mojom::URLLoaderFactory>
+  CreateNonNetworkNavigationURLLoaderFactory(
+      const std::string& scheme,
+      content::FrameTreeNodeId frame_tree_node_id) override;
+  void RegisterNonNetworkWorkerMainResourceURLLoaderFactories(
+      content::BrowserContext* browser_context,
+      const std::optional<url::Origin>& request_initiator,
+      network::mojom::RequestDestination request_destination,
+      NonNetworkURLLoaderFactoryMap* factories) override;
+  void RegisterNonNetworkServiceWorkerUpdateURLLoaderFactories(
+      content::BrowserContext* browser_context,
+      NonNetworkURLLoaderFactoryMap* factories) override;
+  void RegisterNonNetworkSubresourceURLLoaderFactories(
+      int render_process_id,
+      int render_frame_id,
+      const std::optional<url::Origin>& request_initiator_origin,
+      NonNetworkURLLoaderFactoryMap* factories) override;
 };
 
 }  // namespace web0

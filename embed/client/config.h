@@ -8,6 +8,7 @@
 #include "base/files/file_path.h"
 #include "url/gurl.h"
 #include "web0/client/policy.h"
+#include "web0/client/site.h"
 #include "web0/platform/native_window.h"
 
 namespace base {
@@ -38,8 +39,9 @@ struct Config {
   // The name of the client: in the User-Agent, in the title of a window until
   // its page has one, and in the menus. `web0` where nothing names it.
   std::string name = "web0";
-  // The directory of the pages, the site of `app://` (0205).
-  base::FilePath app_dir;
+  // The site of `app://localhost/` (0205), where the config names a directory
+  // of pages. Nothing where it names none: then the scheme serves nothing.
+  std::unique_ptr<Site> site;
   // How the windows come up.
   NativeWindowOptions window;
   // A page asking for a new window gets one.

@@ -1,0 +1,9 @@
+[package]
+name = "web0_site"
+homepage = "https://atomgit.com/net3/web0/blob/main/embed/rust/site/README.md"
+description = "The pages of an application in a directory, served as one site: the paths, the checks and the types"
+keywords = ["webview", "chromium", "protocol", "site", "web0"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true

@@ -18,7 +18,7 @@
 | 工期 | 名称 | 卡数 | 待开发 | 进行中 | 待审查 | 已归档 |
 |---|---|---|---|---|---|---|
 | P01 | [骨架、同步与工具台](./01_repo_pipeline/README.md) | 7 | 0 | 0 | 2 | 5 |
-| P02 | [macOS 客户端内核](./02_embed_core_mac/README.md) | 7 | 2 | 0 | 5 | 0 |
+| P02 | [macOS 客户端内核](./02_embed_core_mac/README.md) | 7 | 1 | 0 | 6 | 0 |
 | P03 | [插件 C ABI 与 Rust SDK](./03_plugin_abi/README.md) | 9 | 8 | 0 | 1 | 0 |
 | P04 | [Tier A 原生 GN 裁剪与资源内嵌](./04_trim_tier_a/README.md) | 5 | 5 | 0 | 0 | 0 |
 | P05 | [V8 分层裁剪与 Graphite + Dawn](./05_modern_v8_gpu/README.md) | 4 | 4 | 0 | 0 | 0 |
