@@ -10,6 +10,8 @@ class SimpleFactoryKey;
 
 namespace web0 {
 
+class Permission;
+
 // What every window of the client shares: the storage, the network context
 // and the services behind a `BrowserContext`. One for the process, so that the
 // windows share the one renderer of the single process. In memory for now: no
@@ -33,8 +35,7 @@ class Profile : public content::BrowserContext {
   content::PlatformNotificationService* GetPlatformNotificationService()
       override;
   content::PushMessagingService* GetPushMessagingService() override;
-  content::StorageNotificationService* GetStorageNotificationService()
-      override;
+  content::StorageNotificationService* GetStorageNotificationService() override;
   content::SSLHostStateDelegate* GetSSLHostStateDelegate() override;
   content::PermissionControllerDelegate* GetPermissionControllerDelegate()
       override;
@@ -48,6 +49,9 @@ class Profile : public content::BrowserContext {
  private:
   // In memory, so off the record: the services keyed by it are told so.
   std::unique_ptr<SimpleFactoryKey> key_;
+  // What the pages get when they ask for a permission. It is there before the
+  // services of the context: one of them can ask on the way in.
+  std::unique_ptr<Permission> permission_;
 };
 
 }  // namespace web0

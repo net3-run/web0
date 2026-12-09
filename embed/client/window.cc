@@ -2,10 +2,12 @@
 
 #include <stdint.h>
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
@@ -17,6 +19,10 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
+#include "build/buildflag.h"
+#include "content/public/browser/host_zoom_map.h"
+#include "content/public/browser/media_capture_devices.h"
+#include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/navigation_handle.h"
@@ -25,15 +31,51 @@
 #include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/web_contents.h"
 #include "net/base/net_errors.h"
+#include "third_party/blink/public/common/page/page_zoom.h"
+#include "third_party/blink/public/common/permissions/permission_utils.h"
 #include "third_party/blink/public/mojom/input/pointer_lock_result.mojom.h"
+#include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
 #include "ui/base/page_transition_types.h"
+#include "url/origin.h"
 #include "web0/client/config.h"
+#include "web0/client/policy.h"
 #include "web0/platform/native_window.h"
+#include "web0/web0_buildflags.h"
 
 namespace web0 {
 
 namespace {
+
+// A zoom factor within this of a preset counts as that preset: the way up
+// and back down ends where it started.
+constexpr double kZoomEpsilon = 0.01;
+
+// The device a page asked for by its id where there is one, else the first
+// there is. Nothing where there is none.
+const blink::MediaStreamDevice* DeviceByIdOrFirst(
+    const blink::MediaStreamDevices& device_li,
+    const std::vector<std::string>& id_li) {
+  if (device_li.empty()) {
+    return nullptr;
+  }
+  if (!id_li.empty()) {
+    const auto at = std::ranges::find(device_li, id_li.front(),
+                                      &blink::MediaStreamDevice::id);
+    if (at != device_li.end()) {
+      return &*at;
+    }
+  }
+  return &device_li.front();
+}
+
+// Whether a stream of `type` is a device of its own, the microphone or the
+// camera, or is none asked for.
+bool IsDevice(blink::mojom::MediaStreamType type) {
+  return type == blink::mojom::MediaStreamType::NO_SERVICE ||
+         type == blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE ||
+         type == blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE;
+}
 
 // The level of a message of the console as the page writes it.
 std::string_view LevelOf(blink::mojom::ConsoleMessageLevel level) {
@@ -130,7 +172,12 @@ Window::Window(std::unique_ptr<content::WebContents> contents,
 }
 
 Window::~Window() {
-  // The native window goes first: it is what shows the page.
+  // What is up on the window goes first: it would answer to a page that is
+  // about to be gone, on a window that is.
+  if (file_dialog_) {
+    file_dialog_->Cancel();
+  }
+  // The native window goes next: it is what shows the page.
   native_.reset();
   contents_->SetDelegate(nullptr);
   contents_.reset();
@@ -218,11 +265,44 @@ bool Window::HandleKeyboardEvent(content::WebContents* /* source */,
   return HandleUnhandledKey(event);
 }
 
+bool Window::CanDragEnter(content::WebContents* /* source */,
+                          const content::DropData& /* data */,
+                          blink::DragOperationsMask /* operations_allowed */) {
+  // The engine asks for every drag that comes onto the page, the one a page
+  // started itself among them. The feature off keeps them all off.
+  return BUILDFLAG(WEB0_DRAG_DROP);
+}
+
+bool Window::ShouldSuppressDialogs(content::WebContents* /* source */) {
+  // The client has no panel for the dialogs of a page: alert, confirm and
+  // prompt are answered at once, and a page that wants to leave does.
+  return true;
+}
+
+void Window::RunFileChooser(content::RenderFrameHost* render_frame_host,
+                            scoped_refptr<content::FileSelectListener> listener,
+                            const blink::mojom::FileChooserParams& params) {
+#if BUILDFLAG(WEB0_FILE_DIALOG)
+  // One request at a time for a window: the one before ends as cancelled.
+  if (file_dialog_) {
+    file_dialog_->Cancel();
+  }
+  file_dialog_ = FileDialog::Make();
+  file_dialog_->Ask(render_frame_host, std::move(listener), params);
+#else
+  // The feature is off: no panel comes up for a page. The page hears that
+  // nothing was chosen.
+  std::ignore = render_frame_host;
+  LOG(INFO) << "web0: file chooser off, " << FileChooserLine(params);
+  FileDialog::Decline(std::move(listener));
+#endif
+}
+
 void Window::RendererUnresponsive(
     content::WebContents* source,
     content::RenderWidgetHost* /* render_widget_host */,
     base::RepeatingClosure /* hang_monitor_restarter */) {
-  // Nothing asks the user what to do yet (0204): the log has it.
+  // Nothing asks the user what to do: the log has it.
   LOG(WARNING) << "web0: the page does not answer: "
                << source->GetVisibleURL().possibly_invalid_spec();
 }
@@ -234,10 +314,95 @@ void Window::RendererResponsive(
             << source->GetVisibleURL().possibly_invalid_spec();
 }
 
+void Window::RequestMediaAccessPermission(
+    content::WebContents* /* web_contents */,
+    const content::MediaStreamRequest& request,
+    content::MediaResponseCallback callback) {
+  // The policy of the config says yes or no, as for any permission: there is
+  // no one to ask. The microphone and the camera are each asked for by their
+  // own name, so one can be had without the other.
+  const bool audio =
+      request.audio_type == blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE;
+  const bool video =
+      request.video_type == blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE;
+  // What is not a device of its own is a stream of another page or of the
+  // screen: no panel says which, so the page gets none.
+  if (!IsDevice(request.audio_type) || !IsDevice(request.video_type)) {
+    LOG(WARNING) << "web0: a stream of another page or of the screen is not "
+                    "for a page: "
+                 << request.url_origin.Serialize();
+    std::move(callback).Run(
+        blink::mojom::StreamDevicesSet(),
+        blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED, nullptr);
+    return;
+  }
+  // A frame in a fenced frame asks in vain, as for any permission.
+  const content::RenderFrameHost* frame = content::RenderFrameHost::FromID(
+      request.render_process_id, request.render_frame_id);
+  const bool fenced = frame && frame->IsNestedWithinFencedFrame();
+  if ((audio && !IsAllowed(request.url_origin,
+                           blink::PermissionType::AUDIO_CAPTURE, fenced)) ||
+      (video && !IsAllowed(request.url_origin,
+                           blink::PermissionType::VIDEO_CAPTURE, fenced))) {
+    LOG(WARNING) << "web0: the policy denies a device to "
+                 << request.url_origin.Serialize();
+    std::move(callback).Run(
+        blink::mojom::StreamDevicesSet(),
+        blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED, nullptr);
+    return;
+  }
+  // Of each kind the page asked for, the device it named where there is
+  // one, else the first there is.
+  blink::mojom::StreamDevicesSet device_set;
+  device_set.stream_devices.emplace_back(blink::mojom::StreamDevices::New());
+  blink::mojom::StreamDevices& device = *device_set.stream_devices.back();
+  if (audio) {
+    const blink::MediaStreamDevice* found = DeviceByIdOrFirst(
+        content::MediaCaptureDevices::GetInstance()->GetAudioCaptureDevices(),
+        request.requested_audio_device_ids);
+    if (found) {
+      device.audio_device = *found;
+    }
+  }
+  if (video) {
+    const blink::MediaStreamDevice* found = DeviceByIdOrFirst(
+        content::MediaCaptureDevices::GetInstance()->GetVideoCaptureDevices(),
+        request.requested_video_device_ids);
+    if (found) {
+      device.video_device = *found;
+    }
+  }
+  // Nothing of what was asked for is there to give.
+  if (!device.audio_device.has_value() && !device.video_device.has_value()) {
+    std::move(callback).Run(blink::mojom::StreamDevicesSet(),
+                            blink::mojom::MediaStreamRequestResult::NO_HARDWARE,
+                            nullptr);
+    return;
+  }
+  std::move(callback).Run(std::move(device_set),
+                          blink::mojom::MediaStreamRequestResult::OK, nullptr);
+}
+
+bool Window::CheckMediaAccessPermission(
+    content::RenderFrameHost* render_frame_host,
+    const url::Origin& security_origin,
+    blink::mojom::MediaStreamType type) {
+  // The same policy as the permissions: the names of the devices are for a
+  // page that may use them, the microphone's for one that may use the
+  // microphone, the camera's for one that may use the camera.
+  const bool video =
+      type == blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE;
+  return IsAllowed(
+      security_origin,
+      video ? blink::PermissionType::VIDEO_CAPTURE
+            : blink::PermissionType::AUDIO_CAPTURE,
+      render_frame_host && render_frame_host->IsNestedWithinFencedFrame());
+}
+
 void Window::RequestPointerLock(content::WebContents* web_contents,
                                 bool /* user_gesture */,
                                 bool /* last_unlocked_by_target */) {
-  // Nothing asks the user yet (0204): the page has the pointer.
+  // Nothing asks the user: the page has the pointer.
   web_contents->GotResponseToPointerLockRequest(
       blink::mojom::PointerLockResult::kSuccess);
 }
@@ -338,6 +503,32 @@ void Window::WindowLeftFullscreen() {
   }
   is_fullscreen_ = false;
   contents_->ExitFullscreen(false);
+}
+
+void Window::ZoomAsked(int step) {
+  if (step == 0) {
+    // The size the page was laid out for.
+    content::HostZoomMap::SetZoomLevel(contents_.get(), 0);
+    return;
+  }
+  // The next preset up from where the page is, or the next one down.
+  const double now = blink::ZoomLevelToZoomFactor(
+      content::HostZoomMap::GetZoomLevel(contents_.get()));
+  std::optional<double> next;
+  for (const double factor : blink::kPresetBrowserZoomFactors) {
+    if (step > 0) {
+      if (factor > now + kZoomEpsilon) {
+        next = factor;
+        break;
+      }
+    } else if (factor < now - kZoomEpsilon) {
+      next = factor;
+    }
+  }
+  if (next) {
+    content::HostZoomMap::SetZoomLevel(contents_.get(),
+                                       blink::ZoomFactorToZoomLevel(*next));
+  }
 }
 
 }  // namespace web0

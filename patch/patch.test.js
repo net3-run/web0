@@ -200,6 +200,30 @@ const tmpMake = testOf('/tmp/web0-patch-'),
     '  public_deps = [ ":buildflags" ]',
     ''
   ].join('\n'),
+  // The include block and the start of the thread the single process rule
+  // patches, as upstream writes them.
+  UTILITY_HOST = [
+    '#include "base/logging.h"',
+    '#include "base/strings/utf_string_conversions.h"',
+    '',
+    'bool UtilityProcessHost::StartProcess() {',
+    '  if (RenderProcessHost::run_renderer_in_process()) {',
+    '    in_process_thread_->Start();',
+    '    return true;',
+    '  }',
+    '',
+    '  return false;',
+    '}',
+    ''
+  ].join('\n'),
+  // The destructor the same rule guards against a SystemMonitor gone.
+  DEVICE_NOTIFIER = [
+    'DeviceNotifier::~DeviceNotifier() {',
+    '  DCHECK(task_runner_->RunsTasksInCurrentSequence());',
+    '  base::SystemMonitor::Get()->RemoveDevicesChangedObserver(this);',
+    '}',
+    ''
+  ].join('\n'),
   // A source tree of two files beside an empty embed directory.
   setup = async () => {
     const base = await tmpMake(),
@@ -805,11 +829,12 @@ test('the CLI loads a module, reports and exits with the matching code', async (
       ', with: \'#include "web0.h"\\n\' }]\n'
   )
   // The registered modules load as well, so the tree carries their anchors:
-  // a file of the literal anchor of each rule. An added file is unapplied
+  // a file with the literal anchors of the rules on it. An added file is
   // while absent and a removed one while present, both start out that way.
   const [reg_li] = await ruleLi(moduleLi()),
     reg_n = reg_li.length
   await write(join(root_dir, 'BUILD.gn'), ROOT_GN)
+  const anchor_li_by_file = new Map()
   for (const rule of reg_li) {
     if (
       rule.file === 'BUILD.gn' ||
@@ -821,7 +846,14 @@ test('the CLI loads a module, reports and exits with the matching code', async (
     if (typeof rule.anchor !== 'string') {
       throw new Error('this tree carries literal anchors only: ' + rule.id)
     }
-    await write(join(root_dir, rule.file), rule.anchor)
+    // The rules of one file share its file: the anchors go in, one a line.
+    anchor_li_by_file.set(rule.file, [
+      ...(anchor_li_by_file.get(rule.file) ?? []),
+      rule.anchor
+    ])
+  }
+  for (const [file, anchor_li] of anchor_li_by_file) {
+    await write(join(root_dir, file), anchor_li.join('\n'))
   }
   expect(await run('--check')).toEqual([
     0,
@@ -1006,4 +1038,77 @@ test('the visibility rule lets the client reach the switch constants', async () 
     })
   )
   expect([ST_NONE, ST_DONE]).toContain(state)
+})
+
+test('the single process rules give the utility thread a run loop and keep the audio notifier safe', async () => {
+  const { root_dir, embed_dir, state_path } = await setup(),
+    { rule_li } = await import('./rule/singleProcess.js'),
+    host = 'content/browser/service_host/utility_process_host.cc',
+    notifier = 'services/audio/device_notifier.cc'
+  await write(join(root_dir, host), UTILITY_HOST)
+  await write(join(root_dir, notifier), DEVICE_NOTIFIER)
+  await gitInit(root_dir)
+  const plan = await patchPlan(rule_li, root_dir, embed_dir, {
+    tag: '',
+    rule_map: {}
+  })
+  expect(stateLi(plan)).toEqual([ST_NONE, ST_NONE, ST_NONE])
+  const [code] = await patchApply(
+    rule_li,
+    root_dir,
+    embed_dir,
+    state_path,
+    '161.0.8207.0'
+  )
+  // The include went behind the one it follows, and the thread starts with
+  // the pump of a run loop on MacOS and as before elsewhere.
+  const host_line_li = (await read(join(root_dir, host)))
+    .split('\n')
+    .filter((line) => /pump_type|thread_->Start|^#(if|else|endif)/.test(line))
+  expect([code, host_line_li]).toEqual([
+    0,
+    [
+      '#include "base/message_loop/message_pump_type.h"',
+      '#if BUILDFLAG(IS_MAC)',
+      '    in_process_thread_->StartWithOptions(',
+      '#else',
+      '    in_process_thread_->StartWithOptions(base::Thread::Options());',
+      '#endif'
+    ]
+  ])
+  // The notifier of a device leaves a monitor only while there is one.
+  expect(await read(join(root_dir, notifier))).toBe(
+    DEVICE_NOTIFIER.replace(
+      '  base::SystemMonitor::Get()->RemoveDevicesChangedObserver(this);',
+      [
+        '  // Under the single process mode the service can outlive the',
+        '  // SystemMonitor.',
+        '  if (auto* monitor = base::SystemMonitor::Get()) {',
+        '    monitor->RemoveDevicesChangedObserver(this);',
+        '  }'
+      ].join('\n')
+    )
+  )
+  expect(await patchCheck(rule_li, root_dir, embed_dir, state_path)).toEqual([
+    0,
+    ['patch: 3 rules, unapplied 0, applied 3']
+  ])
+  expect((await patchRevert(root_dir, state_path))[0]).toBe(0)
+  expect(await read(join(root_dir, host))).toBe(UTILITY_HOST)
+  expect(await read(join(root_dir, notifier))).toBe(DEVICE_NOTIFIER)
+  // In a synced tree the anchors are there once, or already patched.
+  const src = join(ROOT, 'engine/src')
+  if (!existsSync(join(src, host))) return
+  const state_set = new Set(
+    stateLi(
+      await patchPlan(rule_li, src, join(ROOT, 'embed/patch'), {
+        tag: '',
+        rule_map: {}
+      })
+    )
+  )
+  expect(
+    [...state_set].every((state) => [ST_NONE, ST_DONE].includes(state))
+  ).toBe(true)
+  expect(state_set.size).toBe(1)
 })

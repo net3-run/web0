@@ -71,6 +71,20 @@ NSMenu* EditMenu() {
   return menu;
 }
 
+// The zoom of the page. ⌘+ is zoom in, and ⌘= gets there too: on a keyboard
+// of the United States the one is the other with shift.
+NSMenu* ViewMenu() {
+  NSMenu* menu = [[NSMenu alloc] initWithTitle:@"View"];
+  [menu addItem:Item(@"Actual Size", @selector(actualSizeInPage:), @"0")];
+  [menu addItem:Item(@"Zoom In", @selector(zoomInPage:), @"+")];
+  NSMenuItem* zoom_in_by_equal = Item(@"Zoom In", @selector(zoomInPage:), @"=");
+  // In the menu for the sake of its key: the list does not name it twice.
+  zoom_in_by_equal.hidden = YES;
+  [menu addItem:zoom_in_by_equal];
+  [menu addItem:Item(@"Zoom Out", @selector(zoomOutInPage:), @"-")];
+  return menu;
+}
+
 NSMenu* WindowMenu() {
   NSMenu* menu = [[NSMenu alloc] initWithTitle:@"Window"];
   [menu addItem:Item(@"Minimize", @selector(performMiniaturize:), @"m")];
@@ -84,7 +98,7 @@ NSMenu* WindowMenu() {
 void BuildMainMenu() {
   NSArray<NSMenu*>* menu_li = @[
     AppMenu(base::SysUTF8ToNSString(GetConfig().name)), FileMenu(), EditMenu(),
-    WindowMenu()
+    ViewMenu(), WindowMenu()
   ];
   NSMenu* main = [[NSMenu alloc] initWithTitle:@""];
   for (NSMenu* menu in menu_li) {

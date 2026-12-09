@@ -5,24 +5,31 @@
 #include <string>
 
 #include "base/memory/raw_ptr.h"
+#include "base/memory/scoped_refptr.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "url/gurl.h"
+#include "web0/client/file_dialog.h"
 #include "web0/platform/native_window.h"
 
 namespace content {
 class BrowserContext;
+class FileSelectListener;
 class NavigationEntry;
 class NavigationHandle;
 class RenderFrameHost;
 class RenderWidgetHost;
 class WebContents;
+struct DropData;
+struct MediaStreamRequest;
 }  // namespace content
 
 namespace blink {
 namespace mojom {
 enum class ConsoleMessageLevel;
+class FileChooserParams;
 class FullscreenOptions;
+enum class MediaStreamType;
 class WindowFeatures;
 }  // namespace mojom
 }  // namespace blink
@@ -103,6 +110,18 @@ class Window : public content::WebContentsDelegate,
   void ActivateContents(content::WebContents* contents) override;
   bool HandleKeyboardEvent(content::WebContents* source,
                            const input::NativeWebKeyboardEvent& event) override;
+  // A drag from outside over the page: let in while the feature `drag-drop`
+  // is on.
+  bool CanDragEnter(content::WebContents* source,
+                    const content::DropData& data,
+                    blink::DragOperationsMask operations_allowed) override;
+  // The dialogs of a page come up nowhere: //content answers them itself,
+  // as Cancel would have. A page that leaves is left to.
+  bool ShouldSuppressDialogs(content::WebContents* source) override;
+  // The page asks its user for files.
+  void RunFileChooser(content::RenderFrameHost* render_frame_host,
+                      scoped_refptr<content::FileSelectListener> listener,
+                      const blink::mojom::FileChooserParams& params) override;
   void RendererUnresponsive(
       content::WebContents* source,
       content::RenderWidgetHost* render_widget_host,
@@ -110,6 +129,15 @@ class Window : public content::WebContentsDelegate,
   void RendererResponsive(
       content::WebContents* source,
       content::RenderWidgetHost* render_widget_host) override;
+  // The page asks for the camera or the microphone: the policy of the config
+  // says yes or no, as for any permission.
+  void RequestMediaAccessPermission(
+      content::WebContents* web_contents,
+      const content::MediaStreamRequest& request,
+      content::MediaResponseCallback callback) override;
+  bool CheckMediaAccessPermission(content::RenderFrameHost* render_frame_host,
+                                  const url::Origin& security_origin,
+                                  blink::mojom::MediaStreamType type) override;
   void RequestPointerLock(content::WebContents* web_contents,
                           bool user_gesture,
                           bool last_unlocked_by_target) override;
@@ -137,12 +165,15 @@ class Window : public content::WebContentsDelegate,
   // NativeWindow::Observer:
   void WindowClosed() override;
   void WindowLeftFullscreen() override;
+  void ZoomAsked(int step) override;
 
   std::unique_ptr<content::WebContents> contents_;
   std::unique_ptr<NativeWindow> native_;
   raw_ptr<Observer> observer_;
   // The page asked for the fullscreen, and has not left it.
   bool is_fullscreen_ = false;
+  // The request for files the page has up, if any.
+  scoped_refptr<FileDialog> file_dialog_;
 };
 
 }  // namespace web0

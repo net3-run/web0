@@ -50,7 +50,7 @@ flowchart LR
 
 ```text
 web0/
-├── Cargo.toml                  # workspace 成员: crate/*/* 与 app/*（应用自带的插件包）
+├── Cargo.toml                  # workspace 成员: crate/*/*、app/*（应用自带的插件包）与 embed/rust/*
 ├── patch.js                    # Bun CLI 主入口 (--apply / --check / --revert)
 ├── patch/                      # 给 Chromium 打补丁
 │   ├── lib/                    # 引擎: 规则、登记、计划与报告
@@ -69,12 +69,14 @@ web0/
 │   │   ├── src/                # 插件: sysinfo 的采样与 SDK 绑定
 │   │   └── test/               # 视觉测试脚本与每个目标的基准图
 │   └── pet/                    # 电子宠物: 主脚本入口、多窗口、无边框、托盘 (1306)
-├── embed/                      # 客户端与插件宿主 (C++)，挂成 //web0
+├── embed/                      # 客户端与插件宿主，挂成 //web0：Rust 写判定，C++ 与 ObjC 写接 //content 和平台的薄壳
 │   ├── BUILD.gn                # web0 可执行 / web0_engine 动态库 / web0_engine_static 静态库
 │   ├── web0.gni                # 全部 web0_* 构建参数，只有 declare_args（由特性表生成）
 │   ├── web0_flag.gni           # 同一组参数的 buildflag 字符串
-│   ├── include/                # web0_plugin.h (插件 C ABI), web0_engine.h (引擎库的 C 启动入口)
-│   ├── client/                 # 启动、单进程、开关、配置、协议、离屏、窗口管理、能力策略
+│   ├── include/                # web0_plugin.h (插件 C ABI), web0_engine.h (引擎库的 C 启动入口), web0_policy.h (策略引擎的 C 接口)
+│   ├── rust/                   # 树内 Rust crate：随客户端在 GN 构建图里编的判定逻辑，也是 cargo 工作区成员
+│   │   └── policy/             # web0_policy: 来源通配符与规则表，网页权限和模块导入都由它判 (0206)
+│   ├── client/                 # 启动、单进程、开关、配置、协议、离屏、窗口管理：把 //content 与平台的调用转给 rust/
 │   │   └── host/               # 主脚本运行时: 线程、isolate、ES 模块加载器、渲染器预热 (1601)
 │   ├── plugin/                 # 插件宿主、默认注入与宿主服务
 │   ├── patch/                  # add 规则复制进源码树的新文件
@@ -124,7 +126,23 @@ web0/
 6. `web0_cdp`（`crate/dev/cdp`，二进制 `web0-cdp`）：DevTools 协议客户端（1503），连任何 Chromium 的远程调试端点，发命令、收事件、截图、按脚本走一遍页面（1504）。端口与管道两种连接，一个连接一条线程，阻塞读写，不带异步运行时。不依赖 SDK，也不依赖引擎，对着系统里的 Chrome 就能开发。1407 之后它成为 `web0 dev` 的实现。
 7. 应用是一个包：`web0_app_<名字>`（`app/<名字>`），`cdylib` 加 `rlib`，清单、页面、图标与视觉测试并列在包的旁边；一个应用带多个插件时包放在 `plugin/<名字>/` 下（0107）。`app/sysinfo` 是参考应用（1505），`app/pet` 是多窗口与托盘的示例（1306）。
 8. 依赖方向是硬规则：`sdk/` 只在自己内部依赖；`builtin/` 与 `app/` 只依赖 `sdk/`；`tool/` 不依赖 `sdk/`，它构建插件靠调用 cargo；`dev/` 不依赖 `sdk/` 与 `tool/`。
-9. 客户端与插件宿主是 C++，在 GN 构建图里，不经 Rust。仓库内部维护 Chromium（同步、打补丁、GN/Ninja、升级、基准）保留在 Bun `script/`；面向最终用户的脚手架、插件构建、图标裁剪与 5 端打包统一收口到 Rust `web0` CLI。脚本遵守 `./skill/js.md`，Rust 遵守 `./skill/rust.md`，代码注释用英文。页面与插件开发全程纯 JS（不用 TS），构建时产出 JSDoc `.js` 存根供编辑器补全。
+9. 客户端与插件宿主尽量用 Rust。判定逻辑和不带界面的状态写成树内 crate，放在 `embed/rust/<名字>`，包名 `web0_<名字>`，由 GN 用 `rust_static_library` 编进客户端；接 `//content` 的委托与观察者、`ContentMainDelegate` 的启动与关停、平台界面（AppKit 等）和 V8 绑定胶水留 C++ 与 ObjC，每个能力只留一层薄壳。同一条源码也是 cargo 工作区的成员，`./test.sh` 跑它的测试。
+   - 树内 crate 的依赖只能取 `engine/src/third_party/rust/` 里已有的 crate，默认写零依赖的。
+   - `//web0` 下 GN 不接受自定义 crate 名，名字由目标名与目录散列拼出。源码不引用自己的包名，`cargo test` 的集成测试在 `tests/` 里引用。
+   - 单进程里 Rust 的 panic 就是客户端崩溃：不 `unwrap`，不 `panic`，不做可能越界的索引；出错时 C 接口返回错误码，判定类的接口返回拒绝。
+   - 这条规则之前的卡片，目标文件写的是 C++，认领时按它改写。
+10. 哪些用 Rust，哪些留 C++：
+   - 用 Rust：策略引擎（0206），配置的解析与校验（0207），`app://` 的路径映射（0205），插件宿主的登记表、重名校验与导入解析（0302），窗口管理器的簿记（1301），导航与下载的策略（1602、0606、0607），卡片的自动化驱动（1504 起，基于 `web0_cdp`）。
+   - 留 C++ 与 ObjC：`//content` 的委托虚函数与观察者，启动与关停顺序，AppKit 等平台界面，V8 模板与绑定。
+11. 平台差异只住在两处，按「谁做什么」分三层，不按平台拆：
+   - 判定：Rust，树内 crate（`embed/rust/<名字>`），没有平台代码，`cargo test` 直接测。`#[cfg(target_os = "…")]` 只用在判定层里少量的事实上（配置文件的缺省位置、键位的名字），一个平台一个小模块，不用来写界面。
+   - 接 `//content`：C++，`embed/client/`。委托、观察者、配置、文件选择、缩放，桌面与移动共用同一份。文件里不写平台的条件编译（`BUILDFLAG(IS_MAC)` 一类），要平台做事就经 `embed/platform/` 下的接口。
+   - 窗口系统：C++、ObjC 或 Java，`embed/platform/<平台>/`。原生窗口、消息循环、菜单，一个平台一个目录，由 `embed/BUILD.gn` 的 `if (is_mac) sources += […]` 选文件；公共的只有 `embed/platform/` 下的接口头（现在是 `native_window.h`）。
+   - 不用 cargo feature 做平台或工具包的选择（Linux 上 GTK 还是 portal 由 `//ui` 自己挑），不为平台各建一个 crate，不在运行时按平台挑实现。运行时换实现的只有测试模式（`--test` 下的内存剪贴板、只写日志的文件对话框）。
+   - 界面代码不写成 Rust：GN 构建里的 Rust 只能依赖 `engine/src/third_party/rust/` 里已有的 crate，那里没有 `objc2`、`jni`、`gtk`。
+   - 嵌入方不自己做的界面：右键菜单、JS 对话框（`alert`、`confirm`、`prompt` 与离开确认）、查找面板。右键没有菜单，页面要自己的菜单就处理 `contextmenu` 事件；对话框由 `//content` 立即回答（`alert` 返回、`confirm` 得 `false`、`prompt` 得 `null`、离开确认放行）；查找留给 JS 接口（`WebContents::Find`）。Electron 与移动端的 WebView 缺省也如此。应用要自己的对话框，由主脚本一侧的卡去提，不在内核里做面板。
+
+仓库内部维护 Chromium（同步、打补丁、GN/Ninja、升级、基准）保留在 Bun `script/`；面向最终用户的脚手架、插件构建、图标裁剪与 5 端打包统一收口到 Rust `web0` CLI。脚本遵守 `./skill/js.md`，Rust 遵守 `./skill/rust.md`，代码注释用英文。页面与插件开发全程纯 JS（不用 TS），构建时产出 JSDoc `.js` 存根供编辑器补全。
 
 ## 四、原子化特性总矩阵
 
@@ -308,6 +326,10 @@ web0/
 32. 应用启动时进程里的 V8 还没初始化：`gin::V8Initializer::Initialize` 是进程级的一次性守卫（`./engine/src/gin/v8_initializer.cc:563`），单进程下它由渲染线程上的 Blink 调用，而渲染线程要到第一个 `RenderProcessHostImpl` 启动时才创建（`./engine/src/content/browser/renderer_host/render_process_host_impl.cc:2113`）。没有窗口就没有 V8，主脚本的 isolate 必须排在渲染器预热之后；客户端也不能抢先初始化，那样 Blink 随后设的 V8 标志会被整段跳过。Chromium 自己有不经 Blink 的 isolate：`gin::IsolateHolder::IsolateType::kUtility` 是 PDFium 与 ProxyResolver 用的（`./engine/src/gin/public/isolate_holder.h:68`），主脚本照这一种建。树里没有现成的裸 isolate 模块运行器（`gin/modules/` 只有 `console`），ES 模块加载要对着 `v8::Module` 自己写（`./engine/src/v8/include/v8-script.h:187`）。
 33. macOS 上没有「`views::Widget` 承载页面」这条路可抄：content_shell 的 mac 平台委托用的是裸 `NSWindow` 加页面的原生视图（`./engine/src/content/shell/browser/shell_platform_delegate_mac.mm:132`、`:222`），`views::Widget` 只在 Linux 与 Windows 的委托里（`./engine/src/content/shell/browser/shell_platform_delegate_views.cc:373`）。这个构建在 macOS 上没有 Aura，`gfx::NativeView` 是 NSView 的包装（`./engine/src/ui/gfx/native_ui_types.h:137`），`WebContentsViewMac` 也不是 `views::View`，只带一个给 Views 宿主用的接口（`./engine/src/content/browser/web_contents/web_contents_view_mac.h:52`）。要走 Views 得挂 `views::NativeViewHost`，并把 `//ui/views` 拉进链接，而 `//web0:web0` 的依赖闭包里现在没有一个 `ui/views` 的目标（12026 个目标，2026-12-09 用 `gn desc` 核实）。所以 macOS 的窗口宿主是 `NSWindow`，形态开关落到 style mask、`setOpaque:`、`setLevel:` 与 `setIgnoresMouseEvents:`；无边框窗口的边缘缩放 AppKit 不自带，要自己做，或者到时候量过体积差再引入 Views（1304）。
 
+34. JS 对话框不需要嵌入方的面板：`WebContentsDelegate::ShouldSuppressDialogs` 回真时 `//content` 自己回答，不等嵌入方，DevTools 的处理器在场也一样（`./engine/src/content/browser/web_contents/web_contents_impl.cc:9973`、`:10012`）；离开确认在同一条路上直接放行（`./engine/src/content/browser/web_contents/web_contents_impl.cc:10121`）。于是客户端没有 `JavaScriptDialogManager`：`alert` 立即返回，`confirm` 得 `false`，`prompt` 得 `null`（2026-12-09 端到端实测：可信点击之后页面在 5 毫秒内拿到三个结果，带用户手势的离开没有面板）。
+35. 右键菜单、文件选择、剪贴板都不需要嵌入方写平台代码。不实现 `GetWebContentsViewDelegate`，右键就没有菜单，页面自己的 `contextmenu` 处理器照常生效（`./engine/src/content/public/browser/web_contents_view_delegate.h:80`，2026-12-09 端到端实测）。`ui::SelectFileDialog` 五个平台各有实现（`./engine/src/ui/shell_dialogs/select_file_dialog_mac.mm:30`、`./engine/src/ui/shell_dialogs/select_file_dialog_win.cc:206`、`./engine/src/ui/shell_dialogs/select_file_dialog_linux_portal.cc:95`、`./engine/src/ui/shell_dialogs/select_file_dialog_android.cc:60`、`./engine/src/ui/shell_dialogs/select_file_dialog_ios.mm:113`）。Electron 也是这么做的：默认没有右键菜单，对话框只往 JS 发事件、`prompt` 不支持、离开确认直接放行，查找只有 JS 接口，文件选择复用 `ui::SelectFileDialog`（2026-12-09 对照 Electron 的浅克隆核实）。它把 245 个 `chrome/browser` 源文件编进自己，另在 114 个文件里混写平台的条件编译，这两点不学。
+36. 界面代码写不成树内 Rust：GN 构建里的 Rust 只能依赖 `engine/src/third_party/rust/` 里已有的 crate（约 300 个，引入新 crate 走 `./engine/src/third_party/rust/README-importing-new-crates.md:1` 的流程），那里有 `cxx`、`libc`、`windows-sys`，没有 `objc2`、`jni`、`gtk`（2026-12-09 列目录核实）。AppKit、Android 的 Java 界面与 GTK 的调用留在 C++、ObjC 与 Java。要把窗口层也写成 Rust，得换成 cargo 链接预构建引擎库的形态，那时 `cfg` 才是主机制。
+
 `gn gen` 每次只报第一个无效参数，所以核对参数名要看 `gn args --list`，不能只看退出码。
 
 ## 十、应用模型：主脚本、默认注入、能力与线程
@@ -350,7 +372,7 @@ V8 由渲染线程上的 Blink 初始化，应用启动时进程里还没有 V8�
 |---|---|---|
 | 主脚本 | 主脚本线程 | 全部内置模块与 `plugin_li` 里的全部插件，全部能力 |
 | 白名单来源的主 world（页面与 worker） | 渲染线程、worker 线程 | 只读的全局 `web0`，命名空间按这个窗口被授予的能力裁剪 |
-| 白名单外的来源、跨源子 frame、隔离 world | | 不安装，`web0:` 的加载请求被拒绝 |
+| 白名单外的来源、没被授予该模块的来源、跨源子 frame、隔离 world | | 不安装，`web0:` 的加载请求被拒绝 |
 
 - 全局 `web0` 是冻结的对象，每个模块名是一个访问器，第一次访问才绑定。没用到就没有成本。
 - `import { ... } from 'web0:<模块>'` 与全局 `web0.<模块>` 拿到的是同一批函数。
@@ -358,6 +380,16 @@ V8 由渲染线程上的 Blink 初始化，应用启动时进程里还没有 V8�
 - 页面默认有 `win:read` 与 `win:write`，所以 `web0.window.dragStart(web0.window.self())` 与 CSS `-webkit-app-region: drag` 都不用任何配置。
 
 ### 4. 能力与窗口类别
+
+网页权限与模块导入由策略表判定，不逐项写委托（0206）。表在配置的 `policy` 里，启动时编译一次，判定在 Rust 的 `web0_policy` 里做，权限委托、媒体入口与 `web0:` 的导入检查都问它。不弹提示，也不保存选择。
+
+- 规则只写允许：一条规则是一个来源模式加一份名字清单。一次请求的来源匹配上哪些规则，就取这些规则允许的名字的并集；不在并集里的一律拒绝。
+- 来源模式：`*` 任意；`https://example.com` 精确，端口省略即协议的默认端口；`*.example.com` 是任意层级的子域，不含根域；协议与端口都可以写 `*`。主机不分大小写。不透明的来源（`data:`、沙箱、`blob:null`）永远不匹配。
+- 名字是封闭的词表，写错启动即报错。网页权限用 Permissions API 的名字（`geolocation`、`camera`、`microphone`、`notifications`、`midi`、`clipboard-read`、`clipboard-write` 等），与 `blink::PermissionType` 的枚举值一一对应；`*` 是全部。
+- 导入二进制模块写成 `plugin:<模块名>` 或 `plugin:*`。它与 `plugin_li` 是两层：`plugin_li` 决定进程加载哪些模块，是上限；规则决定哪个来源能导入已加载的模块。
+- 判定看发起请求的 frame 或 worker 自己的来源，顶层页被允许不带动它的跨源 iframe。fenced frame 一律拒绝。
+- 应用窗口的白名单就是策略表里有规则的来源，`origin_li` 由此并进策略表（0302、1602）。
+- `win:*` 这些能力不进策略表：它们由主脚本在开窗口时按窗口授予。两边的匹配器共用。
 
 | 能力 | 允许的操作 |
 |---|---|
@@ -371,7 +403,7 @@ V8 由渲染线程上的 Blink 初始化，应用启动时进程里还没有 V8�
 
 - 身份由宿主从上下文里取，JS 伪造不了。放行与否在宿主服务里判，不在 JS 里判。
 - 默认拒绝：主脚本拥有全部，应用页面默认得到 `win:read` 与 `win:write`，`cap_li` 写的是完整集合。
-- 窗口分两类。应用窗口只加载白名单里的来源，白名单就是 `origin_li`，与导入插件用的是同一张表，可以有特权形态；网页窗口加载任意网址，强制普通形态，页面能力为空。远程内容进不了透明或置顶的窗口。
+- 窗口分两类。应用窗口只加载白名单里的来源，白名单就是策略表里有规则的来源，应用窗口可以有特权形态；网页窗口加载任意网址，强制普通形态，页面能力为空。远程内容进不了透明或置顶的窗口。
 - 应用窗口的顶层导航要离开白名单来源时，默认取消并交给系统浏览器。
 - `window.open` 与 `target=_blank`：http(s) 交给系统浏览器，其余拒绝；主脚本可以用 `web0.app.on("new_window", cb)` 接管。
 - `win:create` 只管创建，操作创建出来的窗口要 `win:others`。生命周期事件只发给主脚本。
@@ -408,3 +440,5 @@ V8 由渲染线程上的 Blink 初始化，应用启动时进程里还没有 V8�
 - 主脚本跑在 UI 线程上（Electron 的主进程那样）：接口可以做成同步，但应用逻辑会直接推迟所有窗口的下一帧，违背「应用代码不上 UI 线程」。
 - 主脚本跑在一个隐藏的页面里：不用自己写运行时，但它和全部窗口的页面共用渲染线程，Chromium 还会把隐藏的页面当作后台页面节流，并且要把它从 DevTools 的目标列表与退出计数里摘出去。
 - 客户端自己先初始化 V8：Blink 随后设的 V8 标志会被一次性守卫跳过。
+- 嵌入方自己做右键菜单、JS 对话框面板与查找面板（Chrome 那样）：`//content` 本来不带这些界面，做了就是每个平台一份，而缺省已经够用——右键没有菜单，对话框立即回答，查找留给 JS 接口。Electron 也只把它们交给应用。
+- 把平台差异写成 `#[cfg]` 或公共文件里的条件编译：界面代码不是 Rust，条件编译会让一个文件长出五个平台的分支。平台代码一个平台一个目录，由 GN 选文件（第三节第 11 条）。

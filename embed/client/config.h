@@ -1,11 +1,13 @@
 #ifndef WEB0_CLIENT_CONFIG_H_
 #define WEB0_CLIENT_CONFIG_H_
 
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "base/files/file_path.h"
 #include "url/gurl.h"
+#include "web0/client/policy.h"
 #include "web0/platform/native_window.h"
 
 namespace base {
@@ -42,6 +44,12 @@ struct Config {
   NativeWindowOptions window;
   // A page asking for a new window gets one.
   bool new_window = true;
+  // The rules of the policy as the config writes them (0206): whose page
+  // may use a permission or import a module.
+  std::vector<PolicyRule> policy_rule_li;
+  // The same rules, compiled once by the engine at the end of the load. With
+  // no rule it allows nothing. Nothing where the config is wrong.
+  std::unique_ptr<Policy> policy;
   // The test mode: what a page logs goes to the standard output, and a
   // window out of sight is not throttled. The scripts of the tests read the
   // pages that way.

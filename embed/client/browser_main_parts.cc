@@ -13,7 +13,9 @@
 #include "ui/display/screen.h"
 #include "url/gurl.h"
 #include "url/url_constants.h"
+#include "web0/client/clipboard.h"
 #include "web0/client/config.h"
+#include "web0/client/file_dialog.h"
 #include "web0/client/profile.h"
 
 #if BUILDFLAG(IS_MAC)
@@ -71,6 +73,12 @@ void BrowserMainParts::PreCreateMainMessageLoop() {
 }
 
 int BrowserMainParts::PreMainMessageLoopRun() {
+  // The clipboard of the pages, before the first of them and before the
+  // first use: the one of the system, or one in memory.
+  InstallClipboard();
+  // Every file dialog of the process goes through the client from here on.
+  InstallFileDialog();
+
   // The displays are read from the first WebContents on.
   screen_ = std::make_unique<display::ScopedNativeScreen>();
   profile_ = std::make_unique<Profile>();

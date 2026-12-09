@@ -14,7 +14,7 @@
 
 | 目录 | 内容 |
 |---|---|
-| `embed/` | 客户端与插件宿主，挂进内核构建图的 C++ 层 |
+| `embed/` | 客户端与插件宿主，挂进内核构建图：`client/`、`platform/`、`include/` 是接 `//content` 与平台的 C++ 与 ObjC，`rust/` 是判定逻辑的树内 crate，先是策略引擎 `web0_policy` |
 | `engine/` | 内核版本、同步配置与源码树 |
 | `crate/` | Rust 包，按给谁用分组：`sdk/` 是插件 SDK（`web0_plugin_sys`、`web0_plugin`、`web0_plugin_derive`），`tool/` 是应用脚手架的工具链（`web0_cfg`、`web0_icon`） |
 | `app/` | 应用，一个目录一个包：`sysinfo` 是参考应用，包旁边是清单 `web0.nt`、页面 `ui/`、图标 `asset/` |
@@ -148,7 +148,11 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./index.html https://example
 - 加载失败时窗口显示错误页，带重试链接，日志里有一行 `web0: <网址> did not load: <错误>`。
 - 配置文件读不了或有错时不起窗口，退出码是 `2`，原因写在标准错误输出里的一行 `web0: <文件>: <原因>`。
 - 退出不经过 AppKit。脚本用 `osascript -e 'tell application id "org.web0.client" to quit'` 结束客户端时，它向脚本报「用户已取消」（-128），进程照常退出，等进程结束就行，不要重试。
-- 页面的权限请求一律被拒：客户端没有装权限委托，取 `//content` 的默认行为。脚本对话框不弹出来，按「用户取消」回给页面；下载没有目标路径，以失败告终。这两样都在 0204 接入。
+- 页面的权限由配置里的 `policy` 规则表回答：规则只写允许，没有规则允许的一律拒绝，不弹提示。`getUserMedia` 与设备名问的是同一张表；屏幕捕获没有面板可选，一律拒绝。
+- 脚本对话框不弹面板：`alert` 立即返回，`confirm` 得到 `false`，`prompt` 得到 `null`，离开确认直接放行。页面要自己的对话框，在页面里做。
+- 文件选择在 `file-dialog` 特性打开时弹系统的面板，关时页面得到「没有选中」。File System Access 的 `showOpenFilePicker` 一族走同一个面板。
+- 右键没有菜单：页面要自己的菜单就处理 `contextmenu` 事件。剪切、拷贝、粘贴与全选走 Edit 菜单和它们的快捷键，View 菜单里有缩放。
+- 下载没有目标路径，以失败告终，等它的卡接入。
 
 ### 命令行开关
 
@@ -158,7 +162,7 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./index.html https://example
 - `--window-size`：内容区的宽与高，单位是点，写成 `1024,768` 或 `1024x768`。每边至少 400 与 300，至多 16384。
 - `--frameless`：窗口没有标题栏与边框，页面自己画。⌘W 与 ⌘Q 照样关得掉它。
 - `--fullscreen`：启动就是全屏。
-- `--test`：测试模式，给一个页面或一个清单。页面写到控制台的内容转到标准输出，一行一条，形如 `info: 已就绪 (http://127.0.0.1/keys.html:10)`。给页面时不读配置文件。
+- `--test`：测试模式，给一个页面或一个清单。页面写到控制台的内容转到标准输出，一行一条，形如 `info: 已就绪 (http://127.0.0.1/keys.html:10)`。给页面时不读配置文件。文件选择也不弹面板，要弹的内容写进日志，形如 `web0: file chooser, open .png`。
 
 窗口开在当前看不见的空间里（比如前台应用是全屏）时，Chromium 把它当作被遮挡，不出帧。测试模式自己追加 `--disable-backgrounding-occluded-windows` 与 `--disable-renderer-backgrounding`，要截图验证就用它启动；1502 之后走离屏渲染。
 
@@ -172,7 +176,8 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./index.html https://example
 {
   "name": "Pet Demo",
   "start": "./index.html",
-  "window": { "width": 1024, "height": 768 }
+  "window": { "width": 1024, "height": 768 },
+  "policy": { "rule_li": [ { "origin": "app://*", "allow": ["*"] } ] }
 }
 ```
 
@@ -180,9 +185,10 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./index.html https://example
 - `start`：启动时打开的页面，是相对配置文件的本地路径，或者一个网址。命令行上给了位置参数时以位置参数为准。
 - `new_window`：页面能否开新窗口，缺省为真。为假时 `window.open` 返回 `null`。
 - `window`：启动窗口的形态。`width` 与 `height` 是内容区尺寸，`frameless` 与 `fullscreen` 同上面的开关，取值是 `true` 或 `false`。
+- `policy`：权限与模块导入的规则表。`rule_li` 里每条是一个 `origin` 模式加一份 `allow` 名单，比如 `{ "origin": "https://*.example.com", "allow": ["camera", "plugin:sysinfo"] }`。规则只写允许，默认拒绝；写错的规则是配置错误，原因里说是第几条。模式的写法与权限名见 `embed/rust/policy/README.md`。
 - `app`：映射成 `app://` 的本地目录。
 - `plugin_li`：插件列表，写插件名或库路径。写名时按 `<可执行文件目录>/plugin/<名字>/libweb0_<名字>.<后缀>` 查找，写路径时相对配置文件。
 - `plugin_scheme`：页面导入插件的协议名，缺省是 `web0`。
 - `origin_li`：允许导入插件的来源列表。
 
-最后四项客户端现在只读取与保存，0205 与 0302 接入之后才生效。
+`app`、`plugin_li`、`plugin_scheme`、`origin_li` 四项客户端现在只读取与保存，0205 与 0302 接入之后才生效。

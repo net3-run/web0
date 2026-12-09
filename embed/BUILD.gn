@@ -5,6 +5,7 @@
 
 import("//build/buildflag_header.gni")
 import("//build/config/mac/rules.gni")
+import("//build/rust/rust_static_library.gni")
 import("//device/vr/buildflags/buildflags.gni")
 import("//third_party/icu/config.gni")
 import("//tools/grit/repack.gni")
@@ -17,6 +18,25 @@ import("web0_flag.gni")
 buildflag_header("web0_buildflags") {
   header = "web0_buildflags.h"
   flags = web0_flag_li
+}
+
+# The policy engine, in Rust (0206): which page may use a permission or
+# import a module. The same sources are a crate of the cargo workspace, where
+# the tests of the engine run. The crate name is made up by GN: a target
+# outside third_party names none of its own.
+rust_static_library("policy") {
+  crate_root = "rust/policy/src/lib.rs"
+  sources = [
+    "rust/policy/src/error.rs",
+    "rust/policy/src/ffi.rs",
+    "rust/policy/src/lib.rs",
+    "rust/policy/src/origin.rs",
+  ]
+  edition = "2024"
+
+  # The C interface of the engine takes the pointers of the caller.
+  allow_unsafe = true
+  visibility = [ ":web0_client" ]
 }
 
 # The engine behind the layer: what the C++ of the layer includes and links.
@@ -63,12 +83,20 @@ source_set("web0_client") {
     "client/browser_client.h",
     "client/browser_main_parts.cc",
     "client/browser_main_parts.h",
+    "client/clipboard.cc",
+    "client/clipboard.h",
     "client/config.cc",
     "client/config.h",
     "client/content_client.cc",
     "client/content_client.h",
     "client/content_main_delegate.cc",
     "client/content_main_delegate.h",
+    "client/file_dialog.cc",
+    "client/file_dialog.h",
+    "client/permission.cc",
+    "client/permission.h",
+    "client/policy.cc",
+    "client/policy.h",
     "client/profile.cc",
     "client/profile.h",
     "client/window.cc",
@@ -85,20 +113,30 @@ source_set("web0_client") {
     "//content/public/browser",
     "//content/public/common",
     "//third_party/blink/public/common",
+    # The definition of the file chooser, in a target of its own there: a
+    # header of the client includes it.
+    "//third_party/blink/public/mojom:android_mojo_bindings",
     "//ui/base",
     "//ui/gfx/geometry:geometry",
     "//ui/gfx:native_ui_types",
+    "//ui/shell_dialogs",
     "//url",
   ]
 
   deps = [
+    ":policy",
+    ":web0_buildflags",
     "//base:compiler_specific",
     "//components/embedder_support:user_agent",
+    # The clipboard in memory of the feature `clipboard` off.
+    "//components/headless/clipboard",
     "//components/input",
     "//components/keyed_service/content",
     "//components/keyed_service/core",
     "//content/public/common:switches",
     "//net",
+    # The definitions of the media streams and of the features a page asks of
+    # a window, in targets of their own in //third_party/blink/public/mojom.
     "//third_party/blink/public/mojom:mojom_platform",
     "//ui/display",
   ]

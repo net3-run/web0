@@ -6,10 +6,12 @@
 #include <string_view>
 
 #include "base/strings/string_util.h"
+#include "build/buildflag.h"
 #include "components/embedder_support/user_agent_utils.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "web0/client/browser_main_parts.h"
 #include "web0/client/config.h"
+#include "web0/web0_buildflags.h"
 
 namespace web0 {
 
@@ -74,6 +76,14 @@ blink::UserAgentMetadata BrowserClient::GetUserAgentMetadata() {
       embedder_support::GetUserAgentBrandFullVersionList(
           blink::UserAgentBrandVersion(Brand(), kBrandVersion));
   return metadata;
+}
+
+bool BrowserClient::IsDragAllowedByPolicy(
+    const content::ClipboardEndpoint& /* source */,
+    const struct content::DropData& /* drop_data */) {
+  // The engine asks here before a drag that a page starts leaves it. The
+  // feature off keeps it in the page.
+  return BUILDFLAG(WEB0_DRAG_DROP);
 }
 
 }  // namespace web0

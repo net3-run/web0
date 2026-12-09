@@ -49,6 +49,11 @@ class NativeWindow {
     // own: the system, or the user with its menu.
     virtual void WindowLeftFullscreen() = 0;
 
+    // The user asked for the zoom of the page to move `step` presets, up
+    // where it is positive and down where it is negative, or to be the one
+    // the page was laid out for where it is 0.
+    virtual void ZoomAsked(int step) = 0;
+
    protected:
     ~Observer() = default;
   };

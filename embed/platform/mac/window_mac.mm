@@ -16,15 +16,20 @@
 @property(nonatomic, copy) void (^onClose)(void);
 // Runs when the window is out of the fullscreen and the client did not ask.
 @property(nonatomic, copy) void (^onLeaveFullscreen)(void);
+// Runs when the user asks for the zoom of the page to move this many presets
+// up, or down where negative.
+@property(nonatomic, copy) void (^onZoom)(NSInteger);
 @end
 
 @implementation Web0Window {
   void (^_onClose)(void);
   void (^_onLeaveFullscreen)(void);
+  void (^_onZoom)(NSInteger);
 }
 
 @synthesize onClose = _onClose;
 @synthesize onLeaveFullscreen = _onLeaveFullscreen;
+@synthesize onZoom = _onZoom;
 
 // The close box and closeFromMenu: come here first. YES, and the window goes:
 // windowWillClose: is next.
@@ -36,6 +41,26 @@
   // performClose: names the window to windowShouldClose:, not its sender.
   if ([self windowShouldClose:self]) {
     [self close];
+  }
+}
+
+// The zoom of the page is the client's to do: the window only says what
+// was asked of it.
+- (void)actualSizeInPage:(id)sender {
+  [self zoomBy:0];
+}
+
+- (void)zoomInPage:(id)sender {
+  [self zoomBy:1];
+}
+
+- (void)zoomOutInPage:(id)sender {
+  [self zoomBy:-1];
+}
+
+- (void)zoomBy:(NSInteger)step {
+  if (self.onZoom) {
+    self.onZoom(step);
   }
 }
 
@@ -112,6 +137,10 @@ class WindowMac final : public NativeWindow {
     window_.onLeaveFullscreen = ^{
       LeftFullscreen();
     };
+    window_.onZoom = ^(NSInteger step) {
+      // The presets are counted on the fingers of one hand.
+      observer_->ZoomAsked(static_cast<int>(step));
+    };
     [window_ makeKeyAndOrderFront:nil];
     if (opt.fullscreen) {
       // A window goes to the fullscreen once it is on screen: the toggle is
@@ -129,6 +158,7 @@ class WindowMac final : public NativeWindow {
     // The owner lets the window go: nothing is told.
     window_.onClose = nil;
     window_.onLeaveFullscreen = nil;
+    window_.onZoom = nil;
     [NSObject cancelPreviousPerformRequestsWithTarget:window_];
     [window_ close];
   }

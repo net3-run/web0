@@ -222,6 +222,59 @@ std::optional<std::vector<std::string>> TakeTextLi(const base::DictValue& dict,
   return text_li;
 }
 
+// The rules of the policy, out of the `policy` of the config, as it writes
+// them. What they come to is the engine's to say, at the end of the load.
+void TakePolicy(const base::DictValue& root, Config* config) {
+  const base::DictValue* policy = root.FindDict("policy");
+  if (!policy) {
+    if (root.Find("policy")) {
+      Fail(config, "`policy` wants an object");
+    }
+    return;
+  }
+  const base::ListValue* rule_li = policy->FindList("rule_li");
+  if (!rule_li) {
+    if (policy->Find("rule_li")) {
+      Fail(config, "`policy.rule_li` wants a list");
+    }
+    return;
+  }
+  size_t at = 0;
+  for (const base::Value& rule : *rule_li) {
+    // Rules are counted from one, as the engine counts them.
+    const std::string key =
+        "`policy.rule_li`, rule " + base::NumberToString(++at);
+    // The first rule that is not as it should be ends it: one left out
+    // would have the engine count the ones after it wrong.
+    const base::DictValue* dict = rule.GetIfDict();
+    if (!dict) {
+      Fail(config, key + " wants an object");
+      return;
+    }
+    const std::string* origin = dict->FindString("origin");
+    if (!origin) {
+      Fail(config, key + ": `origin` wants a string");
+      return;
+    }
+    const base::ListValue* allow_li = dict->FindList("allow");
+    if (!allow_li) {
+      Fail(config, key + ": `allow` wants a list of strings");
+      return;
+    }
+    PolicyRule out;
+    for (const base::Value& item : *allow_li) {
+      const std::string* name = item.GetIfString();
+      if (!name) {
+        Fail(config, key + ": `allow` wants a list of strings");
+        return;
+      }
+      out.allow_li.push_back(*name);
+    }
+    out.origin = *origin;
+    config->policy_rule_li.push_back(std::move(out));
+  }
+}
+
 // How the first windows come up, out of the `window` of the config.
 void TakeWindow(const base::DictValue& root, Config* config) {
   const base::DictValue* window = root.FindDict("window");
@@ -296,7 +349,16 @@ void ReadFile(const base::FilePath& path, Config* config) {
               TakeTextLi(*root, "origin_li", config)) {
         config->origin_li = std::move(*origin_li);
       }
+      TakePolicy(*root, config);
       TakeWindow(*root, config);
+
+      // The rules of the policy, compiled once for the process (0206). A rule
+      // that is wrong is a config error like any other, and says its file.
+      std::string policy_error;
+      config->policy = Policy::Build(config->policy_rule_li, &policy_error);
+      if (!config->policy) {
+        Fail(config, policy_error);
+      }
     }
   }
   if (!config->error.empty()) {

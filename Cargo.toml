@@ -2,7 +2,7 @@ cargo-features = ["panic-immediate-abort"]
 
 [workspace]
 resolver = "3"
-members = ["crate/*/*", "app/*"]
+members = ["crate/*/*", "app/*", "embed/rust/*"]
 
 [workspace.package]
 version = "0.1.0"

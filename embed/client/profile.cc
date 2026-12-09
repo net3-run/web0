@@ -5,15 +5,17 @@
 #include "components/keyed_service/core/simple_dependency_manager.h"
 #include "components/keyed_service/core/simple_factory_key.h"
 #include "components/keyed_service/core/simple_key_map.h"
+#include "web0/client/permission.h"
 
 namespace web0 {
 
 Profile::Profile() {
   key_ = std::make_unique<SimpleFactoryKey>(base::FilePath(), true);
   SimpleKeyMap::GetInstance()->Associate(this, key_.get());
+  permission_ = std::make_unique<Permission>();
   // What //content registers against a browser context. The delegates it
   // asks for along the way return empty until their cards: nothing of the
-  // client asks for a permission, a download or a background sync yet.
+  // client asks for a download or a background sync yet.
   BrowserContextDependencyManager::GetInstance()->CreateBrowserContextServices(
       this);
 }
@@ -75,8 +77,9 @@ content::SSLHostStateDelegate* Profile::GetSSLHostStateDelegate() {
   return nullptr;
 }
 
-content::PermissionControllerDelegate* Profile::GetPermissionControllerDelegate() {
-  return nullptr;
+content::PermissionControllerDelegate*
+Profile::GetPermissionControllerDelegate() {
+  return permission_.get();
 }
 
 content::ClientHintsControllerDelegate*
@@ -92,7 +95,8 @@ content::BackgroundSyncController* Profile::GetBackgroundSyncController() {
   return nullptr;
 }
 
-content::BrowsingDataRemoverDelegate* Profile::GetBrowsingDataRemoverDelegate() {
+content::BrowsingDataRemoverDelegate*
+Profile::GetBrowsingDataRemoverDelegate() {
   return nullptr;
 }
 

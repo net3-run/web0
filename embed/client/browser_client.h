@@ -8,6 +8,11 @@
 #include "content/public/browser/content_browser_client.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 
+namespace content {
+class ClipboardEndpoint;
+struct DropData;
+}  // namespace content
+
 namespace web0 {
 
 // What the browser process of //content asks its embedder: the parts of the
@@ -29,6 +34,10 @@ class BrowserClient : public content::ContentBrowserClient {
   std::string GetUserAgent() override;
   // The client as a brand beside the ones of the engine.
   blink::UserAgentMetadata GetUserAgentMetadata() override;
+  // A drag out of a page: let while the feature `drag-drop` is on.
+  bool IsDragAllowedByPolicy(
+      const content::ClipboardEndpoint& source,
+      const struct content::DropData& drop_data) override;
 };
 
 }  // namespace web0
