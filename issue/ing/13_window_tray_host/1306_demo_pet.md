@@ -11,6 +11,11 @@
 - 顺带修掉两个真缺陷：`AppPageUrl` 把相对 URL 的 `?query`/`#fragment` 编进路径（`index.html%3Fselftest`）；窗口最小尺寸在创建与 `boundsSet` 时用全局 400×300 顶掉显式小尺寸（现按 ask/config 的 `min_size`）。
 - 阻塞：托盘建在主脚本这件事当前架构做不到——主脚本的 `ModuleLoader` 只服务内置模块，不 import 插件模块（页面/worker 才可以），`loadPlugin(['tray'])` 之后主脚本无法 `import 'web0:tray'`。转新卡 1609。托盘保活 ABI 入口仍按交接报告第八节待拍板。
 - 本轮未含：两页 `BroadcastChannel` 通信与 Worker 重计算示例。
+- 设置窗口改为独立 `settings.html` + `settings.js`，只渲染设置面板，不再复用宠物页和控制条；设置窗口 grant 收窄为 `msg:host`，不再需要 `win:shape`。
+- 主脚本用 `on(['closed'], ...)` 清空设置窗口句柄，标题栏关闭后也能再次打开；`settings-close` 不再手工清空，靠 closed 事件收口。
+- 主脚本新增 `opening` 标志，设置窗口打开期间忽略重复 `settings` 消息；selftest 同一 tick 连发两条只打开一个窗口。
+- `pet.js` 拖拽只接受主键与 `isPrimary`，pointerdown 用 `screenX - clientX` 重算窗口原点；`onMove` 改同步，passthrough 命中检测按 100ms 节流；删除 `onMsg('mode')` 死订阅。
+- selftest 新增 `PET_SETTINGS_PAGE` / `PET_SETTINGS_GONE` 标记，保留 `PET_SETTINGS_BOUNDS true true`、`PET_STILL_ALIVE`、`PET_FEED`、`PET_PAGE_FED`、`PET_MAIN_DONE`。
 
 ## 一、闭环目标
 
