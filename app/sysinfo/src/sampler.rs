@@ -138,6 +138,11 @@ pub struct Sample {
 /// The page never needs more rows than this in one round.
 pub const PROC_MAX: usize = 400;
 
+/// The shortest time between two reads of the host: `sysinfo` counts the usage
+/// of a core over it, and answers the numbers of the read before to a read that
+/// comes sooner.
+pub const MIN_PERIOD: Duration = MINIMUM_CPU_UPDATE_INTERVAL;
+
 /// Reads the host. Kept between the reads: CPU usage and the rates are
 /// differences between two of them.
 pub struct Sampler {
@@ -211,14 +216,19 @@ impl Sampler {
   /// since the read before.
   pub fn sample(&mut self) -> Sample {
     // CPU usage is a difference over an interval, and `sysinfo` keeps its old
-    // numbers for a read that comes too soon: every read waits the interval
-    // out, so the numbers mean something from the first sample on.
-    let elapsed = self.at.map_or(Duration::ZERO, |at| at.elapsed());
-    if elapsed < MINIMUM_CPU_UPDATE_INTERVAL {
-      thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL - elapsed);
+    // numbers for a read that comes too soon: a read after another waits the
+    // interval out, so the numbers mean something from the second read on. The
+    // first read has nothing behind it: it waits nothing and answers the zero
+    // rates of a first read, which keeps a page that asks once out of a sleep
+    // of the interval.
+    if let Some(at) = self.at {
+      let elapsed = at.elapsed();
+      if elapsed < MIN_PERIOD {
+        thread::sleep(MIN_PERIOD - elapsed);
+      }
     }
     let now = Instant::now();
-    // The first read has nothing behind it: its rates are zero.
+    // The span the rates of this read are counted over.
     let elapsed = self.at.map_or(Duration::ZERO, |at| now - at);
     self.at = Some(now);
     self.elapsed = elapsed;

@@ -20,7 +20,10 @@ use std::{
   time::{Duration, Instant},
 };
 
-use web0_app_sysinfo::bind::{api, web0_plugin_main};
+use web0_app_sysinfo::{
+  bind::{api, web0_plugin_main},
+  sampler::MIN_PERIOD,
+};
 use web0_plugin::{
   entry,
   raw::{self, Env, Host, Slot, SlotU, Str, Tag},
@@ -93,6 +96,10 @@ struct State {
   channel_li: Vec<Channel>,
   emit_li: Vec<Emit>,
   next_channel_id: u64,
+  /// The channels the plugin let go, in the order it let them go.
+  drop_li: Vec<u64>,
+  /// The pushes the host refuses before it takes one again.
+  refuse_emits: usize,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -651,6 +658,12 @@ unsafe extern "C" fn channel_emit(id: u64, desc: *const raw::ChannelDesc) -> raw
     return raw::ERR_ARG;
   };
   let mut state = lock_state();
+  // A host that refuses a push, as a context that is going away does: the
+  // plugin has to hear of it and end its watch.
+  if state.refuse_emits > 0 {
+    state.refuse_emits -= 1;
+    return raw::ERR_STATE;
+  }
   if !state
     .channel_li
     .iter()
@@ -670,6 +683,7 @@ unsafe extern "C" fn channel_emit(id: u64, desc: *const raw::ChannelDesc) -> raw
 
 unsafe extern "C" fn channel_drop(id: u64) {
   let mut state = lock_state();
+  state.drop_li.push(id);
   for channel in &mut state.channel_li {
     if channel.id == id {
       channel.closed = true;
@@ -752,6 +766,7 @@ fn install() -> &'static Host {
       ui_post: None,
       call_take: None,
       call_cancel: None,
+      fast_env_of: None,
       value_call: Some(value_call),
       channel_new: Some(channel_new),
       channel_call: Some(channel_call),
@@ -798,6 +813,31 @@ fn register() {
 fn push_word_li() -> MutexGuard<'static, Vec<raw::Value>> {
   static WORD_LI: Mutex<Vec<raw::Value>> = Mutex::new(Vec::new());
   WORD_LI.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The shortest period a watch of the tests takes, in milliseconds.
+fn min_ms() -> u64 {
+  u64::try_from(MIN_PERIOD.as_millis()).expect("a short interval")
+}
+
+/// The id of the newest channel the plugin made, which a watch keeps.
+fn newest_channel_id() -> u64 {
+  lock_state()
+    .channel_li
+    .last()
+    .expect("a channel of the watch")
+    .id
+}
+
+/// How many times the plugin let the channel `id` go: once for the channel of
+/// a watch that stopped, and once more for the channel of the page the watch
+/// had let go.
+fn channel_drop_count(id: u64) -> usize {
+  lock_state()
+    .drop_li
+    .iter()
+    .filter(|dropped| **dropped == id)
+    .count()
 }
 
 /// The callback of a watch of the tests: it names the value the push carried.
@@ -1007,15 +1047,16 @@ fn the_round_leaves_by_the_buffer_of_the_host() {
   let (status, ret) = call(&api::__WEB0_FN_INFO, &[]);
   assert_eq!(status, raw::OK, "{:?}", thrown());
   let info = answered(&ret);
-  let arch = match prop_of(&info, "arch") {
-    Some(Value::Str(arch)) if !arch.is_empty() => arch,
-    other => panic!("the architecture is a text, got {other:?}"),
-  };
+  // The architecture is a text the host names: nothing of it is empty.
+  assert!(
+    matches!(prop_of(&info, "arch"), Some(Value::Str(arch)) if !arch.is_empty()),
+    "the architecture is a text, got {:?}",
+    prop_of(&info, "arch")
+  );
   let core_count = match prop_of(&info, "core_count") {
     Some(Value::U32(count)) if count >= 1 => usize::try_from(count).expect("cores"),
     other => panic!("the core count is a number over zero, got {other:?}"),
   };
-  assert!(!arch.is_empty());
 
   // The shares of the cores are the bytes of a buffer the host holds: the
   // plugin allocated in the sandbox of the host and committed, and copied
@@ -1178,10 +1219,10 @@ fn the_watch_pushes_and_stops_at_unwatch() {
   let _serial = serial();
 
   // The watch pushes the shape of the getter `all`, off the thread of the
-  // page, at the interval.
+  // page, at the shortest interval the plugin takes.
   let (status, ret) = call(
     &api::__WEB0_FN_WATCH,
-    &[str_slot("all"), u64_slot(30), push_fn_slot()],
+    &[str_slot("all"), u64_slot(min_ms()), push_fn_slot()],
   );
   assert_eq!(status, raw::OK, "{:?}", thrown());
   let Value::U64(id) = answered(&ret) else {
@@ -1225,23 +1266,244 @@ fn the_watch_pushes_and_stops_at_unwatch() {
   run_channel_calls();
   assert_eq!(push_word_li().len(), stopped, "no push after the stop");
 
-  // A kind the plugin does not take is a TypeError, and a period of zero is
-  // out of range.
+  // A kind the plugin does not take is a TypeError, and a period under the
+  // read interval of the cpu is out of range.
   let (status, _) = call(
     &api::__WEB0_FN_WATCH,
-    &[str_slot("bogus"), u64_slot(30), push_fn_slot()],
+    &[str_slot("bogus"), u64_slot(min_ms()), push_fn_slot()],
   );
   assert_eq!(status, raw::THROW);
   let thrown_out = thrown().expect("the kind threw");
   assert_eq!(thrown_out.kind, raw::ERR_KIND_TYPE);
   assert!(thrown_out.message.contains("all"));
-  let (status, _) = call(
+  for ms in [0, min_ms() - 1] {
+    let (status, _) = call(
+      &api::__WEB0_FN_WATCH,
+      &[str_slot("all"), u64_slot(ms), push_fn_slot()],
+    );
+    assert_eq!(status, raw::THROW, "{ms} ms was taken");
+    let thrown_out = thrown().expect("the period threw");
+    assert_eq!(thrown_out.kind, raw::ERR_KIND_RANGE, "{ms} ms");
+  }
+}
+
+#[test]
+fn the_getters_answer_while_a_watch_reads_the_host() {
+  let _serial = serial();
+
+  // A watch at the shortest period reads the host nearly all the time: every
+  // read waits the interval of the cpu out, and the interval is the period.
+  let (status, ret) = call(
     &api::__WEB0_FN_WATCH,
-    &[str_slot("all"), u64_slot(0), push_fn_slot()],
+    &[str_slot("all"), u64_slot(min_ms()), push_fn_slot()],
   );
-  assert_eq!(status, raw::THROW);
-  let thrown_out = thrown().expect("the period threw");
-  assert_eq!(thrown_out.kind, raw::ERR_KIND_RANGE);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  let Value::U64(id) = answered(&ret) else {
+    panic!("the watch answers its id");
+  };
+  let before = push_word_li().len();
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while push_word_li().len() == before && Instant::now() < deadline {
+    thread::sleep(Duration::from_millis(10));
+    run_channel_calls();
+  }
+  assert!(push_word_li().len() > before, "a push arrived");
+
+  // The getters of the round answer from the round alone, which the read of
+  // the watch does not hold: a getter that waited on that read would take the
+  // interval of the cpu per call, and the watch reads at that interval.
+  let started = Instant::now();
+  let mut call_count = 0u32;
+  while started.elapsed() < Duration::from_millis(300) {
+    let (status, _) = call(&api::__WEB0_FN_MEMORY, &[]);
+    assert_eq!(status, raw::OK, "{:?}", thrown());
+    let (status, _) = call(&api::__WEB0_FN_CPU, &[]);
+    assert_eq!(status, raw::OK, "{:?}", thrown());
+    call_count += 1;
+  }
+  assert!(
+    call_count >= 30,
+    "the getters answered {call_count} times in 300ms"
+  );
+
+  // The read of `all` takes the sampler, which the watch holds for as long as
+  // its own read takes: it waits that read out, and the bytes of the buffer
+  // are filled after the sampler is let go.
+  let started = Instant::now();
+  let (status, ret) = call(&api::__WEB0_FN_ALL, &[]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  assert!(started.elapsed() < Duration::from_secs(5));
+  let shares = prop_of(&answered(&ret), "cpu_li").expect("the shares");
+  assert!(matches!(shares, Value::Buf(_)));
+
+  let (status, ret) = call(&api::__WEB0_FN_UNWATCH, &[u64_slot(id)]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  assert_eq!(answered(&ret), Value::Bool(true));
+}
+
+#[test]
+fn the_first_round_takes_the_zero_rates_of_a_first_read() {
+  let _serial = serial();
+
+  // The header makes the sampler. The first round then comes from the first
+  // getter, with the zero rates of a first read: the time the rates are
+  // counted over starts with that read, and not with one before it.
+  let (status, _) = call(&api::__WEB0_FN_INFO, &[]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  let started = Instant::now();
+  let (status, ret) = call(&api::__WEB0_FN_MEMORY, &[]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  // A read of the host takes what the machine takes; the round it answers is
+  // the one of a read with nothing behind it.
+  assert!(started.elapsed() < Duration::from_secs(5));
+
+  let disk_li = elem_of(&prop_of(&answered(&ret), "disk_li").expect("the disks"));
+  assert!(!disk_li.is_empty(), "the host mounts a disk");
+  for disk in &disk_li {
+    assert_eq!(
+      number_of(&prop_of(disk, "read_rate").expect("the read rate")),
+      0.0
+    );
+    assert_eq!(
+      number_of(&prop_of(disk, "write_rate").expect("the write rate")),
+      0.0
+    );
+  }
+  let (status, ret) = call(&api::__WEB0_FN_NET_LI, &[]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  let net_li = elem_of(&answered(&ret));
+  assert!(!net_li.is_empty(), "the host has an interface");
+  for net in &net_li {
+    assert_eq!(
+      number_of(&prop_of(net, "recv_rate").expect("the recv rate")),
+      0.0
+    );
+    assert_eq!(
+      number_of(&prop_of(net, "send_rate").expect("the send rate")),
+      0.0
+    );
+  }
+}
+
+#[test]
+fn the_watch_lets_its_channel_go_when_it_is_stopped() {
+  let _serial = serial();
+
+  // A watch of a long period sleeps at once, and the sleep is cut in slices
+  // the stop is read between: the thread wakes, lets its channel go, and the
+  // host sees the drop.
+  let (status, ret) = call(
+    &api::__WEB0_FN_WATCH,
+    &[str_slot("all"), u64_slot(60_000), push_fn_slot()],
+  );
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  let Value::U64(id) = answered(&ret) else {
+    panic!("the watch answers its id");
+  };
+  let channel = newest_channel_id();
+  assert_eq!(channel_drop_count(channel), 0);
+  let (status, ret) = call(&api::__WEB0_FN_UNWATCH, &[u64_slot(id)]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  assert_eq!(answered(&ret), Value::Bool(true));
+
+  let deadline = Instant::now() + Duration::from_secs(2);
+  while channel_drop_count(channel) == 0 && Instant::now() < deadline {
+    thread::sleep(Duration::from_millis(10));
+  }
+  assert_eq!(
+    channel_drop_count(channel),
+    1,
+    "the watch let its channel go"
+  );
+}
+
+#[test]
+fn the_watch_that_cannot_push_reports_the_error_and_stops() {
+  let _serial = serial();
+
+  // A push the host refuses ends the watch: the page hears of it through the
+  // channel, in place of the round, and the id names no watch after that.
+  let (status, ret) = call(
+    &api::__WEB0_FN_WATCH,
+    &[str_slot("fan_li"), u64_slot(min_ms()), push_fn_slot()],
+  );
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  let Value::U64(id) = answered(&ret) else {
+    panic!("the watch answers its id");
+  };
+  let before = push_word_li().len();
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while push_word_li().len() == before && Instant::now() < deadline {
+    thread::sleep(Duration::from_millis(10));
+    run_channel_calls();
+  }
+  assert!(push_word_li().len() > before, "a push arrived");
+
+  // The host refuses the next push, and the one after it carries the error.
+  lock_state().refuse_emits = 1;
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while push_word_li().len() == before + 1 && Instant::now() < deadline {
+    thread::sleep(Duration::from_millis(10));
+    run_channel_calls();
+  }
+  assert!(push_word_li().len() > before + 1, "the error arrived");
+  let word = *push_word_li().last().expect("the error push");
+  let push = value_of(word).expect("the push of the page");
+  match prop_of(&push, "error") {
+    Some(Value::Str(error)) => assert!(!error.is_empty(), "the error names itself"),
+    other => panic!("the push of the error is a text, got {other:?}"),
+  }
+
+  // The watch is over: `unwatch` has nothing left to stop.
+  let (status, ret) = call(&api::__WEB0_FN_UNWATCH, &[u64_slot(id)]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  assert_eq!(
+    answered(&ret),
+    Value::Bool(false),
+    "the entry left the table"
+  );
+}
+
+#[test]
+fn the_watch_that_cannot_push_leaves_the_table() {
+  let _serial = serial();
+
+  // The page lets the callback of the watch go, as a closed context does: the
+  // round after it cannot be pushed, and the watch ends, letting its entry,
+  // its thread and its channel go instead of sleeping on.
+  let (status, ret) = call(
+    &api::__WEB0_FN_WATCH,
+    &[str_slot("fan_li"), u64_slot(min_ms()), push_fn_slot()],
+  );
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  let Value::U64(id) = answered(&ret) else {
+    panic!("the watch answers its id");
+  };
+  let channel = newest_channel_id();
+  let before = push_word_li().len();
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while push_word_li().len() == before && Instant::now() < deadline {
+    thread::sleep(Duration::from_millis(10));
+    run_channel_calls();
+  }
+  assert!(push_word_li().len() > before, "a push arrived");
+  // The page drops the channel: the push after this one fails.
+  unsafe { channel_drop(channel) };
+
+  // The watch lets its channel go once more, and takes its entry with it: what
+  // is left of the id names no watch.
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while channel_drop_count(channel) < 2 && Instant::now() < deadline {
+    thread::sleep(Duration::from_millis(10));
+  }
+  assert!(channel_drop_count(channel) >= 2, "the watch closed its end");
+  let (status, ret) = call(&api::__WEB0_FN_UNWATCH, &[u64_slot(id)]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  assert_eq!(
+    answered(&ret),
+    Value::Bool(false),
+    "the entry left the table"
+  );
 }
 
 #[test]

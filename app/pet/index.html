@@ -41,34 +41,6 @@
       background: rgba(30, 30, 30, 0.75);
       font: 11px system-ui, sans-serif;
     }
-
-    #panel {
-      position: absolute;
-      inset: 14px;
-      display: none;
-      padding: 12px;
-      border-radius: 12px;
-      color: #eee;
-      background: rgba(20, 20, 20, 0.92);
-    }
-
-    #panel button {
-      margin-top: 10px;
-      border: 0;
-      border-radius: 8px;
-      padding: 4px 10px;
-      color: #111;
-      background: #ffd166;
-      font: 12px system-ui, sans-serif;
-    }
-
-    body[data-settings='1'] #panel {
-      display: block;
-    }
-
-    body[data-settings='1'] #bar {
-      display: none;
-    }
   </style>
 </head>
 <body>
@@ -77,11 +49,6 @@
     <button id="mode">互动</button>
     <button id="settings">设置</button>
     <button id="quit">退出</button>
-  </div>
-  <div id="panel">
-    <strong>web0 pet</strong>
-    <p>设置窗口：关闭它不结束进程，宠物还留在桌面上。</p>
-    <button id="close">关闭</button>
   </div>
   <script type="module" src="pet.js"></script>
 </body>

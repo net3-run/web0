@@ -7,13 +7,14 @@ use std::{
   collections::BTreeMap,
   mem::{size_of, size_of_val},
   sync::{
-    Arc, Mutex, MutexGuard, OnceLock,
+    Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
   },
   thread,
   time::{Duration, Instant},
 };
 
+use parking_lot::{Mutex, MutexGuard};
 use web0_plugin::{
   Env, FromJs, JsChannel, JsError, JsFunction, JsType, OwnedBuf, ToJs, plugin,
   raw::{Slot, TAG_VALUE, Tag},
@@ -257,67 +258,79 @@ impl JsType for AllBuf {
 }
 
 // The state the exports read: one sampler of the host, and the round the
-// getters answer from.
+// getters answer from. Each has its own lock: a read of the host holds the
+// sampler for as long as it takes, and the round is swapped in and out of a
+// lock held for the copy of one `Arc`, so a watch reading the host never holds
+// the round the page reads.
 
-/// The sampler of the host and the round it read last. One sampler: the rates
-/// are differences between the reads of one.
-struct State {
-  sampler: Option<Sampler>,
-  round: Option<Sample>,
+/// The sampler of the host. One sampler: the rates are differences between the
+/// reads of one.
+static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
+
+/// The round the getters answer from: the last one the sampler read.
+static ROUND: Mutex<Option<Arc<Sample>>> = Mutex::new(None);
+
+/// The sampler, locked.
+fn lock_sampler() -> MutexGuard<'static, Option<Sampler>> {
+  SAMPLER.lock()
 }
 
-static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-
-/// The state, locked. A panic of a reader poisons the lock, and the state it
-/// left is still the one the next reader takes.
-fn state() -> MutexGuard<'static, State> {
-  STATE
-    .get_or_init(|| {
-      Mutex::new(State {
-        sampler: None,
-        round: None,
-      })
-    })
-    .lock()
-    .unwrap_or_else(|poison| poison.into_inner())
+/// The round, locked.
+fn lock_round() -> MutexGuard<'static, Option<Arc<Sample>>> {
+  ROUND.lock()
 }
 
 /// The sampler, made on the first read of the host.
-fn sampler_of(state: &mut State) -> Result<&mut Sampler, JsError> {
-  if state.sampler.is_none() {
-    state.sampler = Some(Sampler::new().map_err(JsError::from_error)?);
+fn sampler_of(slot: &mut Option<Sampler>) -> Result<&mut Sampler, JsError> {
+  if slot.is_none() {
+    *slot = Some(Sampler::new().map_err(JsError::from_error)?);
   }
   // The branch above filled it when it was empty.
-  state
-    .sampler
+  slot
     .as_mut()
     .ok_or_else(|| JsError::error("the sampler is not read"))
 }
 
-/// The round, read once when nothing has read the host yet.
-fn round_of(state: &mut State) -> Result<&Sample, JsError> {
-  if state.round.is_none() {
-    let round = sampler_of(state)?.sample();
-    state.round = Some(round);
+/// The round of the getters: the last one read, or a first one read now. The
+/// first read of the host waits out no interval, so the first getter of the
+/// page pays for the read and not for a sleep it never asked for.
+fn round_of() -> Result<Arc<Sample>, JsError> {
+  if let Some(round) = lock_round().as_ref() {
+    return Ok(Arc::clone(round));
   }
-  state
-    .round
-    .as_ref()
-    .ok_or_else(|| JsError::error("the round is not read"))
+  let round = {
+    let mut slot = lock_sampler();
+    Arc::new(sampler_of(&mut slot)?.sample())
+  };
+  // A watch may have read the host while this read ran: the first round is the
+  // one that stays, and this one is let go.
+  let mut slot = lock_round();
+  Ok(Arc::clone(slot.get_or_insert(round)))
+}
+
+/// Reads the host again and keeps the round for the getters. The shapes the
+/// callers build come after the sampler is let go.
+fn sample_round() -> Result<Arc<Sample>, JsError> {
+  let round = {
+    let mut slot = lock_sampler();
+    Arc::new(sampler_of(&mut slot)?.sample())
+  };
+  *lock_round() = Some(Arc::clone(&round));
+  Ok(round)
 }
 
 /// Reads what the sampler knows, without reading the host again.
 fn with_sampler<R>(read: impl FnOnce(&Sampler) -> R) -> Result<R, JsError> {
-  let mut state = state();
-  Ok(read(sampler_of(&mut state)?))
+  let mut slot = lock_sampler();
+  Ok(read(sampler_of(&mut slot)?))
 }
 
 /// Reads from the round the getters answer from: the last one, or a first one
-/// read now.
+/// read now. No lock is held while `read` runs: the shapes it builds belong to
+/// the page, and a watch reading the host waits on none of them.
 fn with_round<R>(read: impl FnOnce(&Sample) -> Result<R, JsError>) -> Result<R, JsError> {
-  let mut state = state();
-  let round = round_of(&mut state)?;
-  read(round)
+  let round = round_of()?;
+  read(&round)
 }
 
 // The readings, carried from the shapes of the sampler to the shapes of the
@@ -356,7 +369,7 @@ fn load_of(round: &Sample) -> (f64, f64, f64) {
 }
 
 /// The shares of the cores, as numbers.
-fn shares_of(round: &Sample) -> Vec<f64> {
+fn shares_li(round: &Sample) -> Vec<f64> {
   round.cpu_li.iter().map(|share| f64::from(*share)).collect()
 }
 
@@ -535,6 +548,19 @@ impl Kind {
   }
 }
 
+/// What a watch that cannot go on pushes to the page: the text of the error.
+/// The watch stops after it, and its id names no watch.
+#[derive(Debug, Clone, PartialEq, Eq, ToJs)]
+pub struct WatchError {
+  /// The message of the error the watch stopped on.
+  pub error: String,
+}
+
+impl JsType for WatchError {
+  const TAG: Tag = TAG_VALUE;
+  const NAME: &'static str = "WatchError";
+}
+
 /// What one round of a watch pushes, by the kind of the watch. It crosses to
 /// the page as the answer of the getter of the same name.
 enum Push {
@@ -569,66 +595,109 @@ impl ToJs for Push {
 impl Push {
   /// Sends the push through the channel of the page: the arguments cross on
   /// the thread of the function. `Ok(false)` when the page stopped the watch
-  /// while the round was read.
-  fn send(self, stop: &AtomicBool, channel: &JsChannel) -> Result<bool, ()> {
+  /// while the round was read, and the error of a channel that is gone.
+  fn send(self, stop: &AtomicBool, channel: &JsChannel) -> Result<bool, JsError> {
     if stop.load(Ordering::Relaxed) {
       return Ok(false);
     }
-    channel.emit((self,)).map(|()| true).map_err(|_| ())
+    channel.emit((self,))?;
+    Ok(true)
   }
 }
 
 /// One round of a watch: the host is read on the thread of the watch, the
-/// round stays for the getters, and what the kind reads is pushed. The push
-/// leaves after the state is let go, so the thread of the page never waits on
-/// a reader of this plugin.
-fn tick(stop: &AtomicBool, kind: Kind, channel: &JsChannel) -> Result<bool, ()> {
-  let push = {
-    let mut state = state();
-    let sampler = sampler_of(&mut state).map_err(|_| ())?;
-    let round = sampler.sample();
-    let push = match kind {
-      Kind::Info => Push::Info(info_of(sampler.info())),
-      Kind::Cpu => Push::Cpu(Cpu {
-        cpu_li: shares_of(&round),
-        cpu: f64::from(round.cpu),
-        load: load_of(&round),
-      }),
-      Kind::Memory => Push::Memory(memory_of(&round)),
-      Kind::NetLi => Push::NetLi(net_li_of(&round)),
-      Kind::TemperatureLi => Push::TemperatureLi(temperature_li_of(&round)),
-      Kind::FanLi => Push::FanLi(fan_li()),
-      Kind::All => Push::All(All {
-        cpu_li: shares_of(&round),
-        cpu: f64::from(round.cpu),
-        load: load_of(&round),
-        memory: mem_of(round.memory),
-        swap: mem_of(round.swap),
-        disk_li: round.disk_li.iter().map(disk_of).collect(),
-        net_li: net_li_of(&round),
-        temperature_li: temperature_li_of(&round),
-        fan_li: fan_li(),
-        proc_count: proc_count_of(&round),
-      }),
-    };
-    state.round = Some(round);
-    push
+/// round stays for the getters, and what the kind reads is built and pushed
+/// after every lock is let go, so neither the thread of the page nor a reader
+/// of the round waits on the read.
+fn tick(stop: &AtomicBool, kind: Kind, channel: &JsChannel) -> Result<bool, JsError> {
+  let round = sample_round()?;
+  let push = match kind {
+    // The header comes from the sampler, read once: the round of the read
+    // above is kept for the getters and nothing more is read for this kind.
+    Kind::Info => Push::Info(with_sampler(|sampler| info_of(sampler.info()))?),
+    Kind::Cpu => Push::Cpu(Cpu {
+      cpu_li: shares_li(&round),
+      cpu: f64::from(round.cpu),
+      load: load_of(&round),
+    }),
+    Kind::Memory => Push::Memory(memory_of(&round)),
+    Kind::NetLi => Push::NetLi(net_li_of(&round)),
+    Kind::TemperatureLi => Push::TemperatureLi(temperature_li_of(&round)),
+    Kind::FanLi => Push::FanLi(fan_li()),
+    Kind::All => Push::All(All {
+      cpu_li: shares_li(&round),
+      cpu: f64::from(round.cpu),
+      load: load_of(&round),
+      memory: mem_of(round.memory),
+      swap: mem_of(round.swap),
+      disk_li: round.disk_li.iter().map(disk_of).collect(),
+      net_li: net_li_of(&round),
+      temperature_li: temperature_li_of(&round),
+      fan_li: fan_li(),
+      proc_count: proc_count_of(&round),
+    }),
   };
   push.send(stop, channel)
+}
+
+/// The longest the thread of a watch sleeps in one go: `unwatch` is heard
+/// within this, whatever the period of the watch.
+const WATCH_SLEEP_MAX: Duration = Duration::from_millis(250);
+
+/// The longest period a watch takes: a day, which an instant holds on every
+/// platform. A page that asks for more is out of range.
+const WATCH_PERIOD_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Sleeps until `deadline` in slices the stop of the watch is read between.
+/// Answers whether the watch goes on.
+fn sleep_until(stop: &AtomicBool, deadline: Instant) -> bool {
+  loop {
+    if stop.load(Ordering::Relaxed) {
+      return false;
+    }
+    let now = Instant::now();
+    if now >= deadline {
+      return true;
+    }
+    thread::sleep((deadline - now).min(WATCH_SLEEP_MAX));
+  }
+}
+
+/// The time a watch holds its channel after it posts a last push: the sequence
+/// of the page runs a push posted to a channel that is still there, and drops
+/// the one it has not run when the channel goes.
+const WATCH_REPORT_GRACE: Duration = Duration::from_millis(250);
+
+/// Ends a watch that cannot go on: its entry leaves the table, so the page does
+/// not hold an id that pushes nothing, and the page hears of it where its
+/// channel still takes a push. The channel outlives the report by
+/// [`WATCH_REPORT_GRACE`]: the push is dropped with the channel otherwise.
+fn watch_fail(id: u64, channel: &JsChannel, error: JsError) {
+  watch_li().remove(&id);
+  let reported = channel
+    .emit((WatchError {
+      error: error.message().to_owned(),
+    },))
+    .is_ok();
+  if reported {
+    thread::sleep(WATCH_REPORT_GRACE);
+  }
 }
 
 /// The thread of a watch: it reads the host at the interval and pushes what
 /// the kind reads through the channel, which carries it to the thread of the
 /// page. It stops when the page lets the watch go, and when the channel of the
-/// page is gone.
-fn watch_run(stop: Arc<AtomicBool>, kind: Kind, period: Duration, channel: JsChannel) {
+/// page is gone; its channel, and the entry of its id, go with it.
+///
+/// The contract of the stop: the flag is read before a push is posted, and the
+/// sleep between two rounds is cut in slices of at most [`WATCH_SLEEP_MAX`], so
+/// the thread hears `unwatch` within that slice. No round is posted after it:
+/// the one push that had already passed its check when the stop came is posted
+/// once, and the page may see it after `unwatch` returned.
+fn watch_run(id: u64, stop: Arc<AtomicBool>, kind: Kind, period: Duration, channel: JsChannel) {
   let mut deadline = Instant::now() + period;
   loop {
-    let now = Instant::now();
-    if deadline > now {
-      thread::sleep(deadline - now);
-    }
-    if stop.load(Ordering::Relaxed) {
+    if !sleep_until(&stop, deadline) {
       return;
     }
     // The next round is one period after this one, and never before now: a
@@ -641,9 +710,10 @@ fn watch_run(stop: Arc<AtomicBool>, kind: Kind, period: Duration, channel: JsCha
     match tick(&stop, kind, &channel) {
       // Pushed: the watch goes on.
       Ok(true) => {}
-      // The page stopped the watch, or its channel is gone, or the host
-      // cannot be read: the watch is over.
-      Ok(false) | Err(()) => return,
+      // The page stopped the watch, and took its entry with the stop.
+      Ok(false) => return,
+      // The watch cannot go on: it reports the error and lets its entry go.
+      Err(error) => return watch_fail(id, &channel, error),
     }
   }
 }
@@ -654,22 +724,22 @@ struct Watch {
 }
 
 /// The watches of the page, by id.
-static WATCH_LI: OnceLock<Mutex<BTreeMap<u64, Watch>>> = OnceLock::new();
+static WATCH_LI: Mutex<BTreeMap<u64, Watch>> = Mutex::new(BTreeMap::new());
 
 /// The id of the next watch. Zero names no watch.
 static WATCH_ID: AtomicU64 = AtomicU64::new(1);
 
-/// The watches, locked. A panic of a reader poisons the lock, and the watches
-/// it left are still the ones the next reader takes.
+/// The watches, locked.
 fn watch_li() -> MutexGuard<'static, BTreeMap<u64, Watch>> {
-  WATCH_LI
-    .get_or_init(|| Mutex::new(BTreeMap::new()))
-    .lock()
-    .unwrap_or_else(|poison| poison.into_inner())
+  WATCH_LI.lock()
 }
 
 /// Keeps the callback of the page as a channel and starts the thread of the
 /// watch. The id it answers stops the watch with `unwatch`.
+///
+/// `ms` runs from [`sampler::MIN_PERIOD`] to [`WATCH_PERIOD_MAX`]: a watch
+/// faster than the read of the cpu of `sysinfo` would push the numbers of the
+/// read before, and answer a period the host cannot hold.
 fn watch_start(
   env: &Env<'_>,
   kind: String,
@@ -681,21 +751,33 @@ fn watch_start(
       "wants info, cpu, memory, net_li, temperature_li, fan_li or all, got {kind}"
     )));
   };
-  if ms == 0 {
-    return Err(JsError::range_error(
-      "ms wants a count of milliseconds over zero",
-    ));
+  let period = Duration::from_millis(ms);
+  if !(sampler::MIN_PERIOD..=WATCH_PERIOD_MAX).contains(&period) {
+    return Err(JsError::range_error(format!(
+      "ms wants a count of milliseconds from {} to {}, got {ms}",
+      sampler::MIN_PERIOD.as_millis(),
+      WATCH_PERIOD_MAX.as_millis()
+    )));
   }
   let channel = env.channel(&callback)?;
   let stop = Arc::new(AtomicBool::new(false));
   let id = WATCH_ID.fetch_add(1, Ordering::Relaxed);
-  let period = Duration::from_millis(ms);
-  let worker = stop.clone();
-  thread::Builder::new()
+  // The entry goes before the thread, so that a thread that fails at once
+  // finds it and lets it go.
+  watch_li().insert(
+    id,
+    Watch {
+      stop: Arc::clone(&stop),
+    },
+  );
+  let worker = stop;
+  let spawned = thread::Builder::new()
     .name("sysinfo watch".into())
-    .spawn(move || watch_run(worker, kind, period, channel))
-    .map_err(JsError::from_error)?;
-  watch_li().insert(id, Watch { stop });
+    .spawn(move || watch_run(id, worker, kind, period, channel));
+  if let Err(error) = spawned {
+    watch_li().remove(&id);
+    return Err(JsError::from_error(error));
+  }
   Ok(id)
 }
 
@@ -710,8 +792,8 @@ pub mod api {
 
   use super::{
     AllBuf, CpuBuf, Fan, Info, Memory, Net, Proc, ProcDetail, Temperature, UNAVAILABLE_LI, all_buf,
-    cpu_of, detail_of, info_of, memory_of, net_li_of, proc_li, proc_of, round_of, sampler_of,
-    sort_of, state, temperature_li_of, watch_li, watch_start, with_round, with_sampler,
+    cpu_of, detail_of, info_of, memory_of, net_li_of, proc_li, proc_of, round_of, sample_round,
+    sort_of, temperature_li_of, watch_li, watch_start, with_round, with_sampler,
   };
 
   /// The system, the kernel, the host and the cpu, read once.
@@ -764,12 +846,8 @@ pub mod api {
   /// network, the temperatures, the fans and the rows of the table.
   #[export]
   pub fn all(env: &Env<'_>) -> Result<AllBuf, JsError> {
-    let mut state = state();
-    let sampler = sampler_of(&mut state)?;
-    let round = sampler.sample();
-    let out = all_buf(env, &round)?;
-    state.round = Some(round);
-    Ok(out)
+    let round = sample_round()?;
+    all_buf(env, &round)
   }
 
   /// The table of the last round, in the order of `sort` (`cpu`, `memory`,
@@ -795,10 +873,8 @@ pub mod api {
   /// gone.
   #[export]
   pub fn process_detail(pid: u32) -> Result<Option<ProcDetail>, JsError> {
-    let mut state = state();
-    round_of(&mut state)?;
-    let sampler = sampler_of(&mut state)?;
-    Ok(sampler.process_detail(pid).map(detail_of))
+    round_of()?;
+    with_sampler(|sampler| sampler.process_detail(pid).map(detail_of))
   }
 
   /// Pushes what the getter `kind` reads (`info`, `cpu`, `memory`, `net_li`,
@@ -806,6 +882,9 @@ pub mod api {
   /// milliseconds, off the thread of the page, and answers the id of the
   /// watch, which `unwatch` stops. The shares of the cores cross as numbers
   /// here: the bytes of a buffer stay on the thread of the page.
+  ///
+  /// `ms` runs from `sampler::MIN_PERIOD` to a day. A watch that cannot go on
+  /// pushes `{ error }` and stops, and its id names no watch after that.
   #[export]
   pub fn watch(
     env: &Env<'_>,
@@ -816,7 +895,10 @@ pub mod api {
     watch_start(env, kind, ms, callback)
   }
 
-  /// Stops the watch `id`, and answers whether a watch was stopped.
+  /// Stops the watch `id`, and answers whether a watch was stopped. The thread
+  /// of the watch hears it within `WATCH_SLEEP_MAX` and lets its channel go; a
+  /// push that was already on its way when the stop came may run on the page
+  /// once after this returns, and no round after it is posted.
   #[export]
   pub fn unwatch(id: u64) -> bool {
     let Some(watch) = watch_li().remove(&id) else {

@@ -31,14 +31,16 @@ CPU 每核占用、内存与交换、磁盘与读写速率、每块网卡的上�
 | `process_li(sort, filter)` | 进程表，`sort` 取 `memory`、`cpu`、`name`、`pid`，`filter` 匹配名称或 PID | 带参 |
 | `process_detail(pid)` | 表格放不下的那一行：命令行、程序与目录、父进程、启动时间、累计处理器时间、虚拟内存与读写速率 | 带参 |
 | `unavailable_li()` | 这个平台不提供的列表名 | 同步 |
-| `watch(kind, ms, cb)`、`unwatch(id)` | 每隔 `ms` 毫秒推一次取数函数 `kind` 的结果，在页面的线程之外 | 异步 |
+| `watch(kind, ms, cb)`、`unwatch(id)` | 每隔 `ms` 毫秒推一次取数函数 `kind` 的结果，在页面的线程之外；`ms` 取 200 毫秒到一天 | 异步 |
 | `cpu()`、`memory()`、`net_li()`、`temperature_li()`、`fan_li()` | `all()` 的一块 | 同步 |
 
 平台上取不到的列表照样有，回来是空的，名字在 `unavailable_li()` 里，页面在那个位置写「此平台不提供」。`sysinfo` 不读风扇，所以风扇在哪个平台都是这一句。
 
+`watch` 读主机在页面的线程之外，取数函数只读最近一轮，不等这次读数。周期不能短于 CPU 的读数间隔，短了抛 `RangeError`。watch 无法继续时（比如采样器建不起来）推一次 `{ error }` 就停，此后这个 id 用 `unwatch` 返回 false。`unwatch` 之后不再推新的一轮，停止那一刻已经在途的一次推送仍可能到达。
+
 ## 采样器
 
-`Sampler` 持有 `sysinfo` 的系统、磁盘、网卡与传感器，每次 `sample()` 刷新一遍。速率是两次读数之差除以间隔，CPU 占用也靠上一次读数，所以两次读数至少隔 `MINIMUM_CPU_UPDATE_INTERVAL`，来早了的调用会等够这个间隔。
+`Sampler` 持有 `sysinfo` 的系统、磁盘、网卡与传感器，每次 `sample()` 刷新一遍。速率是两次读数之差除以间隔，CPU 占用也靠上一次读数，所以两次读数至少隔 `MINIMUM_CPU_UPDATE_INTERVAL`，来早了的调用会等够这个间隔。第一次读数没有前一次可比，不等，速率全为零。
 
 速率、内存、进程表的排序与过滤是不依赖主机的纯函数，测试喂的是数字，不看跑测试的那台机器：
 

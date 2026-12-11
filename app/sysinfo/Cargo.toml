@@ -12,6 +12,7 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+parking_lot = "0.13.0"
 sysinfo = { version = "0.40.5", default-features = false, features = [
   "system",
   "disk",
@@ -24,6 +25,3 @@ web0_plugin = { version = "0.1.0", path = "../../crate/sdk/plugin" }
 sysinfo = { version = "0.40.5", default-features = false, features = [
   "component"
 ] }
-
-[dev-dependencies]
-web0_plugin = { path = "../../crate/sdk/plugin" }
