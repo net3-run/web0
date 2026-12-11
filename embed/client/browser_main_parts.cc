@@ -78,10 +78,12 @@ WindowManager* BrowserMainParts::WindowTable() {
 
 // static
 void BrowserMainParts::RequestQuit() {
-  if (!Parts() || !Parts()->window_mgr_) {
+  if (!Parts()) {
     return;
   }
-  Parts()->window_mgr_->CloseAll();
+  // The quit of the application runs the full exit flow, `before_quit`
+  // included, however it was asked for (1604).
+  Parts()->BeginExit(std::nullopt, /*ask=*/true);
 }
 
 void BrowserMainParts::PreCreateMainMessageLoop() {
@@ -157,9 +159,36 @@ void BrowserMainParts::WindowClosed(const WindowHandle& window) {
 }
 
 void BrowserMainParts::AllWindowsClosed() {
-  // The last window is gone: the loop ends, and //content shuts down. 1604
-  // adds the keep-alive sources before this is the only answer.
-  Quit();
+  // 1604: the script hears of the last window first, and the keep-alive
+  // decides with it. While the exit flow of the application is under way the
+  // windows close for it, and nothing starts a second flow.
+  if (!quitting_ &&
+      AppEvents::Get().HasSubscriber(AppEventKind::kWindowAllClosed)) {
+    AppEventPayload payload;
+    payload.kind = AppEventKind::kWindowAllClosed;
+    AppEvents::Get().Deliver(
+        payload, base::BindPostTaskToCurrentDefault(
+                     base::BindOnce(&BrowserMainParts::AfterAllWindowsClosed,
+                                    weak_self_)));
+    return;
+  }
+  AfterAllWindowsClosed();
+}
+
+void BrowserMainParts::AfterAllWindowsClosed() {
+  // The windows that the exit flow itself closed end the loop here.
+  if (quitting_) {
+    Quit();
+    return;
+  }
+  // A tray icon, or the script itself, keeps the application alive: nothing
+  // quits until its sources are gone (1604).
+  if (ProcessKeepAlive().Any()) {
+    LOG(INFO) << "web0: the app stays without a window: a keep-alive source "
+                 "is there";
+    return;
+  }
+  BeginExit(std::nullopt, /*ask=*/true);
 }
 
 void BrowserMainParts::WindowEvent(const WindowEventInfo& event) {
@@ -167,6 +196,17 @@ void BrowserMainParts::WindowEvent(const WindowEventInfo& event) {
   // in step with it (1302).
   if (host_ui_) {
     host_ui_->OnWindowEvent(event);
+  }
+  // The app hears of a page that stopped answering too, with its window in
+  // hand: the script may close it, or leave it be. Without a subscriber the
+  // client is what 0204 left it (1604).
+  if (event.kind == WindowEventKind::kUnresponsive &&
+      AppEvents::Get().HasSubscriber(AppEventKind::kUnresponsive)) {
+    AppEventPayload payload;
+    payload.kind = AppEventKind::kUnresponsive;
+    payload.window_id = event.window.id;
+    payload.generation = event.window.generation;
+    AppEvents::Get().Deliver(payload);
   }
 }
 
@@ -256,6 +296,40 @@ void BrowserMainParts::StartHost() {
             base::BindOnce(&BrowserMainParts::UpdateNameOnUi, parts, name));
       },
       self);
+  // The lifecycle calls of `web0:app` (1604): the keep-alive, the exit, and
+  // the answer for a `new_window` ask. One call each, on the UI thread,
+  // where the windows and the keep-alive live.
+  services.keep_alive = base::BindRepeating(
+      [](base::WeakPtr<BrowserMainParts> parts, bool on) {
+        if (!parts.MaybeValid()) {
+          return;
+        }
+        content::GetUIThreadTaskRunner({})->PostTask(
+            FROM_HERE,
+            base::BindOnce(&BrowserMainParts::KeepAliveOnUi, parts, on));
+      },
+      self);
+  services.exit_app = base::BindRepeating(
+      [](base::WeakPtr<BrowserMainParts> parts, int code) {
+        if (!parts.MaybeValid()) {
+          return;
+        }
+        content::GetUIThreadTaskRunner({})->PostTask(
+            FROM_HERE, base::BindOnce(&BrowserMainParts::ExitOnUi, parts, code));
+      },
+      self);
+  services.new_window_answer = base::BindRepeating(
+      [](base::WeakPtr<BrowserMainParts> parts, uint64_t request, bool open,
+         const host::OpenWindowOptions& ask) {
+        if (!parts.MaybeValid()) {
+          return;
+        }
+        content::GetUIThreadTaskRunner({})->PostTask(
+            FROM_HERE,
+            base::BindOnce(&BrowserMainParts::NewWindowAnswerOnUi, parts,
+                           request, open, ask));
+      },
+      self);
   host_ = std::make_unique<host::HostThread>(
       config.site.get(), config.start_script, config.arg_li,
       // The script ends on its own thread: the way back is made here, where
@@ -273,14 +347,25 @@ void BrowserMainParts::StartHost() {
 
 void BrowserMainParts::HostDoneOnUi(bool ok, std::string error) {
   if (!ok) {
+    // The entry failed: the process says so, as 1601 has it. No
+    // `before_quit` goes out for a script that never ran.
     exit_code_ = 1;
     LOG(ERROR) << "web0: the startup script failed: " << error;
+    if (window_mgr_ && window_mgr_->empty()) {
+      Quit();
+    }
+    return;
   }
-  // Nothing opened a window: the app has nothing left to show. 1604 gives
-  // this the rest of the lifecycle; a script that keeps the app alive has a
-  // window at this point.
+  // Nothing opened a window. A script that keeps the application alive has
+  // it stay; otherwise it has nothing left to show, and the exit flow of
+  // 1604 runs, `before_quit` included.
   if (window_mgr_ && window_mgr_->empty()) {
-    Quit();
+    if (ProcessKeepAlive().Any()) {
+      LOG(INFO) << "web0: the app stays without a window: a keep-alive "
+                   "source is there";
+      return;
+    }
+    BeginExit(std::nullopt, /*ask=*/true);
   }
 }
 
@@ -377,6 +462,206 @@ void BrowserMainParts::UpdateNameOnUi(const std::string& name) {
 #endif
 }
 
+void BrowserMainParts::BeginExit(std::optional<int> code, bool ask) {
+  // One flow at a time: a second ask of the exit, while the windows of the
+  // first are closing, is nothing (1604).
+  if (quitting_) {
+    return;
+  }
+  if (code) {
+    exit_code_ = *code;
+  }
+  quitting_ = true;
+  // `exit(code)` is the word of the script itself: the windows close at
+  // once, and no `before_quit` goes out. A quit of the user, and a window
+  // count that fell to zero, ask the script first, where it subscribed and
+  // the runtime is up (1604).
+  if (ask && host_ &&
+      AppEvents::Get().HasSubscriber(AppEventKind::kBeforeQuit)) {
+    const uint64_t request = AppEvents::Get().OpenAsk();
+    quit_ask_ = request;
+    AppEventPayload payload;
+    payload.kind = AppEventKind::kBeforeQuit;
+    payload.request = request;
+    quit_timer_ = std::make_unique<base::OneShotTimer>();
+    quit_timer_->Start(
+        FROM_HERE, base::Seconds(2),
+        base::BindOnce(&BrowserMainParts::QuitAskTimeoutOnUi, weak_self_));
+    // The verdict comes back to this thread once every callback of the
+    // script ran; the deadline may be there first, and the first verdict
+    // wins. Nothing on this thread waits.
+    AppEvents::Get().Deliver(
+        payload, base::BindPostTaskToCurrentDefault(
+                     base::BindOnce(&BrowserMainParts::QuitAskDoneOnUi,
+                                    weak_self_)));
+    return;
+  }
+  ContinueExit();
+}
+
+void BrowserMainParts::ContinueExit() {
+  quit_ask_ = 0;
+  quit_timer_.reset();
+  // The windows close now, and the last of them reports back through
+  // AllWindowsClosed, where the loop ends (1604). No window, nothing to
+  // close: the loop ends from here.
+  if (window_mgr_ && !window_mgr_->empty()) {
+    window_mgr_->CloseAll();
+    return;
+  }
+  Quit();
+}
+
+void BrowserMainParts::QuitAskDoneOnUi() {
+  quit_timer_.reset();
+  if (!quitting_ || quit_ask_ == 0) {
+    return;
+  }
+  const std::optional<PendingAsk::State> state =
+      AppEvents::Get().AskState(quit_ask_);
+  AppEvents::Get().CloseAsk(quit_ask_);
+  quit_ask_ = 0;
+  if (state == PendingAsk::State::kBlocked) {
+    // The script keeps the application. With the last window gone it goes on
+    // without one: it may open another, or keep the app alive itself. No
+    // exit starts from here; the next trigger asks again (1604).
+    quitting_ = false;
+    LOG(INFO) << "web0: the startup script holds the application";
+    return;
+  }
+  // Nobody prevented it, and nobody answered: the exit goes on.
+  ContinueExit();
+}
+
+void BrowserMainParts::QuitAskTimeoutOnUi() {
+  quit_timer_.reset();
+  if (!quitting_ || quit_ask_ == 0) {
+    return;
+  }
+  // The deadline came first: the exit goes on, whatever the script does from
+  // here. An answer that is already in, or on its way to this thread, named
+  // a settled ask and changes nothing (1604).
+  if (AppEvents::Get().TimeoutAsk(quit_ask_)) {
+    AppEvents::Get().CloseAsk(quit_ask_);
+    quit_ask_ = 0;
+    ContinueExit();
+  }
+}
+
+// static
+void BrowserMainParts::AskNewWindow(Window* opener,
+                                    const GURL& target_url,
+                                    const std::string& frame_name,
+                                    bool user_gesture,
+                                    bool has_width,
+                                    bool has_height,
+                                    int width,
+                                    int height) {
+  BrowserMainParts* parts = Parts();
+  if (!parts || !parts->host_) {
+    LOG(INFO) << "web0: no startup script to answer the window for "
+              << target_url.possibly_invalid_spec();
+    return;
+  }
+  // One ask per request, each with its own id and its deadline of two
+  // seconds; several asks may wait at once (1604). The page gets nothing
+  // from its window.open; the window, where the script makes one, comes
+  // later.
+  const uint64_t request = AppEvents::Get().OpenAsk();
+  AppEventPayload payload;
+  payload.kind = AppEventKind::kNewWindow;
+  payload.request = request;
+  payload.window_id = opener ? opener->id() : 0;
+  payload.generation = opener ? opener->generation() : 1;
+  payload.text = target_url.possibly_invalid_spec();
+  payload.name = frame_name;
+  payload.user_gesture = user_gesture;
+  payload.has_width = has_width;
+  payload.has_height = has_height;
+  payload.width = width;
+  payload.height = height;
+  parts->new_window_ask_li_.emplace(
+      request, NewWindowAsk{target_url, opener ? opener->id() : 0});
+  auto timer = std::make_unique<base::OneShotTimer>();
+  timer->Start(
+      FROM_HERE, base::Seconds(2),
+      base::BindOnce(&BrowserMainParts::NewWindowTimeoutOnUi, parts->weak_self_,
+                     request));
+  parts->new_window_timer_li_.emplace(request, std::move(timer));
+  LOG(INFO) << "web0: the window for " << target_url.possibly_invalid_spec()
+            << " waits for the startup script";
+  AppEvents::Get().Deliver(payload);
+}
+
+void BrowserMainParts::NewWindowAnswerOnUi(uint64_t request, bool open,
+                                           const host::OpenWindowOptions& ask) {
+  new_window_timer_li_.erase(request);
+  const auto wanted = new_window_ask_li_.extract(request);
+  const std::optional<PendingAsk::State> state =
+      AppEvents::Get().AskState(request);
+  AppEvents::Get().CloseAsk(request);
+  if (!open || state != PendingAsk::State::kOpen || wanted.empty()) {
+    // A refusal, or an answer that lost the race with the deadline: the page
+    // gets nothing, as it did from its window.open (1604).
+    LOG(INFO) << "web0: no window for "
+              << (wanted.empty()
+                      ? std::string()
+                      : wanted.mapped().url.possibly_invalid_spec());
+    return;
+  }
+  host::OpenWindowOptions opts = ask;
+  // Where the script left the url out, the window loads the one the page
+  // asked for (1604).
+  if (opts.url.empty()) {
+    opts.url = wanted.mapped().url.possibly_invalid_spec();
+  }
+  // The script speaks for the application: every capability, and the opener
+  // above the window it makes, where it named none itself (1604). The same
+  // road `open` of `web0:window` takes, with the same checks.
+  opts.caller_is_host = true;
+  opts.caller_cap = AllCap();
+  if (opts.parent == 0) {
+    opts.parent = wanted.mapped().opener_id;
+  }
+  OpenWindowOnUi(
+      opts, base::BindOnce(
+                [](const GURL& url, host::OpenWindowResult result) {
+                  LOG_IF(WARNING, !result.error.empty())
+                      << "web0: the window for " << url.possibly_invalid_spec()
+                      << " was not made: " << result.error;
+                },
+                wanted.mapped().url));
+}
+
+void BrowserMainParts::NewWindowTimeoutOnUi(uint64_t request) {
+  new_window_timer_li_.erase(request);
+  const auto wanted = new_window_ask_li_.extract(request);
+  // The deadline came first: the window is refused, whatever the script
+  // answers from here (1604).
+  AppEvents::Get().TimeoutAsk(request);
+  AppEvents::Get().CloseAsk(request);
+  LOG(INFO) << "web0: nobody answered the window for "
+            << (wanted.empty()
+                    ? std::string()
+                    : wanted.mapped().url.possibly_invalid_spec())
+            << " in time";
+}
+
+void BrowserMainParts::KeepAliveOnUi(bool on) {
+  // One source of the script, counted once however often it calls (1604).
+  if (on) {
+    ProcessKeepAlive().Add(KeepAliveSource::kScript);
+  } else {
+    ProcessKeepAlive().Release(KeepAliveSource::kScript);
+  }
+}
+
+void BrowserMainParts::ExitOnUi(int code) {
+  // `exit(code)` closes the windows and quits, with the code as the script
+  // gave it; no `before_quit` goes out (1604).
+  BeginExit(code, /*ask=*/false);
+}
+
 void BrowserMainParts::StopHostOnce() {
   if (!host_) {
     return;
@@ -384,6 +669,10 @@ void BrowserMainParts::StopHostOnce() {
   // The timeout path of StopHost ends the process itself.
   host_->StopHost(exit_code_);
   host_.reset();
+  // The shutdown of the client rests on this line: the startup script is
+  // joined here, before //content tears the in-process renderer and the rest
+  // of the process down, in Quit as in PostMainMessageLoopRun (1601, 1604).
+  LOG(INFO) << "web0: the host thread of the startup script is stopped";
 }
 
 void BrowserMainParts::PostMainMessageLoopRun() {

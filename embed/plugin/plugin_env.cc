@@ -2070,6 +2070,12 @@ v8::MaybeLocal<v8::Value> ValueFromSlot(web0_pl_env_t env,
       return slot.u.ptr ? v8::External::New(isolate, slot.u.ptr,
                                             v8::kExternalPointerTypeTagDefault)
                         : v8::Null(isolate).As<v8::Value>();
+    case WEB0_PL_TAG_RES:
+      // The slot of an argument holds the word of the wrapper of the call
+      // (0304), as a value does: `keep` and `attach` take the wrapper of a
+      // resource an entry borrows, which is how a call keeps it to its end. A
+      // resource the plugin made goes back to JS through `own_new` alone.
+      [[fallthrough]];
     case WEB0_PL_TAG_VALUE: {
       if (slot.u.val == 0) {
         return v8::Undefined(isolate);
@@ -2096,11 +2102,10 @@ v8::MaybeLocal<v8::Value> ValueFromSlot(web0_pl_env_t env,
     case WEB0_PL_TAG_NONE:
       // A function that returns nothing answers undefined.
       return v8::Undefined(isolate);
-    case WEB0_PL_TAG_RES:
     case WEB0_PL_TAG_BUF_MUT:
     case WEB0_PL_TAG_FUTURE:
-      // A resource is made by `own_new`, not from a slot of the plugin, and a
-      // borrow of the bytes of JS is no value to answer with.
+      // A borrow of the bytes of JS is no value to answer with, and a future
+      // is polled, not read.
       return v8::MaybeLocal<v8::Value>();
   }
   return v8::MaybeLocal<v8::Value>();

@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import cmdRun from '../../lib/cmd.js'
-import { optOf } from '../../lib/arg.js'
+import { optLiOf, optOf } from '../../lib/arg.js'
 import { OUT_DIR, ROOT, SRC_DIR } from '../../lib/path.js'
 import { OPT_IS_DRY, OPT_OUT_DIR, OPT_SRC_DIR, gnRun } from './gnRun.js'
 
@@ -36,9 +36,7 @@ export const ERR_TOOL = 6, // the tree carries no ninja: it is not synced
   // `targetLi` of gnArg.js, which splits a target triple.
   ninjaTargetLi = (opt_li) => [
     ...DEFAULT_TARGET_LI,
-    ...opt_li.flatMap(([key, value]) =>
-      key === OPT_TARGET_LI ? value.split(',') : []
-    )
+    ...optLiOf(opt_li, OPT_TARGET_LI).flatMap((value) => value.split(','))
   ],
   // What a build is going to be. Returns [0, { build_key, text, out_dir,
   // cmd_li }] or an error tuple of `gnRun`; `cmd_li` is the command line of

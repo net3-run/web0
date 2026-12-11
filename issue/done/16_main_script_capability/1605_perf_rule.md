@@ -4,6 +4,15 @@
 目标文件: ./embed/client/window_mgr.cc, ./embed/client/host/runtime.cc, ./embed/client/lifecycle.cc, ./crate/builtin/window/src/lib.rs
 前置依赖: 1304, 1604
 
+### 实现记录
+
+- 事件合并按状态通道（1605 第 2 条）：`moved`、`resized`、`focused`+`blurred`、`shown`+`hidden`、`title` 五个通道；每订阅每通道至多一条任务在途，新状态替换在途旧状态。顺序类（`ready`、`close`、`closed`、`unresponsive`）每个事件一条任务，不合并、永不丢。
+- 每个上下文（JS 线程）在途事件任务上限 `kEventInFlightMax = 4096`：mergeable 事件发现满了就丢最旧的（记一条 WARNING），被丢的槽收到更新事件即复活（新状态替换旧事件）；顺序类不参与丢弃。
+- 写合并沿用 `window_mgr` 的 `move_li_`/`bounds_li_`（同一个窗口排队中的边界写入只留最后一条）。本次顺带修正：创建与 `boundsSet` 的最小尺寸钳制改用 ask/config 的 `min_size`，不再用全局 400×300 常量顶掉显式小尺寸。
+- 宿主测试（`web0_plugin_host_test` 94/94）：`TenThousandMovesAreOneDeliveryWithTheLastBounds`、`FocusAndBlurAreOneChannelOfState`、`TheCapDropsTheOldestMergeableEvent`、`ASequentialEventNeverMergesOrDrops`。
+- 端到端（`/tmp/web0_e2e_1605/`，不进仓库）：拖拽 3 秒，页面 361 次 `move`，主脚本 353 条 `moved`（≤ 调用数，与 120Hz 刷新同步）；压测 10000 次 `move` 只出 2 条 `moved`；`bounds` 往返 0.118 ms；`open` 到 `ready` 100 ms。数字已进 `issue/baseline_mac.md`。
+- 待 1202 的采集脚本或内部计数补：UI 线程单次任务 >8ms 的次数与精确帧率、透传 `mousemove` 延迟与每秒条数、主脚本 isolate 常驻内存增量。
+
 ## 一、闭环目标
 
 窗口交互的热路径不走 JS。高频事件到 JS 线程之前先合并，每个窗口每类至多一条在途。没有任何 JS 线程阻塞 UI 线程。每条规则有一条自动化用例，和一个记进基准的数字。

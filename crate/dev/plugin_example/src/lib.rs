@@ -106,6 +106,7 @@ mod api {
   /// Adds two numbers.
   #[export]
   pub fn add(a: u32, b: u32) -> u32 {
+    mark_entry();
     a + b
   }
 
@@ -194,6 +195,7 @@ mod api {
     /// Adds to the count and answers it.
     #[export]
     pub fn bump(&mut self, n: u32) -> u32 {
+      mark_entry();
       self.n += n;
       self.n
     }
@@ -276,10 +278,25 @@ mod api {
   /// the one before it.
   #[export]
   pub fn listen(env: &Env<'_>, done: JsFunction<'_>) -> Result<u64, JsError> {
+    mark_entry();
     let channel = env.channel(&done)?;
     let id = channel.id();
     *CHANNEL.lock().expect("the channel lock") = Some(channel);
     Ok(id)
+  }
+
+  /// Calls `f` of the page while `counter` stays borrowed for mutation
+  /// (0310): the call may reenter the plugin, and the second borrow of the
+  /// same value refuses with `resource is borrowed`.
+  #[export]
+  pub fn reenter(
+    env: &Env<'_>,
+    counter: &mut Counter,
+    f: JsFunction<'_>,
+  ) -> Result<u32, JsError> {
+    counter.n += 1;
+    let answer: u32 = env.call(&f, None, ())?;
+    Ok(counter.n + answer)
   }
 
   /// Lets the channel go, and answers how many went before it (0310).

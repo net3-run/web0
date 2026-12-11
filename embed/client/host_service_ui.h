@@ -3,6 +3,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "base/memory/raw_ptr.h"
 #include "base/time/time.h"
@@ -30,6 +32,10 @@ class HostServiceUi final : public HostUi,
   bool PostDelayedToUi(base::OnceClosure task, base::TimeDelta delay) override;
   void RunWindowOp(const WindowOp& op, Done done) override;
   bool CheckWindow(const HostCaller& caller, int64_t window_id) override;
+  HostSender SenderOf(const HostCaller& caller) override;
+  void SendMessage(int64_t window_id,
+                   const std::string& channel,
+                   const std::vector<uint8_t>& bytes) override;
 
   // The hub comes up on the UI thread, before the first window: it publishes
   // the capability snapshot and becomes the UI side of the service.

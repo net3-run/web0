@@ -2,6 +2,7 @@ import { chmod, mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test } from 'bun:test'
 import read from '@1-/read'
+import { argParse } from '../lib/arg.js'
 import reach from '../lib/graph.js'
 import { scriptRun, testOf } from '../lib/test.js'
 import { ROOT } from '../lib/path.js'
@@ -571,6 +572,28 @@ test('iOS refuses the JIT before anything is written', async () => {
       )
     )[0]
   ).toBe(0)
+})
+
+test('an option never takes another option as its value', () => {
+  const spec = { '--tag': [1], '--init': [2, true] },
+    parse = (...arg_li) => argParse(arg_li, spec)
+  // The next option is not a value: `--tag` is left without one.
+  expect(parse('--tag', '--init')).toEqual([[], [], '--tag needs a value'])
+  // The `=` form carries the value beside the option.
+  expect(parse('--tag=161.0.8207.0', '--init')).toEqual([
+    [
+      [1, '161.0.8207.0'],
+      [2, true]
+    ],
+    [],
+    ''
+  ])
+  // Nothing behind it is the same failure.
+  expect(parse('--tag')).toEqual([[], [], '--tag needs a value'])
+  // A negative number is a value.
+  expect(parse('--tag', '-1')).toEqual([[[1, '-1']], [], ''])
+  // A switch has no value to take.
+  expect(parse('--init=1')).toEqual([[], [], '--init=1'])
 })
 
 test('the command line reports the build key and rejects what it does not know', async () => {

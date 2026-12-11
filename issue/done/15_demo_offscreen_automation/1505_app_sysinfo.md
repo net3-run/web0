@@ -37,9 +37,10 @@
 
 - `cargo test -p web0_app_sysinfo` 全绿，`./sh/clippy.sh` 零警告；宿主加载插件后（0302）页面每秒刷新。
 
-进度（2026-12-08，提前于 0303、0306 开工，卡留在进行中）：
+进度（2026-12-08 开工；0303、0305、0306、0205 归档后补齐）：
 
-- 已落地：`sampler.rs`、`error.rs`、`ui/` 七个文件、`web0.nt`、`asset/logo.svg`、`test/main.nt`、README 两份；`web0_cfg` 加了读这份清单的测试。
-- 已验证：`cargo test -p web0_app_sysinfo` 5 个全过，clippy 零警告；六个桌面目标（`aarch64`/`x86_64` × `apple-darwin`、`pc-windows-msvc`、`unknown-linux`，其中 Linux arm64 用的是已装的 `musl` 目标）`cargo check --all-targets` 通过。页面用假数据源在 Chrome 里核对过：1280×800 撑满、800 宽堆叠、`?absent=` 模拟手机平台、经 DevTools 协议点一行弹出详情。
+- 已落地：`sampler.rs`、`error.rs`、`bind.rs`、`tests/sampler.rs`、`tests/bind.rs`、`ui/` 七个文件、`web0.nt`、`asset/logo.svg`、`test/main.nt`、README 两份；`web0_cfg` 加了读这份清单的测试。
+- 已验证：`tests/sampler.rs` 的 5 个用例全过（当时记录），clippy 零警告；六个桌面目标（`aarch64`/`x86_64` × `apple-darwin`、`pc-windows-msvc`、`unknown-linux`，其中 Linux arm64 用的是已装的 `musl` 目标）`cargo check --all-targets` 通过。页面用假数据源在 Chrome 里核对过：1280×800 撑满、800 宽堆叠、`?absent=` 模拟手机平台、经 DevTools 协议点一行弹出详情。
+- 依赖已齐：`bind.rs` 经程序宏导出（0303、0305），`watch` 走阻塞线程池与异步任务（0306），客户端里的 `app://` 加载（0205）都在树里。
 - 未验证：Android 与 iOS 目标没有装，等 1506 的目标矩阵。
-- 待做：`bind.rs` 与经程序宏导出（等 0303、0305）；`watch` 走阻塞线程池与异步任务（等 0306）；客户端里的 `app://` 加载（等 0205）。
+- 待做：10 个目标的视觉基准（1506）与端到端出图（1504）。

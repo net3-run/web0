@@ -2,6 +2,7 @@
 import { argTake, errExit } from '../lib/arg.js'
 import { ENGINE_DIR } from '../lib/path.js'
 import {
+  ERR_IO,
   OPT_INIT,
   OPT_IS_DRY,
   OPT_IS_HOOK,
@@ -14,7 +15,9 @@ import {
 
 const USAGE =
     'usage: ./script/chromiumSync.js [--init] [--sync] [--tag <ver>] [--target-os <os,...>]\n' +
-    '                             [--remote <url>] [--nohooks] [--dry-run]',
+    '                             [--remote <url>] [--nohooks] [--dry-run]\n' +
+    'an option takes the next argument as its value, or --name=<value>; a value\n' +
+    'starting with - is taken only when it is a negative number.',
   SPEC = {
     '--init': [OPT_INIT, true],
     '--sync': [OPT_SYNC, true],
@@ -27,6 +30,10 @@ const USAGE =
 
 if (import.meta.main) {
   const [opt_li] = argTake(SPEC, USAGE)
-  const [code, out] = await syncRun(ENGINE_DIR, opt_li)
-  if (code !== 0) errExit(code, out, ': ')
+  try {
+    const [code, out] = await syncRun(ENGINE_DIR, opt_li)
+    if (code !== 0) errExit(code, out, ': ')
+  } catch (err) {
+    errExit(ERR_IO, err.message)
+  }
 }

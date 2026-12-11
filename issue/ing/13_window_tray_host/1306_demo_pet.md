@@ -4,6 +4,14 @@
 目标文件: ./app/pet/main.js, ./app/pet/index.html, ./app/pet/pet.js
 前置依赖: 1303, 1304, 1305, 1604
 
+### 实现记录
+
+- 新增演示工程 `app/pet/`：`main.js` 是入口与配置（`keepAlive(true)` 保活、宠物窗口 `MODE_PET`、设置窗口 `MODE_NORMAL`、消息通道应答 `settings`/`settings-close`/`feed`/`quit`）；`pet.js` 是透明 Canvas 宠物（pointer 拖拽调 `move(x, y)`，平台无 `move` 时回退 `drag()`；`shapeSet` 切穿透，`mousemove` 里用 canvas alpha 命中切回互动；控制条经 `postHost` 发消息；`onMsg('feed')` 播喂食动画）；`index.html` 是透明页面与设置面板。
+- 自测（`--test app/pet/main.js --selftest`）全部通过：宠物是第一窗口；页面 `open` 为 `undefined`；`cap` 对象按平台给 `move`/`transparent`；设置窗口 `boundsSet` 后 `bounds` 读回一致（980,430,280,200）；页面→主脚本（`feed`）与主脚本→页面（`feed`）各往返一次；关掉设置窗口进程仍在（`PET_STILL_ALIVE`）；`quit` 后 `exit(0)` 干净退出。
+- 顺带修掉两个真缺陷：`AppPageUrl` 把相对 URL 的 `?query`/`#fragment` 编进路径（`index.html%3Fselftest`）；窗口最小尺寸在创建与 `boundsSet` 时用全局 400×300 顶掉显式小尺寸（现按 ask/config 的 `min_size`）。
+- 阻塞：托盘建在主脚本这件事当前架构做不到——主脚本的 `ModuleLoader` 只服务内置模块，不 import 插件模块（页面/worker 才可以），`loadPlugin(['tray'])` 之后主脚本无法 `import 'web0:tray'`。转新卡 1609。托盘保活 ABI 入口仍按交接报告第八节待拍板。
+- 本轮未含：两页 `BroadcastChannel` 通信与 Worker 重计算示例。
+
 ## 一、闭环目标
 
 提供完整的端到端电子宠物桌面演示工程：入口是一个主脚本，由它创建宠物窗口并接管托盘；宠物页面 `import { self, move, shapeSet } from 'web0:window'` 拖拽自己。综合验证无边框、透明渲染、置顶、不进任务栏/Dock、CSS 与程序化拖拽、动态鼠标穿透切换、系统托盘控制、多窗口与页面和主脚本之间的消息，并核实全套工具链开发流。

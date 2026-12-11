@@ -10,7 +10,9 @@
 | 0304 | [GC：不透明句柄、私有槽防环与外部内存记账](../../done/03_plugin_abi/0304_sdk_gc_handle.md) | 0303 |
 | 0305 | [二进制：同步与异步零拷贝缓冲](../../done/03_plugin_abi/0305_sdk_buffer.md) | 0303, 0304 |
 | 0306 | [异步：Promise、JS 线程轮询与跨线程完成](../../done/03_plugin_abi/0306_sdk_async.md) | 0304, 0305 |
-| 0307 | [快速调用：自动 V8 Fast API 与强制断言](./0307_sdk_fast_call.md) | 0303, 0306 |
+| 0307 | [快速调用：自动 V8 Fast API 与强制断言](../../done/03_plugin_abi/0307_sdk_fast_call.md) | 0303, 0306 |
 | 0308 | [回调、资源方法与跨线程通道](../../done/03_plugin_abi/0308_sdk_callback_class.md) | 0304, 0306 |
-| 0309 | [插件开发台：构建、JSDoc 存根与热重建](../../ing/03_plugin_abi/0309_plugin_dev_kit.md) | 0302, 0303, 0304, 0305, 0306, 0308 |
-| 0310 | [真实 V8 宿主测试台](./0310_plugin_v8_bench.md) | 0309 |
+| 0309 | [插件开发台：构建、JSDoc 存根与热重建](../../done/03_plugin_abi/0309_plugin_dev_kit.md) | 0302, 0303, 0304, 0305, 0306, 0308 |
+| 0310 | [真实 V8 宿主测试台](../../done/03_plugin_abi/0310_plugin_v8_bench.md) | 0309 |
+| 0311 | [SDK、快速调用与插件宿主审查修订](./0311_sdk_fast_call_review.md) | 0307 |
+| 0312 | [插件开发台审查修订](./0312_plugin_devkit_review.md) | 0309, 0311 |

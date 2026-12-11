@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import write from '@3-/write'
 import cmdRun from '../../lib/cmd.js'
@@ -101,7 +102,9 @@ export const ERR_GN = 5, // `gn` failed, or does not declare an argument
   GN_USAGE_OPT =
     ' [--dry-run] [--target <triple>]\n' +
     '                        [--features <a,b,...>] [--cc-wrapper <name>] [--no-cc-wrapper]\n' +
-    '                        [--ver <tag>] [--out <dir>] [--src <dir>]',
+    '                        [--ver <tag>] [--out <dir>] [--src <dir>]\n' +
+    'an option takes the next argument as its value, or --name=<value>; a value\n' +
+    'starting with - is taken only when it is a negative number.',
   // The features of a run: the ones of the command line, the default build
   // when the line names none. One parse for the two entries that write
   // `args.gn`, gnGen.js and build.js, so both name the same default build.
@@ -147,9 +150,18 @@ export const ERR_GN = 5, // `gn` failed, or does not declare an argument
     if (optOf(opt_li, OPT_IS_DRY, false))
       return [0, { build_key, text, out_dir: '' }]
     const out_dir = resolve(optOf(opt_li, OPT_OUT_DIR, OUT_DIR), build_key),
-      src_dir = optOf(opt_li, OPT_SRC_DIR, SRC_DIR)
+      src_dir = optOf(opt_li, OPT_SRC_DIR, SRC_DIR),
+      // A directory this run is about to make belongs to the run; one that
+      // was there before belongs to its owner.
+      is_new = !existsSync(out_dir)
     await write(join(out_dir, 'args.gn'), text)
     // `gn gen` of the verification is the first step of the build.
     const [verify_code, bad] = await gnVerify(out_dir, line_li, src_dir)
-    return verify_code ? [verify_code, bad] : [0, { build_key, text, out_dir }]
+    if (verify_code) {
+      // `gn` refused the arguments: the directory holds nothing but the
+      // `args.gn` this run wrote, a shell for the next run to trip over.
+      if (is_new) await rm(out_dir, { recursive: true, force: true })
+      return [verify_code, bad]
+    }
+    return [0, { build_key, text, out_dir }]
   }

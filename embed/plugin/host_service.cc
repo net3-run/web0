@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -60,6 +61,38 @@ uint32_t KindBit(int32_t kind) {
     return 0;
   }
   return 1u << kind;
+}
+
+// The mergeable channel of one kind of event (1605): the events of a channel
+// replace each other while one task is in flight, so a callback hears the
+// latest state and no stale one. -1 for a sequential kind: every event of one
+// goes out in its own task, in order.
+int ChannelOfKind(int32_t kind) {
+  switch (kind) {
+    case WEB0_PL_EVENT_MOVED:
+      return 0;
+    case WEB0_PL_EVENT_RESIZED:
+      return 1;
+    // Focus and blur are the one state of the keyboard: the latest wins.
+    case WEB0_PL_EVENT_FOCUSED:
+    case WEB0_PL_EVENT_BLURRED:
+      return 2;
+    // So are the shown and the hidden of a window.
+    case WEB0_PL_EVENT_SHOWN:
+    case WEB0_PL_EVENT_HIDDEN:
+      return 3;
+    case WEB0_PL_EVENT_TITLE:
+      return 4;
+    default:
+      return -1;
+  }
+}
+
+// The order of the event tasks the service posts (1605): the cap of a runtime
+// drops the oldest mergeable event of its context by it.
+uint64_t NextEventSeq() {
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Drops the data of a subscription, on the thread of its context.
@@ -291,6 +324,9 @@ void HostService::SetUi(HostUi* ui) {
       decided.emplace_back(id, std::move(request.done));
     }
     close_li_.clear();
+    // The messages that wait go with the client: a task that still names one
+    // finds no entry (1303).
+    msg_li_.clear();
   }
   for (const web0_pl_waker_t& waker : wake_li) {
     waker.wake(waker.ctx);
@@ -371,6 +407,12 @@ void HostService::UnregisterContext(uint64_t id) {
       }
       it = subscription_li_.erase(it);
     }
+    // The messages this context sent, and the ones on their way to it: the
+    // bytes go here, on the thread that is closing (1303). A task that still
+    // names one finds no entry, and drops nothing.
+    std::erase_if(msg_li_, [id](const auto& item) {
+      return item.second.sender == id || item.second.target == id;
+    });
     context_li_.erase(at);
   }
   // The data of the plugin goes back on the thread that is closing.
@@ -801,6 +843,199 @@ size_t HostService::CallCount() const {
   return call_li_.size();
 }
 
+// static
+uint64_t HostService::AllocId() {
+  return NextId();
+}
+
+bool HostService::PostHostMessage(uint64_t context,
+                                  std::string channel,
+                                  std::vector<uint8_t> bytes) {
+  // A channel of absurd length is as much a burden as a body of one: the cap
+  // of a message covers both.
+  if (channel.size() > kHostMessageByteMax ||
+      bytes.size() > kHostMessageByteMax) {
+    LOG(WARNING) << "web0: a message of the host channel is over its cap";
+    return false;
+  }
+  const uint64_t message = NextId();
+  {
+    base::AutoLock lock(lock_);
+    const auto at = context_li_.find(context);
+    if (at == context_li_.end() ||
+        !at->second->alive->load(std::memory_order_acquire)) {
+      return false;
+    }
+    // The receiver is the one context of the startup script: it is the only
+    // one that carries a deliverer for the channel (1303).
+    const auto target = std::find_if(
+        context_li_.begin(), context_li_.end(), [](const auto& item) {
+          return item.second->info.kind == CallerKind::kHost &&
+                 item.second->info.msg_deliver != nullptr &&
+                 item.second->info.runner;
+        });
+    if (target == context_li_.end()) {
+      LOG(WARNING) << "web0: a page message found no startup script";
+      return false;
+    }
+    if (msg_li_.size() >= kHostMessageInFlightMax) {
+      // The channel is full: the newest ask is the one that goes (1303).
+      LOG(WARNING) << "web0: the host channel is full, a message was dropped";
+      return false;
+    }
+    PendingHostMessage& entry = msg_li_[message];
+    entry.sender = context;
+    entry.target = target->first;
+    entry.caller.kind = at->second->info.kind;
+    entry.caller.context = context;
+    entry.caller.token_hi = at->second->info.token_hi;
+    entry.caller.token_lo = at->second->info.token_lo;
+    entry.caller.origin = at->second->info.origin;
+    entry.channel = std::move(channel);
+    entry.bytes = std::move(bytes);
+    // The entry and the post of the resolve are one critical section, as the
+    // entry of a call and its post are (1302). The message waits here until
+    // the resolve looked at it; the sender or the receiver closing takes it
+    // out from under the task.
+    if (!PostToUiLocked(ui_,
+                        base::BindOnce(&HostService::RouteHostMessage,
+                                       message))) {
+      msg_li_.erase(message);
+      return false;
+    }
+  }
+  return true;
+}
+
+// static
+void HostService::RouteHostMessage(uint64_t message) {
+  // On the UI thread: the identity of the sender is a fact of this thread.
+  HostService& service = Get();
+  HostCaller caller;
+  {
+    base::AutoLock lock(service.lock_);
+    const auto at = service.msg_li_.find(message);
+    if (at == service.msg_li_.end()) {
+      return;
+    }
+    caller = at->second.caller;
+  }
+  HostUi* ui = service.CurrentUi();
+  if (!ui) {
+    base::AutoLock lock(service.lock_);
+    service.msg_li_.erase(message);
+    return;
+  }
+  const HostSender sender = ui->SenderOf(caller);
+  scoped_refptr<base::SequencedTaskRunner> runner;
+  {
+    base::AutoLock lock(service.lock_);
+    const auto at = service.msg_li_.find(message);
+    if (at == service.msg_li_.end()) {
+      // The sender or the receiver closed while the resolve ran: the message
+      // went with them.
+      return;
+    }
+    if (sender.window_id == 0) {
+      LOG(WARNING) << "web0: a page message has no window to name";
+      service.msg_li_.erase(at);
+      return;
+    }
+    at->second.window_id = sender.window_id;
+    at->second.generation = sender.generation;
+    const auto context = service.context_li_.find(at->second.target);
+    if (context == service.context_li_.end() ||
+        !context->second->alive->load(std::memory_order_acquire) ||
+        !context->second->info.msg_deliver || !context->second->info.runner) {
+      service.msg_li_.erase(at);
+      return;
+    }
+    runner = context->second->info.runner;
+  }
+  runner->PostTask(FROM_HERE,
+                   base::BindOnce(&HostService::DeliverHostMessage, message));
+}
+
+// static
+void HostService::DeliverHostMessage(uint64_t message) {
+  // On the runner of the startup script. The entry is taken out first: a
+  // close that lands under the call finds no message to erase (1303).
+  HostService& service = Get();
+  HostMessage out;
+  void* dispatch = nullptr;
+  HostMessageDeliverFn deliver = nullptr;
+  {
+    base::AutoLock lock(service.lock_);
+    const auto at = service.msg_li_.find(message);
+    if (at == service.msg_li_.end()) {
+      return;
+    }
+    const auto context = service.context_li_.find(at->second.target);
+    if (context == service.context_li_.end() ||
+        !context->second->alive->load(std::memory_order_acquire)) {
+      service.msg_li_.erase(at);
+      return;
+    }
+    out.window_id = at->second.window_id;
+    out.generation = at->second.generation;
+    out.channel = std::move(at->second.channel);
+    out.bytes = std::move(at->second.bytes);
+    dispatch = context->second->info.dispatch;
+    deliver = context->second->info.msg_deliver;
+    service.msg_li_.erase(at);
+  }
+  if (deliver) {
+    // The receiver checks its own life, as the deliverer of an event does.
+    deliver(dispatch, out);
+  }
+}
+
+bool HostService::SendToPage(uint64_t context,
+                             int64_t window_id,
+                             std::string channel,
+                             std::vector<uint8_t> bytes) {
+  if (channel.size() > kHostMessageByteMax ||
+      bytes.size() > kHostMessageByteMax) {
+    LOG(WARNING) << "web0: a message of the startup script is over its cap";
+    return false;
+  }
+  {
+    base::AutoLock lock(lock_);
+    const auto at = context_li_.find(context);
+    if (at == context_li_.end() ||
+        !at->second->alive->load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (at->second->info.kind != CallerKind::kHost) {
+      LOG(WARNING) << "web0: only the startup script sends to a page";
+      return false;
+    }
+    // The entry of the ask and its post are one critical section with the
+    // shutdown, as the entry of a call is (1302).
+    if (!PostToUiLocked(ui_,
+                        base::BindOnce(&HostService::RunSendOnUi, window_id,
+                                       std::move(channel), std::move(bytes)))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// static
+void HostService::RunSendOnUi(int64_t window_id,
+                              std::string channel,
+                              std::vector<uint8_t> bytes) {
+  HostUi* ui = Get().CurrentUi();
+  if (ui) {
+    ui->SendMessage(window_id, channel, bytes);
+  }
+}
+
+size_t HostService::MessageCount() const {
+  base::AutoLock lock(lock_);
+  return msg_li_.size();
+}
+
 void HostService::WindowEvent(int64_t window_id,
                               uint32_t generation,
                               int32_t kind,
@@ -816,8 +1051,13 @@ void HostService::WindowEvent(int64_t window_id,
   event.generation = generation;
   event.state = state;
   event.title = std::move(title);
-  std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>, uint64_t>>
-      post_li;
+  const int channel = ChannelOfKind(kind);
+  std::vector<std::tuple<scoped_refptr<base::SequencedTaskRunner>, uint64_t,
+                         uint64_t, int>>
+      channel_post_li;
+  std::vector<std::tuple<scoped_refptr<base::SequencedTaskRunner>, uint64_t,
+                         uint64_t, HostEvent>>
+      sequential_post_li;
   {
     base::AutoLock lock(lock_);
     for (auto& [id, subscription] : subscription_li_) {
@@ -826,34 +1066,95 @@ void HostService::WindowEvent(int64_t window_id,
           (subscription.kind_mask & bit) == 0) {
         continue;
       }
-      subscription.latest[kind] = event;
-      subscription.latest_have[kind] = true;
-      if (subscription.posted[kind]) {
-        // One task of this kind is in flight: it takes the latest event.
-        continue;
-      }
-      subscription.posted[kind] = true;
       const auto context = context_li_.find(subscription.context);
       if (context == context_li_.end() ||
-          !context->second->alive->load(std::memory_order_acquire)) {
-        subscription.posted[kind] = false;
+          !context->second->alive->load(std::memory_order_acquire) ||
+          !context->second->info.runner) {
         continue;
       }
-      if (context->second->info.runner) {
-        post_li.emplace_back(context->second->info.runner, id);
-      } else {
-        subscription.posted[kind] = false;
+      scoped_refptr<base::SequencedTaskRunner> runner =
+          context->second->info.runner;
+      const uint64_t context_id = subscription.context;
+      if (channel < 0) {
+        // A sequential kind: one task of its own, in the order the events
+        // came, and never merged or dropped (1605).
+        ++context->second->in_flight;
+        sequential_post_li.emplace_back(std::move(runner), context_id, id,
+                                        event);
+        continue;
       }
+      subscription.latest[channel] = event;
+      subscription.latest_have[channel] = true;
+      if (subscription.posted[channel]) {
+        // The task in flight takes the newest value; a slot the cap marked
+        // is live again with this event, and the task delivers it.
+        subscription.cap_dropped[channel] = false;
+        continue;
+      }
+      if (context->second->in_flight >= kEventInFlightMax) {
+        // The runtime is at its cap: the oldest mergeable event goes, and
+        // the log has it (1605). The new event still goes: a newer state of
+        // a channel is the one that matters.
+        DropOldestEventLocked(context_id);
+      }
+      subscription.posted[channel] = true;
+      subscription.posted_seq[channel] = NextEventSeq();
+      ++context->second->in_flight;
+      channel_post_li.emplace_back(std::move(runner), context_id, id, channel);
     }
   }
-  for (auto& [runner, id] : post_li) {
-    runner->PostTask(FROM_HERE,
-                     base::BindOnce(&HostService::DeliverEvent, id, kind));
+  for (auto& [runner, context_id, id, channel_of_task] : channel_post_li) {
+    runner->PostTask(
+        FROM_HERE,
+        base::BindOnce(&HostService::DeliverEvent, context_id, id,
+                       channel_of_task));
+  }
+  for (auto& [runner, context_id, id, event_of_task] : sequential_post_li) {
+    runner->PostTask(
+        FROM_HERE,
+        base::BindOnce(&HostService::DeliverSequential, context_id, id,
+                       std::move(event_of_task)));
   }
 }
 
+void HostService::DropOldestEventLocked(uint64_t context) {
+  // `lock_` is held: the oldest mergeable event of the context, in the order
+  // the service posted its task, is the one the cap drops (1605). A slot
+  // already dropped is no candidate, and neither is a sequential event: the
+  // events of that kind never drop.
+  Subscription* oldest = nullptr;
+  int oldest_channel = -1;
+  uint64_t oldest_seq = 0;
+  for (auto& [id, subscription] : subscription_li_) {
+    if (subscription.context != context) {
+      continue;
+    }
+    for (int channel = 0; channel < kEventChannelCount; ++channel) {
+      if (!subscription.posted[channel] || subscription.cap_dropped[channel]) {
+        continue;
+      }
+      if (oldest && subscription.posted_seq[channel] >= oldest_seq) {
+        continue;
+      }
+      oldest = &subscription;
+      oldest_channel = channel;
+      oldest_seq = subscription.posted_seq[channel];
+    }
+  }
+  if (!oldest) {
+    // Only sequential events wait: the cap has nothing mergeable to drop,
+    // and the new event goes all the same.
+    return;
+  }
+  oldest->cap_dropped[oldest_channel] = true;
+  LOG(WARNING) << "web0: the events of a runtime are over their cap; the "
+                  "oldest went";
+}
+
 // static
-void HostService::DeliverEvent(uint64_t subscription, int32_t kind) {
+void HostService::DeliverEvent(uint64_t context_id,
+                               uint64_t subscription,
+                               int channel) {
   HostService& service = Get();
   HostEventCallback cb;
   HostEvent event;
@@ -861,20 +1162,60 @@ void HostService::DeliverEvent(uint64_t subscription, int32_t kind) {
   EventDeliverFn deliver = nullptr;
   {
     base::AutoLock lock(service.lock_);
+    const auto context = service.context_li_.find(context_id);
+    if (context != service.context_li_.end() && context->second->in_flight > 0) {
+      // Every posted task counts out here, the one the cap dropped included:
+      // its run delivers nothing and the slot stops waiting.
+      --context->second->in_flight;
+    }
     const auto at = service.subscription_li_.find(subscription);
     if (at == service.subscription_li_.end()) {
       return;
     }
     Subscription& entry = at->second;
-    if (!entry.active || !entry.posted[kind] || !entry.latest_have[kind]) {
-      entry.posted[kind] = false;
+    if (!entry.active || !entry.posted[channel] ||
+        entry.cap_dropped[channel] || !entry.latest_have[channel]) {
+      if (entry.posted[channel]) {
+        entry.posted[channel] = false;
+        entry.latest_have[channel] = false;
+        entry.cap_dropped[channel] = false;
+      }
       return;
     }
-    event = entry.latest[kind];
-    entry.latest_have[kind] = false;
-    entry.posted[kind] = false;
+    event = entry.latest[channel];
+    entry.latest_have[channel] = false;
+    entry.posted[channel] = false;
     cb = entry.cb;
-    const auto context = service.context_li_.find(entry.context);
+    if (context != service.context_li_.end() &&
+        context->second->alive->load(std::memory_order_acquire)) {
+      dispatch = context->second->info.dispatch;
+      deliver = context->second->info.deliver;
+    }
+  }
+  if (cb.call && deliver) {
+    deliver(dispatch, cb, event);
+  }
+}
+
+// static
+void HostService::DeliverSequential(uint64_t context_id,
+                                    uint64_t subscription,
+                                    HostEvent event) {
+  HostService& service = Get();
+  HostEventCallback cb;
+  void* dispatch = nullptr;
+  EventDeliverFn deliver = nullptr;
+  {
+    base::AutoLock lock(service.lock_);
+    const auto context = service.context_li_.find(context_id);
+    if (context != service.context_li_.end() && context->second->in_flight > 0) {
+      --context->second->in_flight;
+    }
+    const auto at = service.subscription_li_.find(subscription);
+    if (at == service.subscription_li_.end() || !at->second.active) {
+      return;
+    }
+    cb = at->second.cb;
     if (context != service.context_li_.end() &&
         context->second->alive->load(std::memory_order_acquire)) {
       dispatch = context->second->info.dispatch;

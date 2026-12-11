@@ -11,11 +11,8 @@
 #include "base/files/file_path.h"
 #include "base/native_library.h"
 #include "base/synchronization/lock.h"
+#include "v8/include/v8-fast-api-calls.h"
 #include "web0/include/web0_plugin.h"
-
-namespace v8 {
-class CFunction;
-}
 
 namespace web0 {
 
@@ -33,10 +30,11 @@ struct PluginFunction {
   // The fast entry of 0307, where the tags of the descriptor describe one
   // and the plugin declares it, else null.
   void* fast_entry = nullptr;
-  // The binding of the fast entry for the template of the function, null
-  // where there is none. The information of the call behind it lives for the
-  // process, as V8 caches the address the template names.
-  const v8::CFunction* c_fn = nullptr;
+  // The binding of the fast entry for the template of the function, a null
+  // binding where there is none. The entry is the one of this function: the
+  // functions of one signature share the information of the call behind it,
+  // which lives for the process, as V8 caches the address the template names.
+  v8::CFunction c_fn;
 };
 
 // A plugin loaded in the process, as the browser loaded it. The renderer

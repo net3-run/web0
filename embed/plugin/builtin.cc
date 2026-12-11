@@ -60,6 +60,16 @@ constexpr BuiltinExport kWindowExportLi[] = {
     {"NAV_EXTERNAL", 0, kCallerMain | kCallerPage | kCallerWorker},
     {"NAV_DENY", 0, kCallerMain | kCallerPage | kCallerWorker},
     {"NAV_ALLOW", 0, kCallerMain | kCallerPage | kCallerWorker},
+    // The message channel with the startup script (1303). A page or a worker
+    // that holds `msg:host` sees both names; the startup script talks over
+    // the module of the host instead, where `send` and `onHostMsg` live.
+    // `off` below answers the ids of `onMsg` too.
+    {"onMsg", kCapMsgHost, kCallerPage | kCallerWorker},
+    {"postHost", kCapMsgHost, kCallerPage | kCallerWorker},
+    // The other half of the channel (1303): the startup script sends to a
+    // window and hears the windows that post. The pages never see these.
+    {"send", kCapMsgHost, kCallerMain},
+    {"onHostMsg", kCapMsgHost, kCallerMain},
 };
 
 // The value of a constant of `web0:window`, by its name. The table of the
@@ -86,6 +96,13 @@ constexpr BuiltinExport kAppExportLi[] = {
     {"exe_dir", 0, kCallerMain | kCallerPage | kCallerWorker},
     {"name", 0, kCallerMain | kCallerPage | kCallerWorker},
     {"version", 0, kCallerMain | kCallerPage | kCallerWorker},
+    // The lifecycle of the application (1604): keep-alive, exit and the app
+    // events. The main script alone, however the grant of a window reads: a
+    // page holds `app:lifecycle` in vain.
+    {"keepAlive", 0, kCallerMain},
+    {"exit", 0, kCallerMain},
+    {"on", 0, kCallerMain},
+    {"off", 0, kCallerMain},
     // The calls of the startup script: a page never reaches the modules or
     // the policy.
     {"loadPlugin", 0, kCallerMain},

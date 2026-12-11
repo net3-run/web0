@@ -12,14 +12,14 @@
 
 ## 工期
 
-共 16 个工期、97 张卡。
+共 16 个工期、104 张卡。
 
 <!-- plan:phase start -->
 | 工期 | 名称 | 卡数 | 待开发 | 进行中 | 待审查 | 已归档 |
 |---|---|---|---|---|---|---|
-| P01 | [骨架、同步与工具台](./01_repo_pipeline/README.md) | 7 | 0 | 0 | 2 | 5 |
-| P02 | [macOS 客户端内核](./02_embed_core_mac/README.md) | 8 | 0 | 0 | 8 | 0 |
-| P03 | [插件 C ABI 与 Rust SDK](./03_plugin_abi/README.md) | 10 | 2 | 1 | 7 | 0 |
+| P01 | [骨架、同步与工具台](./01_repo_pipeline/README.md) | 8 | 0 | 0 | 3 | 5 |
+| P02 | [macOS 客户端内核](./02_embed_core_mac/README.md) | 9 | 1 | 0 | 8 | 0 |
+| P03 | [插件 C ABI 与 Rust SDK](./03_plugin_abi/README.md) | 12 | 2 | 0 | 10 | 0 |
 | P04 | [Tier A 原生 GN 裁剪与资源内嵌](./04_trim_tier_a/README.md) | 5 | 5 | 0 | 0 | 0 |
 | P05 | [V8 分层裁剪与 Graphite + Dawn](./05_modern_v8_gpu/README.md) | 4 | 4 | 0 | 0 | 0 |
 | P06 | [Tier B 特征补丁原子裁剪](./06_trim_tier_b_img_blink/README.md) | 11 | 11 | 0 | 0 | 0 |
@@ -29,10 +29,10 @@
 | P10 | [Android 客户端](./10_platform_android/README.md) | 4 | 4 | 0 | 0 | 0 |
 | P11 | [iOS 客户端（无 JIT）](./11_platform_ios/README.md) | 4 | 4 | 0 | 0 | 0 |
 | P12 | [升级、基准与客户端发布](./12_upgrade_bench_release/README.md) | 4 | 4 | 0 | 0 | 0 |
-| P13 | [窗口服务、托盘与跨平台形态](./13_window_tray_host/README.md) | 6 | 4 | 0 | 2 | 0 |
+| P13 | [窗口服务、托盘与跨平台形态](./13_window_tray_host/README.md) | 7 | 1 | 1 | 5 | 0 |
 | P14 | [应用脚手架、SVG 图标裁剪与跨 5 端 CLI](./14_app_scaffold_cli/README.md) | 8 | 5 | 0 | 3 | 0 |
-| P15 | [参考应用、离屏渲染与 AI 自动化](./15_demo_offscreen_automation/README.md) | 6 | 4 | 1 | 1 | 0 |
-| P16 | [主脚本、内置模块与能力模型](./16_main_script_capability/README.md) | 8 | 2 | 0 | 6 | 0 |
+| P15 | [参考应用、离屏渲染与 AI 自动化](./15_demo_offscreen_automation/README.md) | 7 | 5 | 0 | 2 | 0 |
+| P16 | [主脚本、内置模块与能力模型](./16_main_script_capability/README.md) | 9 | 1 | 0 | 8 | 0 |
 <!-- plan:phase end -->
 
 ## 卡片格式与编号

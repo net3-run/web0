@@ -2,9 +2,11 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "base/base64.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
@@ -69,6 +71,52 @@ HostResult ErrorOf(web0_pl_status_t status, std::string message = {}) {
   return result;
 }
 
+// The text as one string of JSON: the channel of a message rides in the
+// script the client runs in the page (1303). The quotes and the characters
+// of control go as their escapes; the rest stays as it is, where UTF-8 is
+// JSON as it is.
+std::string JsonStringOf(std::string_view text) {
+  std::string out;
+  out.reserve(text.size() + 2);
+  out.push_back('"');
+  for (const char c : text) {
+    switch (c) {
+      case '"':
+        out.append("\\\"");
+        break;
+      case '\\':
+        out.append("\\\\");
+        break;
+      case '\b':
+        out.append("\\b");
+        break;
+      case '\f':
+        out.append("\\f");
+        break;
+      case '\n':
+        out.append("\\n");
+        break;
+      case '\r':
+        out.append("\\r");
+        break;
+      case '\t':
+        out.append("\\t");
+        break;
+      default:
+        if (static_cast<unsigned char>(c) < 0x20) {
+          constexpr std::string_view digits = "0123456789abcdef";
+          out.append("\\u00");
+          out.push_back(digits[(static_cast<unsigned char>(c) >> 4) & 0xf]);
+          out.push_back(digits[static_cast<unsigned char>(c) & 0xf]);
+        } else {
+          out.push_back(c);
+        }
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
 }  // namespace
 
 HostServiceUi::HostServiceUi(WindowManager* manager) : manager_(manager) {}
@@ -77,6 +125,11 @@ HostServiceUi::~HostServiceUi() = default;
 
 void HostServiceUi::Start() {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  // The client runs the receiver of the messages of the startup script in
+  // its pages, from this thread (`__web0Msg`, 1303). The engine lets an
+  // embedder of the shell class inject JavaScript into the main world only
+  // after one switch of the process, and this client is such an embedder.
+  content::RenderFrameHost::AllowInjectingJavaScript();
   alive_.store(true, std::memory_order_release);
   // The snapshot a plugin reads at once: the UI thread checks again.
   cap_bits_ = CapBitsOf(manager_->capabilities());
@@ -195,6 +248,59 @@ bool HostServiceUi::CheckWindow(const HostCaller& caller, int64_t window_id) {
   who.origin = OriginOf(caller);
   return manager_->Allow(who, WindowAction::kRead,
                          window_id != 0 ? window_id : own);
+}
+
+HostSender HostServiceUi::SenderOf(const HostCaller& caller) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  HostSender sender;
+  if (!alive_.load(std::memory_order_acquire) || !manager_) {
+    return sender;
+  }
+  const int64_t id = Resolve(caller);
+  Window* window = id != 0 ? manager_->Find(id) : nullptr;
+  if (!window) {
+    return sender;
+  }
+  sender.window_id = id;
+  sender.generation = window->generation();
+  return sender;
+}
+
+void HostServiceUi::SendMessage(int64_t window_id,
+                                const std::string& channel,
+                                const std::vector<uint8_t>& bytes) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!manager_) {
+    return;
+  }
+  Window* window = manager_->Find(window_id);
+  if (!window || window->is_closing()) {
+    LOG(WARNING) << "web0: a message of the startup script lost its window "
+                 << window_id;
+    return;
+  }
+  content::WebContents* contents = window->web_contents();
+  content::RenderFrameHost* frame =
+      contents ? contents->GetPrimaryMainFrame() : nullptr;
+  if (!frame || !frame->IsRenderFrameLive() ||
+      !frame->IsInLifecycleState(
+          content::RenderFrameHost::LifecycleState::kActive)) {
+    // A frame that has not committed has no `__web0Msg` yet: the message has
+    // nowhere to land (1303).
+    LOG(WARNING) << "web0: the page of window " << window_id
+                 << " has no frame for a message";
+    return;
+  }
+  // The bytes ride as a text of base64 and the channel as one string of
+  // JSON: a script of JavaScript is the only way into a page from the UI
+  // thread. The receiver answers nothing, so the call carries no callback.
+  std::string script = "__web0Msg(";
+  script += JsonStringOf(channel);
+  script += ",\"";
+  script += base::Base64Encode(bytes);
+  script += "\")";
+  frame->ExecuteJavaScript(base::UTF8ToUTF16(script),
+                           content::RenderFrameHost::JavaScriptResultCallback());
 }
 
 HostResult HostServiceUi::Create(const WindowOp& op) const {

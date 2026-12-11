@@ -150,3 +150,17 @@ Chrome 158，单位 MB：
 - `preset-minimal` 的数字等 0403 的两个补丁落地后再补：它不含 `wasm` 与 `websocket`，这两个参数单独关掉都链接不过。
 - `opt-size` 档的数字见上文那一节；它是另一份输出目录，全量 37096 步。
 - 本机的 Chrome 当时正处在升版过程中，bundle 里同时有 158.0.8127.107 与 158.0.8127.108 两份框架。连旧版本一起量是 703 个文件、1499 MB，不是一份安装的真实体积，上表已把旧版本的文件全部排除。
+
+## 运行期性能（1605）
+
+同一个构建键，2026-12-12 本机实测。客户端以 `--test` 跑夹具，夹具在 `/tmp/web0_e2e_1605/`（不进仓库）。机型与系统同上。
+
+| 项 | 值 | 量法 |
+|---|---|---|
+| 主脚本调一次窗口服务再拿到结果 | 0.118 ms | `bounds(win)` 顺序调 500 次取均值（含宿主线程投递、UI 线程执行、waker 回投） |
+| 从 `open` 返回到 `ready` | 100 ms | 主脚本里 `Date.now()` 的差，含页面加载与首帧；窗口为普通 320×240 窗口 |
+| 拖动 3 秒：页面 `move` 调用次数 | 361 | 页面在 `pointermove` 里直接调 `move`，不 `await`；rAF 节奏 ≈ 显示刷新 120 Hz |
+| 拖动 3 秒：主脚本收到 `moved` 事件 | 353 | `on(['moved'], cb, win)` 计数；353 ≤ 361，事件与写合并没超过调用与帧数 |
+| 1 万次 `move` 突发后主脚本收到的事件 | 2 | 写合并后 UI 线程只在少数几个 loop turn 里取最新值做 `setFrame`，事件再按通道合并 |
+
+未测的项要 1202 的采集脚本或内部计数：UI 线程上单次任务超过 8 ms 的次数与精确渲染帧率、透传期间 `mousemove` 到页面回调的延迟与每秒条数、主脚本 isolate 的常驻内存增量。事件合并的自动化验证在宿主测试里：`TenThousandMovesAreOneDeliveryWithTheLastBounds`、`FocusAndBlurAreOneChannelOfState`、`TheCapDropsTheOldestMergeableEvent`、`ASequentialEventNeverMergesOrDrops`。

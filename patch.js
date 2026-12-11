@@ -1,7 +1,7 @@
 #!/usr/bin/env -S bun
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { argTake, errExit, errLiShow, optOf } from './lib/arg.js'
+import { argTake, errExit, errLiShow, optLiOf, optOf } from './lib/arg.js'
 import {
   SRC_DIR,
   STATE_PATH,
@@ -21,7 +21,9 @@ import { ERR_RULE, moduleLi, ruleLi } from './patch/lib/ruleRegistry.js'
 
 const USAGE =
     'usage: ./patch.js [--check | --apply | --revert] [--root <dir>] [--embed <dir>]\n' +
-    '                  [--state <file>] [--tag <ver>] [--module <file>...]',
+    '                  [--state <file>] [--tag <ver>] [--module <file>...]\n' +
+    'an option takes the next argument as its value, or --name=<value>; a value\n' +
+    'starting with - is taken only when it is a negative number.',
   // What to do with the tree.
   CMD = 1,
   CMD_CHECK = 1,
@@ -49,9 +51,7 @@ if (import.meta.main) {
     root_dir = resolve(optOf(opt_li, OPT_ROOT_DIR, SRC_DIR)),
     embed_dir = resolve(optOf(opt_li, OPT_TEMPLATE_DIR, TEMPLATE_DIR)),
     state_path = resolve(optOf(opt_li, OPT_STATE_PATH, STATE_PATH)),
-    module_li = opt_li.flatMap(([key, value]) =>
-      key === OPT_MODULE ? [value] : []
-    )
+    module_li = optLiOf(opt_li, OPT_MODULE)
   try {
     if (optOf(opt_li, CMD, CMD_CHECK) === CMD_REVERT) {
       const [code, out] = await patchRevert(root_dir, state_path)

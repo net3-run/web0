@@ -40,7 +40,9 @@
 #include "ui/base/mojom/window_show_state.mojom.h"
 #include "ui/base/page_transition_types.h"
 #include "url/origin.h"
+#include "web0/client/browser_main_parts.h"
 #include "web0/client/config.h"
+#include "web0/client/lifecycle.h"
 #include "web0/client/policy.h"
 #include "web0/client/security.h"
 #include "web0/client/window_mgr.h"
@@ -189,7 +191,9 @@ Window::Window(WindowManager* manager,
       trust_(trust),
       cap_(cap),
       nav_(nav),
-      on_top_(opt.on_top) {
+      on_top_(opt.on_top),
+      min_size_(opt.min_size),
+      max_size_(opt.max_size) {
   contents_->SetDelegate(this);
   // A transparent window shows the desktop where the page paints nothing.
   if (opt.transparent) {
@@ -383,9 +387,9 @@ void Window::SetContentsBounds(content::WebContents* /* source */,
   }
   gfx::Rect clamped = bounds;
   clamped.set_width(
-      std::clamp(clamped.width(), kWindowMinWidth, kWindowMaxWidth));
+      std::clamp(clamped.width(), min_size_.width(), kWindowMaxWidth));
   clamped.set_height(
-      std::clamp(clamped.height(), kWindowMinHeight, kWindowMaxHeight));
+      std::clamp(clamped.height(), min_size_.height(), kWindowMaxHeight));
   // The write lands through the manager, where the writes of the plugin
   // calls and of the page take turns in the order they were made (1302,
   // 1303): one window, one queue.
@@ -492,20 +496,32 @@ bool Window::IsWebContentsCreationOverridden(
 }
 
 content::WebContents* Window::CreateCustomWebContents(
-    content::RenderFrameHost* /* opener */,
+    content::RenderFrameHost* opener,
     content::SiteInstance* /* source_site_instance */,
     bool /* is_new_browsing_instance */,
     const GURL& /* opener_url */,
-    const std::string& /* frame_name */,
+    const std::string& frame_name,
     const GURL& target_url,
     ui::mojom::WindowOpenDisposition /* disposition */,
-    const blink::mojom::WindowFeatures& /* feature */,
+    const blink::mojom::WindowFeatures& feature,
     const content::StoragePartitionConfig& /* partition_config */,
     content::SessionStorageNamespaceHandle* /* session_storage_namespace */) {
-  // The one place where the window a page asked for is turned down. A page
-  // of the web goes to the browser of the system; anything else is refused.
-  // The startup script may take the decision over when it listens for
-  // `new_window` (1604).
+  // The one place where the window a page asked for is decided. The startup
+  // script takes the decision over where it listens for `new_window` (1604):
+  // the ask goes to it on the host thread, and its answer, or two seconds,
+  // decides. Nothing is made here either way, so the page reads null from
+  // its window.open, as before.
+  if (AppEvents::Get().HasSubscriber(AppEventKind::kNewWindow)) {
+    // The ask has no gesture of its own in this entry; whether the page
+    // opened with one is what its activation says.
+    BrowserMainParts::AskNewWindow(
+        this, target_url, frame_name,
+        opener && opener->HasTransientUserActivation(), feature.has_width,
+        feature.has_height, feature.bounds.width(), feature.bounds.height());
+    return nullptr;
+  }
+  // Nobody takes it: a page of the web goes to the browser of the system;
+  // anything else is refused.
   if (target_url.SchemeIsHTTPOrHTTPS()) {
     LOG(INFO) << "web0: " << target_url.possibly_invalid_spec()
               << " goes to the browser of the system";

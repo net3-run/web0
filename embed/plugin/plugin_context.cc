@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -9,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/base64.h"
 #include "base/compiler_specific.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
@@ -24,6 +26,7 @@
 #include "v8/include/v8-microtask-queue.h"
 #include "v8/include/v8-object.h"
 #include "v8/include/v8-primitive.h"
+#include "v8/include/v8-value-serializer.h"
 #include "web0/client/cap.h"
 #include "web0/client/config.h"
 #include "web0/client/policy.h"
@@ -38,6 +41,22 @@ namespace web0 {
 struct BuiltinEvent {
   PluginContext* self = nullptr;
   std::shared_ptr<std::atomic<bool>> alive;
+  v8::Global<v8::Function> fn;
+};
+
+// One subscription of the message channel (1303): the channels the page
+// watches, and the function it runs for each. The subscription lives in the
+// context alone: the messages of a page arrive on the thread of the page,
+// through the `__web0Msg` the client installed, and the host service has no
+// part in them.
+struct BuiltinMsg {
+  PluginContext* self = nullptr;
+  std::shared_ptr<std::atomic<bool>> alive;
+  // The id of the subscription, from the space of the ids of the service, so
+  // one `off` answers a subscription of the events and one of the messages
+  // alike without a second table of ids.
+  uint64_t id = 0;
+  std::vector<std::string> channel_li;
   v8::Global<v8::Function> fn;
 };
 
@@ -396,7 +415,88 @@ bool SettleResolver(v8::Isolate* isolate,
   return false;
 }
 
+// The delegate of the serializer of a host message (1303). The channel of
+// the messages passes values the structured clone of V8 takes and nothing
+// else: no transfer, no host object, no SharedArrayBuffer. The one thing the
+// delegate has to answer is the refusal, which is a TypeError the page reads.
+class MsgCloneDelegate final : public v8::ValueSerializer::Delegate {
+ public:
+  void ThrowDataCloneError(v8::Local<v8::String> message) override {
+    v8::Isolate* isolate = v8::Isolate::GetCurrent();
+    isolate->ThrowException(
+        v8::Exception::TypeError(v8::Local<v8::String>(message)));
+  }
+};
+
 }  // namespace
+
+// The bytes of `value`, as the structured clone of V8 makes them. False where
+// the value cannot go, with the TypeError of the refusal pending (1303).
+bool SerializeMsgValue(v8::Isolate* isolate,
+                       v8::Local<v8::Context> context,
+                       v8::Local<v8::Value> value,
+                       std::vector<uint8_t>* out) {
+  MsgCloneDelegate delegate;
+  v8::ValueSerializer serializer(isolate, &delegate);
+  serializer.WriteHeader();
+  if (!serializer.WriteValue(context, value).FromMaybe(false)) {
+    return false;
+  }
+  // The buffer of the serializer goes with the bytes: the copy is the price
+  // of a message the channel may hand to another thread.
+  const std::pair<uint8_t*, size_t> raw = serializer.Release();
+  out->assign(raw.first, UNSAFE_BUFFERS(raw.first + raw.second));
+  // The default allocator of a serializer is the stdlib's.
+  free(raw.first);
+  return true;
+}
+
+// The value the bytes of a host message carry, in the context that receives
+// it. False where the bytes are no message of the channel: a message that
+// cannot be read is dropped, never thrown into the page (1303).
+bool DeserializeMsgValue(v8::Isolate* isolate,
+                         v8::Local<v8::Context> context,
+                         const std::vector<uint8_t>& bytes,
+                         v8::Local<v8::Value>* out) {
+  v8::ValueDeserializer deserializer(isolate, bytes.data(), bytes.size());
+  if (!deserializer.ReadHeader(context).FromMaybe(false)) {
+    return false;
+  }
+  return deserializer.ReadValue(context).ToLocal(out);
+}
+
+// The names of the channels an `onMsg` or an `onHostMsg` watches: a string,
+// or an array of them. False where one of them is not a string.
+bool ChannelNamesOf(v8::Isolate* isolate,
+                    v8::Local<v8::Context> context,
+                    v8::Local<v8::Value> value,
+                    std::vector<std::string>* out) {
+  if (value->IsString()) {
+    v8::String::Utf8Value name(isolate, value);
+    if (!*name) {
+      return false;
+    }
+    out->emplace_back(*name, name.length());
+    return true;
+  }
+  if (!value->IsArray()) {
+    return false;
+  }
+  v8::Local<v8::Array> names = value.As<v8::Array>();
+  out->reserve(names->Length());
+  for (uint32_t at = 0; at < names->Length(); ++at) {
+    v8::Local<v8::Value> name;
+    if (!names->Get(context, at).ToLocal(&name) || !name->IsString()) {
+      return false;
+    }
+    v8::String::Utf8Value text(isolate, name);
+    if (!*text) {
+      return false;
+    }
+    out->emplace_back(*text, text.length());
+  }
+  return !out->empty();
+}
 
 // The private slots of a window handle: JS cannot read or write them, and
 // the names are the keys of the process-wide table of the private names.
@@ -576,6 +676,13 @@ bool BuiltinIntArg(v8::Local<v8::Context> context,
                    int at,
                    int32_t* out) {
   return at < info.Length() && info[at]->Int32Value(context).To(out);
+}
+
+bool BuiltinNumberArg(v8::Local<v8::Context> context,
+                      const v8::FunctionCallbackInfo<v8::Value>& info,
+                      int at,
+                      double* out) {
+  return at < info.Length() && info[at]->NumberValue(context).To(out);
 }
 
 bool BuiltinBoolArg(const v8::FunctionCallbackInfo<v8::Value>& info,
@@ -851,23 +958,51 @@ uint32_t PluginContext::BuiltinGrant() const {
 bool PluginContext::Install() {
   // `__web0Bind` is there where a module of the client belongs to the context,
   // and where the policy lets it import a plugin. Neither needs the other.
-  if (context_.IsEmpty() || (!AnyAllowed() && !AnyBuiltin())) {
+  // The receiver of the message channel is there where the grant of the
+  // window carries `msg:host`, whether or not either of the two does (1303).
+  if (context_.IsEmpty()) {
+    return false;
+  }
+  const bool msg = (BuiltinGrant() & kCapMsgHost) == kCapMsgHost;
+  if (!msg && !AnyAllowed() && !AnyBuiltin()) {
     return false;
   }
   v8::HandleScope handle_scope(isolate_);
   v8::Local<v8::Context> context = context_.Get(isolate_);
   v8::Context::Scope context_scope(context);
-  v8::Local<v8::Function> bind;
-  if (!v8::Function::New(context, &PluginContext::BindCallback)
-           .ToLocal(&bind)) {
-    return false;
+  if (AnyAllowed() || AnyBuiltin()) {
+    v8::Local<v8::Function> bind;
+    if (!v8::Function::New(context, &PluginContext::BindCallback)
+             .ToLocal(&bind)) {
+      return false;
+    }
+    if (context->Global()
+            ->DefineOwnProperty(context, StringOf(isolate_, "__web0Bind"), bind,
+                                static_cast<v8::PropertyAttribute>(
+                                    v8::ReadOnly | v8::DontEnum | v8::DontDelete))
+            .IsNothing()) {
+      return false;
+    }
   }
-  if (context->Global()
-          ->DefineOwnProperty(context, StringOf(isolate_, "__web0Bind"), bind,
-                              static_cast<v8::PropertyAttribute>(
-                                  v8::ReadOnly | v8::DontEnum | v8::DontDelete))
-          .IsNothing()) {
-    return false;
+  if (msg) {
+    // The receiver of the messages of the startup script. The attributes are
+    // the ones of `__web0Bind`: a page can call it, but it cannot take it
+    // down, and it does not show in a walk of the global. A page that calls
+    // it reaches the callbacks of its own subscriptions, which is no way to
+    // a message of another window or of the startup script itself (1303).
+    v8::Local<v8::Function> msg_fn;
+    if (!v8::Function::New(context, &PluginContext::MsgCallback)
+             .ToLocal(&msg_fn)) {
+      return false;
+    }
+    if (context->Global()
+            ->DefineOwnProperty(context, StringOf(isolate_, "__web0Msg"),
+                                msg_fn,
+                                static_cast<v8::PropertyAttribute>(
+                                    v8::ReadOnly | v8::DontEnum | v8::DontDelete))
+            .IsNothing()) {
+      return false;
+    }
   }
   return true;
 }
@@ -908,6 +1043,16 @@ void PluginContext::Close(v8::Isolate* isolate) {
     event->fn.Reset();
   }
   builtin_event_li_.clear();
+  // The subscriptions of the message channel go the same way, on this
+  // thread: a message the startup script sent after this finds no callback
+  // (1303). The messages of this context that wait in the service go with
+  // the UnregisterContext below.
+  for (BuiltinMsg* sub : msg_sub_li_) {
+    sub->self = nullptr;
+    sub->fn.Reset();
+    delete sub;
+  }
+  msg_sub_li_.clear();
   // The calls of the windows and their subscriptions go first: the service
   // cancels every token and drops the callback data on this thread, where a
   // value of the plugin lives (1302).
@@ -1098,14 +1243,18 @@ v8::MaybeLocal<v8::Object> PluginContext::Bind(std::string_view name) {
       v8::ReadOnly | v8::DontEnum | v8::DontDelete);
   for (const PluginFunction& fn : plugin->fn_li) {
     // The fast entry of 0307 rides on the same template: TurboFan calls it
-    // where the call site is optimized, the callback everywhere else. The
-    // null of `c_fn` passes none, and the function behaves as before.
+    // where the call site is optimized, the callback everywhere else. A
+    // function without one passes a null binding and behaves as before. V8
+    // stops the process where a template that carries a fast entry may still
+    // construct, so one that does refuses the construction.
+    const bool fast = fn.fast_entry != nullptr;
     v8::Local<v8::FunctionTemplate> tpl = v8::FunctionTemplate::New(
         isolate_, &PluginContext::CallCallback,
         v8::External::New(isolate_, const_cast<PluginFunction*>(&fn),
                           v8::kExternalPointerTypeTagDefault),
-        v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kAllow,
-        v8::SideEffectType::kHasSideEffect, fn.c_fn);
+        v8::Local<v8::Signature>(), 0,
+        fast ? v8::ConstructorBehavior::kThrow : v8::ConstructorBehavior::kAllow,
+        v8::SideEffectType::kHasSideEffect, fast ? &fn.c_fn : nullptr);
     v8::Local<v8::Function> function;
     if (!tpl->GetFunction(context).ToLocal(&function)) {
       Throw("no function for " + fn.name);
@@ -1423,6 +1572,99 @@ void PluginContext::BuiltinEventCall(web0_pl_env_t /* env */,
   NOTREACHED() << "the events of a page go through DeliverEvent";
 }
 
+void PluginContext::ForgetBuiltinMsg(BuiltinMsg* sub) {
+  msg_sub_li_.erase(sub);
+  sub->self = nullptr;
+  if (sub->fn.IsEmpty()) {
+    return;
+  }
+  if (!isolate_) {
+    sub->fn.Reset();
+    return;
+  }
+  // The drop runs on the thread of the context, where the isolate is alive,
+  // as the drop of an event subscription does.
+  v8::Isolate::Scope isolate_scope(isolate_);
+  v8::HandleScope handle_scope(isolate_);
+  sub->fn.Reset();
+}
+
+// static
+void PluginContext::MsgCallback(
+    const v8::FunctionCallbackInfo<v8::Value>& info) {
+  // The hidden receiver of the messages of the host channel (1303), on the
+  // thread of the page. The client calls it with the channel and the bytes
+  // of one message; a page may call it too, which reaches its own callbacks
+  // and nothing else — the bytes carry no way to another window or to a
+  // subscription of another context. What goes wrong on the way is dropped
+  // with a note in the log, never thrown into the page.
+  v8::Isolate* isolate = info.GetIsolate();
+  v8::TryCatch try_catch(isolate);
+  v8::HandleScope handle_scope(isolate);
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  PluginContext* self = ContextOf(context);
+  if (!self || self->is_closed()) {
+    return;
+  }
+  if (info.Length() < 2 || !info[0]->IsString() || !info[1]->IsString()) {
+    LOG(WARNING) << "web0: a message for a page is not a channel and bytes";
+    return;
+  }
+  v8::String::Utf8Value channel(isolate, info[0]);
+  v8::String::Utf8Value body(isolate, info[1]);
+  if (!*channel) {
+    return;
+  }
+  // The bytes rode as a text of base64, since a script of JavaScript is the
+  // only way into a page from the UI thread. An empty text is no bytes: the
+  // call of `postHost` named no value at all.
+  std::string bytes_text(*body, body.length());
+  std::string decoded;
+  if (!bytes_text.empty() && !base::Base64Decode(bytes_text, &decoded)) {
+    LOG(WARNING) << "web0: a message for a page carries bytes that are not "
+                 << "base64";
+    return;
+  }
+  const std::vector<uint8_t> bytes(decoded.begin(), decoded.end());
+  v8::Local<v8::Value> data;
+  if (bytes.empty()) {
+    data = v8::Undefined(isolate);
+  } else if (!DeserializeMsgValue(isolate, context, bytes, &data)) {
+    LOG(WARNING) << "web0: a message for a page carries bytes it cannot read";
+    return;
+  }
+  self->DeliverBuiltinMsg(isolate, context,
+                          std::string(*channel, channel.length()), data);
+}
+
+void PluginContext::DeliverBuiltinMsg(v8::Isolate* isolate,
+                                      v8::Local<v8::Context> context,
+                                      const std::string& channel,
+                                      v8::Local<v8::Value> data) {
+  // The callbacks run where the call of the receiver already is: the scope
+  // of the context is up. A callback may stop a subscription of its own, so
+  // the walk is over a snapshot, and one that went under an earlier callback
+  // is skipped. Every callback has its own catch, so one that throws cannot
+  // take the others down (1303).
+  v8::Local<v8::Value> arg_li[2] = {StringOf(isolate, channel), data};
+  const std::vector<BuiltinMsg*> walk_li(msg_sub_li_.begin(),
+                                         msg_sub_li_.end());
+  for (BuiltinMsg* sub : walk_li) {
+    if (!msg_sub_li_.contains(sub) || sub->fn.IsEmpty() ||
+        std::find(sub->channel_li.begin(), sub->channel_li.end(), channel) ==
+            sub->channel_li.end()) {
+      continue;
+    }
+    v8::TryCatch try_catch(isolate);
+    sub->fn.Get(isolate)
+        ->Call(context, v8::Undefined(isolate), 2, arg_li)
+        .IsEmpty();
+    if (try_catch.HasCaught()) {
+      LOG(WARNING) << "web0: the message callback of a page threw";
+    }
+  }
+}
+
 // static
 void PluginContext::BuiltinCall(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
@@ -1654,13 +1896,75 @@ void PluginContext::BuiltinCall(
         v8::Number::New(isolate, static_cast<double>(subscription)));
     return;
   } else if (name == "off") {
-    int32_t subscription = 0;
-    if (!BuiltinIntArg(context, info, 0, &subscription)) {
+    // One `off` answers both kinds of subscription (1303): the ids of the
+    // messages and the ids of the events draw from one space, so the id
+    // names one of them and the other call is a no-op.
+    double subscription = 0;
+    if (!BuiltinNumberArg(context, info, 0, &subscription)) {
       self->Refuse("off takes the id of a subscription");
       return;
     }
-    HostService::Get().Unsubscribe(self->host_id_,
-                                   static_cast<uint64_t>(subscription));
+    const uint64_t id = static_cast<uint64_t>(subscription);
+    for (BuiltinMsg* sub : self->msg_sub_li_) {
+      if (sub->id == id) {
+        self->ForgetBuiltinMsg(sub);
+        delete sub;
+        return;
+      }
+    }
+    HostService::Get().Unsubscribe(self->host_id_, id);
+    return;
+  } else if (name == "onMsg") {
+    // The subscription to the messages of the startup script (1303). It
+    // lives here, outside the host service: the messages of a page arrive on
+    // the thread of the page, through `__web0Msg`, and there is nothing for
+    // the UI thread to check — the page can only hear for itself.
+    std::vector<std::string> channel_li;
+    if (info.Length() < 2 || !info[1]->IsFunction() ||
+        !ChannelNamesOf(isolate, context, info[0], &channel_li)) {
+      self->Refuse("onMsg takes the names of the channels and a function");
+      return;
+    }
+    auto* sub = new BuiltinMsg();
+    sub->self = self;
+    sub->alive = self->alive_;
+    sub->id = HostService::AllocId();
+    sub->channel_li = std::move(channel_li);
+    sub->fn.Reset(isolate, info[1].As<v8::Function>());
+    self->msg_sub_li_.insert(sub);
+    info.GetReturnValue().Set(
+        v8::Number::New(isolate, static_cast<double>(sub->id)));
+    return;
+  } else if (name == "postHost") {
+    // One message to the startup script (1303). The value goes as the
+    // structured clone of V8: nothing transferable, and a value the clone
+    // refuses is a TypeError. The identity of the window the caller speaks
+    // for is a fact of the UI thread: the service resolves it, the call
+    // names no window.
+    if (info.Length() < 1 || !info[0]->IsString()) {
+      self->Refuse("postHost takes the name of a channel");
+      return;
+    }
+    v8::String::Utf8Value channel(isolate, info[0]);
+    if (!*channel) {
+      self->Refuse("postHost takes a shorter channel");
+      return;
+    }
+    std::vector<uint8_t> bytes;
+    if (info.Length() > 1 && !info[1]->IsUndefined() && !info[1]->IsNull()) {
+      if (!SerializeMsgValue(isolate, context, info[1], &bytes)) {
+        // The refusal of the clone left its TypeError: the page reads it.
+        return;
+      }
+    }
+    if (bytes.size() > kHostMessageByteMax) {
+      self->ThrowNamed("RangeError",
+                       "postHost takes a value of at most 1048576 bytes");
+      return;
+    }
+    HostService::Get().PostHostMessage(self->host_id_,
+                                       std::string(*channel, channel.length()),
+                                       std::move(bytes));
     return;
   } else {
     self->Throw("NotAllowed: the module has no " + std::string(name));

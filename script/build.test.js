@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { afterEach, expect, test } from 'bun:test'
@@ -159,6 +160,33 @@ test('a failing ninja reports its exit code', async () => {
       tree.ninja +
       '\nninja: build stopped\n✗ [7] ninja exited with 3\n'
   ])
+})
+
+test('a failed gn gen removes the build directory it made', async () => {
+  const tree = await treeMake(),
+    key_dir = join(tree.out_dir, KEY),
+    gn = join(tree.src_dir, 'third_party', 'depot_tools', 'gn')
+  await writeFile(
+    gn,
+    [
+      '#!/bin/sh',
+      'echo "ERROR at build arg file:1:1: made up" >&2',
+      'exit 1',
+      ''
+    ].join('\n')
+  )
+  await chmod(gn, 0o755)
+  expect(await cli(tree, '--features', 'preset-minimal')).toEqual([
+    5,
+    '✗ [5] ERROR at build arg file:1:1: made up\n'
+  ])
+  // The directory of the failed run is gone: no shell for the next run.
+  expect(existsSync(key_dir)).toBe(false)
+  // A directory that was there before the run is not ours to remove.
+  await mkdir(key_dir)
+  await writeFile(join(key_dir, 'keep'), '')
+  expect((await cli(tree, '--features', 'preset-minimal'))[0]).toBe(5)
+  expect(existsSync(join(key_dir, 'keep'))).toBe(true)
 })
 
 test('no feature given is the default build', async () => {

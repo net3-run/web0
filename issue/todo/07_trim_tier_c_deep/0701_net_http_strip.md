@@ -1,7 +1,7 @@
 # 0701 网络栈裁剪 net-http 与 http3-quic
 
 目标包: patch, embed
-目标文件: ./patch/netTrim.js, ./embed/core/protocol_factory.cc
+目标文件: ./patch/netTrim.js, ./embed/client/browser_client.cc, ./embed/client/content_client.cc
 前置依赖: 0205, 0403
 
 ## 一、闭环目标

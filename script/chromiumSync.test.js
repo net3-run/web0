@@ -10,6 +10,7 @@ import { gitOf, scriptRun, testOf } from '../lib/test.js'
 import { ERR_OS, gclientText, stepLi, targetOsLi } from './lib/syncPlan.js'
 import {
   CHROMIUM_GIT,
+  ERR_CMD,
   ERR_LINK,
   ERR_NO_GCLIENT,
   ERR_TAG,
@@ -303,6 +304,32 @@ test('the tag is four numbers and --tag pins it', async () => {
     ])
   ).toEqual([0, ''])
   expect(await read(join(engine_dir, 'chromium.ver'))).toBe('170.0.1000.1\n')
+})
+
+test('a failed sync leaves the pinned tag in place', async () => {
+  const { base, engine_dir, src_dir } = await setup(),
+    bin_dir = join(base, 'bin'),
+    depot_dir = join(src_dir, 'third_party', 'depot_tools')
+  await mkdir(bin_dir)
+  await mkdir(depot_dir, { recursive: true })
+  // A git that fails on the first step, a gclient the run finds in the tree.
+  await write(join(bin_dir, 'git'), '#!/bin/sh\nexit 128\n')
+  await chmod(join(bin_dir, 'git'), 0o755)
+  await write(join(depot_dir, 'gclient'), '#!/bin/sh\nexit 0\n')
+  await chmod(join(depot_dir, 'gclient'), 0o755)
+  process.env.PATH = bin_dir
+  expect(
+    await syncRun(engine_dir, [
+      [OPT_TAG, '170.0.1000.1'],
+      [OPT_SYNC, true]
+    ])
+  ).toEqual([
+    ERR_CMD,
+    'git fetch --depth=1 --force origin +refs/tags/170.0.1000.1:refs/tags/170.0.1000.1',
+    expect.any(Number)
+  ])
+  // The tree never reached the tag, so the version file keeps the old one.
+  expect(await read(join(engine_dir, 'chromium.ver'))).toBe(TAG + '\n')
 })
 
 test('the command line prints the plan and touches nothing', async () => {

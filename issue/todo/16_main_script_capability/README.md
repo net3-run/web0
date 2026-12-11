@@ -7,8 +7,9 @@
 | 1601 | [主脚本运行时：宿主线程与 isolate](../../done/16_main_script_capability/1601_host_runtime.md) | 0202, 0205 |
 | 1602 | [权限 API 与能力模型](../../done/16_main_script_capability/1602_capability_model.md) | 0204, 0302, 1601, 1608 |
 | 1603 | [内置模块：web0:window 与 web0:app 的 ESM 导入](../../done/16_main_script_capability/1603_default_inject.md) | 0302, 0306, 1601, 1602, 1606, 1607, 1302 |
-| 1604 | [启动流程与应用生命周期](./1604_startup_lifecycle.md) | 0203, 1303, 1603 |
-| 1605 | [性能规则与度量](./1605_perf_rule.md) | 1304, 1604 |
+| 1604 | [启动流程与应用生命周期](../../done/16_main_script_capability/1604_startup_lifecycle.md) | 0203, 1303, 1603 |
+| 1605 | [性能规则与度量](../../done/16_main_script_capability/1605_perf_rule.md) | 1304, 1604 |
+| 1609 | [主脚本导入插件模块](./1609_main_plugin_module.md) | 0307, 1601, 1603 |
 | 1606 | [启动 JS 的应用配置：应用名、插件与参数](../../done/16_main_script_capability/1606_app_config.md) | 1601, 0302, 1301, 1607 |
 | 1607 | [启动 JS 开窗：open](../../done/16_main_script_capability/1607_window_open.md) | 1301, 1601, 0208 |
 | 1608 | [启动 JS 的 allow：规则表与冻结](../../done/16_main_script_capability/1608_allow_policy.md) | 0206, 1601, 1606 |

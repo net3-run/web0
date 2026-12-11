@@ -101,8 +101,12 @@ loadable_module("web0_plugin_reserved") {
 if (is_mac) {
   test("web0_plugin_host_test") {
     sources = [
+      # The decisions of the lifecycle are plain: the service test covers
+      # them without //content (1604).
+      "client/lifecycle.cc",
       "client/window_write.h",
       "plugin/handle_test.cc",
+      "plugin/lifecycle_test.cc",
       "plugin/plugin_host_test.cc",
     ]
     # The headers the test includes are headers of the client's own test
@@ -113,6 +117,12 @@ if (is_mac) {
       # service exercises without //content.
       "//ui/gfx/geometry:geometry",
     ]
+    # `plugin_host_test.cc` takes only the `RetainFrame` of
+    # `plugin_context.h`, a type of the header, whose implementation belongs
+    # to `:plugin_context`; the client and the V8 bench (0310) each link the
+    # answers of it, and this test links neither, so the include check is off
+    # for that one header.
+    check_includes = false
     deps = [
       ":cap",
       ":plugin_host",
@@ -130,13 +140,16 @@ if (is_mac) {
   # The V8 host test bench (0310): the plugin SDK on a real isolate. It loads
   # `plugin/demo/libweb0_demo.dylib`, which `script/pluginBuild.js` makes
   # before ninja runs (0310 二.7), and it links test_policy.cc in the place of
-  # the policy and the config of the client (0310 二.1).
+  # the policy and the config of the client (0310 二.1). The includes of the
+  # client headers stand for answers this target links in itself, which `gn
+  # check` cannot see: the check of includes is off, as on `:plugin_context`.
   test("web0_plugin_v8_test") {
     sources = [
       "plugin/test_policy.cc",
       "plugin/test_policy.h",
       "plugin/v8_test.cc",
     ]
+    check_includes = false
     deps = [
       ":plugin_context",
       ":plugin_host",
@@ -189,12 +202,16 @@ source_set("plugin_host") {
 # client and the V8 host test (0310) both link. Its implementation calls the
 # policy and the config of the client (`web0/client/cap.h`, `config.h`,
 # `policy.h`, `security.h`): the client links the real answers, and
-# web0_plugin_v8_test links test_policy.cc instead (0310 二.1).
+# web0_plugin_v8_test links test_policy.cc instead (0310 二.1). The headers
+# of the answers belong to `:web0_client`, which depends on this target in
+# the other direction, so the check of includes is off for this target as a
+# whole.
 source_set("plugin_context") {
   sources = [
     "plugin/plugin_context.cc",
     "plugin/plugin_context.h",
   ]
+  check_includes = false
   public_deps = [
     ":plugin_host",
     "//base",
@@ -270,6 +287,8 @@ source_set("web0_client") {
     "client/host/window_open.h",
     "client/host_service_ui.cc",
     "client/host_service_ui.h",
+    "client/lifecycle.cc",
+    "client/lifecycle.h",
     "client/permission.cc",
     "client/permission.h",
     "client/policy.cc",
@@ -509,7 +528,6 @@ if (is_mac) {
 
     deps = [
       ":web0_client",
-      ":web0_plugin_example",
       "//base",
       "//content/public/app",
       "//sandbox/mac:seatbelt",

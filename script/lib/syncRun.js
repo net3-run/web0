@@ -17,7 +17,6 @@ const // `embed/` becomes //web0 of the build graph through this link in
   // the source root: GN cannot mount a directory outside of it.
   LINK_NAME = 'web0',
   LINK_TARGET = '../../embed',
-  ERR_CMD = 6, // a git or gclient command failed
   // Where depot_tools comes from, for a machine that has none.
   GCLIENT_DOC =
     'https://chromium.googlesource.com/chromium/src/+/main/docs/linux/build_instructions.md',
@@ -62,7 +61,9 @@ export const CHROMIUM_GIT = 'https://atomgit.com/net3/chromium.git',
   ERR_VER = 3, // the tag is not four numbers
   ERR_NO_GCLIENT = 4, // gclient is not on PATH
   ERR_TAG = 5, // HEAD of the source tree is not the tag
+  ERR_CMD = 6, // a git or gclient command failed
   ERR_LINK = 7, // the path of the link is something else
+  ERR_IO = 8, // a step threw instead of returning an error tuple
   // Options of a run, given as [OPT_* constant, value].
   OPT_INIT = 1, // create the source tree, the link and .gclient
   OPT_SYNC = 2, // bring the tree to the tag, the dependencies and the hooks
@@ -117,7 +118,13 @@ export const CHROMIUM_GIT = 'https://atomgit.com/net3/chromium.git',
       step_li =
         is_sync || is_plan ? stepLi(tag, optOf(opt_li, OPT_IS_HOOK, true)) : [],
       show = ([cmd_li, cwd]) =>
-        console.log('(' + cwd + ') $ ' + cmd_li.join(' '))
+        console.log('(' + cwd + ') $ ' + cmd_li.join(' ')),
+      // The tag of `--tag` is pinned only once the tree reached it: a run
+      // that failed half way leaves the version file as it was, so the next
+      // `build_key` cannot name a tree that exists nowhere.
+      pinWrite = async () => {
+        if (tag !== pinned) await write(ver_path, tag + '\n')
+      }
     if (is_dry) {
       console.log(
         '# ' + relative(ROOT, gclient_path) + '\n' + gclientText(remote, os_li)
@@ -147,7 +154,6 @@ export const CHROMIUM_GIT = 'https://atomgit.com/net3/chromium.git',
         ERR_NO_GCLIENT,
         'no depot_tools in the tree and none on PATH, see ' + GCLIENT_DOC
       ]
-    if (tag !== pinned) await write(ver_path, tag + '\n')
     if (is_init) {
       await mkdir(src_dir, { recursive: true })
       for (const [cmd_li, cwd] of init_li) {
@@ -161,7 +167,10 @@ export const CHROMIUM_GIT = 'https://atomgit.com/net3/chromium.git',
         'init: ' + relative(ROOT, gclient_path) + ', link ' + link_text
       )
     }
-    if (!is_sync) return [0, '']
+    if (!is_sync) {
+      await pinWrite()
+      return [0, '']
+    }
     for (const [idx, [title, cwd, cmd_li]] of step_li.entries()) {
       if (cmd_li.length === 0) continue
       console.log('\n[' + (idx + 1) + '/' + step_li.length + '] ' + title)
@@ -182,6 +191,7 @@ export const CHROMIUM_GIT = 'https://atomgit.com/net3/chromium.git',
     // `git clean` removed the link, the build graph needs it back.
     const link_li = await linkEnsure(src_dir)
     if (link_li[0] !== 0) return link_li
+    await pinWrite()
     console.log(
       '\nChromium tree is checked out at: ' + tag + ', link ' + link_text
     )

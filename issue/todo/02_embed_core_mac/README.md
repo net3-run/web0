@@ -12,3 +12,4 @@
 | 0206 | [策略引擎：来源通配符与规则表](../../done/02_embed_core_mac/0206_policy_rust.md) | 0202 |
 | 0207 | [配置读取迁到 Rust（已被 0208 取代）](../../done/02_embed_core_mac/0207_config_rust.md) | 0205, 0206 |
 | 0208 | [入口即配置：删除 client.json 与 --config](../../done/02_embed_core_mac/0208_entry_is_config.md) | 0207, 1601 |
+| 0209 | [客户端内核审查修订：开关解析、模块加载与判定层](./0209_client_core_review.md) | 0205, 0208, 1601, 1603, 0311 |

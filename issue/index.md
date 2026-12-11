@@ -1,6 +1,6 @@
 # web0 架构与裁剪总纲
 
-`web0` 是一个基于 Chromium `161.0.8207.0` 的 `//content` 的剪裁版浏览器客户端，加一套把 Rust 函数注入 V8 的插件 SDK。客户端加载本地文件或网址就能启动，默认和 Chrome 一样兼容网页，去掉了 Chrome 的界面层与只为浏览器服务的东西；要更小的体积就按特性自己编译。五个平台都是单进程多线程。插件是 Rust 写的动态库，页面里的 JS 直接调用，支持同步直调、异步与零拷贝的二进制。应用的入口是一个主脚本：它跑在自己的 isolate 与线程上，启动后由它创建初始窗口；创建窗口、切形态、拖拽这些函数以 `web0:window`、`web0:app` 模块导入到允许的来源，每一次调用都按调用者身份与窗口被授予的能力放行或拒绝（第十节）。
+`web0` 是一个基于 Chromium `161.0.8207.0` 的 `//content` 的剪裁版浏览器客户端，加一套把 Rust 函数注入 V8 的插件 SDK。应用的入口是一个主脚本：它跑在自己的 isolate 与线程上，所在目录就是站点 `app://localhost/` 的根；启动后由它创建初始窗口，加载哪个本地文件或网址也由它 `open`/`load`，页面不是命令行入口。默认和 Chrome 一样兼容网页，去掉了 Chrome 的界面层与只为浏览器服务的东西；要更小的体积就按特性自己编译。五个平台都是单进程多线程。插件是 Rust 写的动态库，页面里的 JS 直接调用，支持同步直调、异步与零拷贝的二进制。创建窗口、切形态、拖拽这些函数以 `web0:window`、`web0:app` 模块导入到允许的来源，每一次调用都按调用者身份与窗口被授予的能力放行或拒绝（第十节）。
 
 ## 一、目标与度量
 
@@ -94,9 +94,7 @@ web0/
 │   │   ├── plugin_sys/         # web0_plugin_sys: 插件 C ABI 的 Rust 声明
 │   │   ├── plugin/             # web0_plugin: SDK
 │   │   └── plugin_derive/      # web0_plugin_derive: 过程宏
-│   ├── builtin/                # 随客户端发布的内置插件
-│   │   ├── app/                # web0_plugin_app: web0:app，主脚本的应用级函数 (1603)
-│   │   ├── window/             # web0_plugin_window: web0:window
+│   ├── builtin/                # 随仓库发布的插件，客户端内核不链接
 │   │   └── tray/               # web0_plugin_tray: web0:tray
 │   ├── tool/                   # 脚手架工具链，零 Bun 依赖
 │   │   ├── cfg/                # web0_cfg: web0.nt、10 个目标、build_key；不再生成应用配置
@@ -116,8 +114,8 @@ web0/
 
 1. `web0_plugin_sys`（`crate/sdk/plugin_sys`）：只有 `#[repr(C)]` 的类型、两张函数表与状态码，与 `embed/include/web0_plugin.h` 逐字段对应。不依赖其它 crate。
 2. `web0_plugin`（`crate/sdk/plugin`）：安全封装，含 `Env`、值、缓冲、句柄、异步、错误，以及测试用的假宿主。只依赖 `web0_plugin_sys`，不依赖 serde 与 tokio。
-3. `web0_plugin_derive`（`crate/sdk/plugin_derive`）：过程宏，只依赖 `web0_plugin`。
-4. `web0_plugin_window`（`crate/builtin/window`）是随包内置的窗口插件 `web0:window`（只在桌面平台存在），`web0_plugin_app`（`crate/builtin/app`）是随包内置的应用模块 `web0:app`（主脚本的参数、路径、权限声明、保活与生命周期事件，移动端多一个 `load`），两者是保留的模块名，不用配置，以 ESM 导入（1603）；`web0_plugin_tray`（`crate/builtin/tray`）是可选的系统托盘演示插件 `web0:tray`。都基于 `web0_plugin` SDK，只依赖 `sdk/`。`web0_plugin_example`（`crate/dev/plugin_example`）是宿主测试用的插件，不随应用发布。
+3. `web0_plugin_derive`（`crate/sdk/plugin_derive`）：过程宏，依赖 `proc-macro2`、`quote` 与 `syn`；`web0_plugin` 只是 dev-dependencies，供 trybuild 夹具用，运行时不需要它。
+4. `web0:window` 与 `web0:app` 是客户端的内置模块，不是随包发布的 Rust 插件：模块表与导出在 `embed/plugin/builtin.cc`（1303、1603），依赖 V8 模板与宿主服务的胶水，属第 10 条「留 C++」的范围。`web0:window` 只在桌面平台存在；`web0:app` 给主脚本参数、路径、权限声明、保活与生命周期事件，移动端多一个 `load`。两者是保留的模块名，不用配置，以 ESM 导入。`web0_plugin_tray`（`crate/builtin/tray`）是可选的系统托盘演示插件 `web0:tray`，基于 `web0_plugin` SDK，只依赖 `sdk/`。`web0_plugin_example`（`crate/dev/plugin_example`）是宿主测试用的插件，不随应用发布。
 5. 脚手架与打包工具链（5 个 crate，收口面向应用开发者的全流程，零 Bun 依赖）：
    - `web0_cfg`（`crate/tool/cfg`）：只负责 NestedText `web0.nt`（`serde_nt`）、10 个跨端目标枚举（`strum`）与 `build_key`；应用的行为配置在启动脚本里，它不生成第二份配置文件；
    - `web0_icon`（`crate/tool/icon`）：用 `resvg`/`tiny-skia`，纯 Rust 完成 SVG 裁剪与 5 端图标/自定义产品图生成；裁剪参数由调用方从清单取值传入，不依赖 `web0_cfg`，也就不带 serde；
@@ -126,15 +124,15 @@ web0/
    - `web0_cli`（`crate/tool/cli`，二进制 `web0`）：基于 `clap_args` 串联上述各层并内嵌 `template/` 模板。
 6. `web0_cdp`（`crate/dev/cdp`，二进制 `web0-cdp`）：DevTools 协议客户端（1503），连任何 Chromium 的远程调试端点，发命令、收事件、截图、按脚本走一遍页面（1504）。端口与管道两种连接，一个连接一条线程，阻塞读写，不带异步运行时。不依赖 SDK，也不依赖引擎，对着系统里的 Chrome 就能开发。1407 之后它成为 `web0 dev` 的实现。
 7. 应用是一个包：`web0_app_<名字>`（`app/<名字>`），`cdylib` 加 `rlib`，清单、页面、图标与视觉测试并列在包的旁边；一个应用带多个插件时包放在 `plugin/<名字>/` 下（0107）。`app/sysinfo` 是参考应用（1505），`app/pet` 是多窗口与托盘的示例（1306）。
-8. 依赖方向是硬规则：`sdk/` 只在自己内部依赖；`builtin/` 与 `app/` 只依赖 `sdk/`；`tool/` 不依赖 `sdk/`，它构建插件靠调用 cargo；`dev/` 不依赖 `sdk/` 与 `tool/`。
+8. 依赖方向是硬规则：`sdk/` 只在自己内部依赖（`plugin` 依赖 `plugin_sys`，`plugin_derive` 的 `web0_plugin` 只在 dev-dependencies 里）；`builtin/`（现只有托盘）与 `app/` 只依赖 `sdk/`；`tool/` 不依赖 `sdk/`，它构建插件靠调用 cargo；`dev/` 不依赖 `sdk/` 与 `tool/`。
 9. 客户端与插件宿主尽量用 Rust。判定逻辑和不带界面的状态写成树内 crate，放在 `embed/rust/<名字>`，包名 `web0_<名字>`，由 GN 用 `rust_static_library` 编进客户端；接 `//content` 的委托与观察者、`ContentMainDelegate` 的启动与关停、平台界面（AppKit 等）和 V8 绑定胶水留 C++ 与 ObjC，每个能力只留一层薄壳。同一条源码也是 cargo 工作区的成员，`./test.sh` 跑它的测试。
    - 树内 crate 的依赖只能取 `engine/src/third_party/rust/` 里已有的 crate，默认写零依赖的。
    - `//web0` 下 GN 不接受自定义 crate 名，名字由目标名与目录散列拼出。源码不引用自己的包名，`cargo test` 的集成测试在 `tests/` 里引用。
    - 单进程里 Rust 的 panic 就是客户端崩溃：不 `unwrap`，不 `panic`，不做可能越界的索引；出错时 C 接口返回错误码，判定类的接口返回拒绝。
    - 这条规则之前的卡片，目标文件写的是 C++，认领时按它改写。
 10. 哪些用 Rust，哪些留 C++：
-   - 用 Rust：策略引擎（0206），入口与站点根的解析（0208），`app://` 的路径映射（0205），插件宿主的登记表、重名校验与导入解析（0302），窗口管理器的簿记（1301），导航与下载的策略（1602、0606、0607），卡片的自动化驱动（1504 起，基于 `web0_cdp`）。
-   - 留 C++ 与 ObjC：`//content` 的委托虚函数与观察者，启动与关停顺序，AppKit 等平台界面，V8 模板与绑定。
+   - 用 Rust：策略引擎（0206），入口与站点根的解析（0208），`app://` 的路径映射（0205），导航与下载的策略（1602、0606、0607），卡片的自动化驱动（1504 起，基于 `web0_cdp`）。
+   - 留 C++ 与 ObjC：`//content` 的委托虚函数与观察者，启动与关停顺序，AppKit 等平台界面，V8 模板与绑定；插件宿主的登记表、重名校验与导入解析（0302）与窗口管理器的簿记（1301）也在 C++ 里，它们贴着 V8 模板与宿主服务，没有可单独取出的判定。
 11. 平台差异只住在两处，按「谁做什么」分三层，不按平台拆：
    - 判定：Rust，树内 crate（`embed/rust/<名字>`），没有平台代码，`cargo test` 直接测。`#[cfg(target_os = "…")]` 只用在判定层里少量的事实上（入口的缺省名、键位的名字），一个平台一个小模块，不用来写界面。
    - 接 `//content`：C++，`embed/client/`。委托、观察者、配置、文件选择、缩放，桌面与移动共用同一份。文件里不写平台的条件编译（`BUILDFLAG(IS_MAC)` 一类），要平台做事就经 `embed/platform/` 下的接口。
@@ -356,7 +354,7 @@ web0/
 
 1. 原生窗口与 `WebContents` 只在 UI 线程上碰。
 2. 应用代码不上 UI 线程，页面 JS 与主脚本不共用线程。
-3. 没有一条 JS 线程阻塞另一条。跨线程的调用全是异步往返，结果靠唤醒回到原线程（0306、1302）；同步的只有纯数据，即 `cap()`、常量与句柄。
+3. 没有一条 JS 线程阻塞另一条。跨线程的调用全是异步往返，结果靠唤醒回到原线程（0306、1302）；同步的只有纯数据，即 `cap`（随模块导出的冻结快照对象）、常量与句柄。
 4. 一条 JS 线程卡住，不拖住 UI 与主脚本。页面的死循环仍然会拖住别的窗口，这是单进程共享渲染线程的既定代价，出口是 Worker 与 `spawn_blocking`。
 5. 跨线程只传值，没有不带序列检查的共享可变状态。
 
@@ -387,6 +385,7 @@ V8 由渲染线程上的 Blink 初始化，应用启动时进程里还没有 V8�
 - 内置模块 `window` 与 `app` 是保留名，不用配置。`open` 这类函数只在被授予时出现在命名空间里。
 - `window` 只在桌面平台提供。移动端没有多窗口、没有移动，启动脚本用 `load(url)` 决定唯一的视图加载什么；移动端导入 `web0:window` 失败。
 - 页面默认有 `win:read` 与 `win:write`，拖拽用 pointer 事件加 `move`，不用任何配置。
+- `web0:window` 的 `on(kinds, cb, win?)`：`kinds` 是一个事件名或名字数组，`win` 省略时是自己窗口，返回订阅号，`off(id)` 退订。
 
 ### 4. 能力与窗口类别
 
@@ -416,35 +415,35 @@ V8 由渲染线程上的 Blink 初始化，应用启动时进程里还没有 V8�
 - 默认拒绝：主脚本拥有全部，应用页面默认得到 `win:read` 与 `win:write`，`cap_li` 写的是完整集合。
 - 窗口分两类。应用窗口只加载白名单里的来源，白名单就是策略表里有规则的来源，应用窗口可以有特权形态；网页窗口加载任意网址，强制普通形态，页面能力为空。远程内容进不了透明或置顶的窗口。
 - 应用窗口的顶层导航要离开白名单来源时，默认取消并交给系统浏览器。
-- `window.open` 与 `target=_blank`：http(s) 交给系统浏览器，其余拒绝；启动脚本可以用 `on("new_window", cb)` 接管。没有 `new_window` 配置项，页面不能靠一个布尔开关打开新窗口。
+- `window.open` 与 `target=_blank`：http(s) 交给系统浏览器，其余拒绝；启动脚本可以用 `web0:app` 的 `on("new_window", cb)` 接管。没有 `new_window` 配置项，页面不能靠一个布尔开关打开新窗口。
 - `win:create` 只管创建，操作创建出来的窗口要 `win:others`。生命周期事件只发给主脚本。
 - 移动端没有窗口能力：`win:*` 一项都不授予，`web0:window` 不存在，只有 `load` 换唯一的视图加载的网址。
 - 拒绝统一是 `name` 为 `NotAllowed` 的 `Error`。
 
 ### 5. 窗口形态与拖拽
 
-预设是 `MODE_NORMAL`、`MODE_FRAMELESS`、`MODE_TRANSPARENT`、`MODE_TOOL`、`MODE_PET` 与 `MODE_FULLSCREEN`，再加正交的布尔开关 `decorated`、`transparent`、`on_top`、`skip_taskbar`、`resizable`、`focusable` 与 `accept_events`。启动脚本把它要的形态写进 `open(opts)`，初始窗口就是那个形态。平台不支持就拒绝并说明原因，不降级。窗口类别与导航去向也是封闭的枚举，同样是数值常量：`TRUST_APP`、`TRUST_WEB`、`NAV_EXTERNAL`、`NAV_DENY`、`NAV_ALLOW`。
+预设是 `MODE_NORMAL`、`MODE_FRAMELESS`、`MODE_TRANSPARENT`、`MODE_TOOL`、`MODE_PET` 与 `MODE_FULLSCREEN`，再加正交的布尔开关 `decorated`、`transparent`、`on_top`、`skip_taskbar`、`resizable`、`focusable`、`accept_events` 与 `forward_mouse`。启动脚本把它要的形态写进 `open(opts)`，初始窗口就是那个形态。平台不支持就拒绝并说明原因，不降级。窗口类别与导航去向也是封闭的枚举，同样是数值常量：`TRUST_APP`、`TRUST_WEB`、`NAV_EXTERNAL`、`NAV_DENY`、`NAV_ALLOW`。
 
-拖拽不使用 `-webkit-app-region`，也不让平台算可拖拽区域：页面用 pointer 事件自己算，宿主提供 `move(win, [x, y])`；Wayland 上换成 `drag(win)`，由原生启动一次系统移动。
+拖拽不使用 `-webkit-app-region`，也不让平台算可拖拽区域：页面用 pointer 事件自己算，宿主提供 `move(x, y, win?)`，`win` 省略时是自己窗口；Wayland 上换成 `drag(win)`，由原生启动一次系统移动。
 
 1. 坐标是**内容区左上角在屏幕上的位置**，单位是 CSS 像素，与 PointerEvent 的 `screenX`、`screenY` 同一个坐标系。页面按下时记 `grab_x = event.clientX`、`grab_y = event.clientY`，移动时算 `x = event.screenX - grab_x`、`y = event.screenY - grab_y` 交给 `move`。`clientX` 从内容区左上角量起，所以减掉它得到的就是内容区原点；窗口在移动也没关系，下一次事件的 `screenX` 与 `clientX` 给的是新位置，公式自校正，不会累计漂移。
 2. 按下时 `setPointerCapture`，`pointerup`、`pointercancel`、`lostpointercapture` 都结束这次手势；拖拽手柄上写 `touch-action: none` 与 `user-select: none`。窗口跟着指针走，指针一直在窗口里；IPC 的滞后让指针短暂跑到窗口外时事件会停一下，恢复后继续，这是这套做法的已知代价。
 3. `move` 是异步的：JS 线程发请求，UI 线程改原生窗口。页面在 `pointermove` 里直接调用，不 `await`；宿主对同一个窗口的移动写入只留最后一条，UI 线程每次只做一次 `setFrame`。返回的 Promise 只用来观察失败（例如平台不支持绝对定位）。
 4. 平台事实：macOS、Windows、X11 能设窗口的绝对位置；Wayland 的客户端不能设顶层窗口的位置，`move` 在那里拒绝并说明原因，能力表里 `move` 为假。移动端没有这个接口。
-5. 无边框窗口的边缘缩放不在这一套里：`move` 只管移动。缩放走 `boundsSet` 或平台自带的边，等有应用需要时再单独立卡。
-6. **透明不等于透传。** 透明背景只改变合成，窗口的矩形仍然接收鼠标；页面里给元素写 `pointer-events: none` 也不会让点击穿到下面的窗口。要透传用窗口级的 `shapeSet(win, { accept_events: false })`：macOS 是 `setIgnoresMouseEvents:`，Windows 是 `WS_EX_TRANSPARENT | WS_EX_LAYERED`，Linux 是 X11 的输入形状与 Wayland 的 `wl_surface` input region。`accept_events: false` 时窗口收不到任何鼠标事件，键盘照常。
+5. 无边框窗口的边缘缩放不在这一套里：`move` 只管移动。缩放走 `boundsSet(opts, win?)` 或平台自带的边，等有应用需要时再单独立卡。
+6. **透明不等于透传。** 透明背景只改变合成，窗口的矩形仍然接收鼠标；页面里给元素写 `pointer-events: none` 也不会让点击穿到下面的窗口。要透传用 `shapeSet(opts, win?)` 的 `accept_events: false`，`open(opts)` 也收同一个开关；没有单独的透传函数。平台落地：macOS 是 `setIgnoresMouseEvents:`，Windows 是 `WS_EX_TRANSPARENT | WS_EX_LAYERED`，Linux 是 X11 的输入形状与 Wayland 的 `wl_surface` input region。`accept_events: false` 时窗口收不到任何鼠标事件，键盘照常。
    `forward_mouse: true` 让页面在透传期间仍收到 `mousemove`（macOS 的 `setAcceptsMouseMovedEvents:`；Windows 要一个低级的鼠标钩子，第一版不做；Linux 没有）。应用用它自己的 JS 判断指针是否回到不透明的像素或元素上，再关掉透传。**不做逐像素的 alpha 命中测试**：Electron 与 Tauri 也不做，它们同样把 `setIgnoreMouseEvents` / `set_ignore_cursor_events` 交给应用，由应用配 `forward` 自己算。
 7. **`-webkit-app-region` 不进设计。** 它只做原生拖拽，不做透传：落在 `drag` 区域里的点击启动窗口移动，不是穿到下面的窗口。接它要 `SetSupportsDraggableRegions`、`DraggableRegionsChanged`，再由每个平台把区域变成命中测试；macOS 上还要 `views` 的 frame view，而本客户端在 macOS 上没有 Aura 与 `//ui/views`（第八节第 33 条）。Wayland 不能设顶层窗口的绝对位置，`move` 在那里不可用；那里用 `drag(win)` 调原生的 `xdg_toplevel.move` 作为回退，能力表里 `move` 为假、`drag` 为真。其它平台不需要 `drag`，pointer 事件加 `move` 就够。
 
 ### 6. 生命周期
 
-- 窗口数归零时发 `window_all_closed`。没有保活来源就进退出流程，有就继续。保活来源是托盘里的图标，或主脚本调过的 `keepAlive(true)`；没有 `keep_alive` 配置项。
+- 窗口数归零时发 `window_all_closed`。没有保活来源就进退出流程，有就继续。保活来源是托盘里的图标，或主脚本调过的 `keepAlive(true)`；没有 `keep_alive` 配置项。托盘要通知客户端「有图标在场」，还缺一个宿主表入口：按 1302 的版本化规则追加是 1307 的建议，属用户拍板事项，拍板前不写进 ABI。
 - 退出顺序：`before_quit`（最多等 2 秒），关闭全部窗口，销毁全部 `WebContents`，停主脚本线程并释放 isolate，`BrowserMainRunner::Shutdown()`，最后 `ContentMainRunner::Shutdown()`。
 - 页面无响应时发 `unresponsive` 给主脚本，由主脚本决定关不关。生命周期事件都只发给主脚本，页面被授予 `app:lifecycle` 也一样。
 
 ### 7. 安全边界
 
-这套模型拦的是网页来源的 JS 对窗口与应用能力的误用。单进程没有沙箱，渲染器被攻破就是整个进程被攻破，这一点和任何单进程浏览器相同。插件是完全信任的原生代码。远程调试端口是完全特权通道，只在 `devtools` 构建里认，并且只绑回环。
+这套模型拦的是网页来源的 JS 对窗口与应用能力的误用。单进程没有沙箱，渲染器被攻破就是整个进程被攻破，这一点和任何单进程浏览器相同。插件是完全信任的原生代码。远程调试端口是完全特权通道，只在 `devtools` 构建里认，并且只绑回环。网页窗口的主 frame 导航到 `app://localhost` 要不要按离开应用来源拦下（跨源 iframe 的 frame 与子资源加载已由来源检查拦住），是安全姿态收紧，待用户拍板（1307 第 27 条 (a)）；拍板前维持放行。
 
 ### 8. 性能规则
 

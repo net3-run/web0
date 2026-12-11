@@ -15,6 +15,7 @@
 #include "v8/include/v8-forward.h"
 #include "v8/include/v8-persistent-handle.h"
 #include "web0/client/host/host_services.h"
+#include "web0/client/lifecycle.h"
 
 namespace web0 {
 class Site;
@@ -62,12 +63,29 @@ class Runtime {
   v8::Local<v8::Function> MakeAppName(v8::Local<v8::Context> context);
   v8::Local<v8::Function> MakeAppLoadPlugin(v8::Local<v8::Context> context);
   v8::Local<v8::Function> MakeAppAllow(v8::Local<v8::Context> context);
+  // The lifecycle calls of `web0:app` (1604): keep-alive, exit and the app
+  // events. The main script alone sees them.
+  v8::Local<v8::Function> MakeAppKeepAlive(v8::Local<v8::Context> context);
+  v8::Local<v8::Function> MakeAppExit(v8::Local<v8::Context> context);
+  v8::Local<v8::Function> MakeAppOn(v8::Local<v8::Context> context);
+  v8::Local<v8::Function> MakeAppOff(v8::Local<v8::Context> context);
   v8::Local<v8::Array> MakeArgLi(v8::Local<v8::Context> context);
   // One export of a module of the client the startup script imports (1603):
   // the builtin table says which names belong to the main script.
   v8::MaybeLocal<v8::Value> MakeBuiltinExport(std::string_view module,
                                               std::string_view name,
                                               v8::Local<v8::Context> context);
+  // The Error object of one uncaught error, for the `error` event (1604).
+  // The deliverer of the window events reports through these too.
+  static AppEventPayload ErrorPayloadOf(v8::Isolate* isolate,
+                                        v8::Local<v8::Context> context,
+                                        v8::Local<v8::Value> error);
+  // One uncaught error: the `error` subscribers hear it, or the log has it
+  // as before (1604).
+  void ReportError(const AppEventPayload& payload);
+  // Reports the rejections of the runtime that no handler took (1604). Every
+  // task of the runtime ends with this.
+  void FlushUnhandled();
 
  private:
   // A callback a timer calls, with the arguments it was given.
@@ -78,6 +96,14 @@ class Runtime {
     // after the callback, not under it.
     bool firing = false;
     bool cleared = false;
+  };
+
+  // A promise that was rejected with nobody listening (1604). It is held
+  // from the reject on; when a task of the runtime ends, one that no handler
+  // took in the meantime goes out as an `error` event.
+  struct UnhandledReject {
+    v8::Global<v8::Promise> promise;
+    AppEventPayload payload;
   };
 
   // The globals: console, the timers, queueMicrotask.
@@ -109,6 +135,32 @@ class Runtime {
   static void AppName(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void AppLoadPlugin(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void AppAllow(const v8::FunctionCallbackInfo<v8::Value>& info);
+  static void AppKeepAlive(const v8::FunctionCallbackInfo<v8::Value>& info);
+  static void AppExit(const v8::FunctionCallbackInfo<v8::Value>& info);
+  static void AppOn(const v8::FunctionCallbackInfo<v8::Value>& info);
+  static void AppOff(const v8::FunctionCallbackInfo<v8::Value>& info);
+  // The options of `open`, read into `ask` (1604). The url is taken where
+  // the caller wrote one: `open` wants it, and the `answer` of a
+  // `new_window` ask may leave it out and take the one of the request. False,
+  // with a TypeError thrown, where an option is of the wrong kind.
+  static bool ReadOpenOptions(v8::Isolate* isolate,
+                              v8::Local<v8::Context> context,
+                              v8::Local<v8::Object> options,
+                              OpenWindowOptions* ask);
+  // The answer of the startup script for a `new_window` ask (1604). The data
+  // of the function is the ask, as a word, so an answer kept past its event
+  // names nothing live.
+  static void AppNewWindowAnswer(
+      const v8::FunctionCallbackInfo<v8::Value>& info);
+  // Marks the `before_quit` ask of the data blocked (1604).
+  static void AppPreventQuit(const v8::FunctionCallbackInfo<v8::Value>& info);
+  // One app event of the startup script, on the host thread (1604).
+  static void DeliverAppEvent(void* dispatch,
+                              const AppEventCallback& cb,
+                              const AppEventPayload& payload);
+  // V8 says a promise was rejected (1604): one with no handler is held until
+  // a task of the runtime ends, one whose handler arrived late is forgotten.
+  static void OnPromiseReject(v8::PromiseRejectMessage message);
   // The UI thread made the window, or did not: the host thread resolves the
   // Promise of `open` of `web0:window`.
   void Opened(int open_id, OpenWindowResult result);
@@ -143,6 +195,9 @@ class Runtime {
   std::map<int, v8::Global<v8::Object>> plugin_li_;
   int next_open_ = 1;
   int next_plugin_load_ = 1;
+  // The rejections no handler has taken (1604), until a task of the runtime
+  // ends.
+  std::vector<UnhandledReject> reject_li_;
 };
 
 }  // namespace web0::host

@@ -110,8 +110,9 @@ bool ReadFunction(const web0_pl_fn_desc_t* desc,
     }
   }
   // The fast entry of 0307 is read where the struct of the plugin carries
-  // it: an older plugin declares none. The tags must describe one the fast
-  // call takes, or the host refuses the function before any template of it.
+  // it: an older plugin declares none. A descriptor that lies about its
+  // shape is refused before any template of it; a signature the host keeps
+  // slow registers with the slow entry alone.
   const bool fasted =
       desc->struct_size >= WEB0_PL_FIELD_END(web0_pl_fn_desc_t, fast_entry) &&
       desc->fast_entry;

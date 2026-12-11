@@ -1,16 +1,21 @@
 #ifndef WEB0_CLIENT_BROWSER_MAIN_PARTS_H_
 #define WEB0_CLIENT_BROWSER_MAIN_PARTS_H_
 
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
 #include "base/run_loop.h"
+#include "base/timer/timer.h"
 #include "content/public/browser/browser_main_parts.h"
+#include "url/gurl.h"
 #include "web0/client/host/host_services.h"
 #include "web0/client/host_service_ui.h"
+#include "web0/client/lifecycle.h"
 #include "web0/client/window_mgr.h"
 
 namespace display {
@@ -20,6 +25,7 @@ class ScopedNativeScreen;
 namespace web0 {
 
 class Profile;
+class Window;
 namespace host {
 class HostThread;
 class Prewarm;
@@ -45,6 +51,19 @@ class BrowserMainParts : public content::BrowserMainParts,
   // WebContents: the navigation throttle finds the window that is loading.
   // Null before the first window and after the last.
   static WindowManager* WindowTable();
+
+  // A page asked for a window, and the startup script has a `new_window`
+  // subscriber: the ask goes to it on the host thread, and its answer, or
+  // two seconds, decides on the UI thread (1604). The page gets nothing from
+  // its window.open either way. On the UI thread.
+  static void AskNewWindow(Window* opener,
+                           const GURL& target_url,
+                           const std::string& frame_name,
+                           bool user_gesture,
+                           bool has_width,
+                           bool has_height,
+                           int width,
+                           int height);
 
  private:
   // content::BrowserMainParts:
@@ -81,9 +100,31 @@ class BrowserMainParts : public content::BrowserMainParts,
                       host::OpenWindowCallback done);
   // `loadPlugin(...)` of `web0:app`, on the UI thread.
   void LoadPluginOnUi(const std::vector<std::string>& name_li,
-                       host::LoadPluginCallback done);
+                      host::LoadPluginCallback done);
   // `name(...)` of `web0:app`: the menus show the new name.
   void UpdateNameOnUi(const std::string& name);
+
+  // The exit flow of the application (1604). `code`, where it is there, is
+  // what the process exits with; with it there is no `before_quit`, for
+  // `exit(code)` is the word of the script itself. Otherwise the script may
+  // hold the exit for a while: its answer, or two seconds, decides.
+  void BeginExit(std::optional<int> code, bool ask);
+  // The exit goes on: every window closes, and the last one ends the loop.
+  void ContinueExit();
+  // The last window is gone, and the script has heard of it (1604).
+  void AfterAllWindowsClosed();
+  // The `before_quit` ask: every callback of the script ran, or the
+  // deadline of two seconds came, whichever was first.
+  void QuitAskDoneOnUi();
+  void QuitAskTimeoutOnUi();
+  // The answer of the script for a `new_window` ask, and its deadline
+  // (1604).
+  void NewWindowAnswerOnUi(uint64_t request, bool open,
+                           const host::OpenWindowOptions& ask);
+  void NewWindowTimeoutOnUi(uint64_t request);
+  // `keepAlive(on)` and `exit(code)` of `web0:app`, on the UI thread (1604).
+  void KeepAliveOnUi(bool on);
+  void ExitOnUi(int code);
 
   // What every window shares: the storage, the network context, and the one
   // renderer host of the single process.
@@ -106,6 +147,21 @@ class BrowserMainParts : public content::BrowserMainParts,
   int exit_code_ = 0;
   // Ends the main message loop. There from the start of the loop to its end.
   base::OnceClosure quit_;
+  // The exit flow of 1604 is under way: windows are closing for it, and
+  // nothing starts a second one.
+  bool quitting_ = false;
+  // The `before_quit` ask under way, with its deadline. 0 where there is
+  // none.
+  uint64_t quit_ask_ = 0;
+  std::unique_ptr<base::OneShotTimer> quit_timer_;
+  // The `new_window` asks under way (1604), each with its deadline and what
+  // the answer needs of the request.
+  struct NewWindowAsk {
+    GURL url;
+    int64_t opener_id = 0;
+  };
+  std::map<uint64_t, std::unique_ptr<base::OneShotTimer>> new_window_timer_li_;
+  std::map<uint64_t, NewWindowAsk> new_window_ask_li_;
   // The pointer the host thread and the posted UI tasks hold: made on the UI
   // thread, where the factory lives, and dropped when this goes.
   base::WeakPtr<BrowserMainParts> weak_self_;

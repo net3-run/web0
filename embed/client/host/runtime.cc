@@ -1,7 +1,6 @@
 #include "web0/client/host/runtime.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cstdio>
 #include <memory>
@@ -110,6 +109,14 @@ struct HostWindow {
   scoped_refptr<base::SequencedTaskRunner> runner;
   std::shared_ptr<std::atomic<bool>> alive;
   std::map<uint64_t, HostWindowCall> call_li;
+  // One subscription of the startup script to the messages of the channels
+  // it names (1303). The function lives on the isolate of the runtime, and
+  // `off` or the stop of the runtime lets it go on that thread.
+  struct MsgSub {
+    std::vector<std::string> channel_li;
+    v8::Global<v8::Function> fn;
+  };
+  std::map<uint64_t, MsgSub> msg_sub_li;
 };
 
 // One subscription of the startup script to the events of a window (1303).
@@ -119,6 +126,11 @@ struct HostWindow {
 struct HostWindowEvent {
   v8::Global<v8::Function> fn;
 };
+
+// The table of the runtimes and the runtime of the script, defined below;
+// the deliverers name them before their definitions.
+std::map<Runtime*, std::shared_ptr<HostWindow>>& HostWindowLi();
+Runtime* HostRuntimeOf();
 
 // The marker of a subscription of the startup script, never an entry: the
 // events go through DeliverHostWindowEvent, where the scopes of the runtime
@@ -159,13 +171,23 @@ void DeliverHostWindowEvent(void* dispatch,
       ->Call(context, v8::Undefined(win->isolate), argc, arg_li)
       .IsEmpty();
   if (try_catch.HasCaught()) {
-    LOG(WARNING) << "web0: the event callback of the startup script threw";
+    // What an event callback let escape is an uncaught error like any other
+    // (1604): the `error` subscribers hear it, or the log has it.
+    if (Runtime* self = HostRuntimeOf()) {
+      self->ReportError(Runtime::ErrorPayloadOf(
+          win->isolate, context, try_catch.Exception()));
+    } else {
+      LOG(WARNING) << "web0: the event callback of the startup script threw";
+    }
     try_catch.Reset();
   }
   // The promises the callback queued settle here, as the promises of the
   // window calls do.
   if (!win->isolate->IsExecutionTerminating()) {
     win->isolate->PerformMicrotaskCheckpoint();
+  }
+  if (Runtime* self = HostRuntimeOf()) {
+    self->FlushUnhandled();
   }
 }
 
@@ -176,10 +198,113 @@ void DropHostWindowEvent(void* data) {
   delete entry;
 }
 
+// One message of a page to the startup script, on the host thread (1303):
+// the callbacks of the channels hear the handle of the window that sent and
+// the value the bytes carry. A message no callback takes, and one the clone
+// cannot read back, is dropped with a note in the log.
+void DeliverHostMessage(void* dispatch, const HostMessage& message) {
+  auto* win = static_cast<HostWindow*>(dispatch);
+  if (!win || !win->alive->load(std::memory_order_acquire)) {
+    return;
+  }
+  v8::Isolate* isolate = win->isolate;
+  v8::Isolate::Scope isolate_scope(isolate);
+  v8::HandleScope handle_scope(isolate);
+  v8::Local<v8::Context> context = win->js_context.Get(isolate);
+  if (context.IsEmpty()) {
+    return;
+  }
+  v8::Context::Scope context_scope(context);
+  v8::Local<v8::Value> data;
+  if (message.bytes.empty()) {
+    // A message that named no value: the page sent no bytes, and the
+    // callback reads undefined.
+    data = v8::Undefined(isolate);
+  } else if (!web0::DeserializeMsgValue(isolate, context, message.bytes,
+                                        &data)) {
+    LOG(WARNING) << "web0: a message of the host channel carries bytes it "
+                    "cannot read";
+    return;
+  }
+  v8::Local<v8::Value> arg_li[2] = {
+      web0::BuiltinWindowHandle(isolate, context, message.window_id,
+                                message.generation),
+      data};
+  // A callback may stop a subscription of its own: the walk is over a
+  // snapshot, and one that went under an earlier callback is skipped. Every
+  // callback has its own catch, so one that throws cannot take the others
+  // down (1303).
+  std::vector<uint64_t> walk_li;
+  walk_li.reserve(win->msg_sub_li.size());
+  for (const auto& [id, sub] : win->msg_sub_li) {
+    walk_li.push_back(id);
+  }
+  for (const uint64_t id : walk_li) {
+    const auto at = win->msg_sub_li.find(id);
+    if (at == win->msg_sub_li.end() || at->second.fn.IsEmpty() ||
+        std::find(at->second.channel_li.begin(), at->second.channel_li.end(),
+                  message.channel) == at->second.channel_li.end()) {
+      continue;
+    }
+    v8::TryCatch try_catch(isolate);
+    at->second.fn.Get(isolate)
+        ->Call(context, v8::Undefined(isolate), 2, arg_li)
+        .IsEmpty();
+    if (try_catch.HasCaught()) {
+      // What a callback let escape is an uncaught error like any other
+      // (1604): the `error` subscribers hear it, or the log has it.
+      if (Runtime* self = HostRuntimeOf()) {
+        self->ReportError(
+            Runtime::ErrorPayloadOf(isolate, context, try_catch.Exception()));
+      } else {
+        LOG(WARNING) << "web0: the message callback of the startup script "
+                        "threw";
+      }
+      try_catch.Reset();
+    }
+  }
+  if (!isolate->IsExecutionTerminating()) {
+    isolate->PerformMicrotaskCheckpoint();
+  }
+  if (Runtime* self = HostRuntimeOf()) {
+    self->FlushUnhandled();
+  }
+}
+
+// One subscription of the startup script to an app event (1604). The hub of
+// the events holds it by the pointer, and its drop is the only owner, as the
+// events of a window are.
+struct HostAppEvent {
+  v8::Global<v8::Function> fn;
+};
+
+// The marker of a subscription of the startup script to an app event: the
+// deliveries go through Runtime::DeliverAppEvent, where the scopes of the
+// runtime are up.
+void HostAppEventMarker(void* /* data */, const AppEventPayload& /* payload */) {
+  NOTREACHED() << "the app events of the startup script go through its deliverer";
+}
+
+void DropHostAppEvent(void* data) {
+  auto* entry = static_cast<HostAppEvent*>(data);
+  delete entry;
+}
+
 std::map<Runtime*, std::shared_ptr<HostWindow>>& HostWindowLi() {
   static base::NoDestructor<std::map<Runtime*, std::shared_ptr<HostWindow>>>
       li;
   return *li;
+}
+
+// The runtime of the startup script, where one is up: the process has one
+// (1601). The callbacks that carry only a word of data find it here.
+Runtime* HostRuntimeOf() {
+  for (const auto& [runtime, win] : HostWindowLi()) {
+    if (win->alive->load(std::memory_order_acquire)) {
+      return runtime;
+    }
+  }
+  return nullptr;
 }
 
 // The waker and the drainer of the calls of the startup script, defined
@@ -422,15 +547,88 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
         v8::Number::New(isolate, static_cast<double>(subscription)));
     return;
   } else if (name == "off") {
-    int32_t subscription = 0;
-    if (!web0::BuiltinIntArg(context, info, 0, &subscription)) {
+    // One `off` answers both kinds of subscription (1303): the ids of the
+    // messages and the ids of the events draw from one space, so the id
+    // names one of them and the other call is a no-op.
+    double subscription = 0;
+    if (!web0::BuiltinNumberArg(context, info, 0, &subscription)) {
       isolate->ThrowException(v8::Exception::TypeError(
           StringOf(isolate, "off takes the id of a subscription")));
       return;
     }
-    web0::HostService::Get().Unsubscribe(
-        win->context, static_cast<uint64_t>(subscription));
+    const uint64_t id = static_cast<uint64_t>(subscription);
+    const auto at = win->msg_sub_li.find(id);
+    if (at != win->msg_sub_li.end()) {
+      at->second.fn.Reset();
+      win->msg_sub_li.erase(at);
+    } else {
+      web0::HostService::Get().Unsubscribe(win->context, id);
+    }
     info.GetReturnValue().Set(v8::Undefined(isolate));
+    return;
+  } else if (name == "send") {
+    // `send(win, channel, data)`: one message to the page of a window, over
+    // the service the pages post through (1303). The value goes as the
+    // structured clone of V8, and a message that named no value carries no
+    // bytes, which the page reads as undefined.
+    if (info.Length() < 2 || !info[1]->IsString()) {
+      isolate->ThrowException(v8::Exception::TypeError(StringOf(
+          isolate, "send takes the window and the name of a channel")));
+      return;
+    }
+    v8::String::Utf8Value channel(isolate, info[1]);
+    if (!*channel) {
+      isolate->ThrowException(v8::Exception::TypeError(
+          StringOf(isolate, "send takes a shorter channel")));
+      return;
+    }
+    const int64_t window_id = web0::BuiltinWindowIdOf(context, info[0]);
+    if (window_id == 0) {
+      v8::Local<v8::Value> error = v8::Exception::Error(
+          StringOf(isolate, "send wants the handle of a window"));
+      error.As<v8::Object>()
+          ->Set(context, StringOf(isolate, "name"), StringOf(isolate, "NoWindow"))
+          .Check();
+      isolate->ThrowException(error);
+      return;
+    }
+    std::vector<uint8_t> bytes;
+    if (info.Length() > 2 && !info[2]->IsUndefined() && !info[2]->IsNull()) {
+      if (!web0::SerializeMsgValue(isolate, context, info[2], &bytes)) {
+        // The refusal of the clone left its TypeError: the script reads it.
+        return;
+      }
+    }
+    if (bytes.size() > web0::kHostMessageByteMax) {
+      isolate->ThrowException(v8::Exception::RangeError(StringOf(
+          isolate, "send takes a value of at most 1048576 bytes")));
+      return;
+    }
+    // A window that is gone drops the message on the UI thread: a send is
+    // fire and forget, as the `postHost` of a page is (1303).
+    web0::HostService::Get().SendToPage(
+        win->context, window_id, std::string(*channel, channel.length()),
+        std::move(bytes));
+    info.GetReturnValue().Set(v8::Undefined(isolate));
+    return;
+  } else if (name == "onHostMsg") {
+    // `onHostMsg(channels, cb)`: the startup script hears the pages that
+    // post, and the callback gets the handle of the window that sent and the
+    // value (1303). The id comes from the space of subscription ids of the
+    // service, so one `off` answers this and a window subscription alike.
+    std::vector<std::string> channel_li;
+    if (info.Length() < 2 || !info[1]->IsFunction() ||
+        !web0::ChannelNamesOf(isolate, context, info[0], &channel_li)) {
+      isolate->ThrowException(v8::Exception::TypeError(StringOf(
+          isolate, "onHostMsg takes the names of the channels and a function")));
+      return;
+    }
+    const uint64_t subscription = web0::HostService::AllocId();
+    HostWindow::MsgSub& sub = win->msg_sub_li[subscription];
+    sub.channel_li = std::move(channel_li);
+    sub.fn.Reset(isolate, info[1].As<v8::Function>());
+    info.GetReturnValue().Set(
+        v8::Number::New(isolate, static_cast<double>(subscription)));
     return;
   } else {
     isolate->ThrowException(v8::Exception::Error(
@@ -464,6 +662,9 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     info.GetReturnValue().Set(promise);
     return;
   }
+  // The call is on its way to the UI thread: the resolver of its promise
+  // goes with the record, and the drain settles through it.
+  call.resolver.Reset(isolate, resolver);
   win->call_li.emplace(token, std::move(call));
   info.GetReturnValue().Set(promise);
 }
@@ -515,6 +716,11 @@ void DrainHostWindow(std::shared_ptr<HostWindow> win) {
     v8::Local<v8::Promise::Resolver> resolver =
         call.resolver.Get(win->isolate);
     call.resolver.Reset();
+    // A record without a resolver has no promise to settle: the call is
+    // taken all the same, and nothing below dereferences it.
+    if (resolver.IsEmpty()) {
+      continue;
+    }
     v8::Local<v8::Value> outcome;
     bool resolved = false;
     if (status == WEB0_PL_OK && result.status == WEB0_PL_OK) {
@@ -527,19 +733,14 @@ void DrainHostWindow(std::shared_ptr<HostWindow> win) {
                   .ToLocalChecked();
           break;
         case HostWindowCall::Kind::kBounds: {
-          // The rectangle of the window, as the array [x, y, width, height]
-          // (1303). The pages read an object of named sides; the startup
-          // script reads a fixed shape.
+          // The rectangle of the window, as the object of its named sides:
+          // the shape the pages read, and the one `boundsSet` and `set`
+          // take, so what one call answers the next takes (1303).
           const HostRect& bounds = result.state.bounds;
-          const std::array<int32_t, 4> side_li = {bounds.x, bounds.y,
-                                                 bounds.width, bounds.height};
-          v8::Local<v8::Array> rect = v8::Array::New(win->isolate, 4);
-          for (uint32_t at = 0; at < side_li.size(); ++at) {
-            rect->Set(context, at,
-                      v8::Number::New(win->isolate, side_li[at]))
-                .Check();
-          }
-          outcome = rect;
+          outcome = web0::BuiltinRectValue(
+              win->isolate, context,
+              web0_pl_rect_t{bounds.x, bounds.y, bounds.width,
+                             bounds.height});
           break;
         }
         case HostWindowCall::Kind::kVoid:
@@ -588,6 +789,9 @@ void DrainHostWindow(std::shared_ptr<HostWindow> win) {
   if (!win->isolate->IsExecutionTerminating()) {
     win->isolate->PerformMicrotaskCheckpoint();
   }
+  if (Runtime* self = HostRuntimeOf()) {
+    self->FlushUnhandled();
+  }
 }
 
 }  // namespace
@@ -630,6 +834,10 @@ void Runtime::Start() {
   isolate_->SetMicrotasksPolicy(v8::MicrotasksPolicy::kAuto);
   isolate_->SetHostImportModuleDynamicallyCallback(&ModuleLoader::Import);
   isolate_->SetHostInitializeImportMetaObjectCallback(&Runtime::InitImportMeta);
+  // The rejections that nobody hears are held here, and a task of the
+  // runtime that ends reports the ones still unhandled as `error` events
+  // (1604).
+  isolate_->SetPromiseRejectCallback(&Runtime::OnPromiseReject);
 
   v8::HandleScope handle_scope(isolate_);
   v8::Local<v8::Context> context = v8::Context::New(isolate_);
@@ -666,7 +874,19 @@ void Runtime::Start() {
     // caller before its state goes, so the pointer is good for every event.
     info.dispatch = win.get();
     info.deliver = &DeliverHostWindowEvent;
+    // The messages of the pages come back here too, through the one receiver
+    // of the host channel (1303): `onHostMsg` of the script hears them.
+    info.msg_deliver = &DeliverHostMessage;
     win->context = web0::HostService::Get().RegisterContext(std::move(info));
+    // The app events of 1604 go through the same host window state: one sink
+    // on this thread, whose deliverer enters the isolate for every callback.
+    // Set before the entry runs, so the script subscribes from the start.
+    AppEventSink sink;
+    sink.runner = win->runner;
+    sink.alive = win->alive;
+    sink.dispatch = win.get();
+    sink.deliver = &Runtime::DeliverAppEvent;
+    AppEvents::Get().SetSink(std::move(sink));
     HostWindowLi().emplace(this, std::move(win));
   }
   RunEntry();
@@ -677,6 +897,8 @@ void Runtime::Start() {
   if (!isolate_->IsExecutionTerminating()) {
     isolate_->PerformMicrotaskCheckpoint();
   }
+  // The entry is done; a rejection it left unhandled goes out here (1604).
+  FlushUnhandled();
 }
 
 void Runtime::Stop() {
@@ -695,6 +917,10 @@ void Runtime::Stop() {
     interval_li_.clear();
     open_li_.clear();
     plugin_li_.clear();
+    // The app events of the script end with the runtime: the hub drops every
+    // subscription of it, on this thread, before the functions go (1604).
+    reject_li_.clear();
+    AppEvents::Get().ClearSink();
     // The caller of the windows goes with the runtime: the service cancels
     // the calls that wait, on this thread (1302, 1303).
     if (const auto win = HostWindowLi().extract(this); !win.empty()) {
@@ -706,6 +932,12 @@ void Runtime::Stop() {
         call.resolver.Reset();
       }
       win.mapped()->call_li.clear();
+      // The subscriptions to the messages of the channel go with the runtime,
+      // on this thread, where their functions live (1303).
+      for (auto& [id, sub] : win.mapped()->msg_sub_li) {
+        sub.fn.Reset();
+      }
+      win.mapped()->msg_sub_li.clear();
       win.mapped()->js_context.Reset();
     }
     if (loader_) {
@@ -856,6 +1088,269 @@ std::string Runtime::Report(v8::TryCatch& try_catch,
   return text.empty() ? "the startup script failed" : text;
 }
 
+// static
+void Runtime::DeliverAppEvent(void* dispatch,
+                              const AppEventCallback& cb,
+                              const AppEventPayload& payload) {
+  auto* win = static_cast<HostWindow*>(dispatch);
+  if (!win || !win->alive->load(std::memory_order_acquire) || !cb.data) {
+    return;
+  }
+  auto* entry = static_cast<HostAppEvent*>(cb.data);
+  if (entry->fn.IsEmpty()) {
+    return;
+  }
+  v8::Isolate* isolate = win->isolate;
+  v8::Isolate::Scope isolate_scope(isolate);
+  v8::HandleScope handle_scope(isolate);
+  v8::Local<v8::Context> context = win->js_context.Get(isolate);
+  if (context.IsEmpty()) {
+    return;
+  }
+  v8::Context::Scope context_scope(context);
+  v8::TryCatch try_catch(isolate);
+  // One event object per delivery, and where the script may answer, the
+  // function of the answer carries the ask in its data, as the prevent of a
+  // close ask carries it (1303, 1604).
+  v8::Local<v8::Value> arg_li[2];
+  int argc = 1;
+  const auto text_value = [&](const std::string& text) {
+    return v8::String::NewFromUtf8(isolate, text.data(),
+                                   v8::NewStringType::kNormal,
+                                   text.size()).ToLocalChecked();
+  };
+  switch (payload.kind) {
+    case AppEventKind::kBeforeQuit: {
+      // The exit waits while the callbacks run, and two seconds at the most:
+      // the function marks the ask blocked, and the UI thread reads the
+      // verdict (1604).
+      arg_li[0] = v8::Object::New(isolate);
+      v8::Local<v8::Function> prevent;
+      if (v8::Function::New(
+              context, &Runtime::AppPreventQuit,
+              v8::External::New(isolate,
+                                reinterpret_cast<void*>(
+                                    static_cast<uintptr_t>(payload.request)),
+                                v8::kExternalPointerTypeTagDefault))
+              .ToLocal(&prevent)) {
+        arg_li[1] = prevent;
+        argc = 2;
+      }
+      break;
+    }
+    case AppEventKind::kWindowAllClosed:
+      arg_li[0] = v8::Object::New(isolate);
+      break;
+    case AppEventKind::kNewWindow: {
+      // What the page asked for, the opener in hand, and the answer: a set
+      // of options of `open`, or null for a refusal. The page gets null from
+      // its window.open either way; the window comes later, or never (1604).
+      v8::Local<v8::Object> ask = v8::Object::New(isolate);
+      ask->Set(context, StringOf(isolate, "url"), text_value(payload.text))
+          .Check();
+      ask->Set(context, StringOf(isolate, "name"), text_value(payload.name))
+          .Check();
+      v8::Local<v8::Object> features = v8::Object::New(isolate);
+      features
+          ->Set(context, StringOf(isolate, "has_width"),
+                v8::Boolean::New(isolate, payload.has_width))
+          .Check();
+      features
+          ->Set(context, StringOf(isolate, "has_height"),
+                v8::Boolean::New(isolate, payload.has_height))
+          .Check();
+      features
+          ->Set(context, StringOf(isolate, "width"),
+                v8::Number::New(isolate, payload.width))
+          .Check();
+      features
+          ->Set(context, StringOf(isolate, "height"),
+                v8::Number::New(isolate, payload.height))
+          .Check();
+      ask->Set(context, StringOf(isolate, "features"), features).Check();
+      ask
+          ->Set(context, StringOf(isolate, "win"),
+                web0::BuiltinWindowHandle(isolate, context, payload.window_id,
+                                          payload.generation))
+          .Check();
+      ask
+          ->Set(context, StringOf(isolate, "user_gesture"),
+                v8::Boolean::New(isolate, payload.user_gesture))
+          .Check();
+      arg_li[0] = ask;
+      v8::Local<v8::Function> answer;
+      if (v8::Function::New(
+              context, &Runtime::AppNewWindowAnswer,
+              v8::External::New(isolate,
+                                reinterpret_cast<void*>(
+                                    static_cast<uintptr_t>(payload.request)),
+                                v8::kExternalPointerTypeTagDefault))
+              .ToLocal(&answer)) {
+        arg_li[1] = answer;
+        argc = 2;
+      }
+      break;
+    }
+    case AppEventKind::kUnresponsive: {
+      // The window whose page stopped answering: with the handle in hand the
+      // script may close it, or leave it be (1604).
+      v8::Local<v8::Object> event = v8::Object::New(isolate);
+      event
+          ->Set(context, StringOf(isolate, "win"),
+                web0::BuiltinWindowHandle(isolate, context, payload.window_id,
+                                          payload.generation))
+          .Check();
+      event
+          ->Set(context, StringOf(isolate, "id"),
+                v8::Number::New(isolate,
+                                static_cast<double>(payload.window_id)))
+          .Check();
+      event
+          ->Set(context, StringOf(isolate, "generation"),
+                v8::Number::New(isolate, payload.generation))
+          .Check();
+      arg_li[0] = event;
+      break;
+    }
+    case AppEventKind::kError: {
+      // An Error of the runtime's own, carrying the message and the stack of
+      // the one the script let escape (1604).
+      v8::Local<v8::Value> error = v8::Exception::Error(text_value(
+          payload.text.empty() ? "an uncaught error" : payload.text));
+      if (!payload.name.empty()) {
+        error.As<v8::Object>()
+            ->Set(context, StringOf(isolate, "stack"), text_value(payload.name))
+            .Check();
+      }
+      arg_li[0] = error;
+      break;
+    }
+  }
+  entry->fn.Get(isolate)
+      ->Call(context, v8::Undefined(isolate), argc, arg_li)
+      .IsEmpty();
+  if (try_catch.HasCaught()) {
+    if (payload.kind == AppEventKind::kError) {
+      // An error event that throws reports no second error: the log has it.
+      LOG(WARNING) << "web0: the error callback of the startup script threw";
+    } else if (Runtime* self = HostRuntimeOf()) {
+      // What an app event callback let escape is an uncaught error like any
+      // other (1604).
+      self->ReportError(
+          ErrorPayloadOf(isolate, context, try_catch.Exception()));
+    } else {
+      LOG(WARNING) << "web0: the app event callback of the startup script "
+                      "threw";
+    }
+    try_catch.Reset();
+  }
+  if (!isolate->IsExecutionTerminating()) {
+    isolate->PerformMicrotaskCheckpoint();
+  }
+  if (Runtime* self = HostRuntimeOf()) {
+    self->FlushUnhandled();
+  }
+}
+
+// static
+AppEventPayload Runtime::ErrorPayloadOf(v8::Isolate* isolate,
+                                        v8::Local<v8::Context> context,
+                                        v8::Local<v8::Value> error) {
+  AppEventPayload payload;
+  payload.kind = AppEventKind::kError;
+  payload.text = TextOf(isolate, error);
+  // A runtime Error has no line of its own: its stack does.
+  if (error->IsObject()) {
+    v8::Local<v8::Value> stack;
+    if (error.As<v8::Object>()
+            ->Get(context, StringOf(isolate, "stack"))
+            .ToLocal(&stack)) {
+      payload.name = TextOf(isolate, stack);
+    }
+  }
+  return payload;
+}
+
+void Runtime::ReportError(const AppEventPayload& payload) {
+  if (!terminate_requested_.load() &&
+      AppEvents::Get().HasSubscriber(AppEventKind::kError)) {
+    // The delivery is a task of this thread: the callback runs on the next
+    // turn, never under the code that failed (1604).
+    AppEvents::Get().Deliver(payload);
+    return;
+  }
+  // Nobody listens: the log has the error, as it had every uncaught one
+  // before (1604).
+  std::string text = payload.text;
+  if (!payload.name.empty()) {
+    text += "\n" + payload.name;
+  }
+  Say(text.empty() ? "an uncaught error of the startup script" : text, false,
+      true);
+}
+
+void Runtime::FlushUnhandled() {
+  if (reject_li_.empty() || !isolate_ || isolate_->IsExecutionTerminating()) {
+    return;
+  }
+  std::vector<AppEventPayload> payload_li;
+  payload_li.reserve(reject_li_.size());
+  for (auto& reject : reject_li_) {
+    payload_li.push_back(std::move(reject.payload));
+  }
+  reject_li_.clear();
+  for (const AppEventPayload& payload : payload_li) {
+    ReportError(payload);
+  }
+}
+
+// static
+void Runtime::OnPromiseReject(v8::PromiseRejectMessage message) {
+  Runtime* self = HostRuntimeOf();
+  if (!self || !self->isolate_) {
+    return;
+  }
+  v8::Isolate* isolate = self->isolate_;
+  switch (message.GetEvent()) {
+    case v8::kPromiseRejectWithNoHandler: {
+      // Nobody hears the rejection yet: its error is held until a task of
+      // the runtime ends, where one still unhandled goes out as an `error`
+      // event (1604).
+      v8::HandleScope handle_scope(isolate);
+      v8::Local<v8::Context> context = self->context_.Get(isolate);
+      if (context.IsEmpty()) {
+        return;
+      }
+      v8::TryCatch try_catch(isolate);
+      v8::Local<v8::Value> value = message.GetValue();
+      AppEventPayload payload =
+          value.IsEmpty()
+              ? AppEventPayload()
+              : ErrorPayloadOf(isolate, context, value);
+      payload.kind = AppEventKind::kError;
+      if (payload.text.empty()) {
+        payload.text = "a promise was rejected without a reason";
+      }
+      self->reject_li_.push_back(
+          {v8::Global<v8::Promise>(isolate, message.GetPromise()),
+           std::move(payload)});
+      break;
+    }
+    case v8::kPromiseHandlerAddedAfterReject: {
+      // A handler came late: the rejection has somebody now.
+      v8::HandleScope handle_scope(isolate);
+      v8::Local<v8::Promise> promise = message.GetPromise();
+      std::erase_if(self->reject_li_,
+                    [isolate, promise](const UnhandledReject& reject) {
+                      return reject.promise.Get(isolate) == promise;
+                    });
+      break;
+    }
+    default:
+      break;
+  }
+}
+
 void Runtime::CallWith(const Call& call) {
   v8::Isolate::Scope isolate_scope(isolate_);
   v8::HandleScope handle_scope(isolate_);
@@ -873,8 +1368,13 @@ void Runtime::CallWith(const Call& call) {
              arg_li.empty() ? nullptr : arg_li.data())
       .IsEmpty();
   if (try_catch.HasCaught()) {
-    Say(Report(try_catch, context), false, true);
+    // What a timer let escape is an uncaught error (1604): the `error`
+    // subscribers hear it, or the log has it as before.
+    ReportError(ErrorPayloadOf(isolate_, context, try_catch.Exception()));
+    try_catch.Reset();
   }
+  // The task is over: a rejection that stayed unhandled goes out now (1604).
+  FlushUnhandled();
 }
 
 int Runtime::AddTimer(const v8::FunctionCallbackInfo<v8::Value>& info,
@@ -1060,7 +1560,48 @@ void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
   // capability of the window is beyond its range (1602).
   ask.caller_is_host = true;
   ask.caller_cap = AllCap();
+  if (!ReadOpenOptions(isolate, context, options, &ask)) {
+    return;
+  }
+  if (self->terminate_requested_.load()) {
+    return;
+  }
 
+  v8::Local<v8::Promise::Resolver> resolver;
+  if (!v8::Promise::Resolver::New(context).ToLocal(&resolver)) {
+    return;
+  }
+  v8::Local<v8::Promise> promise = resolver->GetPromise();
+  const int open_id = self->next_open_++;
+  self->open_li_.emplace(open_id, v8::Global<v8::Object>(isolate, resolver));
+  self->services_.open_window.Run(
+      ask,
+      base::BindPostTask(
+          base::SingleThreadTaskRunner::GetCurrentDefault(),
+          base::BindOnce(&Runtime::Opened, base::Unretained(self), open_id)));
+  info.GetReturnValue().Set(promise);
+}
+
+// static
+bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
+                              v8::Local<v8::Context> context,
+                              v8::Local<v8::Object> options,
+                              OpenWindowOptions* ask) {
+  // The url, where the caller wrote one: `open` has checked its own, and the
+  // `answer` of a `new_window` ask may leave it out and take the one of the
+  // request (1604).
+  v8::Local<v8::Value> url;
+  if (!options->Get(context, StringOf(isolate, "url")).ToLocal(&url)) {
+    return false;
+  }
+  if (!url->IsUndefined() && !url->IsNull()) {
+    if (!url->IsString()) {
+      isolate->ThrowException(v8::Exception::TypeError(
+          StringOf(isolate, "url is a string")));
+      return false;
+    }
+    ask->url = TextOf(isolate, url);
+  }
   // A side or a switch the script leaves out is the default of the client.
   const auto number = [&](const char* name, int* out) {
     v8::Local<v8::Value> value;
@@ -1082,10 +1623,10 @@ void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
   if (!number("width", &width) || !number("height", &height)) {
     isolate->ThrowException(v8::Exception::TypeError(
         StringOf(isolate, "width and height are numbers")));
-    return;
+    return false;
   }
   if (width != 0 || height != 0) {
-    ask.size = gfx::Size(width, height);
+    ask->size = gfx::Size(width, height);
   }
   int32_t background = 0;
   int32_t show = 1;
@@ -1099,16 +1640,16 @@ void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
   if (!web0::BuiltinShapeOf(isolate, context, options, &shape, &shape_have)) {
     isolate->ThrowException(v8::Exception::TypeError(
         StringOf(isolate, "a window switch is a boolean")));
-    return;
+    return false;
   }
-  ask.shape = shape;
-  ask.shape_have = shape_have;
+  ask->shape = shape;
+  ask->shape_have = shape_have;
   // The kind of the window: an application window, unless the script names
   // another one, by the constant of the module or by the text it had before
   // the constants were here (1602).
   v8::Local<v8::Value> trust;
   if (!options->Get(context, StringOf(isolate, "trust")).ToLocal(&trust)) {
-    return;
+    return false;
   }
   if (!trust->IsUndefined() && !trust->IsNull()) {
     if (trust->IsNumber()) {
@@ -1117,31 +1658,31 @@ void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
           (value != WEB0_PL_TRUST_APP && value != WEB0_PL_TRUST_WEB)) {
         isolate->ThrowException(v8::Exception::TypeError(
             StringOf(isolate, "trust is TRUST_APP or TRUST_WEB")));
-        return;
+        return false;
       }
-      ask.trust = value == WEB0_PL_TRUST_WEB ? WindowTrust::kWeb
-                                             : WindowTrust::kApp;
+      ask->trust = value == WEB0_PL_TRUST_WEB ? WindowTrust::kWeb
+                                              : WindowTrust::kApp;
     } else if (trust->IsString()) {
       const std::string name = TextOf(isolate, trust);
       if (name == "app") {
-        ask.trust = WindowTrust::kApp;
+        ask->trust = WindowTrust::kApp;
       } else if (name == "web") {
-        ask.trust = WindowTrust::kWeb;
+        ask->trust = WindowTrust::kWeb;
       } else {
         isolate->ThrowException(v8::Exception::TypeError(
             StringOf(isolate, "trust is TRUST_APP or TRUST_WEB")));
-        return;
+        return false;
       }
     } else {
       isolate->ThrowException(v8::Exception::TypeError(
           StringOf(isolate, "trust is TRUST_APP or TRUST_WEB")));
-      return;
+      return false;
     }
   }
   // Where a top level navigation that leaves the trusted origins goes.
   v8::Local<v8::Value> nav;
   if (!options->Get(context, StringOf(isolate, "nav")).ToLocal(&nav)) {
-    return;
+    return false;
   }
   if (!nav->IsUndefined() && !nav->IsNull()) {
     if (nav->IsNumber()) {
@@ -1151,29 +1692,29 @@ void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
            value != WEB0_PL_NAV_ALLOW)) {
         isolate->ThrowException(v8::Exception::TypeError(
             StringOf(isolate, "nav is NAV_EXTERNAL, NAV_DENY or NAV_ALLOW")));
-        return;
+        return false;
       }
-      ask.nav = value == WEB0_PL_NAV_ALLOW
-                    ? NavPolicy::kAllow
-                    : (value == WEB0_PL_NAV_DENY ? NavPolicy::kDeny
-                                                 : NavPolicy::kExternal);
+      ask->nav = value == WEB0_PL_NAV_ALLOW
+                     ? NavPolicy::kAllow
+                     : (value == WEB0_PL_NAV_DENY ? NavPolicy::kDeny
+                                                  : NavPolicy::kExternal);
     } else if (nav->IsString()) {
       const std::string name = TextOf(isolate, nav);
       if (name == "external") {
-        ask.nav = NavPolicy::kExternal;
+        ask->nav = NavPolicy::kExternal;
       } else if (name == "deny") {
-        ask.nav = NavPolicy::kDeny;
+        ask->nav = NavPolicy::kDeny;
       } else if (name == "allow") {
-        ask.nav = NavPolicy::kAllow;
+        ask->nav = NavPolicy::kAllow;
       } else {
         isolate->ThrowException(v8::Exception::TypeError(
             StringOf(isolate, "nav is NAV_EXTERNAL, NAV_DENY or NAV_ALLOW")));
-        return;
+        return false;
       }
     } else {
       isolate->ThrowException(v8::Exception::TypeError(
           StringOf(isolate, "nav is NAV_EXTERNAL, NAV_DENY or NAV_ALLOW")));
-      return;
+      return false;
     }
   }
   // The rest of the options of 1303: the preset, the least and most size,
@@ -1188,20 +1729,20 @@ void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
     }
     return value->Int32Value(context).To(out);
   };
-  if (!number32("mode", &ask.mode) || !number32("background", &background) ||
+  if (!number32("mode", &ask->mode) || !number32("background", &background) ||
       !number32("show", &show)) {
     isolate->ThrowException(v8::Exception::TypeError(
         StringOf(isolate, "the options of a window are numbers")));
-    return;
+    return false;
   }
   if (number32("min_width", &min_w) && number32("min_height", &min_h) &&
       number32("max_width", &max_w) && number32("max_height", &max_h)) {
-    ask.min_size = gfx::Size(min_w, min_h);
-    ask.max_size = gfx::Size(max_w, max_h);
+    ask->min_size = gfx::Size(min_w, min_h);
+    ask->max_size = gfx::Size(max_w, max_h);
   } else {
     isolate->ThrowException(v8::Exception::TypeError(
         StringOf(isolate, "the sizes of a window are numbers")));
-    return;
+    return false;
   }
   v8::Local<v8::Value> x_value;
   if (options->Get(context, StringOf(isolate, "x")).ToLocal(&x_value)) {
@@ -1209,30 +1750,30 @@ void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
     int32_t y = 0;
     if (!x_value->IsUndefined() && !x_value->IsNull() &&
         number32("x", &x) && number32("y", &y)) {
-      ask.origin = gfx::Point(x, y);
-      ask.origin_have = true;
-      ask.center = false;
+      ask->origin = gfx::Point(x, y);
+      ask->origin_have = true;
+      ask->center = false;
     }
   } else {
-    return;
+    return false;
   }
   v8::Local<v8::Value> show_value;
   if (options->Get(context, StringOf(isolate, "show")).ToLocal(&show_value)) {
     if (!show_value->IsUndefined() && !show_value->IsNull()) {
-      ask.show = show != 0;
+      ask->show = show != 0;
     }
   } else {
-    return;
+    return false;
   }
   v8::Local<v8::Value> color_value;
   if (options->Get(context, StringOf(isolate, "background"))
           .ToLocal(&color_value)) {
     if (!color_value->IsUndefined() && !color_value->IsNull()) {
-      ask.background = static_cast<uint32_t>(background);
-      ask.background_have = true;
+      ask->background = static_cast<uint32_t>(background);
+      ask->background_have = true;
     }
   } else {
-    return;
+    return false;
   }
   v8::Local<v8::Value> title_value;
   if (options->Get(context, StringOf(isolate, "title")).ToLocal(&title_value)) {
@@ -1240,34 +1781,34 @@ void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
       if (!title_value->IsString()) {
         isolate->ThrowException(v8::Exception::TypeError(
             StringOf(isolate, "title is a string")));
-        return;
+        return false;
       }
       const std::string text = TextOf(isolate, title_value);
-      ask.title = base::UTF8ToUTF16(text);
-      ask.title_have = !text.empty();
+      ask->title = base::UTF8ToUTF16(text);
+      ask->title_have = !text.empty();
     }
   } else {
-    return;
+    return false;
   }
   v8::Local<v8::Value> parent_value;
   if (options->Get(context, StringOf(isolate, "parent"))
           .ToLocal(&parent_value)) {
     if (!parent_value->IsUndefined() && !parent_value->IsNull()) {
-      ask.parent = web0::BuiltinWindowIdOf(context, parent_value);
+      ask->parent = web0::BuiltinWindowIdOf(context, parent_value);
     }
   } else {
-    return;
+    return false;
   }
   // The capabilities of the window, where the script grants a set of its own.
   v8::Local<v8::Value> cap;
   if (!options->Get(context, StringOf(isolate, "cap_li")).ToLocal(&cap)) {
-    return;
+    return false;
   }
   if (!cap->IsUndefined() && !cap->IsNull()) {
     if (!cap->IsArray()) {
       isolate->ThrowException(v8::Exception::TypeError(
           StringOf(isolate, "cap_li is an array of capability names")));
-      return;
+      return false;
     }
     v8::Local<v8::Array> cap_li = cap.As<v8::Array>();
     std::vector<std::string> name_li;
@@ -1275,34 +1816,18 @@ void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
     for (uint32_t at = 0; at < cap_li->Length(); ++at) {
       v8::Local<v8::Value> name;
       if (!cap_li->Get(context, at).ToLocal(&name)) {
-        return;
+        return false;
       }
       if (!name->IsString()) {
         isolate->ThrowException(v8::Exception::TypeError(
             StringOf(isolate, "cap_li is an array of capability names")));
-        return;
+        return false;
       }
       name_li.push_back(TextOf(isolate, name));
     }
-    ask.cap_li = std::move(name_li);
+    ask->cap_li = std::move(name_li);
   }
-  if (self->terminate_requested_.load()) {
-    return;
-  }
-
-  v8::Local<v8::Promise::Resolver> resolver;
-  if (!v8::Promise::Resolver::New(context).ToLocal(&resolver)) {
-    return;
-  }
-  v8::Local<v8::Promise> promise = resolver->GetPromise();
-  const int open_id = self->next_open_++;
-  self->open_li_.emplace(open_id, v8::Global<v8::Object>(isolate, resolver));
-  self->services_.open_window.Run(
-      ask,
-      base::BindPostTask(
-          base::SingleThreadTaskRunner::GetCurrentDefault(),
-          base::BindOnce(&Runtime::Opened, base::Unretained(self), open_id)));
-  info.GetReturnValue().Set(promise);
+  return true;
 }
 
 v8::Local<v8::Function> Runtime::MakeAppName(
@@ -1325,6 +1850,38 @@ v8::Local<v8::Function> Runtime::MakeAppAllow(
     v8::Local<v8::Context> context) {
   return v8::Function::New(
              context, &Runtime::AppAllow,
+             v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
+      .ToLocalChecked();
+}
+
+v8::Local<v8::Function> Runtime::MakeAppKeepAlive(
+    v8::Local<v8::Context> context) {
+  return v8::Function::New(
+             context, &Runtime::AppKeepAlive,
+             v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
+      .ToLocalChecked();
+}
+
+v8::Local<v8::Function> Runtime::MakeAppExit(
+    v8::Local<v8::Context> context) {
+  return v8::Function::New(
+             context, &Runtime::AppExit,
+             v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
+      .ToLocalChecked();
+}
+
+v8::Local<v8::Function> Runtime::MakeAppOn(
+    v8::Local<v8::Context> context) {
+  return v8::Function::New(
+             context, &Runtime::AppOn,
+             v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
+      .ToLocalChecked();
+}
+
+v8::Local<v8::Function> Runtime::MakeAppOff(
+    v8::Local<v8::Context> context) {
+  return v8::Function::New(
+             context, &Runtime::AppOff,
              v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
       .ToLocalChecked();
 }
@@ -1393,6 +1950,20 @@ v8::MaybeLocal<v8::Value> Runtime::MakeBuiltinExport(
     }
     if (name == "allow") {
       return MakeAppAllow(context);
+    }
+    // The lifecycle of the application (1604): keep-alive, exit and the app
+    // events, the main script alone.
+    if (name == "keepAlive") {
+      return MakeAppKeepAlive(context);
+    }
+    if (name == "exit") {
+      return MakeAppExit(context);
+    }
+    if (name == "on") {
+      return MakeAppOn(context);
+    }
+    if (name == "off") {
+      return MakeAppOff(context);
     }
     if (name == "arg_li") {
       return MakeArgLi(context);
@@ -1546,6 +2117,177 @@ void Runtime::AppAllow(const v8::FunctionCallbackInfo<v8::Value>& info) {
   }
 }
 
+// static
+void Runtime::AppKeepAlive(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  Runtime* self = Self(info);
+  if (!self) {
+    return;
+  }
+  v8::Isolate* isolate = info.GetIsolate();
+  bool on = false;
+  if (info.Length() < 1 || !info[0]->IsBoolean()) {
+    isolate->ThrowException(v8::Exception::TypeError(
+        StringOf(isolate, "keepAlive takes a boolean")));
+    return;
+  }
+  on = info[0]->BooleanValue(isolate);
+  if (self->terminate_requested_.load() || !self->services_.keep_alive) {
+    return;
+  }
+  // The keep-alive lives on the UI thread: a source is one call there,
+  // whatever the windows are (1604).
+  self->services_.keep_alive.Run(on);
+}
+
+// static
+void Runtime::AppExit(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  Runtime* self = Self(info);
+  if (!self) {
+    return;
+  }
+  v8::Isolate* isolate = info.GetIsolate();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  int32_t code = 0;
+  if (info.Length() > 0 && !info[0]->Int32Value(context).To(&code)) {
+    // `valueOf` threw: the exception is the answer.
+    return;
+  }
+  if (self->terminate_requested_.load() || !self->services_.exit_app) {
+    return;
+  }
+  // The exit skips `before_quit`, and the code is the one the script gave
+  // (1604).
+  self->services_.exit_app.Run(code);
+}
+
+// static
+void Runtime::AppOn(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  Runtime* self = Self(info);
+  if (!self) {
+    return;
+  }
+  v8::Isolate* isolate = info.GetIsolate();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  if (info.Length() < 2 || !info[1]->IsFunction()) {
+    isolate->ThrowException(v8::Exception::TypeError(
+        StringOf(isolate, "on takes the names of the events and a function")));
+    return;
+  }
+  // One name, or an array of them, as the `on` of `web0:window` takes the
+  // kinds (1303). The vocabulary is closed: an unknown name is a TypeError,
+  // never a subscription to nothing (1604).
+  uint32_t mask = 0;
+  bool names_ok = info[0]->IsString();
+  if (names_ok) {
+    const std::optional<AppEventKind> kind =
+        AppEventOfName(TextOf(isolate, info[0]));
+    if (!kind) {
+      names_ok = false;
+    } else {
+      mask = AppEventBit(*kind);
+    }
+  } else if (info[0]->IsArray()) {
+    names_ok = true;
+    v8::Local<v8::Array> name_li = info[0].As<v8::Array>();
+    for (uint32_t at = 0; at < name_li->Length() && names_ok; ++at) {
+      v8::Local<v8::Value> name;
+      if (!name_li->Get(context, at).ToLocal(&name) || !name->IsString()) {
+        names_ok = false;
+        break;
+      }
+      const std::optional<AppEventKind> kind = AppEventOfName(TextOf(isolate, name));
+      if (!kind) {
+        names_ok = false;
+        break;
+      }
+      mask |= AppEventBit(*kind);
+    }
+  }
+  if (!names_ok) {
+    isolate->ThrowException(v8::Exception::TypeError(StringOf(
+        isolate, "on takes the names of the app events and a function")));
+    return;
+  }
+  auto* event = new HostAppEvent();
+  event->fn.Reset(isolate, info[1].As<v8::Function>());
+  AppEventCallback callback;
+  callback.data = event;
+  callback.call = &HostAppEventMarker;
+  callback.drop = &DropHostAppEvent;
+  const uint64_t subscription = AppEvents::Get().Subscribe(mask, callback);
+  if (subscription == 0) {
+    event->fn.Reset();
+    delete event;
+    isolate->ThrowException(v8::Exception::Error(
+        StringOf(isolate, "the startup script is gone")));
+    return;
+  }
+  info.GetReturnValue().Set(
+      v8::Number::New(isolate, static_cast<double>(subscription)));
+}
+
+// static
+void Runtime::AppOff(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  Runtime* self = Self(info);
+  if (!self) {
+    return;
+  }
+  v8::Isolate* isolate = info.GetIsolate();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  int32_t subscription = 0;
+  if (info.Length() < 1 || !info[0]->Int32Value(context).To(&subscription)) {
+    isolate->ThrowException(v8::Exception::TypeError(
+        StringOf(isolate, "off takes the id of a subscription")));
+    return;
+  }
+  AppEvents::Get().Unsubscribe(static_cast<uint64_t>(subscription));
+  info.GetReturnValue().Set(v8::Undefined(isolate));
+}
+
+// static
+void Runtime::AppNewWindowAnswer(
+    const v8::FunctionCallbackInfo<v8::Value>& info) {
+  const uint64_t request = reinterpret_cast<uint64_t>(
+      info.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+  Runtime* self = HostRuntimeOf();
+  if (!self || request == 0) {
+    return;
+  }
+  v8::Isolate* isolate = info.GetIsolate();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  OpenWindowOptions ask;
+  bool open = false;
+  if (info.Length() > 0 && !info[0]->IsNull() && !info[0]->IsUndefined()) {
+    if (!info[0]->IsObject()) {
+      isolate->ThrowException(v8::Exception::TypeError(
+          StringOf(isolate, "answer takes the options of open, or null")));
+      return;
+    }
+    // The options of `open`, read here where the isolate is: the UI thread
+    // takes the ask as it is (1604). A bad option is a TypeError of the
+    // script, and the ask stays pending for its deadline.
+    if (!ReadOpenOptions(isolate, context, info[0].As<v8::Object>(), &ask)) {
+      return;
+    }
+    open = true;
+  }
+  if (self->terminate_requested_.load() || !self->services_.new_window_answer) {
+    return;
+  }
+  // The first answer wins: a second one, and one after the deadline, name a
+  // settled ask and change nothing.
+  self->services_.new_window_answer.Run(request, open, ask);
+}
+
+// static
+void Runtime::AppPreventQuit(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  const uint64_t request = reinterpret_cast<uint64_t>(
+      info.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+  if (request != 0) {
+    AppEvents::Get().AnswerAsk(request, false);
+  }
+}
+
 void Runtime::PluginsLoaded(int load_id, PluginLoadResult result) {
   const auto at = plugin_li_.find(load_id);
   if (at == plugin_li_.end() || !isolate_) {
@@ -1574,6 +2316,7 @@ void Runtime::PluginsLoaded(int load_id, PluginLoadResult result) {
   if (!terminate_requested_.load()) {
     isolate_->PerformMicrotaskCheckpoint();
   }
+  FlushUnhandled();
 }
 
 void Runtime::Opened(int open_id, OpenWindowResult result) {
@@ -1611,6 +2354,7 @@ void Runtime::Opened(int open_id, OpenWindowResult result) {
   if (!terminate_requested_.load()) {
       isolate_->PerformMicrotaskCheckpoint();
   }
+  FlushUnhandled();
 }
 
 void Runtime::InitImportMeta(v8::Local<v8::Context> context,

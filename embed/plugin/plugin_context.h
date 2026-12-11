@@ -39,6 +39,7 @@ struct Plugin;
 struct PluginFunction;
 class PluginContext;
 struct BuiltinEvent;
+struct BuiltinMsg;
 struct BuiltinWake;
 
 // The embedder data slot and tag of the plugin side of a JS context, away from
@@ -98,6 +99,12 @@ bool BuiltinIntArg(v8::Local<v8::Context> context,
                    const v8::FunctionCallbackInfo<v8::Value>& info,
                    int at,
                    int32_t* out);
+// The number at `at`, whole, as a double: the id of a subscription may pass
+// the int32 the older reader takes (1303).
+bool BuiltinNumberArg(v8::Local<v8::Context> context,
+                      const v8::FunctionCallbackInfo<v8::Value>& info,
+                      int at,
+                      double* out);
 bool BuiltinBoolArg(const v8::FunctionCallbackInfo<v8::Value>& info,
                     int at,
                     bool* out);
@@ -115,6 +122,25 @@ int BuiltinEventArgs(v8::Isolate* isolate,
                      v8::Local<v8::Context> context,
                      const HostEvent& event,
                      v8::Local<v8::Value> (&arg_li)[2]);
+// The bytes of one value of the host channel, as the structured clone of V8
+// makes them, and the value those bytes carry back in the context that
+// receives them (1303). The page and the startup script share both halves:
+// false where the clone refuses the value, with the TypeError pending, and
+// where the bytes are no message of the channel.
+bool SerializeMsgValue(v8::Isolate* isolate,
+                       v8::Local<v8::Context> context,
+                       v8::Local<v8::Value> value,
+                       std::vector<uint8_t>* out);
+bool DeserializeMsgValue(v8::Isolate* isolate,
+                         v8::Local<v8::Context> context,
+                         const std::vector<uint8_t>& bytes,
+                         v8::Local<v8::Value>* out);
+// The names of the channels an `onMsg` or an `onHostMsg` watches: a string,
+// or an array of them. False where one is not a string, or the list is empty.
+bool ChannelNamesOf(v8::Isolate* isolate,
+                    v8::Local<v8::Context> context,
+                    v8::Local<v8::Value> value,
+                    std::vector<std::string>* out);
 
 // The web0 side of one JS context of a page: `__web0Bind` and the plugin
 // modules it has bound. It lives on the thread of the context, from
@@ -235,6 +261,17 @@ class PluginContext {
   void DrainBuiltinCalls();
   // Lets one event of a builtin subscription go, on the thread of the context.
   void ForgetBuiltinEvent(BuiltinEvent* event);
+  // Lets one subscription of the message channel go, on the thread of the
+  // context (1303). The subscriptions of `onMsg` live here, outside the host
+  // service: the messages of a page arrive on the page's own thread.
+  void ForgetBuiltinMsg(BuiltinMsg* sub);
+  // Runs the callbacks of `channel` of the message channel with `data`, on
+  // the thread of the context. What a callback throws is caught and logged
+  // (1303).
+  void DeliverBuiltinMsg(v8::Isolate* isolate,
+                         v8::Local<v8::Context> context,
+                         const std::string& channel,
+                         v8::Local<v8::Value> data);
   // The waker of a builtin call: an id of the process, and one drain on the
   // sequence of the context.
   static void WakeBuiltin(uint64_t id);
@@ -246,6 +283,11 @@ class PluginContext {
                                void* data,
                                const web0_pl_event_t* event);
   static void DropBuiltinEvent(void* data);
+  // The hidden receiver of the messages of the host channel (1303): the
+  // global `__web0Msg`, which the client calls with the channel and the
+  // bytes of a message of the startup script. A page may call it too, which
+  // reaches the callbacks of its own subscriptions and nothing else.
+  static void MsgCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
   bool Prepare(const Plugin& plugin, std::string_view name);
   void Throw(std::string_view text);
   void ThrowType(std::string_view text);
@@ -350,6 +392,9 @@ class PluginContext {
   // (1603), and the events of the subscriptions of the page.
   std::map<uint64_t, BuiltinCallEntry> builtin_call_li_;
   std::set<BuiltinEvent*> builtin_event_li_;
+  // The subscriptions of the message channel (1303), by the pointer of the
+  // entry: few, and walked by channel on arrival.
+  std::set<BuiltinMsg*> msg_sub_li_;
   // A context that let its state go, once.
   bool closed_ = false;
   // A worker context is kept by the global of its JS context; the callback

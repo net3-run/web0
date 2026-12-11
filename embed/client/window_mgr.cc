@@ -95,7 +95,10 @@ NativeWindowOptions ShapeFor(WindowTrust trust, NativeWindowOptions opt) {
     opt.forward_mouse = false;
     opt.resizable = true;
   }
-  opt.size.SetToMax(gfx::Size(kWindowMinWidth, kWindowMinHeight));
+  // The least size of the window, as the config or the ask names it, and the
+  // most of the platform: a window that asked below the default least keeps
+  // the size it asked for (1303).
+  opt.size.SetToMax(opt.min_size);
   opt.size.SetToMin(gfx::Size(kWindowMaxWidth, kWindowMaxHeight));
   return opt;
 }
@@ -320,10 +323,12 @@ void WindowManager::FlushBounds(int64_t id) {
     WindowWrite<gfx::Rect>::Answer(std::move(waiters), false, gfx::Rect());
     return;
   }
-  bounds.set_width(
-      std::clamp(bounds.width(), kWindowMinWidth, kWindowMaxWidth));
+  // The least size of the window, as the ask or the config named it (1303):
+  // a window made smaller than the default keeps the size it was given.
+  const gfx::Size least = window->min_size();
+  bounds.set_width(std::clamp(bounds.width(), least.width(), kWindowMaxWidth));
   bounds.set_height(
-      std::clamp(bounds.height(), kWindowMinHeight, kWindowMaxHeight));
+      std::clamp(bounds.height(), least.height(), kWindowMaxHeight));
   window->SetContentBounds(bounds);
   WindowWrite<gfx::Rect>::Answer(std::move(waiters), true,
                                  window->content_bounds());

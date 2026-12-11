@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/no_destructor.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/memory/scoped_refptr.h"
@@ -132,74 +133,82 @@ TEST(PluginHost, LoadsAndDeduplicates) {
   move_li[1].u.u32 = 9;
   web0_pl_slot_t moved = {};
   EXPECT_EQ((*method_li)[0].entry(nullptr, move_li, 2, &moved), WEB0_PL_OK);
-  EXPECT_EQ((moved.tag, moved.u.u32), (WEB0_PL_TAG_U32, 9u));
+  EXPECT_EQ(moved.tag, WEB0_PL_TAG_U32);
+  EXPECT_EQ(moved.u.u32, 9u);
   EXPECT_EQ(PluginHost::Get().FindMethods(&point), nullptr);
 }
 
-// The fast call of 0307: the binding of an entry whose tags describe one, the
-// refusal of a lie, and the address of the information holding for the
-// process. The host of the test takes none of a real plugin through here:
-// the template that binds it is the one of the renderer (0310).
+// The fast call of 0307: the binding of an entry whose tags the host takes,
+// the refusal of a lie about the shape, and a signature the host keeps slow.
+// The host of the test takes no real plugin through here: the template that
+// binds one is the renderer's (0310).
 
-// The entry of a test, whose address alone is read.
+// The entries of a test, whose addresses alone are read.
 void FastEntryOfTest() {}
+void FastEntryOfAnotherTest() {}
 
-// The descriptor of a fast call of a test, of `tag_li` arguments and `ret`.
+// The descriptor of a fast call of a test, of `tag_li` arguments, `ret`, and
+// the entry `entry`.
 web0_pl_fn_desc_t FastDescOf(const web0_pl_tag_t* tag_li,
                              uint32_t argc,
-                             web0_pl_tag_t ret) {
+                             web0_pl_tag_t ret,
+                             void* entry = reinterpret_cast<void*>(&FastEntryOfTest)) {
   web0_pl_fn_desc_t desc = {};
   desc.struct_size = WEB0_PL_FIELD_END(web0_pl_fn_desc_t, fast_entry);
   desc.arg_tag_li = tag_li;
   desc.argc = argc;
   desc.ret_tag = ret;
-  desc.fast_entry = reinterpret_cast<void*>(&FastEntryOfTest);
+  desc.fast_entry = entry;
   return desc;
 }
 
-TEST(PluginFast, AFastEntryWhoseTagsDescribeOneGetsItsBinding) {
+TEST(PluginFast, AnEntryWhoseTagsTheHostTakesGetsABindingOfItsOwn) {
   static const web0_pl_tag_t tag_li[] = {WEB0_PL_TAG_U32, WEB0_PL_TAG_U32};
   const web0_pl_fn_desc_t desc = FastDescOf(tag_li, 2, WEB0_PL_TAG_U32);
   PluginFunction fn;
   ASSERT_TRUE(FastOf(&desc, /*method=*/false, &fn));
   EXPECT_EQ(fn.fast_entry, reinterpret_cast<void*>(&FastEntryOfTest));
-  ASSERT_NE(fn.c_fn, nullptr);
-  EXPECT_EQ(fn.c_fn->GetAddress(), reinterpret_cast<void*>(&FastEntryOfTest));
-  // The information of the call counts the arguments alone: the receiver and
-  // the options of the call ride beside them.
-  EXPECT_EQ(fn.c_fn->GetTypeInfo()->ArgumentCount(), 2u);
-  EXPECT_TRUE(fn.c_fn->GetTypeInfo()->HasOptions());
-  // The 64 bit integers of the tags cross as the BigInt of JS, the shape the
-  // slow path marshals them by.
-  EXPECT_EQ(fn.c_fn->GetTypeInfo()->GetInt64Representation(),
-            v8::CFunctionInfo::Int64Representation::kBigInt);
-  // A second entry of the same signature binds to the same information: the
-  // address of it holds for the process, as V8 caches the one it names.
+  const v8::CFunctionInfo* info = fn.c_fn.GetTypeInfo();
+  ASSERT_NE(info, nullptr);
+  EXPECT_EQ(fn.c_fn.GetAddress(), reinterpret_cast<void*>(&FastEntryOfTest));
+  // The information of the call counts the receiver beside the arguments;
+  // the options of the call ride outside the count.
+  EXPECT_EQ(info->ArgumentCount(), 3u);
+  EXPECT_TRUE(info->HasOptions());
+  EXPECT_EQ(info->ArgumentInfo(0).GetType(), v8::CTypeInfo::Type::kV8Value);
+  EXPECT_EQ(info->ArgumentInfo(1).GetType(), v8::CTypeInfo::Type::kUint32);
+  EXPECT_EQ(info->ReturnInfo().GetType(), v8::CTypeInfo::Type::kUint32);
+  // An integer crosses with its range enforced: a value out of it goes back
+  // to the slow entry and its exception, where V8 would cut it to the width.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  EXPECT_EQ(info->ArgumentInfo(1).GetFlags(),
+            v8::CTypeInfo::Flags::kEnforceRangeBit);
+#pragma clang diagnostic pop
+  // A second function of the same signature shares the information of the
+  // call, whose address holds for the process as V8 caches the one it names,
+  // and keeps the entry of its own: two functions must not call one entry.
+  const web0_pl_fn_desc_t other_desc =
+      FastDescOf(tag_li, 2, WEB0_PL_TAG_U32,
+                 reinterpret_cast<void*>(&FastEntryOfAnotherTest));
   PluginFunction other;
-  EXPECT_TRUE(FastOf(&desc, /*method=*/false, &other));
-  EXPECT_EQ(other.c_fn, fn.c_fn);
-  // A string argument crosses as the one byte string of the call.
-  static const web0_pl_tag_t str_li[] = {WEB0_PL_TAG_STR};
-  const web0_pl_fn_desc_t str_desc = FastDescOf(str_li, 1, WEB0_PL_TAG_U32);
-  PluginFunction str_fn;
-  EXPECT_TRUE(FastOf(&str_desc, /*method=*/false, &str_fn));
-  ASSERT_NE(str_fn.c_fn, nullptr);
-  EXPECT_NE(str_fn.c_fn, fn.c_fn);
+  ASSERT_TRUE(FastOf(&other_desc, /*method=*/false, &other));
+  EXPECT_EQ(other.c_fn.GetTypeInfo(), info);
+  EXPECT_EQ(other.c_fn.GetAddress(),
+            reinterpret_cast<void*>(&FastEntryOfAnotherTest));
+  EXPECT_EQ(fn.c_fn.GetAddress(), reinterpret_cast<void*>(&FastEntryOfTest));
 }
 
-TEST(PluginFast, ALieAboutTheTagsRefusesTheFastEntry) {
+TEST(PluginFast, ALieAboutTheShapeRefusesTheEntry) {
   PluginFunction fn;
-  // A value of JS is no argument of the fast call.
-  static const web0_pl_tag_t value_li[] = {WEB0_PL_TAG_VALUE};
-  const web0_pl_fn_desc_t value_desc = FastDescOf(value_li, 1, WEB0_PL_TAG_U32);
-  EXPECT_FALSE(FastOf(&value_desc, /*method=*/false, &fn));
-  // A string crosses as an argument alone, never as the answer.
-  static const web0_pl_tag_t str_li[] = {WEB0_PL_TAG_U32};
-  const web0_pl_fn_desc_t str_desc = FastDescOf(str_li, 1, WEB0_PL_TAG_STR);
-  EXPECT_FALSE(FastOf(&str_desc, /*method=*/false, &fn));
   // The receiver and the options of the call are the least an entry carries.
   const web0_pl_fn_desc_t none_desc = FastDescOf(nullptr, 0, WEB0_PL_TAG_U32);
   EXPECT_FALSE(FastOf(&none_desc, /*method=*/false, &fn));
+  // More arguments than a call carries.
+  static const web0_pl_tag_t many_li[WEB0_PL_MAX_ARGS + 1] = {};
+  const web0_pl_fn_desc_t many_desc =
+      FastDescOf(many_li, WEB0_PL_MAX_ARGS + 1, WEB0_PL_TAG_U32);
+  EXPECT_FALSE(FastOf(&many_desc, /*method=*/false, &fn));
   // A method takes no fast entry on this host: the receiver of it goes
   // through the host of the call.
   static const web0_pl_tag_t res_li[] = {WEB0_PL_TAG_RES, WEB0_PL_TAG_U32};
@@ -207,7 +216,32 @@ TEST(PluginFast, ALieAboutTheTagsRefusesTheFastEntry) {
   EXPECT_FALSE(FastOf(&method_desc, /*method=*/true, &fn));
   // The refusals left nothing behind.
   EXPECT_EQ(fn.fast_entry, nullptr);
-  EXPECT_EQ(fn.c_fn, nullptr);
+  EXPECT_EQ(fn.c_fn.GetAddress(), nullptr);
+}
+
+TEST(PluginFast, ASignatureTheHostKeepsSlowRegistersWithoutABinding) {
+  // A value of JS, a bool, a string and a 64 bit integer cross a fast call
+  // another way than the slow entry marshals them, and a string is no answer
+  // of a fast call. The function registers with its slow entry alone: the SDK
+  // and the host may disagree on what a fast call takes, and a page must not
+  // lose a function over it.
+  static const web0_pl_tag_t value_li[] = {WEB0_PL_TAG_VALUE};
+  static const web0_pl_tag_t bool_li[] = {WEB0_PL_TAG_BOOL};
+  static const web0_pl_tag_t str_li[] = {WEB0_PL_TAG_STR};
+  static const web0_pl_tag_t wide_li[] = {WEB0_PL_TAG_I64};
+  static const web0_pl_tag_t u32_li[] = {WEB0_PL_TAG_U32};
+  const web0_pl_fn_desc_t slow_li[] = {
+      FastDescOf(value_li, 1, WEB0_PL_TAG_U32),
+      FastDescOf(bool_li, 1, WEB0_PL_TAG_U32),
+      FastDescOf(str_li, 1, WEB0_PL_TAG_U32),
+      FastDescOf(wide_li, 1, WEB0_PL_TAG_U32),
+      FastDescOf(u32_li, 1, WEB0_PL_TAG_STR)};
+  for (const web0_pl_fn_desc_t& desc : slow_li) {
+    PluginFunction fn;
+    EXPECT_TRUE(FastOf(&desc, /*method=*/false, &fn));
+    EXPECT_EQ(fn.fast_entry, nullptr);
+    EXPECT_EQ(fn.c_fn.GetAddress(), nullptr);
+  }
 }
 
 TEST(PluginFast, TheEnvOfAFastCallIsNoneWithoutAnIsolate) {
@@ -712,6 +746,20 @@ class FakeHostUi : public HostUi {
     return check;
   }
 
+  HostSender SenderOf(const HostCaller& caller) override {
+    last_sender_caller = caller;
+    return HostSender{sender_id, sender_generation};
+  }
+
+  void SendMessage(int64_t window_id,
+                   const std::string& channel,
+                   const std::vector<uint8_t>& bytes) override {
+    ++sent;
+    sent_window = window_id;
+    sent_channel = channel;
+    sent_bytes = bytes;
+  }
+
   scoped_refptr<base::TestSimpleTaskRunner> runner_;
   bool refuse_post = false;
   bool check = true;
@@ -720,6 +768,15 @@ class FakeHostUi : public HostUi {
   int64_t last_window = 0;
   HostCaller last_caller;
   WindowOp last_op;
+  // The message channel (1303): who the resolve answers for a sender, and
+  // what the SendMessage of the startup script carried.
+  int64_t sender_id = 5;
+  uint32_t sender_generation = 7;
+  HostCaller last_sender_caller;
+  int sent = 0;
+  int64_t sent_window = 0;
+  std::string sent_channel;
+  std::vector<uint8_t> sent_bytes;
 };
 
 // The wakes of the calls of a test, as the waker of a plugin counts them.
@@ -777,7 +834,14 @@ web0_pl_ui_task_t UiTaskOf() {
 // What the events of a test carried last, as the deliver read it.
 int g_delivered = 0;
 int32_t g_last_kind = -1;
-std::u16string g_last_title;
+std::u16string& LastTitle() {
+  static base::NoDestructor<std::u16string> title;
+  return *title;
+}
+HostRect& LastBounds() {
+  static HostRect bounds;
+  return bounds;
+}
 uint64_t g_last_request = 0;
 // The switch of a test whose callback of a close prevents it.
 bool g_close_prevent = false;
@@ -818,7 +882,8 @@ void DeliverToCallback(void* /* dispatch */,
                        const HostEvent& event) {
   ++g_delivered;
   g_last_kind = event.kind;
-  g_last_title = base::UTF8ToUTF16(event.title);
+  LastTitle() = base::UTF8ToUTF16(event.title);
+  LastBounds() = event.state.bounds;
   g_last_request = event.request;
   if (g_close_prevent && event.request != 0) {
     HostService::Get().PreventClose(event.request);
@@ -880,6 +945,69 @@ struct ContextFixture {
               WEB0_PL_OK);
   }
   uint64_t token = 0;
+};
+
+// What the messages of the startup script of a test carried, as its
+// deliverer read them (1303).
+int g_msg_delivered = 0;
+int64_t g_msg_window = 0;
+uint32_t g_msg_generation = 0;
+std::string& MsgChannel() {
+  static base::NoDestructor<std::string> channel;
+  return *channel;
+}
+
+std::vector<uint8_t>& MsgBytes() {
+  static base::NoDestructor<std::vector<uint8_t>> bytes;
+  return *bytes;
+}
+
+void DeliverHostMessageProbe(void* /* dispatch */, const HostMessage& message) {
+  ++g_msg_delivered;
+  g_msg_window = message.window_id;
+  g_msg_generation = message.generation;
+  MsgChannel() = message.channel;
+  MsgBytes() = message.bytes;
+}
+
+// A page that sends, and the startup script that receives: two contexts of
+// the service, with the runner of each.
+struct MsgFixture {
+  FakeHostUi ui;
+  scoped_refptr<base::TestSimpleTaskRunner> page_runner =
+      base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  scoped_refptr<base::TestSimpleTaskRunner> host_runner =
+      base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  uint64_t page = 0;
+  uint64_t host = 0;
+
+  MsgFixture() {
+    g_msg_delivered = 0;
+    g_msg_window = 0;
+    g_msg_generation = 0;
+    MsgChannel().clear();
+    MsgBytes().clear();
+    HostService::Get().SetUi(&ui);
+    HostContext page_info;
+    page_info.kind = CallerKind::kPage;
+    page_info.origin = "https://test";
+    page_info.token_hi = 1;
+    page_info.token_lo = 2;
+    page_info.runner = page_runner;
+    page = HostService::Get().RegisterContext(std::move(page_info));
+    HostContext host_info;
+    host_info.kind = CallerKind::kHost;
+    host_info.runner = host_runner;
+    host_info.msg_deliver = &DeliverHostMessageProbe;
+    host = HostService::Get().RegisterContext(std::move(host_info));
+    HostService::Get().PublishCapabilities(0);
+  }
+
+  ~MsgFixture() {
+    HostService::Get().UnregisterContext(page);
+    HostService::Get().UnregisterContext(host);
+    HostService::Get().SetUi(nullptr);
+  }
 };
 
 TEST(HostService, OneTaskPerCallAndTakeReleasesTheSlot) {
@@ -1109,6 +1237,134 @@ TEST(HostService, NoEventFollowsTheCloseOfAWindow) {
   fixture.runner->RunPendingTasks();
   EXPECT_EQ(g_sub_drops, 1);
   EXPECT_EQ(HostService::Get().SubscriptionCount(), 0u);
+}
+
+TEST(HostService, APageMessageFindsNoHostWithoutTheScript) {
+  ContextFixture fixture;
+  // One page, no startup script: the message goes nowhere (1303).
+  EXPECT_FALSE(HostService::Get().PostHostMessage(
+      fixture.id, "chan", std::vector<uint8_t>{1, 2, 3}));
+  EXPECT_EQ(HostService::Get().MessageCount(), 0u);
+  EXPECT_EQ(fixture.ui.runner_->NumPendingTasks(), 0u);
+}
+
+TEST(HostService, APageMessageNamesItsWindowOnTheRunnerOfTheScript) {
+  MsgFixture fx;
+  // The message is taken, and waits for the resolve of the UI thread.
+  EXPECT_TRUE(HostService::Get().PostHostMessage(
+      fx.page, "chan", std::vector<uint8_t>{3, 1, 4}));
+  EXPECT_EQ(HostService::Get().MessageCount(), 1u);
+  EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 1u);
+  EXPECT_EQ(g_msg_delivered, 0);
+  fx.ui.runner_->RunPendingTasks();
+  // The delivery is one task on the runner of the startup script, with the
+  // window the resolve named (1303).
+  EXPECT_EQ(fx.host_runner->NumPendingTasks(), 1u);
+  EXPECT_EQ(g_msg_delivered, 0);
+  fx.host_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 1);
+  EXPECT_EQ(g_msg_window, 5);
+  EXPECT_EQ(g_msg_generation, 7u);
+  EXPECT_EQ(MsgChannel(), "chan");
+  EXPECT_EQ(MsgBytes(), std::vector<uint8_t>({3, 1, 4}));
+  EXPECT_EQ(HostService::Get().MessageCount(), 0u);
+}
+
+TEST(HostService, APageMessageOverTheCapIsRefused) {
+  MsgFixture fx;
+  std::vector<uint8_t> big(kHostMessageByteMax + 1, 1);
+  EXPECT_FALSE(HostService::Get().PostHostMessage(fx.page, "chan", big));
+  EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, "chan", big));
+  EXPECT_EQ(HostService::Get().MessageCount(), 0u);
+  EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 0u);
+}
+
+TEST(HostService, APageMessageOfAFullChannelLosesTheNewest) {
+  MsgFixture fx;
+  for (size_t at = 0; at < kHostMessageInFlightMax; ++at) {
+    ASSERT_TRUE(HostService::Get().PostHostMessage(
+        fx.page, "chan", std::vector<uint8_t>{1}));
+  }
+  EXPECT_EQ(HostService::Get().MessageCount(), kHostMessageInFlightMax);
+  // The channel is full: the newest ask goes, the older ones stay (1303).
+  EXPECT_FALSE(HostService::Get().PostHostMessage(
+      fx.page, "chan", std::vector<uint8_t>{2}));
+  EXPECT_EQ(HostService::Get().MessageCount(), kHostMessageInFlightMax);
+  fx.ui.runner_->RunPendingTasks();
+  fx.host_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, static_cast<int>(kHostMessageInFlightMax));
+  EXPECT_EQ(HostService::Get().MessageCount(), 0u);
+  // The channel drains: the next ask is taken again.
+  EXPECT_TRUE(HostService::Get().PostHostMessage(
+      fx.page, "chan", std::vector<uint8_t>{3}));
+  EXPECT_EQ(HostService::Get().MessageCount(), 1u);
+}
+
+TEST(HostService, TheScriptSendsOneTaskToOneSendMessage) {
+  MsgFixture fx;
+  EXPECT_TRUE(HostService::Get().SendToPage(
+      fx.host, 5, "chan", std::vector<uint8_t>{9, 8, 7}));
+  // One ask, one task of the UI thread, and one SendMessage of it (1303).
+  EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 1u);
+  EXPECT_EQ(fx.ui.sent, 0);
+  fx.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(fx.ui.sent, 1);
+  EXPECT_EQ(fx.ui.sent_window, 5);
+  EXPECT_EQ(fx.ui.sent_channel, "chan");
+  EXPECT_EQ(fx.ui.sent_bytes, std::vector<uint8_t>({9, 8, 7}));
+  EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 0u);
+}
+
+TEST(HostService, APageCannotSendToAPage) {
+  MsgFixture fx;
+  EXPECT_FALSE(HostService::Get().SendToPage(fx.page, 5, "chan", {}));
+  EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 0u);
+}
+
+TEST(HostService, TheCloseOfTheHostTakesItsMessagesWithIt) {
+  MsgFixture fx;
+  ASSERT_TRUE(HostService::Get().PostHostMessage(
+      fx.page, "chan", std::vector<uint8_t>{1}));
+  HostService::Get().UnregisterContext(fx.host);
+  // The message that waited went with the receiver, and no ask is taken
+  // from now on (1303).
+  EXPECT_EQ(HostService::Get().MessageCount(), 0u);
+  EXPECT_FALSE(HostService::Get().PostHostMessage(
+      fx.page, "chan", std::vector<uint8_t>{1}));
+  EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, "chan", {}));
+  fx.ui.runner_->RunPendingTasks();
+  fx.host_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 0);
+  EXPECT_EQ(fx.ui.sent, 0);
+}
+
+TEST(HostService, TheCloseOfTheSenderTakesItsMessagesWithIt) {
+  MsgFixture fx;
+  ASSERT_TRUE(HostService::Get().PostHostMessage(
+      fx.page, "chan", std::vector<uint8_t>{1}));
+  HostService::Get().UnregisterContext(fx.page);
+  EXPECT_EQ(HostService::Get().MessageCount(), 0u);
+  fx.ui.runner_->RunPendingTasks();
+  fx.host_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 0);
+}
+
+TEST(HostService, AShutdownLeavesNoMessageBehind) {
+  MsgFixture fx;
+  ASSERT_TRUE(HostService::Get().PostHostMessage(
+      fx.page, "chan", std::vector<uint8_t>{1}));
+  ASSERT_TRUE(HostService::Get().SendToPage(
+      fx.host, 5, "chan", std::vector<uint8_t>{2}));
+  HostService::Get().SetUi(nullptr);
+  // The messages that waited are gone, and no ask is taken from now on
+  // (1303).
+  EXPECT_EQ(HostService::Get().MessageCount(), 0u);
+  EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, "chan", {}));
+  EXPECT_FALSE(HostService::Get().PostHostMessage(fx.page, "chan", {}));
+  fx.ui.runner_->RunPendingTasks();
+  fx.host_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 0);
+  EXPECT_EQ(fx.ui.sent, 0);
 }
 
 TEST(HostService, AShortUiTaskIsRefusedBeforeItsFields) {
@@ -1408,14 +1664,39 @@ TEST(PluginBuiltin, TheTableNamesTheModulesAndTheirExports) {
   const BuiltinExport* bounds = ExportOf(*window, "bounds");
   ASSERT_NE(bounds, nullptr);
   EXPECT_EQ(bounds->cap, kCapWinRead);
-  // The calls of 1303 and the life cycle of 1604 are not exports of this
-  // card.
-  for (const char* name :
-       {"title", "minimize", "maximize", "restore", "focus", "set", "ready",
-        "keepAlive", "exit", "load"}) {
+  // The channel of the messages of the startup script (1303): a page or a
+  // worker of `msg:host` sees `onMsg` and `postHost`; the startup script
+  // sees the other half, `send` and `onHostMsg`, and never the pair of a
+  // page.
+  const BuiltinExport* on_msg = ExportOf(*window, "onMsg");
+  ASSERT_NE(on_msg, nullptr);
+  EXPECT_EQ(on_msg->cap, kCapMsgHost);
+  EXPECT_EQ(on_msg->caller, kCallerPage | kCallerWorker);
+  const BuiltinExport* post_host = ExportOf(*window, "postHost");
+  ASSERT_NE(post_host, nullptr);
+  EXPECT_EQ(post_host->cap, kCapMsgHost);
+  EXPECT_EQ(post_host->caller, kCallerPage | kCallerWorker);
+  const BuiltinExport* send = ExportOf(*window, "send");
+  ASSERT_NE(send, nullptr);
+  EXPECT_EQ(send->cap, kCapMsgHost);
+  EXPECT_EQ(send->caller, kCallerMain);
+  const BuiltinExport* on_host_msg = ExportOf(*window, "onHostMsg");
+  ASSERT_NE(on_host_msg, nullptr);
+  EXPECT_EQ(on_host_msg->cap, kCapMsgHost);
+  EXPECT_EQ(on_host_msg->caller, kCallerMain);
+  // The life cycle of 1604 lives in the module of the app, and `ready` of a
+  // later round, is not an export of the window module: the startup script
+  // talks over the module of the host (1303).
+  for (const char* name : {"ready", "keepAlive", "exit", "load"}) {
     EXPECT_EQ(ExportOf(*window, name), nullptr) << name;
+  }
+  for (const char* name : {"ready", "load", "send", "onHostMsg"}) {
     EXPECT_EQ(ExportOf(*app, name), nullptr) << name;
   }
+  // The primitives of 1303 are here, with the capabilities they ask for.
+  EXPECT_EQ(ExportOf(*window, "title")->cap, kCapWinRead);
+  EXPECT_EQ(ExportOf(*window, "set")->cap, kCapWinWrite);
+  EXPECT_EQ(ExportOf(*window, "focus")->cap, kCapWinWrite);
 
   // The startup script keeps the calls of 1606; a page reads constants.
   EXPECT_EQ(ExportOf(*app, "loadPlugin")->caller, kCallerMain);
@@ -1474,6 +1755,8 @@ TEST(PluginBuiltin, TheCapabilityBitsAreTheVocabulary) {
   EXPECT_EQ(bit("win:write"), static_cast<int32_t>(kCapWinWrite));
   EXPECT_EQ(bit("win:shape"), static_cast<int32_t>(kCapWinShape));
   EXPECT_EQ(bit("win:create"), static_cast<int32_t>(kCapWinCreate));
+  // The channel of the messages of the startup script (1303).
+  EXPECT_EQ(bit("msg:host"), static_cast<int32_t>(kCapMsgHost));
 }
 
 TEST(PluginBuiltin, OneUrlRuleForBothLoaders) {
@@ -1507,19 +1790,54 @@ TEST(PluginBuiltin, TheGrantCropsTheExports) {
   EXPECT_FALSE(HasExport(read_write, "open"));
   EXPECT_FALSE(HasExport(read_write, "ignoreMouse"));
   EXPECT_FALSE(HasExport(read_write, "shapeSet"));
+  // The channel of the messages is `msg:host`, and no bit of the window set
+  // brings it (1303).
+  EXPECT_FALSE(HasExport(read_write, "onMsg"));
+  EXPECT_FALSE(HasExport(read_write, "postHost"));
   // Every grant of the table sees every page export.
   const std::vector<const BuiltinExport*> every =
       CropBuiltin(*window, kCallerPage, all, platform);
   EXPECT_TRUE(HasExport(every, "open"));
   EXPECT_TRUE(HasExport(every, "ignoreMouse"));
   EXPECT_TRUE(HasExport(every, "shapeSet"));
+  EXPECT_FALSE(HasExport(every, "onMsg"));
+  const std::vector<const BuiltinExport*> with_msg =
+      CropBuiltin(*window, kCallerPage, all | kCapMsgHost, platform);
+  EXPECT_TRUE(HasExport(with_msg, "onMsg"));
+  EXPECT_TRUE(HasExport(with_msg, "postHost"));
   // A page export that is not the page's is not in a worker set.
   const std::vector<const BuiltinExport*> worker =
       CropBuiltin(*window, kCallerWorker, all, platform);
   EXPECT_FALSE(HasExport(worker, "self"));
   EXPECT_TRUE(HasExport(worker, "bounds"));
-  // No grant, no call: the constants of `web0:app` are the ones left.
-  EXPECT_TRUE(CropBuiltin(*window, kCallerPage, 0, platform).empty());
+  // A worker holds the channel too (1303).
+  const std::vector<const BuiltinExport*> worker_msg =
+      CropBuiltin(*window, kCallerWorker, kCapMsgHost, platform);
+  EXPECT_TRUE(HasExport(worker_msg, "onMsg"));
+  EXPECT_TRUE(HasExport(worker_msg, "postHost"));
+  // The other half of the channel is the startup script's alone (1303).
+  const std::vector<const BuiltinExport*> main_msg =
+      CropBuiltin(*window, kCallerMain, all | kCapMsgHost, platform);
+  EXPECT_TRUE(HasExport(main_msg, "send"));
+  EXPECT_TRUE(HasExport(main_msg, "onHostMsg"));
+  EXPECT_FALSE(HasExport(main_msg, "onMsg"));
+  EXPECT_FALSE(HasExport(main_msg, "postHost"));
+  const std::vector<const BuiltinExport*> page_msg =
+      CropBuiltin(*window, kCallerPage, all | kCapMsgHost, platform);
+  EXPECT_FALSE(HasExport(page_msg, "send"));
+  EXPECT_FALSE(HasExport(page_msg, "onHostMsg"));
+  // No grant, no call: what is left needs no capability, the numbers of the
+  // module and the table of the platform, which are data and not a way to a
+  // window.
+  const std::vector<const BuiltinExport*> none =
+      CropBuiltin(*window, kCallerPage, 0, platform);
+  EXPECT_FALSE(HasExport(none, "self"));
+  EXPECT_FALSE(HasExport(none, "bounds"));
+  EXPECT_TRUE(HasExport(none, "cap"));
+  EXPECT_TRUE(HasExport(none, "MODE_PET"));
+  for (const BuiltinExport* entry : none) {
+    EXPECT_EQ(entry->cap, 0u);
+  }
   const BuiltinModule* app = FindBuiltin("app");
   ASSERT_NE(app, nullptr);
   const std::vector<const BuiltinExport*> constants =
@@ -1550,7 +1868,12 @@ TEST(PluginBuiltin, TheSourceNamesOnlyTheCroppedExports) {
             std::string::npos);
   EXPECT_EQ(source.find("open"), std::string::npos);
   EXPECT_EQ(source.find("ignoreMouse"), std::string::npos);
-  EXPECT_EQ(source.find("title"), std::string::npos);
+  // `title` reads with `win:read` (1303), so the read and write set has it.
+  EXPECT_NE(source.find("export const title = __web0_m.title;"),
+            std::string::npos);
+  // The channel of the messages rides with `msg:host` (1303).
+  EXPECT_EQ(source.find("onMsg"), std::string::npos);
+  EXPECT_EQ(source.find("postHost"), std::string::npos);
   EXPECT_NE(source.find("export {};\n"), std::string::npos);
   // The source of a page is written for the largest grant, and the object is
   // cropped again at bind: a name out of the grant is exported and reads
@@ -1562,14 +1885,33 @@ TEST(PluginBuiltin, TheSourceNamesOnlyTheCroppedExports) {
   EXPECT_NE(full.find("export const open = __web0_m.open;"),
             std::string::npos);
   EXPECT_NE(full.find("export const ignoreMouse"), std::string::npos);
+  // `msg:host` with the window set: the page reads the channel too (1303).
+  const std::string with_msg = BuiltinSource(
+      *window, kCallerPage, every_cap | kCapMsgHost, platform);
+  EXPECT_NE(with_msg.find("export const onMsg = __web0_m.onMsg;"),
+            std::string::npos);
+  EXPECT_NE(with_msg.find("export const postHost = __web0_m.postHost;"),
+            std::string::npos);
+  // The startup script never sees the channel of a page: it talks over the
+  // other half of the module (1303).
+  const std::string main_source =
+      BuiltinSource(*window, kCallerMain, every_cap | kCapMsgHost, platform);
+  EXPECT_EQ(main_source.find("onMsg"), std::string::npos);
+  EXPECT_EQ(main_source.find("postHost"), std::string::npos);
+  EXPECT_NE(main_source.find("export const send = __web0_m.send;"),
+            std::string::npos);
+  EXPECT_NE(main_source.find("export const onHostMsg = __web0_m.onHostMsg;"),
+            std::string::npos);
   const std::vector<const BuiltinExport*> read_only =
       CropBuiltin(*window, kCallerPage, kCapWinRead, platform);
   EXPECT_FALSE(HasExport(read_only, "open"));
   EXPECT_FALSE(HasExport(read_only, "ignoreMouse"));
-  // No grant: the bind is there, and no export.
-  const std::string empty = BuiltinSource(*window, kCallerPage, 0, platform);
-  EXPECT_EQ(empty.find("export const"), std::string::npos);
-  EXPECT_NE(empty.find("__web0Bind(\"window\")"), std::string::npos);
+  // No grant: the bind is there, and the exports are the ones that need no
+  // capability.
+  const std::string bare = BuiltinSource(*window, kCallerPage, 0, platform);
+  EXPECT_EQ(bare.find("export const self"), std::string::npos);
+  EXPECT_NE(bare.find("export const MODE_PET"), std::string::npos);
+  EXPECT_NE(bare.find("__web0Bind(\"window\")"), std::string::npos);
 
   const BuiltinModule* app = FindBuiltin("app");
   ASSERT_NE(app, nullptr);
@@ -1790,7 +2132,7 @@ TEST(HostService, TheEventsOf1303ShareTheSlotsOfTheEvents) {
   ContextFixture fixture;
   g_delivered = 0;
   g_last_kind = -1;
-  g_last_title.clear();
+  LastTitle().clear();
   HostEventCallback cb;
   cb.data = reinterpret_cast<void*>(1);
   cb.call = &CountEvent;
@@ -1813,10 +2155,141 @@ TEST(HostService, TheEventsOf1303ShareTheSlotsOfTheEvents) {
   fixture.runner->RunPendingTasks();
   // The title of the last one is the one the deliver saw.
   EXPECT_EQ(g_last_kind, WEB0_PL_EVENT_TITLE);
-  EXPECT_EQ(g_last_title, u"pet");
+  EXPECT_EQ(LastTitle(), u"pet");
   // An unresponsive event after the subscription went reaches nothing.
   HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_UNRESPONSIVE, state);
   EXPECT_EQ(fixture.runner->NumPendingTasks(), 0u);
+}
+
+// 1605: a burst of moves while one task is in flight is one call of the
+// callback, with the bounds of the last event.
+TEST(HostService, TenThousandMovesAreOneDeliveryWithTheLastBounds) {
+  ContextFixture fixture;
+  g_delivered = 0;
+  g_last_kind = -1;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(
+                fixture.id, 5, 1u << WEB0_PL_EVENT_MOVED, cb, &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  HostWindowState state;
+  for (int at = 0; at < 10000; ++at) {
+    state.bounds = HostRect{at, at, 100, 100};
+    HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  }
+  // One task of the channel, whatever the count of the events: the page was
+  // idle, and the event that lands is the last one (1605).
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_delivered, 1);
+  EXPECT_EQ(g_last_kind, WEB0_PL_EVENT_MOVED);
+  EXPECT_EQ(LastBounds().x, 9999);
+  EXPECT_EQ(LastBounds().width, 100);
+  HostService::Get().Unsubscribe(fixture.id, subscription);
+  fixture.runner->RunPendingTasks();
+}
+
+// 1605: focused and blurred are one channel of state: the callback hears the
+// last state, and the one between never lands.
+TEST(HostService, FocusAndBlurAreOneChannelOfState) {
+  ContextFixture fixture;
+  g_delivered = 0;
+  g_last_kind = -1;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  const uint32_t mask =
+      1u << WEB0_PL_EVENT_FOCUSED | 1u << WEB0_PL_EVENT_BLURRED;
+  ASSERT_EQ(
+      HostService::Get().Subscribe(fixture.id, 5, mask, cb, &subscription),
+      WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  HostWindowState state;
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_FOCUSED, state);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_BLURRED, state);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_FOCUSED, state);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_delivered, 1);
+  // The window is focused: the state the last event names.
+  EXPECT_EQ(g_last_kind, WEB0_PL_EVENT_FOCUSED);
+  HostService::Get().Unsubscribe(fixture.id, subscription);
+  fixture.runner->RunPendingTasks();
+}
+
+// 1605: the runtime has a cap of event tasks in flight; a mergeable event
+// that finds it full drops the oldest mergeable one, and its task delivers
+// nothing.
+TEST(HostService, TheCapDropsTheOldestMergeableEvent) {
+  ContextFixture fixture;
+  g_delivered = 0;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  const uint32_t mask =
+      1u << WEB0_PL_EVENT_MOVED | 1u << WEB0_PL_EVENT_RESIZED |
+      1u << WEB0_PL_EVENT_FOCUSED | 1u << WEB0_PL_EVENT_SHOWN |
+      1u << WEB0_PL_EVENT_TITLE;
+  // 820 subscriptions of five channels are 4100 slots, over the cap of 4096.
+  constexpr int kSubCount = 820;
+  constexpr int kChannelCount = 5;
+  for (int at = 0; at < kSubCount; ++at) {
+    uint64_t subscription = 0;
+    ASSERT_EQ(
+        HostService::Get().Subscribe(fixture.id, 5, mask, cb, &subscription),
+        WEB0_PL_OK);
+  }
+  fixture.ui.runner_->RunPendingTasks();
+  HostWindowState state;
+  // One event of each kind: every subscription posts one task per channel,
+  // and the last four of the title channel find the cap full, so the oldest
+  // four events (the moved channel of the first subscriptions) go.
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_RESIZED, state);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_FOCUSED, state);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_SHOWN, state);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_TITLE, state, "t");
+  // Every slot posted once; the events past the cap dropped the oldest four,
+  // so 4096 of the 4100 tasks deliver.
+  EXPECT_EQ(fixture.runner->NumPendingTasks(),
+            static_cast<size_t>(kSubCount * kChannelCount));
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_delivered, static_cast<int>(kEventInFlightMax));
+}
+
+// 1605: the events of a sequential kind keep one task each: ready never
+// merges with the one before it, and the cap never drops it.
+TEST(HostService, ASequentialEventNeverMergesOrDrops) {
+  ContextFixture fixture;
+  g_delivered = 0;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(
+                fixture.id, 5, 1u << WEB0_PL_EVENT_READY, cb, &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  HostWindowState state;
+  // Past the cap of the mergeable events: every one of these still has a
+  // task of its own.
+  constexpr int kCount = 4200;
+  for (int at = 0; at < kCount; ++at) {
+    HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_READY, state);
+  }
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), static_cast<size_t>(kCount));
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_delivered, kCount);
+  HostService::Get().Unsubscribe(fixture.id, subscription);
+  fixture.runner->RunPendingTasks();
 }
 
 // The close ask of 1303: a window with no close subscriber closes at once,

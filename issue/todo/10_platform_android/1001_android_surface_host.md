@@ -15,7 +15,7 @@ Android（`aarch64-v8a` 与 `x86_64`）上以 `shared_library("libclient")` 产�
 3. 渲染面：不走 android_webview 的 DrawFunctor/HWUI 桥，直连 Viz。复用 content 的 `AndroidSurfaceControlCompositor`（继承 `viz::HostDisplayClient`，`android_surface_control_compositor.cc:26-28`）并自己完成 `CompositorImpl` 的接线；SurfaceControl 可用时优先，否则退 `ANativeWindow`，GLES 兜底路径保留。图形栈是 0503 的 Graphite + Dawn，本卡只验 Android 侧出图。
 4. 单进程开关与桌面一致（0202）：命令行注入 `switches::kSingleProcess`（`content_switches.cc:649`）并显式调 `RenderProcessHost::SetRunRendererInProcess(true)`（`render_process_host_impl.cc:5281`）；`child_process_launcher_helper_android.cc:79-81` 的 CHECK 保证单进程不进子进程 launcher。渲染器跑在 `Chrome_InProcRendererThread`（`in_process_renderer_thread.cc:30`），GPU 是进程内独立线程（`in_process_gpu_thread.h:21`）。上游把单进程定位为测试模式、Android WebView 产品默认多进程，本产品仍选单进程，无崩溃隔离的风险沿用 0202 的声明。
 5. 不引入 `android_webview` 的 glue 层：目标只依赖 `//content`，挂在 `//web0` 下。
-6. 应用的入口是启动脚本（1601、1604）：清单 `start` 是 `.js` 时主脚本线程跑它，脚本调 `allow` 声明权限、调 `load(url)` 决定唯一的视图加载什么；`start` 是页面时直接加载它。移动端没有 `web0:window`，没有多窗口、移动、置顶与穿透，能力表里这些全为假。Activity 只有一个，`load` 只是导航同一个 `WebContents`，不新建窗口。
+6. 应用的入口是启动脚本（1601、1604）：清单 `start` 指向 `.js` 或 `.mjs`，主脚本线程跑它，脚本调 `allow` 声明权限、调 `load(url)` 决定唯一的视图加载什么。移动端没有 `web0:window`，没有多窗口、移动、置顶与穿透，能力表里这些全为假。Activity 只有一个，`load` 只是导航同一个 `WebContents`，不新建窗口。
 
 ## 三、测试
 

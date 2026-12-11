@@ -107,6 +107,8 @@ class Window : public content::WebContentsDelegate,
   CapSet cap() const { return cap_; }
   // Where a top level navigation that leaves the trusted origins goes.
   NavPolicy nav() const { return nav_; }
+  // The least content size of the window, as the ask or the config named it.
+  gfx::Size min_size() const { return min_size_; }
   content::WebContents* web_contents() const { return contents_.get(); }
   // The native window, where another window of the client has to name this
   // one to the platform: the parent of a new window, among others (1303).
@@ -292,6 +294,11 @@ class Window : public content::WebContentsDelegate,
   // The window is on its way out: a write queued behind the close answers no
   // window.
   bool closing_ = false;
+  // The least and the most content size of the window, as the ask or the
+  // config named them (1303): the writes of the bounds clamp with these, not
+  // with the default of the client.
+  gfx::Size min_size_;
+  gfx::Size max_size_;
   // The text of the title bar, as the window has it now (1303).
   std::u16string title_;
   // The first document said it is ready, once (1303).

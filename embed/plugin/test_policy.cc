@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "base/no_destructor.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 #include "web0/client/cap.h"
@@ -58,8 +59,8 @@ bool ParseCapLi(const std::vector<std::string>& name_li,
 // The config of the test: no startup script, no arguments, no site, and the
 // window options as they came.
 const Config& GetConfig() {
-  static const Config config;
-  return config;
+  static const base::NoDestructor<const Config> config;
+  return *config;
 }
 
 std::string ClientName() {

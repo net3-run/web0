@@ -7,7 +7,7 @@
 ### 实现记录
 
 - 新建 `crate/builtin/tray`（`web0_plugin_tray`，cdylib + rlib，外部可选插件）：`src/lib.rs` 是 `#[plugin(name = "tray")]` 模块，`src/model.rs` 是托盘共享状态与菜单模型，`src/mac.rs` 是 AppKit 实现，`src/stub.rs` 是非 macOS 的空实现。依赖 objc2 0.6 / objc2-foundation 0.3 / objc2-app-kit 0.3（cargo add，default-features 关到最小，按类开 feature）。
-- JS 接口：`create(opt_li) -> Promise<Tray>`（`[[OPT_TITLE, 文字]]` 数组选项，未知键忽略）、`rm(tray: Take<Tray>) -> Promise<void>`、`iconSet(id, rgba, width, height) -> Promise<void>`（`PinnedBuf` 零拷贝收 RGBA，钉住穿越 UI 往返，UI 任务只做一次拷贝进 `NSBitmapImageRep`）、`menuSet(id, item_li) -> Promise<void>`（`MenuOpt` 用 `#[derive(FromJs)]`，separator 只画线）、`onClick(id, cb)`（同步，回调经 0308 `JsChannel` 从 UI 线程 `emit` 回 JS，参数为菜单项 id，按钮点击给空串）。`Tray` 是 `#[resource]`，带 `id()` 方法。
+- JS 接口：`create(opt_li) -> Promise<Tray>`（`[[OPT_TITLE, 文字]]` 数组选项，未知键忽略）、`rm(tray: Take<Tray>) -> Promise<void>`、`iconSet(id, rgba, width, height) -> Promise<void>`（`PinnedBuf` 零拷贝收 RGBA，钉住穿越 UI 往返；`pixels_of` 先在 JS 线程拷成 `Box<[u8]>`，UI 线程再拷进 `NSBitmapImageRep`，共两次）、`menuSet(id, item_li) -> Promise<void>`（`MenuOpt` 用 `#[derive(FromJs)]`，separator 只画线）、`onClick(id, cb)`（同步，回调经 0308 `JsChannel` 从 UI 线程 `emit` 回 JS，参数为菜单项 id，按钮点击给空串）。`Tray` 是 `#[resource]`，带 `id()` 方法。
 - 线程纪律：所有 AppKit 调用经 `env.run_on_ui` 投 UI 线程；`Core`（`Arc` + `Mutex`）装 NSStatusItem/NSMenu 的地址、菜单行模型与回调通道；UI 闭包只做 AppKit 调用与 `channel.emit`。异步导出函数的 future 要求 `'static`，`&Tray` 与 `Buf<'_>` 这类借用参数过不了类型检查，所以 UI 类调用以托盘数字 id 点名（进程内表 `id -> Weak<Core>`，`Tray::drop` 摘表），字节用 `PinnedBuf`。
 - 生命周期：`rm` 同步移除；句柄被回收或上下文关闭时 `Tray::drop` 摘表，图标自带的清扫定时器（每个图标一个，最后一个托盘移除后停）发现 JS 侧已不在就把图标从状态栏撤下。回调只经托盘通道被宿主持有，插件不在自身状态里存 JS 值。
 - macOS 端到端验证（真机图标、菜单点击回调、导航退出后图标消失）需要主控起客户端，本卡交付到假宿主测试与构建产物。

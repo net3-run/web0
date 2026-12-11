@@ -1523,6 +1523,7 @@ fn install() -> &'static Host {
       ui_post: Some(ui_post),
       call_take: Some(call_take),
       call_cancel: Some(call_cancel),
+      fast_env_of: None,
       value_call: Some(value_call),
       channel_new: Some(channel_new),
       channel_call: Some(channel_call),

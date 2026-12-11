@@ -3,6 +3,8 @@ cargo-features = ["panic-immediate-abort"]
 [workspace]
 resolver = "3"
 members = ["crate/*/*", "app/*", "embed/rust/*"]
+# The desktop pet demo is a web0 application (JS), not a crate of the tree.
+exclude = ["app/pet"]
 
 [workspace.package]
 version = "0.1.0"

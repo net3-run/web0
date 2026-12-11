@@ -51,6 +51,10 @@ inline constexpr uint32_t kCapWinRead = 1u << 0;
 inline constexpr uint32_t kCapWinWrite = 1u << 1;
 inline constexpr uint32_t kCapWinShape = 1u << 2;
 inline constexpr uint32_t kCapWinCreate = 1u << 3;
+// `msg:host` (1602): talk to the startup script. The bit is the one
+// `Cap::MsgHost` of the vocabulary in Rust carries; the table below crops the
+// message functions of `web0:window` with it (1303).
+inline constexpr uint32_t kCapMsgHost = 1u << 5;
 
 enum class BuiltinModuleId : uint32_t {
   kWindow,

@@ -11,7 +11,7 @@
 ## 二、核心设计与规范要求
 
 1. 导出 C99 头文件 `./embed/include/web0_engine.h`：
-   - 定义启动参数 `web0_engine_cfg_t`：命令行 `argc/argv`（入口是启动脚本或页面）、动态插件路径表，以及静态插件入口表 `static_plugin_li`（`{ const char* name; web0_pl_main_fn entry; }*` + `static_plugin_len`）。
+   - 定义启动参数 `web0_engine_cfg_t`：命令行 `argc/argv`（入口只能是启动脚本）、动态插件路径表，以及静态插件入口表 `static_plugin_li`（`{ const char* name; web0_pl_main_fn entry; }*` + `static_plugin_len`）。
    - 唯一启动入口 `int web0_engine_run(const web0_engine_cfg_t* cfg)`：完成 `ContentMainRunner`、单进程初始化、加载 `cfg->static_plugin_li`（直接调用内联 `web0_pl_main_fn`，免除 `base::LoadNativeLibrary`）以及按需动态加载外置插件，并跑至消息循环退出。
 2. 静态模式插件注册无缝兼容（不改用户业务插件源码）：
    - 0303 的 `#[web0_plugin::plugin]` / `web0_plugin::plugin!` 在开启静态链接特性（`cfg(feature = "static-plugin")`）时，除原有逻辑外额外生成带模块名后缀的非冲突静态入口函数（如 `web0_pl_static_<插件名>`），供 `static` 模式下薄启动壳收集并传进 `static_plugin_li`。
