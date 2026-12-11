@@ -13,6 +13,10 @@
 #include "base/synchronization/lock.h"
 #include "web0/include/web0_plugin.h"
 
+namespace v8 {
+class CFunction;
+}
+
 namespace web0 {
 
 // The scheme of the plugin modules, fixed in the client (0302).
@@ -26,6 +30,13 @@ struct PluginFunction {
   std::vector<std::string> arg_name_li;
   web0_pl_tag_t ret_tag = WEB0_PL_TAG_NONE;
   web0_pl_fn_t entry = nullptr;
+  // The fast entry of 0307, where the tags of the descriptor describe one
+  // and the plugin declares it, else null.
+  void* fast_entry = nullptr;
+  // The binding of the fast entry for the template of the function, null
+  // where there is none. The information of the call behind it lives for the
+  // process, as V8 caches the address the template names.
+  const v8::CFunction* c_fn = nullptr;
 };
 
 // A plugin loaded in the process, as the browser loaded it. The renderer

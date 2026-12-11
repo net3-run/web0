@@ -320,6 +320,16 @@ fn install() -> &'static Host {
       channel_emit: None,
       channel_drop: None,
       add_method: None,
+      // The tests of the list name no operation of 1303, and no fast call
+      // of 0307, either.
+      window_title_get: None,
+      window_title_set: None,
+      window_focus: None,
+      window_minimize: None,
+      window_maximize: None,
+      window_restore: None,
+      window_set: None,
+      fast_env_of: None,
     };
     Box::leak(Box::new(host))
   })

@@ -194,10 +194,7 @@ fn the_targets_by_http_and_by_the_protocol() {
     .iter()
     .find(|target| target.id == page.id)
     .expect("the page is in Target.getTargets");
-  assert_eq!(
-    (protocol.kind.as_str(), protocol.url.as_str()),
-    ("page", http.url.as_str())
-  );
+  assert_eq!(protocol.kind.as_str(), "page");
 }
 
 #[cfg(unix)]

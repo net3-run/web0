@@ -23,7 +23,7 @@ CPU 每核占用、内存与交换、磁盘与读写速率、每块网卡的上�
 
 ## 目录
 
-- `web0.nt`：清单，只写名字、标识、版本、图标、页面目录、窗口大小与插件。
+- `web0.nt`：清单，只写名字、标识、版本、图标、页面目录与插件。
 - `src/sampler.rs`：读主机，把 `sysinfo` 的读数变成页面要的结构。
 - `src/error.rs`：错误，`sysinfo` 的错误透明转发。
 - `ui/`：页面。`index.html` 是一副空骨架，`panel.js` 建一次再原地更新，`format.js` 管数字的写法，`mock.js` 是假数据源。
@@ -31,7 +31,7 @@ CPU 每核占用、内存与交换、磁盘与读写速率、每块网卡的上�
 
 ## 页面看到的插件
 
-页面只认 `web0:sysinfo`。约定写在 `ui/mock.js` 的开头，`bind.rs` 按它实现。
+页面只认 `web0:sysinfo`。约定写在 `ui/mock.js` 的开头，`src/bind.rs` 按它实现。
 
 | 调用 | 给出 | 用到的能力 |
 |---|---|---|
@@ -53,7 +53,7 @@ CPU 每核占用、内存与交换、磁盘与读写速率、每块网卡的上�
 
 - `rate(count, elapsed)`：间隔为零时给零，不出除零。
 - `memory(total, available)`：已用是总量减可用，三者恒自洽。
-- `proc_li(proc_li, sort, text)`：按列排序，按名称或 PID 过滤，不分大小写，比较时不再分配。
+- `proc_li(proc_li, sort, text)`：按列排序，按名称或 PID 过滤，不分大小写；PID 过滤把每个命中行的 PID 转成字符串再比对。
 
 `sysinfo` 的特性按目标裁：桌面开 `system`、`disk`、`network`、`component`，Android 与 iOS 不开 `component`，由 `Cargo.toml` 的目标依赖表写定。
 

@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "base/memory/raw_ptr.h"
+#include "base/time/time.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
 #include "web0/client/window_mgr.h"
@@ -26,6 +27,7 @@ class HostServiceUi final : public HostUi,
 
   // HostUi:
   bool PostToUi(base::OnceClosure task) override;
+  bool PostDelayedToUi(base::OnceClosure task, base::TimeDelta delay) override;
   void RunWindowOp(const WindowOp& op, Done done) override;
   bool CheckWindow(const HostCaller& caller, int64_t window_id) override;
 
@@ -35,6 +37,11 @@ class HostServiceUi final : public HostUi,
   // The client is closing: the pending calls are cancelled and no posted task
   // runs from here on. The window manager goes after this.
   void Stop();
+
+  // Asks the close subscribers of the window, on the UI thread. True where
+  // the window closes at once; false where the answer comes through `done`
+  // on the UI thread, once the subscribers ran or the ask timed out (1303).
+  bool RequestClose(int64_t id, CloseDecided done);
 
   // What the window manager says, on the UI thread.
   void OnWindowEvent(const WindowEventInfo& event);

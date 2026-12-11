@@ -195,9 +195,12 @@ Window::Window(WindowManager* manager,
   if (opt.transparent) {
     contents_->SetPageBaseBackgroundColor(SK_ColorTRANSPARENT);
   }
-  // The name of the client is the title until the page has one.
-  native_ = NativeWindow::Create(contents_->GetNativeView(), opt,
-                                 base::UTF8ToUTF16(ClientName()), this);
+  // The title the ask wrote, else the name of the client, until the page has
+  // one of its own (1303).
+  title_ = opt.title_have && !opt.title.empty()
+               ? opt.title
+               : base::UTF8ToUTF16(ClientName());
+  native_ = NativeWindow::Create(contents_->GetNativeView(), opt, title_, this);
 }
 
 Window::~Window() {
@@ -300,9 +303,20 @@ void Window::SetShape(uint32_t shape, uint32_t shape_have) {
   if (wrote(WEB0_PL_SHAPE_FORWARD_MOUSE)) {
     native_->SetForwardMouse(set(WEB0_PL_SHAPE_FORWARD_MOUSE));
   }
+  if (wrote(WEB0_PL_SHAPE_FOCUSABLE)) {
+    native_->SetFocusable(set(WEB0_PL_SHAPE_FOCUSABLE));
+  }
   if (wrote(WEB0_PL_SHAPE_FULLSCREEN)) {
     SetFullscreen(set(WEB0_PL_SHAPE_FULLSCREEN));
   }
+}
+
+void Window::SetMinMaxSize(const gfx::Size& min, const gfx::Size& max) {
+  native_->SetMinMaxSize(min, max);
+}
+
+void Window::SetBackgroundColor(uint32_t background) {
+  native_->SetBackgroundColor(background);
 }
 
 void Window::Focus() {
@@ -322,13 +336,14 @@ void Window::Restore() {
 }
 
 void Window::SetTitle(const std::u16string& title) {
+  if (title == title_) {
+    return;
+  }
+  title_ = title;
   native_->SetTitle(title);
-}
-
-void Window::SetFrame(uint64_t token_hi, uint64_t token_lo) {
-  has_frame_ = true;
-  frame_hi_ = token_hi;
-  frame_lo_ = token_lo;
+  // The page hears the text the caller wrote, as it hears the one its own
+  // document set (1303).
+  TellEvent(WindowEventKind::kTitle, title);
 }
 
 bool Window::StartDrag() {
@@ -371,7 +386,10 @@ void Window::SetContentsBounds(content::WebContents* /* source */,
       std::clamp(clamped.width(), kWindowMinWidth, kWindowMaxWidth));
   clamped.set_height(
       std::clamp(clamped.height(), kWindowMinHeight, kWindowMaxHeight));
-  native_->SetContentBoundsInScreen(clamped);
+  // The write lands through the manager, where the writes of the plugin
+  // calls and of the page take turns in the order they were made (1302,
+  // 1303): one window, one queue.
+  manager_->SetBounds(id_, clamped);
 }
 
 std::optional<gfx::Rect> Window::GetWindowBoundsInScreen() {
@@ -554,9 +572,11 @@ void Window::RendererUnresponsive(
     content::WebContents* source,
     content::RenderWidgetHost* /* render_widget_host */,
     base::RepeatingClosure /* hang_monitor_restarter */) {
-  // Nothing asks the user what to do: the log has it.
+  // Nothing asks the user what to do: the log has it, and the subscriptions
+  // of the page hear it (1303).
   LOG(WARNING) << "web0: the page does not answer: "
                << source->GetVisibleURL().possibly_invalid_spec();
+  TellEvent(WindowEventKind::kUnresponsive);
 }
 
 void Window::RendererResponsive(
@@ -689,8 +709,24 @@ bool Window::IsFullscreenForTabOrPending(
 void Window::TitleWasSet(content::NavigationEntry* entry) {
   // The title of the page, and the name of the client where it has none.
   const std::u16string title = entry ? entry->GetTitle() : std::u16string();
-  native_->SetTitle(title.empty() ? base::UTF8ToUTF16(ClientName())
-                                  : title);
+  const std::u16string text =
+      title.empty() ? base::UTF8ToUTF16(ClientName()) : title;
+  title_ = text;
+  native_->SetTitle(text);
+  // The subscriptions of the page hear the new text with it (1303).
+  TellEvent(WindowEventKind::kTitle, text);
+}
+
+void Window::DocumentOnLoadCompletedInPrimaryMainFrame() {
+  // The window is ready: it came up, and its first document finished
+  // loading. A script that kept it off the screen shows it now (1303). The
+  // first document of the window says it once; the ones after it are for the
+  // page to know on its own.
+  if (ready_sent_) {
+    return;
+  }
+  ready_sent_ = true;
+  TellEvent(WindowEventKind::kReady);
 }
 
 void Window::ReadyToCommitNavigation(content::NavigationHandle* navigation) {
@@ -781,6 +817,13 @@ void Window::OnDidAddMessageToConsole(
   fflush(stdout);
 }
 
+bool Window::CloseAsk() {
+  // The close box, the system or the user asked for the close: the manager
+  // asks the close subscribers of the page, and closes at once where none
+  // of them could prevent it (1303).
+  return manager_->RequestClose(id_);
+}
+
 void Window::WindowClosed() {
   // The window server has closed the window, and the manager lets it go on a
   // later turn of the loop: not under the call that closed it.
@@ -830,6 +873,12 @@ void Window::WindowEvent(NativeWindowEvent event) {
     return;
   }
   manager_->OnWindowEvent(this, event);
+}
+
+void Window::TellEvent(WindowEventKind kind, const std::u16string& title) {
+  // An event the native notifications did not carry: the manager publishes
+  // it to the observer as any other (1303).
+  manager_->OnWindowKind(this, kind, title);
 }
 
 }  // namespace web0

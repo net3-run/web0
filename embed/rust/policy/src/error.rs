@@ -12,6 +12,12 @@ pub enum Why {
     /// Why it is not an origin pattern.
     why: &'static str,
   },
+  /// The origin of a rule is missing, as the C interface had it: there is no
+  /// pattern to quote.
+  NoOrigin,
+  /// The origin of a rule is not UTF-8, as the C interface had it: there is
+  /// no pattern to quote either.
+  OriginBytes,
   /// A name in an allow list that the vocabulary does not have.
   Name(String),
   /// A name in an allow list whose bytes are not UTF-8, as the C interface
@@ -34,6 +40,8 @@ impl fmt::Display for Why {
       Self::Origin { text, why } => {
         write!(f, "`{text}` is not an origin pattern: {why}")
       }
+      Self::NoOrigin => write!(f, "the origin is missing"),
+      Self::OriginBytes => write!(f, "the origin is not UTF-8"),
       Self::Name(name) => write!(f, "`{name}` is not a permission, a module or `*`"),
       Self::Bytes => write!(f, "a name of its allow list is not UTF-8"),
     }

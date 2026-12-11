@@ -6,7 +6,10 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Error, Fields, LitStr};
 
-use crate::{meta, sig::{self, js_ident}};
+use crate::{
+  meta,
+  sig::{self, js_ident},
+};
 
 /// The name of one field on the JS side.
 fn field_js_name(field: &syn::Field) -> syn::Result<String> {
@@ -82,7 +85,10 @@ fn fields_of(input: &DeriveInput) -> syn::Result<Vec<(syn::Ident, syn::Type, Str
 
 /// The metadata of the struct and its fields, for the `@typedef` of the
 /// builder. Both derives write it; the builder drops the duplicate.
-fn records_of(input: &DeriveInput, field_li: &[(syn::Ident, syn::Type, String, String)]) -> syn::Result<()> {
+fn records_of(
+  input: &DeriveInput,
+  field_li: &[(syn::Ident, syn::Type, String, String)],
+) -> syn::Result<()> {
   let ty = js_ident(&input.ident);
   meta::struct_record(&ty, &sig::docs_of(&input.attrs))?;
   for (ident, field_ty, js_name, docs) in field_li {

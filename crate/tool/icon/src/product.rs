@@ -271,15 +271,18 @@ fn template(logo: &Logo, look: Look, side: u32) -> Result<RgbaImage> {
   Ok(img)
 }
 
+/// The file of the template of macOS at 1x.
+const TRAY_TEMPLATE: &str = "tray-template.png";
+
+/// Writes `name` in `dir`: the template image of macOS at `side` pixels.
+fn write_template(dir: &Path, name: &str, logo: &Logo, look: Look, side: u32) -> Result<PathBuf> {
+  write(dir, name, &png(&template(logo, look, side)?)?)
+}
+
 /// Writes `tray-template.png` in `dir`: the template image of macOS at `side`
 /// pixels.
 pub fn tray_template(dir: impl AsRef<Path>, logo: &Logo, look: Look, side: u32) -> Result<PathBuf> {
-  let dir = dir.as_ref();
-  write(
-    dir,
-    "tray-template.png",
-    &png(&template(logo, look, side)?)?,
-  )
+  write_template(dir.as_ref(), TRAY_TEMPLATE, logo, look, side)
 }
 
 /// The side of the template in the menu bar of macOS, in points.
@@ -293,7 +296,7 @@ const TRAY_LINUX_SIDE_LI: [u32; 2] = [22, 48];
 
 /// The files of the tray set: the two templates, the `.ico`, the two PNG.
 const TRAY_FILE_LI: [&str; 5] = [
-  "tray-template.png",
+  TRAY_TEMPLATE,
   "tray-template@2x.png",
   "tray.ico",
   "tray-22.png",
@@ -321,10 +324,8 @@ pub fn tray(dir: impl AsRef<Path>, logo: &Logo, look: Look) -> Result<PathBuf> {
     radius: 0.0,
     ..look
   };
-  let img = template(logo, shape, TRAY_SIDE)?;
-  write(dir, TRAY_FILE_LI[0], &png(&img)?)?;
-  let img = template(logo, shape, TRAY_SIDE * 2)?;
-  write(dir, TRAY_FILE_LI[1], &png(&img)?)?;
+  write_template(dir, TRAY_FILE_LI[0], logo, shape, TRAY_SIDE)?;
+  write_template(dir, TRAY_FILE_LI[1], logo, shape, TRAY_SIDE * 2)?;
   let mut frame_li = Vec::with_capacity(TRAY_WIN_SIDE_LI.len());
   for side in TRAY_WIN_SIDE_LI {
     frame_li.push((side, dib(&logo.render(shape, side, false)?)));

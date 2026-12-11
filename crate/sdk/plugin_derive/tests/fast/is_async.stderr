@@ -1,0 +1,5 @@
+error: the function takes no fast entry: an async function answers a Promise, which no fast entry carries back
+ --> tests/fast/is_async.rs:3:10
+  |
+3 | async fn later(ms: u32) -> u32 {
+  |          ^^^^^

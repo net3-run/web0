@@ -79,6 +79,21 @@ const END_UI_POST: usize = sys::field_end::<sys::UiPost>(offset_of!(sys::Host, u
 const END_CALL_TAKE: usize = sys::field_end::<sys::CallTake>(offset_of!(sys::Host, call_take));
 const END_CALL_CANCEL: usize =
   sys::field_end::<sys::CallCancel>(offset_of!(sys::Host, call_cancel));
+// The operations of 0x00010008 (1303), past the callbacks of 0308: a host of
+// that minor answers HostError::Abi to every one of these.
+const END_WINDOW_TITLE_GET: usize =
+  sys::field_end::<sys::WindowTitleGet>(offset_of!(sys::Host, window_title_get));
+const END_WINDOW_TITLE_SET: usize =
+  sys::field_end::<sys::WindowTitleSet>(offset_of!(sys::Host, window_title_set));
+const END_WINDOW_FOCUS: usize =
+  sys::field_end::<sys::WindowFocus>(offset_of!(sys::Host, window_focus));
+const END_WINDOW_MINIMIZE: usize =
+  sys::field_end::<sys::WindowMinimize>(offset_of!(sys::Host, window_minimize));
+const END_WINDOW_MAXIMIZE: usize =
+  sys::field_end::<sys::WindowMaximize>(offset_of!(sys::Host, window_maximize));
+const END_WINDOW_RESTORE: usize =
+  sys::field_end::<sys::WindowRestore>(offset_of!(sys::Host, window_restore));
+const END_WINDOW_SET: usize = sys::field_end::<sys::WindowSet>(offset_of!(sys::Host, window_set));
 
 /// One entry of the window group of the host table. A table that ends before
 /// the entry answers [`HostError::Abi`]: the field past its end is never read.
@@ -270,6 +285,39 @@ impl Nav {
   }
 }
 
+/// The preset of the shape of a window: one value stands for a combination of
+/// the shape bits, and a switch of [`WindowOptions::shape`] written over it
+/// overrides the bit of the preset (1303).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+  /// Decorated, resizable, in the task bar.
+  #[default]
+  Normal,
+  /// No title bar and no border.
+  Frameless,
+  /// Frameless, and the desktop shows through.
+  Transparent,
+  /// Frameless, above the others, and out of the task bar.
+  Tool,
+  /// Frameless, transparent, above the others, and out of the task bar.
+  Pet,
+  /// The whole screen.
+  Fullscreen,
+}
+
+impl Mode {
+  const fn abi(self) -> sys::Mode {
+    match self {
+      Mode::Normal => sys::MODE_NORMAL,
+      Mode::Frameless => sys::MODE_FRAMELESS,
+      Mode::Transparent => sys::MODE_TRANSPARENT,
+      Mode::Tool => sys::MODE_TOOL,
+      Mode::Pet => sys::MODE_PET,
+      Mode::Fullscreen => sys::MODE_FULLSCREEN,
+    }
+  }
+}
+
 /// The shape of a window: the bits of it, and the ones the caller wrote. A bit
 /// left out of `have` is the shape the window comes up with, not false.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -308,7 +356,8 @@ impl Shape {
 }
 
 /// What `Env::create_window` asks for. A size of `None` is the default of the
-/// client, and the position is always the one the client picks.
+/// client, and the position is the middle of the screen unless `origin` says
+/// where the content origin goes (1303).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowOptions {
   /// The URL the window loads. A path of the site of the app, or a URL.
@@ -324,6 +373,23 @@ pub struct WindowOptions {
   /// What a caller with the window in hand may do with it, the bits of the
   /// capability vocabulary of the host (1602). A web window holds none.
   pub cap: u32,
+  /// The preset the shape starts from, where one was written (1303).
+  pub mode: Option<Mode>,
+  /// The least content size, in points.
+  pub min_size: Option<(u32, u32)>,
+  /// The most content size, in points.
+  pub max_size: Option<(u32, u32)>,
+  /// The content origin, in screen points. A window of an `origin` does not
+  /// center itself.
+  pub origin: Option<(i32, i32)>,
+  /// The text of the title bar until the page has one of its own.
+  pub title: Option<String>,
+  /// The color the window shows under the page, packed 0xRRGGBBAA.
+  pub background: Option<u32>,
+  /// The window stays off the screen; a script shows it after `ready`.
+  pub show: bool,
+  /// The window this one belongs above, where there is one.
+  pub parent: Option<WindowId>,
 }
 
 impl WindowOptions {
@@ -336,11 +402,23 @@ impl WindowOptions {
       nav: Nav::External,
       shape: Shape::none(),
       cap: 0,
+      mode: None,
+      min_size: None,
+      max_size: None,
+      origin: None,
+      title: None,
+      background: None,
+      show: true,
+      parent: None,
     }
   }
 
   fn to_sys(&self) -> sys::WindowOptions {
     let (width, height) = self.size.unwrap_or((0, 0));
+    let (min_w, min_h) = self.min_size.unwrap_or((0, 0));
+    let (max_w, max_h) = self.max_size.unwrap_or((0, 0));
+    let (x, y) = self.origin.unwrap_or((0, 0));
+    let side = |side: u32| i32::try_from(side).unwrap_or(i32::MAX);
     sys::WindowOptions {
       abi_version: sys::ABI_VERSION,
       struct_size: size_of::<sys::WindowOptions>() as u32,
@@ -351,14 +429,37 @@ impl WindowOptions {
       bounds: sys::Rect {
         x: 0,
         y: 0,
-        width: i32::try_from(width).unwrap_or(i32::MAX),
-        height: i32::try_from(height).unwrap_or(i32::MAX),
+        width: side(width),
+        height: side(height),
       },
       trust: self.trust.abi(),
       nav: self.nav.abi(),
       shape: self.shape.bits,
       shape_have: self.shape.have,
       cap: self.cap,
+      mode: self.mode.map_or(sys::MODE_NORMAL, Mode::abi),
+      min_width: side(min_w),
+      min_height: side(min_h),
+      max_width: side(max_w),
+      max_height: side(max_h),
+      x,
+      y,
+      center: i32::from(self.origin.is_none()),
+      title: match &self.title {
+        Some(title) => sys::Str {
+          data: title.as_ptr().cast(),
+          len: title.len(),
+        },
+        None => sys::Str {
+          data: ptr::null(),
+          len: 0,
+        },
+      },
+      background: self.background.unwrap_or(0),
+      has_background: i32::from(self.background.is_some()),
+      skip_taskbar: 0,
+      show: i32::from(self.show),
+      parent: self.parent.unwrap_or(0),
     }
   }
 }
@@ -454,6 +555,15 @@ pub enum WindowEventKind {
   Shown,
   /// The window was hidden.
   Hidden,
+  /// The first document of the window finished loading (1303).
+  Ready,
+  /// The window was asked to close; a subscriber of a builtin module may
+  /// prevent it.
+  Close,
+  /// The text of the title bar changed.
+  Title,
+  /// The page of the window stopped answering.
+  Unresponsive,
 }
 
 impl WindowEventKind {
@@ -465,15 +575,37 @@ impl WindowEventKind {
       sys::EVENT_CLOSED => WindowEventKind::Closed,
       sys::EVENT_SHOWN => WindowEventKind::Shown,
       sys::EVENT_HIDDEN => WindowEventKind::Hidden,
+      sys::EVENT_READY => WindowEventKind::Ready,
+      sys::EVENT_CLOSE => WindowEventKind::Close,
+      sys::EVENT_TITLE => WindowEventKind::Title,
+      sys::EVENT_UNRESPONSIVE => WindowEventKind::Unresponsive,
       _ => WindowEventKind::Moved,
+    }
+  }
+
+  /// The kind, as the ABI names it in the mask of `window_on`.
+  #[must_use]
+  pub const fn abi(self) -> sys::EventKind {
+    match self {
+      WindowEventKind::Moved => sys::EVENT_MOVED,
+      WindowEventKind::Resized => sys::EVENT_RESIZED,
+      WindowEventKind::Focused => sys::EVENT_FOCUSED,
+      WindowEventKind::Blurred => sys::EVENT_BLURRED,
+      WindowEventKind::Closed => sys::EVENT_CLOSED,
+      WindowEventKind::Shown => sys::EVENT_SHOWN,
+      WindowEventKind::Hidden => sys::EVENT_HIDDEN,
+      WindowEventKind::Ready => sys::EVENT_READY,
+      WindowEventKind::Close => sys::EVENT_CLOSE,
+      WindowEventKind::Title => sys::EVENT_TITLE,
+      WindowEventKind::Unresponsive => sys::EVENT_UNRESPONSIVE,
     }
   }
 }
 
 // The kinds of `window_on`, as the mask of the call.
 pub use web0_plugin_sys::{
-  EVENT_ALL, EVENT_BLURRED, EVENT_CLOSED, EVENT_FOCUSED, EVENT_HIDDEN, EVENT_MOVED, EVENT_RESIZED,
-  EVENT_SHOWN,
+  EVENT_ALL, EVENT_BLURRED, EVENT_CLOSE, EVENT_CLOSED, EVENT_FOCUSED, EVENT_HIDDEN, EVENT_MOVED,
+  EVENT_READY, EVENT_RESIZED, EVENT_SHOWN, EVENT_TITLE, EVENT_UNRESPONSIVE,
 };
 
 /// One event of a window, on the thread of the context that subscribed.
@@ -727,6 +859,32 @@ impl CallAnswer for WindowState {
   }
 }
 
+impl CallAnswer for String {
+  fn answer(result: &sys::CallResult) -> Self {
+    if result.message.data.is_null() || result.message.len == 0 {
+      return String::new();
+    }
+    // SAFETY: the host lends the bytes for the `call_take` call, and they are
+    // UTF-8.
+    let bytes = unsafe { from_raw_parts(result.message.data.cast::<u8>(), result.message.len) };
+    String::from_utf8_lossy(bytes).into_owned()
+  }
+}
+
+/// What `Window::set` changes in one round trip: everything it names, and
+/// nothing it does not (1303).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowChange {
+  /// The content area, in screen points.
+  pub bounds: Option<Rect>,
+  /// The text of the title bar.
+  pub title: Option<String>,
+  /// The shape switches, where one was written. They ask for the `win:shape`
+  /// capability next to `win:write`, and a caller that lacks either has the
+  /// whole call refused.
+  pub shape: Option<Shape>,
+}
+
 /// One window operation, with the values it takes: the first poll hands it to
 /// the host, and the waker of the poll names the future until it settles.
 enum Op {
@@ -740,6 +898,14 @@ enum Op {
   Drag(WindowId),
   IgnoreMouse(WindowId, bool, bool),
   ShapeSet(WindowId, Shape),
+  // The operations of 1303.
+  TitleGet(WindowId),
+  TitleSet(WindowId, String),
+  Focus(WindowId),
+  Minimize(WindowId),
+  Maximize(WindowId),
+  Restore(WindowId),
+  Set(WindowId, WindowChange),
 }
 
 impl Op {
@@ -812,6 +978,62 @@ impl Op {
         Op::ShapeSet(id, shape) => {
           window_entry(host, END_WINDOW_SHAPE_SET, |host| host.window_shape_set)?(
             env, &caller, *id, shape.bits, shape.have, &call, &mut token,
+          )
+        }
+        Op::TitleGet(id) => {
+          window_entry(host, END_WINDOW_TITLE_GET, |host| host.window_title_get)?(
+            env, &caller, *id, &call, &mut token,
+          )
+        }
+        Op::TitleSet(id, title) => {
+          let text = sys::Str {
+            data: title.as_ptr().cast(),
+            len: title.len(),
+          };
+          window_entry(host, END_WINDOW_TITLE_SET, |host| host.window_title_set)?(
+            env, &caller, *id, text, &call, &mut token,
+          )
+        }
+        Op::Focus(id) => window_entry(host, END_WINDOW_FOCUS, |host| host.window_focus)?(
+          env, &caller, *id, &call, &mut token,
+        ),
+        Op::Minimize(id) => window_entry(host, END_WINDOW_MINIMIZE, |host| host.window_minimize)?(
+          env, &caller, *id, &call, &mut token,
+        ),
+        Op::Maximize(id) => window_entry(host, END_WINDOW_MAXIMIZE, |host| host.window_maximize)?(
+          env, &caller, *id, &call, &mut token,
+        ),
+        Op::Restore(id) => window_entry(host, END_WINDOW_RESTORE, |host| host.window_restore)?(
+          env, &caller, *id, &call, &mut token,
+        ),
+        Op::Set(id, change) => {
+          let bounds = change.bounds.map(|rect| sys::Rect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+          });
+          let title = change.title.as_ref().map(|text| sys::Str {
+            data: text.as_ptr().cast(),
+            len: text.len(),
+          });
+          let (bits, have) = change
+            .shape
+            .map_or((0, 0), |shape| (shape.bits, shape.have));
+          window_entry(host, END_WINDOW_SET, |host| host.window_set)?(
+            env,
+            &caller,
+            *id,
+            bounds
+              .as_ref()
+              .map_or(ptr::null(), |rect| rect as *const sys::Rect),
+            title
+              .as_ref()
+              .map_or(ptr::null(), |text| text as *const sys::Str),
+            bits,
+            have,
+            &call,
+            &mut token,
           )
         }
       }
@@ -1245,6 +1467,42 @@ impl Window {
     Call::new(Op::ShapeSet(self.id, shape))
   }
 
+  /// The text of the title bar.
+  pub fn title(self) -> Call<String> {
+    Call::new(Op::TitleGet(self.id))
+  }
+
+  /// Writes the text of the title bar.
+  pub fn set_title(self, title: impl Into<String>) -> Call<()> {
+    Call::new(Op::TitleSet(self.id, title.into()))
+  }
+
+  /// Gives the window the focus.
+  pub fn focus(self) -> Call<()> {
+    Call::new(Op::Focus(self.id))
+  }
+
+  /// Puts the window in the task bar.
+  pub fn minimize(self) -> Call<()> {
+    Call::new(Op::Minimize(self.id))
+  }
+
+  /// Makes the window as large as the screen keeps it.
+  pub fn maximize(self) -> Call<()> {
+    Call::new(Op::Maximize(self.id))
+  }
+
+  /// Brings the window back from the task bar, or from its largest size.
+  pub fn restore(self) -> Call<()> {
+    Call::new(Op::Restore(self.id))
+  }
+
+  /// Changes the bounds, the title and the shape in one round trip: what
+  /// `change` names, and nothing else.
+  pub fn set(self, change: WindowChange) -> Call<()> {
+    Call::new(Op::Set(self.id, change))
+  }
+
   /// Subscribes the context to the events of the window. The subscription
   /// answers at once; the events come on the thread of the context, and a
   /// refusal leaves the callback to hear nothing.
@@ -1659,6 +1917,6 @@ impl fmt::Display for Caller {
 
 /// The bits of the shape of a window.
 pub use web0_plugin_sys::{
-  SHAPE_ACCEPT_EVENTS, SHAPE_DECORATED, SHAPE_FORWARD_MOUSE, SHAPE_FRAMELESS, SHAPE_FULLSCREEN,
-  SHAPE_ON_TOP, SHAPE_RESIZABLE, SHAPE_TRANSPARENT,
+  SHAPE_ACCEPT_EVENTS, SHAPE_DECORATED, SHAPE_FOCUSABLE, SHAPE_FORWARD_MOUSE, SHAPE_FRAMELESS,
+  SHAPE_FULLSCREEN, SHAPE_ON_TOP, SHAPE_RESIZABLE, SHAPE_TRANSPARENT,
 };

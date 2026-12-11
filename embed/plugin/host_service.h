@@ -13,6 +13,7 @@
 #include "base/memory/scoped_refptr.h"
 #include "base/synchronization/lock.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/time/time.h"
 #include "web0/include/web0_plugin.h"
 
 // The service behind the window group of the plugin ABI (1302).
@@ -39,7 +40,7 @@ inline constexpr uint32_t kShapeAll =
     WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_TRANSPARENT | WEB0_PL_SHAPE_ON_TOP |
     WEB0_PL_SHAPE_FULLSCREEN | WEB0_PL_SHAPE_RESIZABLE |
     WEB0_PL_SHAPE_DECORATED | WEB0_PL_SHAPE_ACCEPT_EVENTS |
-    WEB0_PL_SHAPE_FORWARD_MOUSE;
+    WEB0_PL_SHAPE_FORWARD_MOUSE | WEB0_PL_SHAPE_FOCUSABLE;
 
 // Whether every shape bit `shape` and `shape_have` name is one of this ABI:
 // false for a bit it does not name, which is ERR_ARG and never a quiet drop.
@@ -53,6 +54,20 @@ web0_pl_status_t ShapeBitsStatus(uint32_t cap_bits,
                                  uint32_t shape,
                                  uint32_t shape_have,
                                  bool runtime);
+
+// The presets of `open` (1303): the bits a preset asks for, and the one
+// switch of the presets that has no shape bit of its own. A `mode` the ABI
+// does not name is ERR_ARG. The caller wrote its switches over the preset in
+// `shape` and `shape_have`.
+web0_pl_status_t ExpandWindowMode(int32_t mode,
+                                  uint32_t* shape,
+                                  uint32_t* shape_have,
+                                  bool* skip_taskbar);
+
+// The status of a shape of a window that wants to be out of the task bar:
+// ERR_UNSUPPORTED where the platform has no task bar to stay out of (1304
+// gives the platforms that can).
+web0_pl_status_t SkipTaskbarStatus(uint32_t cap_bits, bool skip_taskbar);
 
 // What a caller is, as `web0_pl_caller_kind_t` names it.
 enum class CallerKind : int32_t {
@@ -104,6 +119,18 @@ struct HostResult {
   std::string message;
 };
 
+// What a source may do with a window: the capability model of 1602, as the
+// operations of the plugin calls and the window manager name it. The
+// identity of a caller comes from the host, never from the arguments of the
+// JS; the manager checks the capability before anything touches a window.
+enum class WindowAction {
+  kRead,
+  kWrite,
+  kShape,
+  kCreate,
+  kOthers,
+};
+
 // What one window operation asks the UI thread for.
 enum class WindowOpKind {
   kCreate,
@@ -116,34 +143,79 @@ enum class WindowOpKind {
   kDrag,
   kIgnoreMouse,
   kShapeSet,
+  // The operations of 1303.
+  kTitleGet,
+  kTitleSet,
+  kFocus,
+  kMinimize,
+  kMaximize,
+  kRestore,
+  // One round trip that changes what it names.
+  kSet,
 };
+
+// The capability an operation asks for (1602, 1303).
+WindowAction WindowActionOf(WindowOpKind kind);
+// Whether the operation names a shape next to its own capability: a `kSet`
+// with shape bits wants `win:shape` next to `win:write`, and a caller that
+// lacks either has the whole call refused (1303).
+struct WindowOp;
+bool WindowOpWantsShape(const WindowOp& op);
+
+// The ask of the close of a window that a subscriber may prevent (1303). The
+// UI thread asks; the answer comes on the UI thread too, once every close
+// subscriber ran its callback, or two seconds had passed, whichever was
+// first: `allowed` is false where one of them prevented the close, and true
+// where nobody did, or where the window has no close subscriber at all.
+using CloseDecided = base::OnceCallback<void(bool allowed)>;
 
 struct WindowOp {
   WindowOpKind kind = WindowOpKind::kClose;
   // The identity of the caller, as the service filled it.
   HostCaller caller;
   int64_t window_id = 0;
-  // kBoundsSet, and the position of kMove.
+  // kBoundsSet, the position of kMove, and the bounds of kSet.
   HostRect bounds;
-  // kShapeSet: the bits, and the ones the caller wrote.
+  // kShapeSet, and the shape of kSet: the bits, and the ones the caller
+  // wrote.
   uint32_t shape = 0;
   uint32_t shape_have = 0;
   // kIgnoreMouse: the mouse goes below, and its moves still come.
   bool ignore_mouse = false;
   bool forward_mouse = false;
-  // kCreate.
+  // kSet: whether the ask names bounds at all, and the title it names.
+  bool bounds_have = false;
+  std::string title;
+  // kCreate (1303): what the options of the ask named. The shape bits carry
+  // the switches; the preset rides in `mode`, expanded by the UI thread.
   std::string url;
   int32_t trust = WEB0_PL_TRUST_APP;
   int32_t nav = WEB0_PL_NAV_EXTERNAL;
   uint32_t cap = 0;
+  int32_t mode = WEB0_PL_MODE_NORMAL;
+  HostRect limit;  // min_width/height in xy, max_width/height in width/height
+  HostRect origin; // x and y of the content, where the ask wrote them
+  bool center = true;
+  bool origin_have = false;
+  std::string window_title;
+  uint32_t background = 0;
+  bool background_have = false;
+  bool skip_taskbar = false;
+  bool show = true;
+  int64_t parent = 0;
 };
 
-// One event of a window, as the UI thread made it.
+// One event of a window, as the UI thread made it. `title` is the new text of
+// the title bar where the kind is one of a title; `request` names the close
+// ask the event belongs to, where the kind is a close and the subscriber may
+// prevent it.
 struct HostEvent {
   int32_t kind = WEB0_PL_EVENT_MOVED;
   int64_t window_id = 0;
   uint32_t generation = 1;
   HostWindowState state;
+  std::string title;
+  uint64_t request = 0;
 };
 
 // The callback of a subscription, with the data the host drops once.
@@ -169,6 +241,10 @@ class HostUi {
 
   // Posts `task` to the browser UI thread. False where the client is gone.
   virtual bool PostToUi(base::OnceClosure task) = 0;
+
+  // Posts `task` to the browser UI thread, `delay` from now. False where the
+  // client is gone: nothing waits for a deadline of a UI thread that is gone.
+  virtual bool PostDelayedToUi(base::OnceClosure task, base::TimeDelta delay) = 0;
 
   // The answer of one operation, once it is done: a write of the bounds is
   // done on a later turn of the loop, where the window landed.
@@ -264,8 +340,24 @@ class HostService {
   void WindowEvent(int64_t window_id,
                    uint32_t generation,
                    int32_t kind,
-                   const HostWindowState& state);
+                   const HostWindowState& state,
+                   std::string title = {});
   void WindowClosed(int64_t window_id, uint32_t generation);
+
+  // Asks the close subscribers of the window, on the UI thread. Answers
+  // `allowed` at once, where the window has no subscriber that could prevent
+  // the close; otherwise the answer comes on the UI thread once every
+  // subscriber ran its callback, or two seconds had passed, whichever was
+  // first (1303). The callback of a subscriber takes a function that marks
+  // the ask prevented, and one call of it keeps the window.
+  void RequestClose(int64_t window_id,
+                    uint32_t generation,
+                    const HostWindowState& state,
+                    CloseDecided done);
+  // Marks the close ask `request` prevented; from the thread of the context
+  // whose subscriber called it. An ask that was decided already, and one the
+  // process does not hold, name nothing.
+  static void PreventClose(uint64_t request);
 
   // The calls of the process that are pending, for the tests.
   size_t CallCount() const;
@@ -276,9 +368,9 @@ class HostService {
   ~HostService();
 
  private:
-  // The events of this ABI: moved, resized, focused, blurred, closed, shown
-  // and hidden.
-  static constexpr int kEventKindCount = 7;
+  // The events of this ABI: moved, resized, focused, blurred, closed, shown,
+  // hidden, and the ready, close, title and unresponsive ones of 1303.
+  static constexpr int kEventKindCount = 11;
 
   // The task of `ui_post`, shared with the UI thread: the arbitration of who
   // frees the block is one compare-and-swap of `state`.
@@ -326,6 +418,23 @@ class HostService {
     std::shared_ptr<std::atomic<bool>> alive;
   };
 
+  // One ask of a close the subscribers may prevent (1303). The ask lives
+  // until it was decided; `prevented` is the flag the functions of the
+  // subscribers set, and `pending` counts the subscribers whose callback has
+  // not run yet.
+  struct CloseRequest {
+    int64_t window_id = 0;
+    uint32_t generation = 0;
+    // The state of the window when the ask was made.
+    HostWindowState state;
+    // The flag a prevent() of a subscriber set, and the subscribers whose
+    // callback has not run yet. Both under `lock_`.
+    bool prevented = false;
+    size_t pending = 0;
+    bool decided = false;
+    CloseDecided done;
+  };
+
   // Completes the slot `token` with `result`, from the UI thread: the waker of
   // the plugin fires, or a zero waker frees the slot at once.
   static void Complete(uint64_t token, HostResult result);
@@ -344,6 +453,17 @@ class HostService {
   void SubscriptionChecked(uint64_t subscription, bool allowed);
   // Delivers the event of `kind` the subscription has waiting, on its runner.
   static void DeliverEvent(uint64_t subscription, int32_t kind);
+  // Delivers one ask of a close to the subscription, on its runner: the event
+  // carries the id of the ask, whose prevent() a subscriber calls. The
+  // callback having run is posted back to the UI thread, on the runner of the
+  // UI side.
+  static void DeliverCloseEvent(uint64_t subscription, uint64_t request);
+  // Decides the close ask `request`: the subscribers ran, or the deadline of
+  // the ask came, whichever was first. One call, on the UI thread.
+  static void DecideClose(uint64_t request);
+  // Counts one subscriber whose callback ran, on the UI thread, and decides
+  // the ask where it was the last one.
+  static void CloseCallbackDone(uint64_t request);
   // Delivers `closed` and lets the subscription go, on its runner.
   static void CloseSubscription(uint64_t subscription);
 
@@ -362,6 +482,8 @@ class HostService {
   std::map<uint64_t, std::shared_ptr<Context>> context_li_;
   std::map<uint64_t, Call> call_li_;
   std::map<uint64_t, Subscription> subscription_li_;
+  // The asks of a close that wait for their subscribers (1303).
+  std::map<uint64_t, CloseRequest> close_li_;
 };
 
 }  // namespace web0

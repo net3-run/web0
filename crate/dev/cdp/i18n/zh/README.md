@@ -131,7 +131,7 @@ web0-cdp --port 9222 eval 'document.title'
 web0-cdp --port 9222 screenshot out.png
 ```
 
-- `--port <n>`、`-p <n>`：调试端口，必填。
+- `--port <n>`、`-p <n>`、`--port=<n>`：调试端口，必填，三种写法等价。
 - `--help`、`-h`：用法。
 
 退出码：

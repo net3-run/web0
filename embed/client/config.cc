@@ -48,18 +48,24 @@ Config& Holder() {
   return *config;
 }
 
-// The name the pages, the menus and the User-Agent read. The host thread sets
-// it with `name` of `web0:app`; the other threads read it.
+// The lock of the name of the client: the host thread writes it, and the
+// other threads read it.
 base::Lock& NameLock() {
   static base::NoDestructor<base::Lock> lock;
   return *lock;
 }
 
+// The name the pages, the menus and the User-Agent read: `web0` until the
+// startup script names the client with `name` of `web0:app`, which the host
+// thread sets; the other threads read it.
 std::string& NameHolder() {
   static base::NoDestructor<std::string> name("web0");
   return *name;
 }
 
+// Whether a window was made: from then on `name` and `loadPlugin` of
+// `web0:app` are too late, and the policy is frozen. The flag changes under
+// the policy lock, so that a rule and the freeze never cross.
 std::atomic<bool>& AnyWindow() {
   static std::atomic<bool> made{false};
   return made;
@@ -82,6 +88,14 @@ std::shared_ptr<const Policy>& PolicyHolder() {
   return *policy;
 }
 
+// Makes `built` the table every thread reads, with the rules it came from.
+// The caller holds the policy lock.
+void SwapPolicy(std::unique_ptr<Policy> built,
+                std::vector<PolicyRule> rule_li) {
+  PolicyHolder() = std::shared_ptr<const Policy>(std::move(built));
+  RuleLi() = std::move(rule_li);
+}
+
 // Compiles `rule_li` and makes it the table every thread reads.
 bool RebuildPolicy(const std::vector<PolicyRule>& rule_li, std::string* error) {
   std::unique_ptr<Policy> built = Policy::Build(rule_li, error);
@@ -89,8 +103,7 @@ bool RebuildPolicy(const std::vector<PolicyRule>& rule_li, std::string* error) {
     return false;
   }
   base::AutoLock lock(PolicyLock());
-  PolicyHolder() = std::shared_ptr<const Policy>(std::move(built));
-  RuleLi() = rule_li;
+  SwapPolicy(std::move(built), rule_li);
   return true;
 }
 
@@ -255,7 +268,6 @@ bool TakeScript(const base::FilePath& path, Config* config) {
     Fail(config, "`" + path.AsUTF8Unsafe() + "` has no site: " + why);
     return false;
   }
-  config->dir = path.DirName();
   config->start_script = SiteUrl(path);
   config->entry_dir = path.DirName();
   return true;
@@ -355,10 +367,6 @@ void SetArgv(int argc, const char* const* argv) {
 }
 
 void SetConfig(Config config) {
-  {
-    base::AutoLock lock(NameLock());
-    NameHolder() = config.name;
-  }
   Holder() = std::move(config);
 }
 
@@ -377,7 +385,7 @@ void SetClientName(std::string name) {
 }
 
 std::string AppDir() {
-  return GetConfig().dir.AsUTF8Unsafe();
+  return GetConfig().entry_dir.AsUTF8Unsafe();
 }
 
 std::string ExeDir() {
@@ -398,6 +406,7 @@ bool HasWindow() {
 
 void MarkWindowCreated() {
   // The policy freezes with the first window: `allow` is for before it.
+  base::AutoLock lock(PolicyLock());
   AnyWindow().store(true);
 }
 
@@ -409,6 +418,8 @@ std::shared_ptr<const Policy> PolicySnapshot() {
 bool AddPolicyRule(const std::string& origin,
                    const std::vector<std::string>& allow_li,
                    std::string* error) {
+  // The first look spares the compile; the one under the lock is the one
+  // that counts, as the window is marked under the same lock.
   if (HasWindow()) {
     *error = "the first window is there";
     return false;
@@ -419,7 +430,19 @@ bool AddPolicyRule(const std::string& origin,
     rule_li = RuleLi();
   }
   rule_li.push_back({origin, allow_li});
-  return RebuildPolicy(rule_li, error);
+  // The table compiles outside the lock: the pages keep reading the old one.
+  std::unique_ptr<Policy> built = Policy::Build(rule_li, error);
+  if (!built) {
+    return false;
+  }
+  base::AutoLock lock(PolicyLock());
+  if (AnyWindow().load()) {
+    // A window came while the rule compiled: the table froze with it.
+    *error = "the first window is there";
+    return false;
+  }
+  SwapPolicy(std::move(built), std::move(rule_li));
+  return true;
 }
 
 }  // namespace web0

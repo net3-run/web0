@@ -297,7 +297,10 @@ mod test {
 
   #[test]
   fn a_struct_record_and_its_fields_describe_the_object() {
-    assert_eq!(struct_line("Point", "A point."), "struct\t\tPoint\tA point.");
+    assert_eq!(
+      struct_line("Point", "A point."),
+      "struct\t\tPoint\tA point."
+    );
     assert_eq!(
       field_line("Point", "x", "x", &syn::parse_quote!(f64), "The x."),
       "field\t\tPoint\tx\tx\tf64\tThe x."

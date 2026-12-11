@@ -22,7 +22,8 @@ use crate::{
 };
 
 /// The largest pad that leaves the drawing a side: at 0.5 the margins meet in
-/// the middle.
+/// the middle. The same bound as `PAD_MAX` in `crate/tool/cfg/src/manifest.rs`,
+/// whose check has to stay in step with this one.
 pub const PAD_MAX: f32 = 0.5;
 
 /// How an icon is drawn out of the logo: `crop` is the box of the logo, each
@@ -148,6 +149,10 @@ struct Font {
 
 static FONT: OnceLock<Font> = OnceLock::new();
 
+/// The empty database of a logo that draws no text: no font is read, so one
+/// instance serves every parse of it.
+static EMPTY_DB: OnceLock<Arc<Database>> = OnceLock::new();
+
 fn font() -> &'static Font {
   FONT.get_or_init(|| {
     let mut db = Database::new();
@@ -199,10 +204,14 @@ impl Logo {
   /// them.
   pub fn parse(text: &str) -> Result<Self> {
     let font = text.contains("<text").then(font);
+    let fontdb = font.map_or_else(
+      || EMPTY_DB.get_or_init(|| Arc::new(Database::new())).clone(),
+      |font| font.db.clone(),
+    );
     let tree = Tree::from_str(
       text,
       &Options {
-        fontdb: font.map_or_else(|| Arc::new(Database::new()), |font| font.db.clone()),
+        fontdb,
         ..Options::default()
       },
     )?;

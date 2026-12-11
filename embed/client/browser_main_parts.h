@@ -58,12 +58,17 @@ class BrowserMainParts : public content::BrowserMainParts,
   void WindowClosed(const WindowHandle& window) override;
   void AllWindowsClosed() override;
   void WindowEvent(const WindowEventInfo& event) override;
+  // The close box or the system asked a window of the client to close: the
+  // close subscribers of the page hear of it, and the answer closes the
+  // window, or keeps it (1303).
+  bool WindowCloseRequested(Window* window) override;
+  void CloseDecidedOnUi(int64_t id, uint32_t generation, bool allowed);
 
   // The renderer is ready: the startup script can have its isolate (1601).
   void StartHost();
-  // Called on the host thread; what it says comes back to the UI thread.
-  void HostDone(bool ok, std::string error);
-  void HostDoneOnUi(bool ok, const std::string& error);
+  // The startup script ended, and what it says is read here: a script that
+  // opened no window leaves the app nothing to show.
+  void HostDoneOnUi(bool ok, std::string error);
   // Ends the main message loop, from the UI thread, after the startup
   // script is stopped.
   void Quit();
@@ -86,7 +91,7 @@ class BrowserMainParts : public content::BrowserMainParts,
   // The displays, as //content and Blink read them.
   std::unique_ptr<display::ScopedNativeScreen> screen_;
   // The renderer of the single process, and the startup script on its own
-  // thread. A page entry has neither.
+  // thread.
   std::unique_ptr<host::Prewarm> prewarm_;
   std::unique_ptr<host::HostThread> host_;
   // The windows of the client, all on the UI thread.

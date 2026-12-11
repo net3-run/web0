@@ -21,7 +21,7 @@ name: demo
 id: org.example.demo
 version: 1.2.3
 ui_dir: web
-start: main.html
+start: main.js
 link_mode: static
 engine_preset: preset-minimal
 feature_li:
@@ -80,7 +80,7 @@ fn the_fields_a_manifest_leaves_out_take_the_defaults() {
 #[test]
 fn a_manifest_reads_every_field_it_names() {
   let app = full();
-  assert_eq!(app.start, "main.html");
+  assert_eq!(app.start, "main.js");
   assert_eq!(app.link_mode, LinkMode::Static);
   assert_eq!(app.engine_preset, "preset-minimal");
   assert_eq!(app.feature_li, ["webgl", "svg"]);
@@ -100,18 +100,52 @@ fn the_keys_the_config_lost_are_not_keys_of_the_manifest() {
 }
 
 #[test]
-fn the_preset_and_the_features_are_the_set_of_the_build() {
+fn the_preset_expands_into_its_members_before_the_hash() {
   let app = full();
-  // `preset-minimal` with `webgl` and `svg`: the key of that set on macOS.
+  // `preset-minimal` with `webgl` and `svg` on macOS: the preset its five
+  // members and the two features are what the hash covers, the name of the
+  // preset itself stays out.
   let key = app.build_key(Target::MacArm64).expect("a key");
   let same = build_key(
     &app.engine_ver,
     Target::MacArm64,
-    ["preset-minimal", "webgl", "svg"],
+    [
+      "img-png",
+      "img-jpeg",
+      "canvas2d",
+      "storage-local",
+      "net-http",
+      "webgl",
+      "svg",
+    ],
   )
   .expect("a key");
   assert_eq!(key, same);
   assert!(app.check(Target::MacArm64).is_ok());
+  // Two presets that bring different members in hash two keys.
+  let other =
+    Manifest::parse(&FULL_NT.replace("preset-minimal", "preset-full")).expect("a manifest");
+  assert_ne!(
+    key,
+    other
+      .build_key(Target::MacArm64)
+      .expect("a key of the other preset")
+  );
+}
+
+#[test]
+fn the_key_of_a_preset_is_the_one_the_vector_pins() {
+  // The vector `script/build_key_vector.json` pins for the members of
+  // `preset-minimal` alone: the scripts close the set the same way, so the
+  // manifest of the preset comes out at the same key.
+  let app = Manifest::parse(
+    "name: demo\nid: org.example.demo\nversion: 1.0.0\nengine_preset: preset-minimal\nengine_ver: 161.0.8207.0\n",
+  )
+  .expect("a manifest");
+  assert_eq!(
+    app.build_key(Target::MacArm64).expect("a key"),
+    "161.0.8207.0-aarch64-apple-darwin-1e919d12ed29"
+  );
 }
 
 #[test]
@@ -145,7 +179,7 @@ fn a_manifest_that_breaks_a_rule_says_which() {
   let err = flat.check(Target::MacArm64).expect_err("a negative corner");
   assert_eq!(
     err.to_string(),
-    "icon_radius -0.1 is not a share of the half side below 1"
+    "icon_radius -0.1 is not a share of the half side, from 0 to 1"
   );
   // iOS refuses the JIT.
   let mut ios = Manifest::parse(FULL_NT).expect("a manifest");

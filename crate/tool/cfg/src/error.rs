@@ -20,6 +20,6 @@ pub enum Error {
   Crop([f32; 4]),
   #[error("icon_pad {0} is not a share of the side below 0.5")]
   Pad(f32),
-  #[error("icon_radius {0} is not a share of the half side below 1")]
+  #[error("icon_radius {0} is not a share of the half side, from 0 to 1")]
   Radius(f32),
 }

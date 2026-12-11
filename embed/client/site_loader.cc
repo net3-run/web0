@@ -175,6 +175,11 @@ class SiteLoader final : public network::mojom::URLLoader {
   mojo::Remote<network::mojom::URLLoaderClient> client_;
   // The answer of the site may come after the request is gone.
   base::WeakPtrFactory<SiteLoader> weak_factory_{this};
+  // The target of the redirect the site sent, kept until the client follows
+  // it or the request ends.
+  GURL redirect_url_;
+  // The method of the request, kept for the request a redirect starts.
+  std::string method_;
 };
 
 // The factory of the loaders of the site, as //content asks for one.
@@ -226,7 +231,8 @@ SiteLoader::Read SiteLoader::ReadOf(std::string path,
 
 void SiteLoader::Start(const network::ResourceRequest& request) {
   // A HEAD asks what a GET would say, and gets no body.
-  const bool head = request.method == "HEAD";
+  method_ = request.method;
+  const bool head = method_ == "HEAD";
   if (!head && request.method != "GET") {
     Method(request.url);
     return;
@@ -245,9 +251,16 @@ void SiteLoader::Start(const network::ResourceRequest& request) {
 void SiteLoader::FollowRedirect(
     network::HttpRequestHeadersUpdateParams /* headers_update_params */,
     const std::optional<GURL>& new_url) {
-  // The site moves a directory to the path with the slash that ends it, and
-  // nothing else: a redirect it does not know is the end of the request.
-  if (!new_url) {
+  // The site moves a directory to the path with the slash that ends it. The
+  // client follows the target it was told, or names another in `new_url`: one
+  // of another scheme or host ends the request, as one it never names.
+  const GURL target =
+      new_url && !new_url->is_empty() ? *new_url : redirect_url_;
+  // Followed or refused, the target is kept no longer: the request is over,
+  // or the one it starts brings its own.
+  redirect_url_ = GURL();
+  if (target.is_empty() || target.scheme() != kAppScheme ||
+      target.host() != kAppHost) {
     Fail(net::ERR_UNSAFE_REDIRECT);
     return;
   }
@@ -256,10 +269,10 @@ void SiteLoader::FollowRedirect(
     return;
   }
   // The target is a directory of the site: it needs nothing of the request
-  // the redirect came from, not even a range.
+  // the redirect came from, not even a range. A HEAD stays one.
   network::ResourceRequest request;
-  request.url = *new_url;
-  request.method = "GET";
+  request.url = target;
+  request.method = method_;
   Start(request);
 }
 
@@ -322,9 +335,11 @@ void SiteLoader::Directory(const GURL& url) {
   GURL::Replacements add_slash;
   add_slash.SetPathStr(std::string_view(path));
   const GURL target = url.ReplaceComponents(add_slash);
+  redirect_url_ = target;
 
   net::RedirectInfo info;
-  info.new_method = "GET";
+  // The request that follows keeps its method: a HEAD stays one.
+  info.new_method = method_;
   info.status_code = 301;
   info.new_url = target;
 
@@ -355,10 +370,10 @@ void SiteLoader::Missing(const GURL& url, Read& read) {
 }
 
 void SiteLoader::Method(const GURL& url) {
-  // The site is read, not written.
-  static constexpr std::string_view kBody = "the site serves GET\n";
+  // The site is read, not written: a HEAD is a GET without the body.
+  static constexpr std::string_view kBody = "the site serves GET and HEAD\n";
   std::string raw_headers = HeadersOf(405, "text/plain; charset=utf-8");
-  base::StrAppend(&raw_headers, {"Allow: GET\r\n"});
+  base::StrAppend(&raw_headers, {"Allow: GET, HEAD\r\n"});
   Send(url, std::move(raw_headers), "text/plain", "utf-8",
        base::MakeRefCounted<base::RefCountedString>(std::string(kBody)),
        std::nullopt, /*head=*/false);

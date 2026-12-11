@@ -16,3 +16,7 @@ proc-macro = true
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 syn = { version = "3.0.10", features = ["full"] }
+
+[dev-dependencies]
+trybuild = "1.0.127"
+web0_plugin = { path = "../plugin" }

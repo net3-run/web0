@@ -32,6 +32,13 @@ struct NativeWindowOptions {
   // Of the content.
   gfx::Size size{kWindowWidth, kWindowHeight};
   gfx::Size min_size{kWindowMinWidth, kWindowMinHeight};
+  // The most content size, where a side is not 0 (1303).
+  gfx::Size max_size;
+  // The content origin, in screen points, where the ask wrote one; a window
+  // without one centers itself on the screen.
+  gfx::Point origin;
+  bool origin_have = false;
+  bool center = true;
   // No title bar and no border: the page draws what it wants.
   bool frameless = false;
   // The window covers the screen as it comes up.
@@ -40,6 +47,11 @@ struct NativeWindowOptions {
   bool transparent = false;
   // Above the windows of the other applications.
   bool on_top = false;
+  // The application stands out of the Dock and the menu bar while a window
+  // like this one is up, and back in once the last of them is gone (1304).
+  // macOS has no window out of the Dock: the switch is one for the whole
+  // application, so every window that asks carries the application with it.
+  bool skip_taskbar = false;
   // The mouse goes to the window below: this one hears none of it. The
   // keyboard still comes when the window has the focus.
   bool accept_events = true;
@@ -47,6 +59,21 @@ struct NativeWindowOptions {
   bool forward_mouse = false;
   // The user can resize the window by its edges.
   bool resizable = true;
+  // The window takes the keyboard focus.
+  bool focusable = true;
+  // The text of the title bar until the page has one of its own (1303).
+  std::u16string title;
+  bool title_have = false;
+  // The color the window shows under the page, packed 0xRRGGBBAA, where the
+  // ask wrote one (1303). A transparent window shows through where the page
+  // paints nothing, whatever this says.
+  uint32_t background = 0;
+  bool background_have = false;
+  // The window comes up on the screen. A window that does not is shown by
+  // the script, after the first document of it is ready (1303).
+  bool show = true;
+  // The window this one belongs above, 0 for none (1303).
+  int64_t parent = 0;
 };
 
 // What the platform can do, as the client tells it to an application. A
@@ -71,6 +98,16 @@ struct WindowCapabilities {
 // The capabilities of the platform this build runs on.
 WindowCapabilities PlatformWindowCapabilities();
 
+// One taker more for an application out of the task bar, and one less. The
+// policy of the application is a switch of the process on macOS: any window
+// of `skip_taskbar` makes the whole client `NSApplicationActivationPolicy`
+// Accessory, Dock icon and menu bar gone with it, and the last taker to let
+// go puts it back to Regular. The tray item of 1305 takes through the same
+// pair, so the two keep each other out of a flicker. The calls are for the
+// UI thread alone, where every window is made and let go (1301).
+void SkipTaskbarAcquire();
+void SkipTaskbarRelease();
+
 // What a window is doing now, as the page sees it.
 enum class NativeWindowState {
   kNormal,
@@ -93,6 +130,12 @@ class NativeWindow {
  public:
   class Observer {
    public:
+    // The user, the system or the close box asked the window to close. True
+    // where the window closes at once; false where the ask went out to the
+    // subscribers of the page, and the close comes later through Close(),
+    // or never, where one of them prevented it (1303).
+    virtual bool CloseAsk();
+
     // The window has closed. The call comes from inside the native close:
     // the observer lets the window go later, not under the call.
     virtual void WindowClosed() = 0;
@@ -122,7 +165,10 @@ class NativeWindow {
 
   virtual ~NativeWindow() = default;
 
-  // Closes the window; the observer hears of it from inside.
+  // Closes the window; the observer hears of it from inside. The window
+  // closes here where nothing can prevent it; where a subscriber of the page
+  // may, `CloseAsk` went out first, and the close comes later through this
+  // same call (1303).
   virtual void Close() = 0;
 
   // Shows the window again after `Hide`, and takes it off the screen without
@@ -131,6 +177,17 @@ class NativeWindow {
   virtual void Hide() = 0;
 
   virtual void SetTitle(const std::u16string& title) = 0;
+
+  // The least and the most content size, where a side is not 0 (1303).
+  virtual void SetMinMaxSize(const gfx::Size& min, const gfx::Size& max) = 0;
+
+  // The color the window shows under the page, packed 0xRRGGBBAA (1303). A
+  // transparent window keeps showing through where the page paints nothing.
+  virtual void SetBackgroundColor(uint32_t background) = 0;
+
+  // Takes `child` above this window and moves with it, where the platform
+  // has windows that belong together (1303).
+  virtual void AddChildWindow(NativeWindow* child) = 0;
 
   // The runtime shape: what the window looks like once it is there. A
   // platform that cannot change one of them says so in its capabilities, and
@@ -142,6 +199,8 @@ class NativeWindow {
   virtual void SetAcceptEvents(bool accept) = 0;
   // The moves of the mouse still come while it goes below.
   virtual void SetForwardMouse(bool forward) = 0;
+  // The window takes the keyboard focus, or stays out of the key chain.
+  virtual void SetFocusable(bool focusable) = 0;
 
   // In front of the other windows.
   virtual void Activate() = 0;

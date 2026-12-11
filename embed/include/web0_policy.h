@@ -72,7 +72,7 @@ web0_policy_t* web0_policy_new(const web0_policy_rule_t* rule_li,
 void web0_policy_free(web0_policy_t* policy);
 
 // Whether the policy lets the page at `site` have what `name` names, as the
-// a rule writes it: a permission, or `plugin:<module>`. False where anything
+// config writes it: a permission, or `plugin:<module>`. False where anything
 // is missing or wrong.
 bool web0_policy_allows(const web0_policy_t* policy,
                         const web0_policy_site_t* site,

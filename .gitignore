@@ -3,7 +3,6 @@
 node_modules/
 target/
 /sh
-/sh/
 /skill/*
 
 # engine: the Chromium tree is a checkout of the release tag named by

@@ -144,18 +144,18 @@ pub unsafe extern "C" fn web0_policy_new(
     // it is not a pattern. So is a name of its allow list that is not UTF-8:
     // one left out would be a rule saying less than the config wrote.
     let origin = if rule_in.origin.is_null() {
-      Err("the origin is missing")
+      Err(Why::NoOrigin)
     } else {
       unsafe { CStr::from_ptr(rule_in.origin) }
         .to_str()
-        .map_err(|_| "its bytes are not UTF-8")
+        .map_err(|_| Why::OriginBytes)
     };
     let why = match (origin, unsafe { c_str_li_of(rule_in.allow_li) }) {
       (Ok(origin), Ok(allow_li)) => {
         read_li.push(Read { origin, allow_li });
         continue;
       }
-      (Err(reason), _) => Why::origin("", reason),
+      (Err(why), _) => why,
       (_, Err(_)) => Why::Bytes,
     };
     let why = Error { rule: at + 1, why };

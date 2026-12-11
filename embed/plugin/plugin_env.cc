@@ -34,6 +34,7 @@
 #include "v8/include/v8-primitive.h"
 #include "v8/include/v8-typed-array.h"
 #include "v8/include/v8-value.h"
+#include "web0/plugin/fast_call.h"
 #include "web0/plugin/handle.h"
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_context.h"
@@ -99,15 +100,14 @@ PluginContext* EnvContext(web0_pl_env_t env) {
 
 // The bytes of a text cross as a length the V8 API takes as an int: a longer one
 // is cut, and a null pointer with bytes is a bug of the plugin.
-constexpr size_t MaxTextLen() {
-  return static_cast<size_t>(std::numeric_limits<int>::max());
-}
+constexpr size_t kMaxTextLen =
+    static_cast<size_t>(std::numeric_limits<int>::max());
 
 std::string_view TextOf(const char* data, size_t len) {
   if (!data || len == 0) {
     return std::string_view();
   }
-  return std::string_view(data, std::min(len, MaxTextLen()));
+  return std::string_view(data, std::min(len, kMaxTextLen));
 }
 
 v8::Local<v8::String> StringOf(v8::Isolate* isolate, std::string_view text) {
@@ -274,7 +274,8 @@ const uint8_t* DataOf(const BufferBytes& bytes) {
                         bytes.offset);
 }
 
-v8::MaybeLocal<v8::String> KeyOf(PluginContext* self, uint32_t id) {  v8::Isolate* isolate = self->isolate();
+v8::MaybeLocal<v8::String> KeyOf(PluginContext* self, uint32_t id) {
+  v8::Isolate* isolate = self->isolate();
   std::map<uint32_t, v8::Global<v8::String>>& cache = self->key_li();
   if (const auto at = cache.find(id);
       at != cache.end() && !at->second.IsEmpty()) {
@@ -1151,6 +1152,48 @@ web0_pl_status_t WindowCreate(web0_pl_env_t env,
   op.shape = options->shape;
   op.shape_have = options->shape_have;
   op.cap = options->cap;
+  // The options of 1303, read once the ask is long enough to hold them: a
+  // plugin of an older minor asks a shorter struct, and keeps the defaults.
+  if (options->struct_size >=
+      WEB0_PL_FIELD_END(web0_pl_window_options_t, mode)) {
+    if (options->mode < WEB0_PL_MODE_NORMAL ||
+        options->mode > WEB0_PL_MODE_FULLSCREEN) {
+      return WEB0_PL_ERR_ARG;
+    }
+    op.mode = options->mode;
+  }
+  if (options->struct_size >=
+      WEB0_PL_FIELD_END(web0_pl_window_options_t, min_width)) {
+    op.limit = HostRect{options->min_width, options->min_height,
+                        options->max_width, options->max_height};
+  }
+  if (options->struct_size >=
+      WEB0_PL_FIELD_END(web0_pl_window_options_t, x)) {
+    op.origin = HostRect{options->x, options->y, 0, 0};
+    op.origin_have = options->center == 0;
+    op.center = options->center != 0;
+  }
+  if (options->struct_size >=
+      WEB0_PL_FIELD_END(web0_pl_window_options_t, title)) {
+    op.window_title = TextOfSpan(options->title);
+  }
+  if (options->struct_size >=
+      WEB0_PL_FIELD_END(web0_pl_window_options_t, background)) {
+    op.background = options->background;
+    op.background_have = options->has_background != 0;
+  }
+  if (options->struct_size >=
+      WEB0_PL_FIELD_END(web0_pl_window_options_t, skip_taskbar)) {
+    op.skip_taskbar = options->skip_taskbar != 0;
+  }
+  if (options->struct_size >=
+      WEB0_PL_FIELD_END(web0_pl_window_options_t, show)) {
+    op.show = options->show != 0;
+  }
+  if (options->struct_size >=
+      WEB0_PL_FIELD_END(web0_pl_window_options_t, parent)) {
+    op.parent = options->parent;
+  }
   return StartWindowOp(env, caller, std::move(op), call, out_token);
 }
 
@@ -1173,6 +1216,103 @@ web0_pl_status_t WindowShow(web0_pl_env_t env,
   WindowOp op;
   op.kind = WindowOpKind::kShow;
   op.window_id = window_id;
+  return StartWindowOp(env, caller, std::move(op), call, out_token);
+}
+
+// The window operations of 1303. What a call answers rides in the result:
+// the text a title_get asks for is the message of it, borrowed for the take.
+web0_pl_status_t WindowTitleGet(web0_pl_env_t env,
+                                const web0_pl_caller_t* caller,
+                                int64_t window_id,
+                                const web0_pl_call_t* call,
+                                web0_pl_call_token_t* out_token) {
+  WindowOp op;
+  op.kind = WindowOpKind::kTitleGet;
+  op.window_id = window_id;
+  return StartWindowOp(env, caller, std::move(op), call, out_token);
+}
+
+web0_pl_status_t WindowTitleSet(web0_pl_env_t env,
+                                const web0_pl_caller_t* caller,
+                                int64_t window_id,
+                                web0_pl_str_t title,
+                                const web0_pl_call_t* call,
+                                web0_pl_call_token_t* out_token) {
+  WindowOp op;
+  op.kind = WindowOpKind::kTitleSet;
+  op.window_id = window_id;
+  op.title = TextOfSpan(title);
+  return StartWindowOp(env, caller, std::move(op), call, out_token);
+}
+
+web0_pl_status_t WindowFocus(web0_pl_env_t env,
+                             const web0_pl_caller_t* caller,
+                             int64_t window_id,
+                             const web0_pl_call_t* call,
+                             web0_pl_call_token_t* out_token) {
+  WindowOp op;
+  op.kind = WindowOpKind::kFocus;
+  op.window_id = window_id;
+  return StartWindowOp(env, caller, std::move(op), call, out_token);
+}
+
+web0_pl_status_t WindowMinimize(web0_pl_env_t env,
+                                const web0_pl_caller_t* caller,
+                                int64_t window_id,
+                                const web0_pl_call_t* call,
+                                web0_pl_call_token_t* out_token) {
+  WindowOp op;
+  op.kind = WindowOpKind::kMinimize;
+  op.window_id = window_id;
+  return StartWindowOp(env, caller, std::move(op), call, out_token);
+}
+
+web0_pl_status_t WindowMaximize(web0_pl_env_t env,
+                                const web0_pl_caller_t* caller,
+                                int64_t window_id,
+                                const web0_pl_call_t* call,
+                                web0_pl_call_token_t* out_token) {
+  WindowOp op;
+  op.kind = WindowOpKind::kMaximize;
+  op.window_id = window_id;
+  return StartWindowOp(env, caller, std::move(op), call, out_token);
+}
+
+web0_pl_status_t WindowRestore(web0_pl_env_t env,
+                               const web0_pl_caller_t* caller,
+                               int64_t window_id,
+                               const web0_pl_call_t* call,
+                               web0_pl_call_token_t* out_token) {
+  WindowOp op;
+  op.kind = WindowOpKind::kRestore;
+  op.window_id = window_id;
+  return StartWindowOp(env, caller, std::move(op), call, out_token);
+}
+
+web0_pl_status_t WindowSet(web0_pl_env_t env,
+                           const web0_pl_caller_t* caller,
+                           int64_t window_id,
+                           const web0_pl_rect_t* bounds,
+                           const web0_pl_str_t* title,
+                           uint32_t shape,
+                           uint32_t shape_have,
+                           const web0_pl_call_t* call,
+                           web0_pl_call_token_t* out_token) {
+  if (!ShapeBitsKnown(shape, shape_have)) {
+    return WEB0_PL_ERR_ARG;
+  }
+  WindowOp op;
+  op.kind = WindowOpKind::kSet;
+  op.window_id = window_id;
+  op.shape = shape;
+  op.shape_have = shape_have;
+  if (bounds) {
+    op.bounds = HostRect{bounds->x, bounds->y, bounds->width, bounds->height};
+    op.bounds_have = true;
+  }
+  if (title && title->data) {
+    op.title = TextOfSpan(*title);
+  }
   return StartWindowOp(env, caller, std::move(op), call, out_token);
 }
 
@@ -1907,7 +2047,7 @@ v8::MaybeLocal<v8::Value> ValueFromSlot(web0_pl_env_t env,
       // A length past what the V8 API takes, or bytes without a pointer, are no
       // string of the plugin.
       if ((!slot.u.str.data && slot.u.str.len != 0) ||
-          slot.u.str.len > MaxTextLen()) {
+          slot.u.str.len > kMaxTextLen) {
         return v8::MaybeLocal<v8::Value>();
       }
       return v8::String::NewFromUtf8(
@@ -2027,7 +2167,20 @@ const web0_pl_host_t* PluginHostTable() {
       .channel_emit = &ChannelEmit,
       .channel_drop = &ChannelDrop,
       .add_method = &AddMethod,
-  };
+      // The window operations of 1303. A table that ends before them
+      // answers WEB0_PL_ERR_ABI to every one of them, and the groups above
+      // work as they did.
+      .window_title_get = &WindowTitleGet,
+      .window_title_set = &WindowTitleSet,
+      .window_focus = &WindowFocus,
+      .window_minimize = &WindowMinimize,
+      .window_maximize = &WindowMaximize,
+      .window_restore = &WindowRestore,
+      .window_set = &WindowSet,
+      // The fast call of 0307: the env of the context of the isolate of a
+      // fast call. The reads of it touch no handle and no heap of V8.
+      .fast_env_of = &FastEnvOf,
+    };
   return &table;
 }
 

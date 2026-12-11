@@ -50,8 +50,9 @@ web0_pl_waker_t WakerOf(const web0_pl_call_t* call) {
 }
 
 // The kinds of the events of this ABI: moved, resized, focused, blurred,
-// closed, shown and hidden.
-constexpr int kEventKindCount = 7;
+// closed, shown, hidden, and the ready, close, title and unresponsive ones
+// of 1303.
+constexpr int kEventKindCount = 11;
 
 // The event of a window for a kind of the ABI, 0 where the kind is unknown.
 uint32_t KindBit(int32_t kind) {
@@ -125,17 +126,95 @@ web0_pl_status_t ShapeBitsStatus(uint32_t cap_bits,
         return (cap_bits & WEB0_PL_WINCAP_FORWARD_MOUSE) != 0;
       case WEB0_PL_SHAPE_RESIZABLE:
       case WEB0_PL_SHAPE_FULLSCREEN:
+      case WEB0_PL_SHAPE_FOCUSABLE:
         return true;
       default:
         return false;
     }
   };
-  for (uint32_t bit = 1; bit <= WEB0_PL_SHAPE_FORWARD_MOUSE; bit <<= 1) {
+  for (uint32_t bit = 1; bit <= WEB0_PL_SHAPE_FOCUSABLE; bit <<= 1) {
     if ((shape_have & bit) != 0 && !supported(bit)) {
       return WEB0_PL_ERR_UNSUPPORTED;
     }
   }
   return WEB0_PL_OK;
+}
+
+web0_pl_status_t ExpandWindowMode(int32_t mode,
+                                  uint32_t* shape,
+                                  uint32_t* shape_have,
+                                  bool* skip_taskbar) {
+  *shape = 0;
+  *shape_have = 0;
+  *skip_taskbar = false;
+  switch (mode) {
+    case WEB0_PL_MODE_NORMAL:
+      return WEB0_PL_OK;
+    case WEB0_PL_MODE_FRAMELESS:
+      *shape = WEB0_PL_SHAPE_FRAMELESS;
+      *shape_have = WEB0_PL_SHAPE_FRAMELESS;
+      return WEB0_PL_OK;
+    case WEB0_PL_MODE_TRANSPARENT:
+      *shape = WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_TRANSPARENT;
+      *shape_have = *shape;
+      return WEB0_PL_OK;
+    case WEB0_PL_MODE_TOOL:
+    case WEB0_PL_MODE_PET:
+      *shape = WEB0_PL_SHAPE_FRAMELESS |
+               (mode == WEB0_PL_MODE_PET ? WEB0_PL_SHAPE_TRANSPARENT : 0) |
+               WEB0_PL_SHAPE_ON_TOP;
+      *shape_have = *shape;
+      // The presets of the tools and the pets are out of the task bar, which
+      // is a capability of the platform of its own (1304 gives the ones that
+      // have it).
+      *skip_taskbar = true;
+      return WEB0_PL_OK;
+    case WEB0_PL_MODE_FULLSCREEN:
+      *shape = WEB0_PL_SHAPE_FULLSCREEN;
+      *shape_have = WEB0_PL_SHAPE_FULLSCREEN;
+      return WEB0_PL_OK;
+    default:
+      return WEB0_PL_ERR_ARG;
+  }
+}
+
+web0_pl_status_t SkipTaskbarStatus(uint32_t cap_bits, bool skip_taskbar) {
+  if (!skip_taskbar || (cap_bits & WEB0_PL_WINCAP_SKIP_TASKBAR) != 0) {
+    return WEB0_PL_OK;
+  }
+  return WEB0_PL_ERR_UNSUPPORTED;
+}
+
+// The capability an operation asks for (1602, 1303).
+WindowAction WindowActionOf(WindowOpKind kind) {
+  switch (kind) {
+    case WindowOpKind::kCreate:
+      return WindowAction::kCreate;
+    case WindowOpKind::kBoundsGet:
+    case WindowOpKind::kTitleGet:
+      return WindowAction::kRead;
+    case WindowOpKind::kIgnoreMouse:
+    case WindowOpKind::kShapeSet:
+      return WindowAction::kShape;
+    case WindowOpKind::kClose:
+    case WindowOpKind::kShow:
+    case WindowOpKind::kHide:
+    case WindowOpKind::kBoundsSet:
+    case WindowOpKind::kMove:
+    case WindowOpKind::kDrag:
+    case WindowOpKind::kTitleSet:
+    case WindowOpKind::kFocus:
+    case WindowOpKind::kMinimize:
+    case WindowOpKind::kMaximize:
+    case WindowOpKind::kRestore:
+    case WindowOpKind::kSet:
+      return WindowAction::kWrite;
+  }
+  return WindowAction::kWrite;
+}
+
+bool WindowOpWantsShape(const WindowOp& op) {
+  return op.kind == WindowOpKind::kSet && op.shape_have != 0;
 }
 
 // static
@@ -154,6 +233,7 @@ void HostService::SetUi(HostUi* ui) {
   std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>,
                         HostEventCallback>>
       drop_li;
+  std::vector<std::pair<uint64_t, CloseDecided>> decided;
   {
     base::AutoLock lock(lock_);
     ui_ = ui;
@@ -201,6 +281,16 @@ void HostService::SetUi(HostUi* ui) {
       drop_li.emplace_back(std::move(runner), subscription.cb);
     }
     subscription_li_.clear();
+    // The asks of a close wait for subscribers that are gone: the window
+    // stays, which is the answer of a client on its way out.
+    for (auto& [id, request] : close_li_) {
+      if (request.decided) {
+        continue;
+      }
+      request.decided = true;
+      decided.emplace_back(id, std::move(request.done));
+    }
+    close_li_.clear();
   }
   for (const web0_pl_waker_t& waker : wake_li) {
     waker.wake(waker.ctx);
@@ -211,6 +301,11 @@ void HostService::SetUi(HostUi* ui) {
     } else {
       DropCallback(cb);
     }
+  }
+  // SetUi(nullptr) runs on the UI thread: the answer of a close ask is at
+  // home here.
+  for (auto& [id, done] : decided) {
+    std::move(done).Run(false);
   }
   for (const std::shared_ptr<UiCall>& ui_call : ui_li) {
     int expected = UiCall::kQueued;
@@ -709,7 +804,8 @@ size_t HostService::CallCount() const {
 void HostService::WindowEvent(int64_t window_id,
                               uint32_t generation,
                               int32_t kind,
-                              const HostWindowState& state) {
+                              const HostWindowState& state,
+                              std::string title) {
   const uint32_t bit = KindBit(kind);
   if (bit == 0) {
     return;
@@ -719,6 +815,7 @@ void HostService::WindowEvent(int64_t window_id,
   event.window_id = window_id;
   event.generation = generation;
   event.state = state;
+  event.title = std::move(title);
   std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>, uint64_t>>
       post_li;
   {
@@ -846,6 +943,162 @@ void HostService::CloseSubscription(uint64_t subscription) {
   // The window is gone: the callback data goes on the thread of the context,
   // after the closed event that went first.
   DropCallback(cb);
+}
+
+void HostService::RequestClose(int64_t window_id,
+                               uint32_t generation,
+                               const HostWindowState& state,
+                               CloseDecided done) {
+  // On the UI thread: the ask and its deadline post through the UI side, and
+  // the answer runs where the caller asked.
+  std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>, uint64_t>>
+      post_li;
+  const uint64_t request = NextId();
+  {
+    base::AutoLock lock(lock_);
+    CloseRequest ask;
+    ask.window_id = window_id;
+    ask.generation = generation;
+    ask.state = state;
+    ask.done = std::move(done);
+    const uint32_t bit = 1u << WEB0_PL_EVENT_CLOSE;
+    for (auto& [id, subscription] : subscription_li_) {
+      if (!subscription.active || subscription.closing ||
+          subscription.window_id != window_id ||
+          (subscription.kind_mask & bit) == 0) {
+        continue;
+      }
+      // The ask holds its own turn: a close ask is never merged with another
+      // one, and it waits for every subscriber it went to.
+      ++ask.pending;
+      const auto context = context_li_.find(subscription.context);
+      if (context == context_li_.end() ||
+          !context->second->alive->load(std::memory_order_acquire) ||
+          !context->second->info.runner) {
+        --ask.pending;
+        continue;
+      }
+      post_li.emplace_back(context->second->info.runner, id);
+    }
+    if (ask.pending == 0) {
+      // Nobody can prevent this close: the window closes now, under the call.
+      auto answer = std::move(ask.done);
+      std::move(answer).Run(true);
+      return;
+    }
+    close_li_.emplace(request, std::move(ask));
+  }
+  HostUi* ui = CurrentUi();
+  if (!ui) {
+    DecideClose(request);
+    return;
+  }
+  for (auto& [runner, id] : post_li) {
+    runner->PostTask(
+        FROM_HERE, base::BindOnce(&HostService::DeliverCloseEvent, id, request));
+  }
+  // The deadline: a subscriber that never answers keeps the window no longer
+  // than this. The decision reads the flag the subscribers set, so a prevent
+  // that lands before the decision still holds the window.
+  ui->PostDelayedToUi(
+      base::BindOnce(&HostService::DecideClose, request),
+      base::Seconds(2));
+}
+
+// static
+void HostService::DeliverCloseEvent(uint64_t subscription, uint64_t request) {
+  // On the runner of the context of the subscription, as any event is. The
+  // event carries the ask, whose prevent() the callback of the page may call;
+  // the callback having run is reported to the UI thread after it returned.
+  HostService& service = Get();
+  HostEventCallback cb;
+  HostEvent event;
+  void* dispatch = nullptr;
+  EventDeliverFn deliver = nullptr;
+  bool live = false;
+  {
+    base::AutoLock lock(service.lock_);
+    const auto at = service.subscription_li_.find(subscription);
+    const auto ask = service.close_li_.find(request);
+    if (at == service.subscription_li_.end() || ask == service.close_li_.end()) {
+      // Unsubscribed, or the ask was decided: nobody waits for this run.
+      return;
+    }
+    if (!at->second.active) {
+      return;
+    }
+    live = true;
+    event.kind = WEB0_PL_EVENT_CLOSE;
+    event.window_id = ask->second.window_id;
+    event.generation = ask->second.generation;
+    event.state = ask->second.state;
+    event.request = request;
+    cb = at->second.cb;
+    const auto context = service.context_li_.find(at->second.context);
+    if (context != service.context_li_.end() &&
+        context->second->alive->load(std::memory_order_acquire)) {
+      dispatch = context->second->info.dispatch;
+      deliver = context->second->info.deliver;
+    }
+  }
+  if (live && cb.call && deliver) {
+    deliver(dispatch, cb, event);
+  }
+  // The callback ran, on the thread of its context: the ask may be decided
+  // once the last of them reports back.
+  HostUi* ui = service.CurrentUi();
+  if (ui) {
+    ui->PostToUi(base::BindOnce(&HostService::CloseCallbackDone, request));
+  }
+}
+
+// static
+void HostService::PreventClose(uint64_t request) {
+  HostService& service = Get();
+  base::AutoLock lock(service.lock_);
+  const auto at = service.close_li_.find(request);
+  if (at != service.close_li_.end() && !at->second.decided) {
+    at->second.prevented = true;
+  }
+}
+
+// static
+void HostService::CloseCallbackDone(uint64_t request) {
+  HostService& service = Get();
+  bool last = false;
+  {
+    base::AutoLock lock(service.lock_);
+    const auto at = service.close_li_.find(request);
+    if (at == service.close_li_.end() || at->second.decided) {
+      return;
+    }
+    // Every delivery reported counts once, whether its callback stopped its
+    // own subscription under the call or not.
+    last = at->second.pending > 0 && --at->second.pending == 0;
+  }
+  if (last) {
+    DecideClose(request);
+  }
+}
+
+// static
+void HostService::DecideClose(uint64_t request) {
+  HostService& service = Get();
+  CloseDecided done;
+  bool allowed = true;
+  {
+    base::AutoLock lock(service.lock_);
+    const auto at = service.close_li_.find(request);
+    if (at == service.close_li_.end() || at->second.decided) {
+      return;
+    }
+    at->second.decided = true;
+    allowed = !at->second.prevented;
+    done = std::move(at->second.done);
+    service.close_li_.erase(at);
+  }
+  // On the UI thread, where the ask was made.
+  std::move(done).Run(allowed);
 }
 
 }  // namespace web0

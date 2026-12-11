@@ -21,7 +21,8 @@ static const web0_pl_fn_desc_t ADD = {
     WEB0_PL_ABI_VERSION, sizeof(web0_pl_fn_desc_t),
     "add",               ADD_TAG_LI,
     2,                   WEB0_PL_TAG_U32,
-    add,                 ADD_NAME_LI};
+    add,                 ADD_NAME_LI,
+    0 /* no fast entry */};
 
 // The address of a static tells the type apart in the process.
 static const web0_pl_obj_desc_t POINT = {

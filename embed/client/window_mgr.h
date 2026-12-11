@@ -13,11 +13,13 @@
 #include "content/public/browser/browser_thread.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/size.h"
 #include "url/origin.h"
 #include "web0/client/window.h"
 #include "web0/client/window_write.h"
 #include "web0/include/web0_plugin.h"
 #include "web0/platform/native_window.h"
+#include "web0/plugin/host_service.h"
 
 namespace content {
 class WebContents;
@@ -27,16 +29,9 @@ namespace web0 {
 
 class Profile;
 
-// What a source may do with a window. The identity comes from the host, never
-// from the arguments of the JS (1302); the rules are the capability model of
-// 1602. Until it is here, the host is allowed everything and a page nothing.
-enum class WindowAction {
-  kRead,
-  kWrite,
-  kShape,
-  kCreate,
-  kOthers,
-};
+// What a source may do with a window is the `WindowAction` of the service
+// of the plugin calls (1302), whose capability model is 1602. The identity
+// comes from the host, never from the arguments of the JS.
 
 // Who asks for a window operation.
 struct WindowCaller {
@@ -64,23 +59,13 @@ struct WindowState {
   bool focused = false;
 };
 
-// A window event, as the listeners of the manager get it.
-enum class WindowEventKind {
-  kMoved,
-  kResized,
-  kFocused,
-  kBlurred,
-  // The window went off the screen, came back, or closed. The manager makes
-  // the last one as it lets the window go.
-  kShown,
-  kHidden,
-  kClosed,
-};
-
 struct WindowEventInfo {
   WindowHandle window;
+  // The kinds live in window.h, where the window makes them (1302, 1303).
   WindowEventKind kind = WindowEventKind::kMoved;
   WindowState state;
+  // The new text of the title bar, where the kind is one of a title (1303).
+  std::u16string title;
 };
 
 // The windows of the client, all on the UI thread (1301). It creates and
@@ -102,6 +87,12 @@ class WindowManager {
     // A window moved, was resized, took the focus or lost it. The event
     // comes on the UI thread, with the state of the window at that moment.
     virtual void WindowEvent(const WindowEventInfo& event) = 0;
+
+    // The user, the system or the close box asked the window to close. True
+    // where the window may close at once; false where the ask went out to
+    // the subscribers of the page, and the answer comes back through
+    // CloseDecided (1303).
+    virtual bool WindowCloseRequested(Window* window) = 0;
 
    protected:
     ~Observer() = default;
@@ -165,6 +156,29 @@ class WindowManager {
   // caller wrote. False where the platform cannot change one of them at
   // runtime.
   bool SetShape(int64_t id, uint32_t shape, uint32_t shape_have);
+  // The thin calls of 1303: one window, one native call, the events of the
+  // call coming back through the window and the observer. False where there
+  // is no window.
+  bool Focus(int64_t id);
+  bool Minimize(int64_t id);
+  bool Maximize(int64_t id);
+  bool Restore(int64_t id);
+  bool SetTitle(int64_t id, const std::u16string& title);
+  // The least and the most content size of a window, where a side is not 0.
+  bool SetMinMaxSize(int64_t id, const gfx::Size& min, const gfx::Size& max);
+  // The color a window shows under its page, packed 0xRRGGBBAA.
+  bool SetBackgroundColor(int64_t id, uint32_t background);
+
+  // The close box, the system or the user asked the window to close. True
+  // where the window closes at once; false where the ask went out to the
+  // close subscribers of the page, whose answer comes back through
+  // CloseDecided (1303). The ask is refused where the window is gone or is
+  // closing already.
+  bool RequestClose(int64_t id);
+  // The answer of the close ask `generation` of the window `id`: true
+  // closes the window, false keeps it. A window that is gone, or one that
+  // took the id after the ask, hears nothing.
+  void CloseDecided(int64_t id, uint32_t generation, bool allowed);
   // The id of the window whose main frame is the token, 0 where none is.
   int64_t FindByFrame(uint64_t token_hi, uint64_t token_lo) const;
   // The windows whose top document committed `origin`.
@@ -185,6 +199,12 @@ class WindowManager {
   // another page, or its main frame committed. All come from the UI thread.
   void OnWindowClosed(Window* window);
   void OnWindowEvent(Window* window, NativeWindowEvent event);
+  // The window tells of an event no native notification carried: ready, the
+  // title, the page that stopped answering (1303). The title is the new text
+  // where the kind is one of a title.
+  void OnWindowKind(Window* window,
+                    WindowEventKind kind,
+                    const std::u16string& title = std::u16string());
   // The main frame of `window` is about to commit the token and the origin:
   // the window is the one a caller of that frame speaks for from now on
   // (1302), and the grant of the window is published under the token (1603).

@@ -35,15 +35,9 @@ struct Config {
   GURL start_script;
   // The arguments after the entry, for the startup script (1606).
   std::vector<std::string> arg_li;
-  // The name of the client until the startup script names it: in the
-  // User-Agent, in the title of a window until its page has one, and in the
-  // menus. `web0` where nothing names it.
-  std::string name = "web0";
-  // The directory of the entry: the site of `app://` and where a plugin path
-  // starts.
-  base::FilePath dir;
   // The site of `app://localhost/` (0205): the directory of the startup
-  // script. Its `entry_dir` is where relative plugin paths start.
+  // script. Its `entry_dir` is the root of the site, and where a relative
+  // plugin path starts.
   std::unique_ptr<Site> site;
   base::FilePath entry_dir;
   // The defaults `open` of `web0:window` begins from: the command line switches

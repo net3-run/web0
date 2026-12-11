@@ -12,6 +12,7 @@ use std::{
   cell::{Cell, RefCell},
   collections::BTreeMap,
   mem::take,
+  slice::from_raw_parts,
   sync::{
     Mutex, MutexGuard, OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -95,17 +96,17 @@ mod api {
     future::Future,
     mem::forget,
     pin::Pin,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicI32, AtomicUsize, Ordering},
     task::{Context, Poll},
   };
   use std::{cell::RefCell, sync::mpsc::Receiver, thread};
 
   use web0_plugin::{
     Buf, Env, FromJs, JsChannel, JsError, JsFn, JsFunction, JsType, MutBuf, Own, OwnedBuf,
-    PinnedBuf, Rest, Take, ToJs, Value, WindowOptions, export,
-    host::{create_window, run_on_ui, window},
+    PinnedBuf, Rest, Take, ToJs, Value, WindowChange, WindowOptions, export,
+    host::{Mode, Rect, Shape, create_window, run_on_ui, window},
     raw as web0_plugin_raw,
-    raw::{OK, Status},
+    raw::{OK, SHAPE_TRANSPARENT, Status},
     spawn_blocking,
   };
 
@@ -830,12 +831,76 @@ mod api {
     Ok(id)
   }
 
+  /// Opens a window of the host with the shape of 1303: a preset, the least
+  /// size, and a window that stays off the screen.
+  #[export]
+  pub async fn open_shaped_window() -> Result<i64, JsError> {
+    let options = WindowOptions {
+      mode: Some(Mode::Pet),
+      min_size: Some((320, 240)),
+      show: false,
+      ..WindowOptions::new("pet.html")
+    };
+    create_window(options).await.map_err(JsError::from)
+  }
+
   /// Shows a window and reads its content bounds.
   #[export]
   pub async fn show_and_bounds(id: i64) -> Result<u32, JsError> {
     window(id).show().await?;
     let state = window(id).bounds().await?;
     Ok(u32::try_from(state.bounds.width).unwrap_or(0))
+  }
+
+  /// Reads the text of the title bar of a window, as its length in bytes: the
+  /// answer of the host rides in the message of the result.
+  #[export]
+  pub async fn window_title(id: i64) -> Result<u32, JsError> {
+    let title = window(id).title().await?;
+    Ok(u32::try_from(title.len()).unwrap_or(u32::MAX))
+  }
+
+  /// Writes the text of the title bar of a window.
+  #[export]
+  pub async fn set_title(id: i64, title: String) -> Result<(), JsError> {
+    window(id).set_title(title).await.map_err(JsError::from)
+  }
+
+  /// One call of each of the operations of 1303 that take no value but the id.
+  #[export]
+  pub async fn window_focus(id: i64) -> Result<(), JsError> {
+    window(id).focus().await.map_err(JsError::from)
+  }
+
+  #[export]
+  pub async fn window_minimize(id: i64) -> Result<(), JsError> {
+    window(id).minimize().await.map_err(JsError::from)
+  }
+
+  #[export]
+  pub async fn window_maximize(id: i64) -> Result<(), JsError> {
+    window(id).maximize().await.map_err(JsError::from)
+  }
+
+  #[export]
+  pub async fn window_restore(id: i64) -> Result<(), JsError> {
+    window(id).restore().await.map_err(JsError::from)
+  }
+
+  /// Changes the bounds, the title and the shape of a window in one round trip.
+  #[export]
+  pub async fn window_set(id: i64) -> Result<(), JsError> {
+    let change = WindowChange {
+      bounds: Some(Rect {
+        x: 3,
+        y: 4,
+        width: 500,
+        height: 400,
+      }),
+      title: Some("pet".into()),
+      shape: Some(Shape::none().set(SHAPE_TRANSPARENT, true)),
+    };
+    window(id).set(change).await.map_err(JsError::from)
   }
 
   /// Runs a closure on the UI thread of the host.
@@ -847,13 +912,18 @@ mod api {
   /// The events the callback of the subscription of a test heard.
   pub static WATCHED: AtomicUsize = AtomicUsize::new(0);
 
+  /// The kind of the event the callback heard last, as the ABI names it.
+  pub static LAST_KIND: AtomicI32 = AtomicI32::new(-1);
+
   /// Subscribes to the events of a window, holding a counted value.
   #[export]
   pub fn watch(id: i64) -> Result<u64, JsError> {
     WATCHED.store(0, Ordering::SeqCst);
+    LAST_KIND.store(-1, Ordering::SeqCst);
     let counted = Counted;
-    let sub = window(id).on(web0_plugin_raw::EVENT_ALL, move |_event| {
+    let sub = window(id).on(web0_plugin_raw::EVENT_ALL, move |event| {
       let _ = &counted;
+      LAST_KIND.store(event.kind.abi(), Ordering::SeqCst);
       WATCHED.fetch_add(1, Ordering::SeqCst);
     })?;
     Ok(sub.0)
@@ -929,6 +999,49 @@ mod api {
     static STASHED_PIN: RefCell<Option<PinnedBuf>> = const { RefCell::new(None) };
     // The channel of the function of the page a test keeps across threads.
     static STASHED_CHANNEL: RefCell<Option<JsChannel>> = const { RefCell::new(None) };
+  }
+
+  /// Adds on the fast path of 0307: the entry the tests call directly.
+  #[export]
+  pub fn fast_h(a: u32, b: u32) -> u32 {
+    a + b
+  }
+
+  /// The length of the text of a fast call.
+  #[export]
+  pub fn fast_len(text: &str) -> u32 {
+    text.len() as u32
+  }
+
+  /// Answers a narrow number as the wide kind of its tag.
+  #[export]
+  pub fn fast_narrow(v: i8) -> i32 {
+    v as i32
+  }
+
+  /// Answers nothing, as the fast call takes a void back.
+  #[export]
+  pub fn fast_void(v: u32) {
+    let _ = v;
+  }
+
+  /// Fails on the fast path: the entry answers the default of the answer.
+  #[export]
+  pub fn fast_fail(a: u32) -> Result<u32, JsError> {
+    Err(JsError::error(format!("the fast call fails: {a}")))
+  }
+
+  /// Panics on the fast path: the entry answers the default of the answer.
+  #[export]
+  pub fn fast_boom(a: u32) -> u32 {
+    let _ = a;
+    panic!("the fast call fell")
+  }
+
+  /// Asserts the fast entry of the signature at compile time.
+  #[export(fast)]
+  pub fn fast_assert(v: u64) -> u64 {
+    v
   }
 }
 
@@ -1188,6 +1301,16 @@ struct State {
   op_li: Vec<String>,
   next_error: Option<raw::Status>,
   cap_bits: u32,
+  // The text of the title bar the text operations wrote, and what `window_set`
+  // was given (1303).
+  title: String,
+  set_bounds: (i32, i32, i32, i32),
+  set_shape: (u32, u32),
+  // What the last `window_create` ask named (1303).
+  create_mode: raw::Mode,
+  create_show: i32,
+  create_center: i32,
+  create_parent: i64,
   // The callbacks and the channels (0308): the methods of the resource types,
   // the functions of the page and the channels of the context.
   method_li: Vec<MethodEntry>,
@@ -2489,12 +2612,22 @@ unsafe extern "C" fn window_cap(_env: *mut Env, out: *mut u32) -> raw::Status {
 unsafe extern "C" fn window_create(
   _env: *mut Env,
   _caller: *const raw::Caller,
-  _options: *const raw::WindowOptions,
+  options: *const raw::WindowOptions,
   call: *const raw::Call,
   out_token: *mut raw::CallToken,
 ) -> raw::Status {
   if out_token.is_null() {
     return raw::ERR_ARG;
+  }
+  // What the ask of the test named, for the test to read back.
+  if !options.is_null() {
+    // SAFETY: the plugin lends the options for the call.
+    let ask = unsafe { *options };
+    let mut state = lock_state();
+    state.create_mode = ask.mode;
+    state.create_show = ask.show;
+    state.create_center = ask.center;
+    state.create_parent = ask.parent;
   }
   match start_op("create", waker_of(call)) {
     Ok(token) => {
@@ -2638,6 +2771,122 @@ unsafe extern "C" fn window_shape_set(
   out_token: *mut raw::CallToken,
 ) -> raw::Status {
   window_op("shape_set", call, out_token)
+}
+
+// The window operations of 1303. The text operations keep the text the plugin
+// sent, and `title_get` answers it back as the message of the result.
+unsafe extern "C" fn window_title_get(
+  _env: *mut Env,
+  _caller: *const raw::Caller,
+  _window_id: i64,
+  call: *const raw::Call,
+  out_token: *mut raw::CallToken,
+) -> raw::Status {
+  let status = window_op("title_get", call, out_token);
+  if status == raw::OK {
+    let token = unsafe { *out_token };
+    let mut state = lock_state();
+    let at = state
+      .call_li
+      .iter()
+      .rposition(|entry| entry.as_ref().is_some_and(|entry| entry.id == token))
+      .expect("the call of the test");
+    let text = state.title.clone();
+    let result = &mut state.call_li[at].as_mut().expect("the call").result;
+    result.message = text;
+  }
+  status
+}
+
+unsafe extern "C" fn window_title_set(
+  _env: *mut Env,
+  _caller: *const raw::Caller,
+  _window_id: i64,
+  title: raw::Str,
+  call: *const raw::Call,
+  out_token: *mut raw::CallToken,
+) -> raw::Status {
+  // SAFETY: the plugin lends the bytes of the text for the call.
+  let text = if title.data.is_null() {
+    String::new()
+  } else {
+    let bytes = unsafe { from_raw_parts(title.data.cast::<u8>(), title.len) };
+    String::from_utf8_lossy(bytes).into_owned()
+  };
+  lock_state().title = text;
+  window_op("title_set", call, out_token)
+}
+
+unsafe extern "C" fn window_focus(
+  _env: *mut Env,
+  _caller: *const raw::Caller,
+  _window_id: i64,
+  call: *const raw::Call,
+  out_token: *mut raw::CallToken,
+) -> raw::Status {
+  window_op("focus", call, out_token)
+}
+
+unsafe extern "C" fn window_minimize(
+  _env: *mut Env,
+  _caller: *const raw::Caller,
+  _window_id: i64,
+  call: *const raw::Call,
+  out_token: *mut raw::CallToken,
+) -> raw::Status {
+  window_op("minimize", call, out_token)
+}
+
+unsafe extern "C" fn window_maximize(
+  _env: *mut Env,
+  _caller: *const raw::Caller,
+  _window_id: i64,
+  call: *const raw::Call,
+  out_token: *mut raw::CallToken,
+) -> raw::Status {
+  window_op("maximize", call, out_token)
+}
+
+unsafe extern "C" fn window_restore(
+  _env: *mut Env,
+  _caller: *const raw::Caller,
+  _window_id: i64,
+  call: *const raw::Call,
+  out_token: *mut raw::CallToken,
+) -> raw::Status {
+  window_op("restore", call, out_token)
+}
+
+unsafe extern "C" fn window_set(
+  _env: *mut Env,
+  _caller: *const raw::Caller,
+  _window_id: i64,
+  bounds: *const raw::Rect,
+  title: *const raw::Str,
+  shape: u32,
+  shape_have: u32,
+  call: *const raw::Call,
+  out_token: *mut raw::CallToken,
+) -> raw::Status {
+  let mut state = lock_state();
+  state.set_shape = (shape, shape_have);
+  if !bounds.is_null() {
+    // SAFETY: the plugin lends the rectangle for the call.
+    let rect = unsafe { *bounds };
+    state.set_bounds = (rect.x, rect.y, rect.width, rect.height);
+  } else {
+    state.set_bounds = (0, 0, 0, 0);
+  }
+  if !title.is_null() {
+    // SAFETY: the plugin lends the bytes of the text for the call.
+    let text = unsafe { *title };
+    if !text.data.is_null() {
+      let bytes = unsafe { from_raw_parts(text.data.cast::<u8>(), text.len) };
+      state.title = String::from_utf8_lossy(bytes).into_owned();
+    }
+  }
+  drop(state);
+  window_op("set", call, out_token)
 }
 
 unsafe extern "C" fn window_on(
@@ -2889,9 +3138,9 @@ fn drop_subscription(id: u64) {
   }
 }
 
-/// Delivers one event to the subscription `id`, as the UI thread of the host
-/// does on the thread of the context.
-fn deliver_event(id: u64) {
+/// Delivers one event of `kind` to the subscription `id`, as the UI thread of
+/// the host does on the thread of the context.
+fn deliver_event_kind(id: u64, kind: raw::EventKind) {
   let (cb, data, active) = {
     let state = lock_state();
     let Some(sub) = state.sub_li.iter().flatten().find(|sub| sub.id == id) else {
@@ -2904,13 +3153,18 @@ fn deliver_event(id: u64) {
   }
   if let Some(cb) = cb {
     let event = raw::Event {
-      kind: raw::EVENT_SHOWN,
+      kind,
       window_id: 1,
       generation: 1,
       state: raw::WindowState::default(),
     };
     unsafe { cb(env(), data as *mut c_void, &event) };
   }
+}
+
+/// Delivers one shown event to the subscription `id`.
+fn deliver_event(id: u64) {
+  deliver_event_kind(id, raw::EVENT_SHOWN);
 }
 
 /// The tokens of the calls the UI thread has not completed yet.
@@ -2946,6 +3200,13 @@ fn reset_window() {
   state.next_call_id = 0;
   state.next_sub_id = 0;
   state.next_error = None;
+  state.title.clear();
+  state.set_bounds = (0, 0, 0, 0);
+  state.set_shape = (0, 0);
+  state.create_mode = 0;
+  state.create_show = 0;
+  state.create_center = 0;
+  state.create_parent = 0;
 }
 
 /// The slot of a wrapper object, as an argument of `TAG_RES`.
@@ -3143,6 +3404,23 @@ fn from_slot(slot: &Slot) -> Value {
   }
 }
 
+/// The isolate of a fast call of the tests: `fast_env_of` answers the env of
+/// the call for it alone, and none for any other, as a host with no context
+/// on the isolate does.
+fn fast_isolate() -> *mut c_void {
+  (usize::MAX - 7) as *mut c_void
+}
+
+/// The env of the context of a fast call (0307), as the host of the tests
+/// answers it.
+unsafe extern "C" fn fast_env_of(isolate: *mut c_void) -> *mut Env {
+  if isolate == fast_isolate() {
+    env()
+  } else {
+    ptr::null_mut()
+  }
+}
+
 /// The table of the host of the tests, installed once for the process.
 fn install() -> &'static Host {
   static HOST: OnceLock<&'static Host> = OnceLock::new();
@@ -3199,12 +3477,20 @@ fn install() -> &'static Host {
       ui_post: Some(ui_post),
       call_take: Some(call_take),
       call_cancel: Some(call_cancel),
+      window_title_get: Some(window_title_get),
+      window_title_set: Some(window_title_set),
+      window_focus: Some(window_focus),
+      window_minimize: Some(window_minimize),
+      window_maximize: Some(window_maximize),
+      window_restore: Some(window_restore),
+      window_set: Some(window_set),
       value_call: Some(value_call),
       channel_new: Some(channel_new),
       channel_call: Some(channel_call),
       channel_emit: Some(channel_emit),
       channel_drop: Some(channel_drop),
       add_method: Some(add_method),
+      fast_env_of: Some(fast_env_of),
     };
     let live = Box::into_raw(Box::new(FakeLive {
       refs: AtomicUsize::new(1),
@@ -3691,12 +3977,27 @@ fn the_plugin_fills_its_table_and_registers_its_functions() {
       "who",
       "cap_bits",
       "open_window",
+      "open_shaped_window",
       "show_and_bounds",
+      "window_title",
+      "set_title",
+      "window_focus",
+      "window_minimize",
+      "window_maximize",
+      "window_restore",
+      "window_set",
       "ui_sum",
       "watch",
       "unwatch",
       "async_panic",
       "async_panic_tojs",
+      "fast_h",
+      "fast_len",
+      "fast_narrow",
+      "fast_void",
+      "fast_fail",
+      "fast_boom",
+      "fast_assert",
     ]
   );
   // The life of a context: the plugin takes one, and hears its end.
@@ -5628,4 +5929,343 @@ fn the_message_and_code_of_the_host_reach_the_error() {
     }
     Promise::Pending | Promise::Resolved(_) => panic!("the promise rejected"),
   }
+}
+
+#[test]
+fn the_title_of_a_window_round_trips_through_the_message() {
+  let _serial = serial();
+  install();
+  reset_window();
+  // The read answers the message of the result, which the host of the test
+  // fills with the text the text operations wrote.
+  let promise = call_future(&api::__WEB0_FN_WINDOW_TITLE, &[i64_slot(5)]);
+  assert_eq!(take_ops(), ["title_get"]);
+  complete_call(pending_token(), raw::OK);
+  poll_wakes();
+  match promise_at(promise.at) {
+    Promise::Resolved(settled) => assert_eq!(settled.u32(), 0),
+    Promise::Pending | Promise::Rejected(_) => panic!("the promise resolved"),
+  }
+  // The write carries its text, and the read after it answers it back.
+  let promise = call_future(&api::__WEB0_FN_SET_TITLE, &[i64_slot(5), str_slot("pet")]);
+  assert_eq!(take_ops(), ["title_set"]);
+  assert_eq!(lock_state().title, "pet");
+  complete_call(pending_token(), raw::OK);
+  poll_wakes();
+  assert!(matches!(promise_at(promise.at), Promise::Resolved(_)));
+  let promise = call_future(&api::__WEB0_FN_WINDOW_TITLE, &[i64_slot(5)]);
+  complete_call(pending_token(), raw::OK);
+  poll_wakes();
+  match promise_at(promise.at) {
+    Promise::Resolved(settled) => assert_eq!(settled.u32(), 3),
+    Promise::Pending | Promise::Rejected(_) => panic!("the promise resolved"),
+  }
+}
+
+#[test]
+fn the_window_operations_of_1303_map_to_their_calls() {
+  let _serial = serial();
+  install();
+  reset_window();
+  for (fn_at, op) in [
+    (&api::__WEB0_FN_WINDOW_FOCUS, "focus"),
+    (&api::__WEB0_FN_WINDOW_MINIMIZE, "minimize"),
+    (&api::__WEB0_FN_WINDOW_MAXIMIZE, "maximize"),
+    (&api::__WEB0_FN_WINDOW_RESTORE, "restore"),
+  ] {
+    let promise = call_future(fn_at, &[i64_slot(5)]);
+    assert_eq!(take_ops(), [op], "{op}");
+    complete_call(pending_token(), raw::OK);
+    poll_wakes();
+    assert!(
+      matches!(promise_at(promise.at), Promise::Resolved(_)),
+      "{op}"
+    );
+  }
+}
+
+#[test]
+fn window_set_sends_the_bounds_the_title_and_the_shape() {
+  let _serial = serial();
+  install();
+  reset_window();
+  let promise = call_future(&api::__WEB0_FN_WINDOW_SET, &[i64_slot(5)]);
+  assert_eq!(take_ops(), ["set"]);
+  let state = lock_state();
+  assert_eq!(state.set_bounds, (3, 4, 500, 400));
+  assert_eq!(
+    state.set_shape,
+    (raw::SHAPE_TRANSPARENT, raw::SHAPE_TRANSPARENT)
+  );
+  assert_eq!(state.title, "pet");
+  drop(state);
+  complete_call(pending_token(), raw::OK);
+  poll_wakes();
+  assert!(matches!(promise_at(promise.at), Promise::Resolved(_)));
+}
+
+#[test]
+fn the_create_ask_carries_the_shape_of_1303() {
+  let _serial = serial();
+  install();
+  reset_window();
+  let promise = call_future(&api::__WEB0_FN_OPEN_SHAPED_WINDOW, &[]);
+  assert_eq!(take_ops(), ["create"]);
+  let state = lock_state();
+  assert_eq!(state.create_mode, raw::MODE_PET);
+  assert_eq!(state.create_show, 0);
+  assert_eq!(state.create_center, 1);
+  assert_eq!(state.create_parent, 0);
+  drop(state);
+  complete_call(pending_token(), raw::OK);
+  poll_wakes();
+  assert!(matches!(promise_at(promise.at), Promise::Resolved(_)));
+}
+
+#[test]
+fn a_refused_call_of_1303_maps_like_the_ones_of_1302() {
+  let _serial = serial();
+  install();
+  reset_window();
+  lock_state().next_error = Some(raw::ERR_UNSUPPORTED);
+  let promise = call_future(&api::__WEB0_FN_WINDOW_FOCUS, &[i64_slot(5)]);
+  match promise_at(promise.at) {
+    Promise::Rejected(thrown) => {
+      assert_eq!(thrown.message, "the platform cannot do that");
+    }
+    Promise::Pending | Promise::Resolved(_) => panic!("the promise rejected"),
+  }
+}
+
+#[test]
+fn the_events_of_1303_reach_a_subscription() {
+  let _serial = serial();
+  install();
+  reset_window();
+  let (status, ret) = call(&api::__WEB0_FN_WATCH, &[i64_slot(5)]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  let sub = unsafe { ret.u.u64 };
+  for (kind, name) in [
+    (raw::EVENT_READY, "ready"),
+    (raw::EVENT_TITLE, "title"),
+    (raw::EVENT_UNRESPONSIVE, "unresponsive"),
+    (raw::EVENT_CLOSE, "close"),
+  ] {
+    deliver_event_kind(sub, kind);
+    assert_eq!(api::WATCHED.load(Ordering::SeqCst), 1, "{name}");
+    assert_eq!(api::LAST_KIND.load(Ordering::SeqCst), kind, "{name}");
+    // The counter of the test starts over per delivery.
+    let (status, _) = call(&api::__WEB0_FN_WATCH, &[i64_slot(5)]);
+    assert_eq!(status, raw::OK);
+  }
+}
+
+#[test]
+fn a_host_of_0x00010007_answers_abi_to_the_windows_of_1303() {
+  let _serial = serial();
+  let full = install();
+  register();
+  reset_window();
+  // The table of 0x00010007 ends at the callbacks and the channels: the
+  // operations of 1303 were appended after them.
+  let end = raw::field_end::<raw::AddMethod>(offset_of!(Host, add_method));
+  let mut words = vec![0u64; end / size_of::<u64>()].into_boxed_slice();
+  // SAFETY: the allocation holds `end` bytes of the table of the tests.
+  unsafe {
+    ptr::copy_nonoverlapping(
+      (full as *const Host).cast::<u8>(),
+      words.as_mut_ptr().cast::<u8>(),
+      end,
+    );
+    let short = words.as_mut_ptr().cast::<Host>();
+    (*short).abi_version = 0x0001_0007;
+    (*short).struct_size = end as u32;
+  }
+  let short = words.as_mut_ptr().cast::<Host>();
+  // SAFETY: the tests run one at a time, and the guard puts the table back.
+  let old = unsafe { swap_host(short) };
+  struct Restore(*const Host);
+  impl Drop for Restore {
+    fn drop(&mut self) {
+      // SAFETY: the table of the tests is the one that was there before.
+      unsafe { swap_host(self.0) };
+    }
+  }
+  let _restore = Restore(old);
+  let promise = call_future(&api::__WEB0_FN_WINDOW_FOCUS, &[i64_slot(5)]);
+  match promise_at(promise.at) {
+    Promise::Rejected(thrown) => {
+      assert_eq!(
+        thrown.message,
+        "the plugin and this client do not share an ABI"
+      );
+    }
+    Promise::Pending | Promise::Resolved(_) => panic!("the promise rejected"),
+  }
+}
+
+// The fast call of 0307: the entries the tests call directly, with the
+// options of the call that the host of the tests answers.
+
+/// The options of one fast call of the tests, naming `isolate`.
+fn fast_opts(isolate: *mut c_void) -> raw::FastApiCallbackOptions {
+  raw::FastApiCallbackOptions {
+    isolate,
+    data: ptr::null_mut(),
+  }
+}
+
+#[test]
+fn a_fast_entry_answers_the_call() {
+  let _serial = serial();
+  install();
+  register();
+  let mut opts = fast_opts(fast_isolate());
+  // SAFETY: the options name the isolate of a context of the tests.
+  let got = unsafe { api::__web0_fast_fast_h(ptr::null(), 2, 40, &mut opts) };
+  assert_eq!(got, 42);
+  // The receiver of the call is read by none, and the answer crosses as the
+  // scalar of the tag.
+  let got = unsafe { api::__web0_fast_fast_assert(ptr::null(), 7, &mut opts) };
+  assert_eq!(got, 7);
+  // SAFETY: the options name the isolate of a context of the tests.
+  unsafe { api::__web0_fast_fast_void(ptr::null(), 3, &mut opts) };
+}
+
+#[test]
+fn a_fast_call_allocates_nothing_on_its_way() {
+  let _serial = serial();
+  install();
+  register();
+  let mut opts = fast_opts(fast_isolate());
+  // The thread locals of the entry go up once: a second call reads them only.
+  // SAFETY: the options name the isolate of a context of the tests.
+  unsafe { api::__web0_fast_fast_h(ptr::null(), 1, 1, &mut opts) };
+  let (_, allocations) = count_allocations(|| {
+    // SAFETY: the options name the isolate of a context of the tests.
+    unsafe { api::__web0_fast_fast_h(ptr::null(), 2, 40, &mut opts) }
+  });
+  assert_eq!(allocations, 0);
+}
+
+#[test]
+fn the_text_of_a_fast_call_is_read_where_it_is() {
+  let _serial = serial();
+  install();
+  register();
+  let mut opts = fast_opts(fast_isolate());
+  let text = b"hello";
+  let string = raw::FastOneByteString {
+    data: text.as_ptr(),
+    len: u32::try_from(text.len()).expect("a length"),
+  };
+  // SAFETY: the string names the bytes of the test, which live for the call.
+  let got = unsafe { api::__web0_fast_fast_len(ptr::null(), &string, &mut opts) };
+  assert_eq!(got, 5);
+  // An empty string crosses with no bytes at all.
+  let empty = raw::FastOneByteString {
+    data: ptr::null(),
+    len: 0,
+  };
+  // SAFETY: the string names no bytes, and the length says so.
+  let got = unsafe { api::__web0_fast_fast_len(ptr::null(), &empty, &mut opts) };
+  assert_eq!(got, 0);
+}
+
+#[test]
+fn a_text_that_is_no_utf8_throws_and_answers_the_default() {
+  let _serial = serial();
+  install();
+  register();
+  let mut opts = fast_opts(fast_isolate());
+  let bytes = [0xffu8, 0xfe];
+  let string = raw::FastOneByteString {
+    data: bytes.as_ptr(),
+    len: u32::try_from(bytes.len()).expect("a length"),
+  };
+  // SAFETY: the string names the bytes of the test.
+  let got = unsafe { api::__web0_fast_fast_len(ptr::null(), &string, &mut opts) };
+  assert_eq!(got, 0);
+  let thrown = thrown();
+  assert_eq!(thrown.kind, raw::ERR_KIND_ERROR);
+  assert_eq!(
+    thrown.message,
+    "fast_len: the argument \"text\" the string is not UTF-8"
+  );
+}
+
+#[test]
+fn a_narrow_argument_is_ranged_on_the_fast_path() {
+  let _serial = serial();
+  install();
+  register();
+  let mut opts = fast_opts(fast_isolate());
+  // SAFETY: the wide value of the call is ranged in the entry.
+  let got = unsafe { api::__web0_fast_fast_narrow(ptr::null(), 7, &mut opts) };
+  assert_eq!(got, 7);
+  // A value past the range of i8 throws, and the entry answers the default.
+  let got = unsafe { api::__web0_fast_fast_narrow(ptr::null(), 300, &mut opts) };
+  assert_eq!(got, 0);
+  let thrown = thrown();
+  assert_eq!(thrown.kind, raw::ERR_KIND_RANGE);
+  assert_eq!(
+    thrown.message,
+    "fast_narrow: the argument \"v\" the number is out of the range of i8"
+  );
+}
+
+#[test]
+fn an_error_of_a_fast_call_answers_the_default_and_throws() {
+  let _serial = serial();
+  install();
+  register();
+  let mut opts = fast_opts(fast_isolate());
+  // SAFETY: the options name the isolate of a context of the tests.
+  let got = unsafe { api::__web0_fast_fast_fail(ptr::null(), 9, &mut opts) };
+  assert_eq!(got, 0);
+  let thrown = thrown();
+  assert_eq!(thrown.kind, raw::ERR_KIND_ERROR);
+  assert_eq!(thrown.message, "the fast call fails: 9");
+}
+
+#[test]
+fn a_panic_of_a_fast_call_answers_the_default_and_throws() {
+  let _serial = serial();
+  install();
+  register();
+  let mut opts = fast_opts(fast_isolate());
+  // SAFETY: the options name the isolate of a context of the tests.
+  let got = unsafe { api::__web0_fast_fast_boom(ptr::null(), 1, &mut opts) };
+  assert_eq!(got, 0);
+  assert_eq!(thrown().message, "the plugin panicked");
+}
+
+#[test]
+fn a_fast_call_without_a_context_answers_the_default_and_throws_nothing() {
+  let _serial = serial();
+  install();
+  register();
+  // The isolate of the call names no context of the tests, as the isolate of
+  // the main script names none that imported the plugin.
+  let mut opts = fast_opts(ptr::null_mut());
+  lock_state().thrown = None;
+  // SAFETY: the options name no context, which the entry reads only.
+  let got = unsafe { api::__web0_fast_fast_h(ptr::null(), 1, 2, &mut opts) };
+  assert_eq!(got, 0);
+  // No exception went out: there was no env to throw from.
+  assert!(lock_state().thrown.is_none());
+}
+
+#[test]
+fn the_descriptors_carry_the_fast_entry_of_the_signatures() {
+  let _serial = serial();
+  install();
+  // A signature the fast call takes carries the entry; one of the host does
+  // not.
+  assert!(!api::__WEB0_FN_FAST_H.fast_entry.is_null());
+  assert!(!api::__WEB0_FN_FAST_ASSERT.fast_entry.is_null());
+  assert!(api::__WEB0_FN_GREET.fast_entry.is_null());
+  // A function without arguments has the receiver and the options alone, and
+  // stays on the slow path.
+  assert!(api::__WEB0_FN_FAIL.fast_entry.is_null());
 }

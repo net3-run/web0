@@ -11,8 +11,10 @@ use core::{
 };
 
 /// The ABI this crate was built against: the major version sits in the high
-/// half, the minor one in the low half.
-pub const ABI_VERSION: u32 = 0x0001_0007;
+/// half, the minor one in the low half. 0x00010009 appends the fast call of
+/// 0307: the tail of a function descriptor and the last entry of the host
+/// table.
+pub const ABI_VERSION: u32 = 0x0001_0009;
 
 /// The result of a call across the boundary.
 pub type Status = i32;
@@ -180,6 +182,31 @@ pub struct Slot {
 pub type Entry =
   unsafe extern "C" fn(env: *mut Env, arg_li: *const Slot, argc: u32, ret: *mut Slot) -> Status;
 
+/// The fast entry of 0307, where the signature allows one: the truth of its
+/// signature is in the tags of the descriptor. The receiver of the call comes
+/// first, then one argument per tag of `arg_tag_li` (a pointer to a one byte
+/// string where the tag is [TAG_STR]), and the options of the fast call last.
+pub type FastEntry = *mut c_void;
+
+/// The one byte string of a fast call, as V8 hands it over: the bytes are
+/// UTF-8 and live for the call, on the stack of the caller.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FastOneByteString {
+  pub data: *const u8,
+  pub len: u32,
+}
+
+/// The options of a fast call, as V8 hands them over: the isolate the call
+/// runs on, and the data of the template behind it, which the entry reads
+/// through the host alone. Only the isolate is read from Rust.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FastApiCallbackOptions {
+  pub isolate: *mut c_void,
+  pub data: *mut c_void,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FnDesc {
@@ -196,6 +223,9 @@ pub struct FnDesc {
   /// `argc` names, one per parameter: UTF-8 C strings, `None` where the
   /// plugin names none.
   pub arg_name_li: *const *const c_char,
+  /// The fast entry of 0307, null where the signature allows none. A side
+  /// reads it once the struct is long enough to hold it.
+  pub fast_entry: FastEntry,
 }
 
 // SAFETY: a descriptor is plain data; a shared reference only reads it, and
@@ -417,6 +447,8 @@ pub const SHAPE_RESIZABLE: u32 = 1 << 4;
 pub const SHAPE_DECORATED: u32 = 1 << 5;
 pub const SHAPE_ACCEPT_EVENTS: u32 = 1 << 6;
 pub const SHAPE_FORWARD_MOUSE: u32 = 1 << 7;
+/// The window takes the keyboard focus.
+pub const SHAPE_FOCUSABLE: u32 = 1 << 8;
 
 /// The trust of a window.
 pub type Trust = i32;
@@ -431,6 +463,26 @@ pub const NAV_EXTERNAL: Nav = 0;
 pub const NAV_DENY: Nav = 1;
 pub const NAV_ALLOW: Nav = 2;
 
+/// The preset of `open`: one number stands for a combination of the shape
+/// bits, and a switch the caller wrote overrides the bit of the preset (1303).
+pub type Mode = i32;
+
+pub const MODE_NORMAL: Mode = 0;
+pub const MODE_FRAMELESS: Mode = 1;
+pub const MODE_TRANSPARENT: Mode = 2;
+pub const MODE_TOOL: Mode = 3;
+pub const MODE_PET: Mode = 4;
+pub const MODE_FULLSCREEN: Mode = 5;
+
+/// What `window_create` asks for. The fields behind `cap` came with
+/// 0x00010008: a host of an older minor reads none of them, and a side reads
+/// one once the struct of the other side is long enough to hold it. A side of
+/// `min_*`/`max_*` of 0 or less keeps the default; `center` puts the window in
+/// the middle of the screen, which is the default, unless `x` and `y` say
+/// where the content origin goes; `background` packs 0xRRGGBBAA, where
+/// `has_background` says the caller wrote one; `show` of 0 keeps the window
+/// off the screen until `ready`; `parent` is the id of the window this one
+/// belongs above, 0 for none.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WindowOptions {
@@ -443,6 +495,21 @@ pub struct WindowOptions {
   pub shape: u32,
   pub shape_have: u32,
   pub cap: u32,
+  // Since 0x00010008.
+  pub mode: Mode,
+  pub min_width: i32,
+  pub min_height: i32,
+  pub max_width: i32,
+  pub max_height: i32,
+  pub x: i32,
+  pub y: i32,
+  pub center: i32,
+  pub title: Str,
+  pub background: u32,
+  pub has_background: i32,
+  pub skip_taskbar: i32,
+  pub show: i32,
+  pub parent: i64,
 }
 
 /// The bits of the capabilities of the platform.
@@ -459,7 +526,8 @@ pub const WINCAP_TRAY: u32 = 1 << 9;
 pub const WINCAP_LIVE_SHAPE: u32 = 1 << 10;
 pub const WINCAP_SHOW_HIDE: u32 = 1 << 11;
 
-/// The kind of a window event.
+/// The kind of a window event. The kinds behind [EVENT_HIDDEN] came with
+/// 0x00010008; a host of an older minor refuses a mask that names one.
 pub type EventKind = i32;
 
 pub const EVENT_MOVED: EventKind = 0;
@@ -469,9 +537,18 @@ pub const EVENT_BLURRED: EventKind = 3;
 pub const EVENT_CLOSED: EventKind = 4;
 pub const EVENT_SHOWN: EventKind = 5;
 pub const EVENT_HIDDEN: EventKind = 6;
+/// The first document of the window finished loading.
+pub const EVENT_READY: EventKind = 7;
+/// The window was asked to close; a subscriber of a builtin module may
+/// prevent it.
+pub const EVENT_CLOSE: EventKind = 8;
+/// The text of the title bar changed.
+pub const EVENT_TITLE: EventKind = 9;
+/// The page of the window stopped answering.
+pub const EVENT_UNRESPONSIVE: EventKind = 10;
 
 /// Every kind of this ABI, as the mask of `window_on`.
-pub const EVENT_ALL: u32 = 0x7f;
+pub const EVENT_ALL: u32 = 0x7ff;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -622,6 +699,70 @@ pub type CallTake =
 /// The host lets a call go.
 pub type CallCancel = unsafe extern "C" fn(env: *mut Env, token: CallToken);
 
+/// The window operations of 0x00010008 (1303), appended after the callbacks of
+/// 0x00010007. What a call answers rides in the result: the text of
+/// [WindowTitleGet] is the `message` of it, borrowed for the `call_take` call
+/// alone.
+pub type WindowTitleGet = unsafe extern "C" fn(
+  env: *mut Env,
+  caller: *const Caller,
+  window_id: i64,
+  call: *const Call,
+  out_token: *mut CallToken,
+) -> Status;
+pub type WindowTitleSet = unsafe extern "C" fn(
+  env: *mut Env,
+  caller: *const Caller,
+  window_id: i64,
+  title: Str,
+  call: *const Call,
+  out_token: *mut CallToken,
+) -> Status;
+pub type WindowFocus = unsafe extern "C" fn(
+  env: *mut Env,
+  caller: *const Caller,
+  window_id: i64,
+  call: *const Call,
+  out_token: *mut CallToken,
+) -> Status;
+pub type WindowMinimize = unsafe extern "C" fn(
+  env: *mut Env,
+  caller: *const Caller,
+  window_id: i64,
+  call: *const Call,
+  out_token: *mut CallToken,
+) -> Status;
+pub type WindowMaximize = unsafe extern "C" fn(
+  env: *mut Env,
+  caller: *const Caller,
+  window_id: i64,
+  call: *const Call,
+  out_token: *mut CallToken,
+) -> Status;
+pub type WindowRestore = unsafe extern "C" fn(
+  env: *mut Env,
+  caller: *const Caller,
+  window_id: i64,
+  call: *const Call,
+  out_token: *mut CallToken,
+) -> Status;
+/// One round trip that changes what it names and leaves the rest alone: a null
+/// `bounds` keeps the content area, a `title` with a null `data` keeps the
+/// text, and a `shape_have` of 0 keeps the shape. The shape bits ask for the
+/// `win:shape` capability next to `win:write`; a caller that lacks either has
+/// the whole call refused.
+pub type WindowSet = unsafe extern "C" fn(
+  env: *mut Env,
+  caller: *const Caller,
+  window_id: i64,
+  bounds: *const Rect,
+  title: *const Str,
+  shape: u32,
+  shape_have: u32,
+  call: *const Call,
+  out_token: *mut CallToken,
+) -> Status;
+
 /// Registration: the host takes one function descriptor.
 pub type AddFn = unsafe extern "C" fn(host: *const Host, desc: *const FnDesc) -> Status;
 /// Registration: the host takes one resource type descriptor.
@@ -662,6 +803,11 @@ pub type Register = unsafe extern "C" fn(host: *const Host) -> Status;
 pub type ContextFn = unsafe extern "C" fn(env: *mut Env) -> Status;
 /// A JS context is going away on its own thread.
 pub type Release = unsafe extern "C" fn(env: *mut Env);
+
+/// The host maps the isolate of a fast call to the env of the context that
+/// lives there, null where none does (0307). The reads of it touch no handle
+/// and no heap of V8, which the fast call forbids.
+pub type FastEnvOf = unsafe extern "C" fn(isolate: *mut c_void) -> *mut Env;
 
 /// The host takes a box of the type and makes the wrapper object of it.
 pub type OwnNew = unsafe extern "C" fn(
@@ -822,6 +968,19 @@ pub struct Host {
   pub channel_emit: Option<ChannelEmit>,
   pub channel_drop: Option<ChannelDrop>,
   pub add_method: Option<AddMethod>,
+  /// The window operations of 0x00010008 (1303). A table that ends before
+  /// them answers [ERR_ABI] to every one, and the groups above work as they
+  /// did.
+  pub window_title_get: Option<WindowTitleGet>,
+  pub window_title_set: Option<WindowTitleSet>,
+  pub window_focus: Option<WindowFocus>,
+  pub window_minimize: Option<WindowMinimize>,
+  pub window_maximize: Option<WindowMaximize>,
+  pub window_restore: Option<WindowRestore>,
+  pub window_set: Option<WindowSet>,
+  /// The fast call, appended after the windows (0307). A table that ends
+  /// before it carries no fast entry, and the groups above work as they did.
+  pub fast_env_of: Option<FastEnvOf>,
 }
 
 /// What a plugin is. The host zeroes the struct and writes into
@@ -913,17 +1072,19 @@ pub fn host_check(host: &Host) -> Status {
 }
 
 /// [OK] when the table of the host carries the window group: the identity, the
-/// capabilities, every window operation and the two calls of a token. A table
-/// that ends at [host_check] is still a host this side talks to, with the
-/// groups above alone.
+/// capabilities, every window operation and the two calls of a token, and the
+/// operations of 0x00010008 (1303) behind them. A table that ends at
+/// [host_check] is still a host this side talks to, with the groups above
+/// alone.
 pub fn window_check(host: &Host) -> Status {
   // The group is one: the table must carry it through its last entry. A table
   // that ends at `spawn_blocking` is the one of 0x00010005, and every window
-  // call of it answers ERR_ABI.
+  // call of it answers ERR_ABI; the one of 0x00010007 ends at `call_cancel`,
+  // and the operations of 1303 answer ERR_ABI on it.
   let status = abi_check(
     host.abi_version,
     host.struct_size,
-    field_end::<CallCancel>(offset_of!(Host, call_cancel)),
+    field_end::<WindowSet>(offset_of!(Host, window_set)),
   );
   if status != OK {
     return status;
@@ -946,6 +1107,13 @@ pub fn window_check(host: &Host) -> Status {
     host.ui_post.is_some(),
     host.call_take.is_some(),
     host.call_cancel.is_some(),
+    host.window_title_get.is_some(),
+    host.window_title_set.is_some(),
+    host.window_focus.is_some(),
+    host.window_minimize.is_some(),
+    host.window_maximize.is_some(),
+    host.window_restore.is_some(),
+    host.window_set.is_some(),
   ];
   if !present.iter().all(|entry| *entry) {
     return ERR_ARG;

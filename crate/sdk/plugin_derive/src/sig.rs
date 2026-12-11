@@ -417,7 +417,10 @@ pub fn type_text(ty: &Type) -> String {
       space = true;
       continue;
     }
-    let attach_left = matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | ',' | ':' | '&' | '\'');
+    let attach_left = matches!(
+      c,
+      '<' | '>' | '(' | ')' | '[' | ']' | ',' | ':' | '&' | '\''
+    );
     let attach_right = out
       .chars()
       .last()

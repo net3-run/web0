@@ -183,7 +183,8 @@ pub struct Manifest {
 }
 
 /// The largest margin that leaves the icon a side: at half the side the
-/// margins meet in the middle.
+/// margins meet in the middle. The same bound as `PAD_MAX` in
+/// `crate/tool/icon/src/svg.rs`, which this check has to stay in step with.
 const PAD_MAX: f32 = 0.5;
 
 impl Manifest {
@@ -203,11 +204,13 @@ impl Manifest {
   pub fn check(&self, target: Target) -> Result<()> {
     build_key::check(target, self.feature_li())?;
     let [x, y, w, h] = self.icon_crop;
+    // A box computed out of the drawing can end a rounding step past the
+    // edge: the same margin `Look::new` in `web0_icon` allows.
     if [x, y, w, h].iter().any(|v| !(0.0..=1.0).contains(v))
       || w <= 0.0
       || h <= 0.0
-      || x + w > 1.0
-      || y + h > 1.0
+      || x + w > 1.0 + f32::EPSILON
+      || y + h > 1.0 + f32::EPSILON
     {
       return Err(Error::Crop(self.icon_crop));
     }
@@ -220,9 +223,15 @@ impl Manifest {
     Ok(())
   }
 
-  /// The key of the engine build the app needs on a target.
+  /// The key of the engine build the app needs on a target: the set of the
+  /// manifest closed over the table first, a preset its members and a
+  /// feature what it implies, the names of the presets out of the digest.
   pub fn build_key(&self, target: Target) -> Result<String> {
-    build_key::build_key(&self.engine_ver, target, self.feature_li())
+    build_key::build_key(
+      &self.engine_ver,
+      target,
+      build_key::name_li(build_key::close(self.feature_li())?),
+    )
   }
 }
 

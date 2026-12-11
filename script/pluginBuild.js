@@ -176,22 +176,30 @@ export const targetOs = (triple) =>
     const package_li = data.packages ?? [],
       target_dir = data.target_directory
     if (!target_dir) return ''
-    const profile = plan[PLAN_RELEASE] ? 'release' : 'debug',
-      dir = plan[PLAN_TARGET]
-        ? join(target_dir, plan[PLAN_TARGET], profile)
-        : join(target_dir, profile),
-      // The lib name of the package, which differs from the module name of
-      // the page.
-      lib = package_li
-        .flatMap((pkg) => pkg.targets ?? [])
-        .filter((target) => (target.kind ?? []).includes('cdylib'))
-        .find((target) => target.name)?.name
+    // The lib name of the package, which differs from the module name of
+    // the page.
+    const lib = package_li
+      .flatMap((pkg) => pkg.targets ?? [])
+      .filter((target) => (target.kind ?? []).includes('cdylib'))
+      .find((target) => target.name)?.name
     if (!lib) return ''
+    const profile = plan[PLAN_RELEASE] ? 'release' : 'debug',
+      file =
+        plan[PLAN_OS] === 'win'
+          ? lib + '.dll'
+          : 'lib' + lib + '.' + (plan[PLAN_OS] === 'mac' ? 'dylib' : 'so'),
+      // A cross build puts the artifact under `target/<triple>/<profile>`,
+      // a host build under `target/<profile>`; older cargo laid a cross
+      // build out flat, so both candidates stay in the search.
+      dir_li = plan[PLAN_TARGET]
+        ? [
+            join(target_dir, plan[PLAN_TARGET], profile),
+            join(target_dir, profile)
+          ]
+        : [join(target_dir, profile)]
     return join(
-      dir,
-      plan[PLAN_OS] === 'win'
-        ? lib + '.dll'
-        : 'lib' + lib + '.' + (plan[PLAN_OS] === 'mac' ? 'dylib' : 'so')
+      dir_li.find((d) => existsSync(join(d, file))) ?? dir_li[0],
+      file
     )
   }
 

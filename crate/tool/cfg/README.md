@@ -65,12 +65,13 @@ assert_eq!(set.len(), 6);
 <内核版本>-<目标三元组>-<sha256 前 12 位>
 ```
 
-散列只取清单里写出来的特性名，去重排序后用逗号连接；预设不展开也不参与散列，`macos-private-api` 同样不参与。
+散列取闭合后的成员名：预设展开成它的成员、特性带上它蕴含的，去重排序后用逗号连接。预设名本身与 `macos-private-api` 不进散列。
 
 ```rust
-use web0_cfg::{build_key::build_key, target::Target};
+use web0_cfg::{manifest::Manifest, target::Target};
 
-let key = build_key("161.0.8207.0", Target::MacArm64, ["preset-minimal", "webgl"])?;
+let app = Manifest::parse(text)?;
+let key = app.build_key(Target::MacArm64)?;
 assert!(key.starts_with("161.0.8207.0-aarch64-apple-darwin-"));
 ```
 
@@ -94,7 +95,7 @@ app.check(Target::IosArm64)?;        // 特性、裁剪框都在规则内
 - `id`：反向域名，Apple 上是 bundle id，Android 上是 application id。
 - `version`：版本号。
 - `ui_dir`：前端页面目录，默认 `ui`。
-- `start`：入口，相对 `ui_dir`，是启动脚本或页面，默认 `main.js`。
+- `start`：入口，相对 `ui_dir`，是启动脚本（`.js` 或 `.mjs`），默认 `main.js`。
 - `link_mode`：`dylib`、`static` 或 `rebuild`，默认 `dylib`。
 
 引擎与裁剪：

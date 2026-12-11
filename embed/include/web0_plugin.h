@@ -37,7 +37,9 @@ extern "C" {
 // and refuses the other side when the major version differs. A minor version
 // differs in what was appended, never in what was there.
 
-#define WEB0_PL_ABI_VERSION 0x00010007u
+// 0x00010009 appends the fast call of 0307: the tail of a function descriptor
+// and the last entry of the host table.
+#define WEB0_PL_ABI_VERSION 0x00010009u
 #define WEB0_PL_ABI_MAJOR(version) ((uint32_t)(version) >> 16)
 #define WEB0_PL_ABI_MINOR(version) ((uint32_t)(version) & 0xffffu)
 // The offset behind a field: the length a struct needs to hold it.
@@ -237,6 +239,14 @@ typedef struct web0_pl_fn_desc_t {
   // strings, used in the message of a TypeError. NULL where the plugin names
   // none.
   const char* const* arg_name_li;
+  // The fast entry of 0307, where the signature allows one, else NULL. The
+  // truth of its signature is in the tags: the receiver of the call first,
+  // then one argument per tag of `arg_tag_li` (a pointer to a one byte string
+  // where the tag is WEB0_PL_TAG_STR), and the options of the fast call last.
+  // A side reads it once the struct is long enough to hold it:
+  //
+  //   WEB0_PL_FIELD_END(web0_pl_fn_desc_t, fast_entry) <= desc->struct_size
+  void* fast_entry;
 } web0_pl_fn_desc_t;
 
 // An opaque resource type of a plugin: Rust owns the state, V8 owns the
@@ -369,6 +379,14 @@ typedef web0_pl_status_t (*web0_pl_channel_emit_t)(
 // with one drop, and the function goes with the channel. An id the process does
 // not hold is a no-op.
 typedef void (*web0_pl_channel_drop_t)(uint64_t id);
+
+// The fast call (0307). A fast entry runs without the host in between, so it
+// reads the env of its context through this one call: the host maps the
+// isolate the options of the call name to the env of the context that lives
+// there, and answers NULL where none does. The reads touch no handle and no
+// heap of V8, which the fast call forbids. NULL in a table that ends at the
+// window operations, and no fast entry is registered with a template then.
+typedef web0_pl_env_t (*web0_pl_fast_env_of_t)(void* isolate);
 
 struct web0_pl_host_t;
 typedef struct web0_pl_host_t web0_pl_host_t;
@@ -708,6 +726,28 @@ typedef struct web0_pl_result_t {
 #define WEB0_PL_SHAPE_DECORATED (1u << 5)
 #define WEB0_PL_SHAPE_ACCEPT_EVENTS (1u << 6)
 #define WEB0_PL_SHAPE_FORWARD_MOUSE (1u << 7)
+// The window takes the keyboard focus. A window that cannot stays out of the
+// key chain of the system (1303).
+#define WEB0_PL_SHAPE_FOCUSABLE (1u << 8)
+
+// The presets of `open` (1303): one number stands for a combination of the
+// shape bits, and a switch the caller wrote overrides the bit of the preset.
+// A preset that asks what the platform cannot make is refused, never dropped.
+typedef int32_t web0_pl_mode_t;
+enum {
+  // Decorated, resizable, in the task bar.
+  WEB0_PL_MODE_NORMAL = 0,
+  // No title bar and no border.
+  WEB0_PL_MODE_FRAMELESS = 1,
+  // Frameless, and the desktop shows through.
+  WEB0_PL_MODE_TRANSPARENT = 2,
+  // Frameless, above the others, and out of the task bar.
+  WEB0_PL_MODE_TOOL = 3,
+  // Frameless, transparent, above the others, and out of the task bar.
+  WEB0_PL_MODE_PET = 4,
+  // The whole screen.
+  WEB0_PL_MODE_FULLSCREEN = 5
+};
 
 typedef int32_t web0_pl_trust_t;
 enum {
@@ -730,6 +770,22 @@ enum {
 // of 0 is the default of the config, and the position is ignored (the client
 // places a new window). `cap` is what a caller with the window in hand may do
 // with it, never more than the caller holds.
+//
+// The fields behind `cap` came with 0x00010008 (1303). A side reads one once
+// the struct is long enough to hold it:
+//
+//   WEB0_PL_FIELD_END(web0_pl_window_options_t, min_width) <= options->struct_size
+//
+// `mode` is one of the WEB0_PL_MODE_* presets, expanded by the host; the
+// switches of the caller live in `shape` and `shape_have` as before. A side of
+// `min_*`/`max_*` that is 0 or less keeps the default. `x` and `y` are the
+// content origin, in screen points, where `center` is 0; `center` puts the
+// window in the middle of the screen, which is the default. `title` is the
+// text of the title bar until the page has one of its own. `background` packs
+// the color the window shows under the page as 0xRRGGBBAA, where
+// `has_background` says the caller wrote one. `show` of 0 keeps the window off
+// the screen; a script shows it after `ready`. `parent` is the id of the
+// window this one belongs above, 0 for none.
 typedef struct web0_pl_window_options_t {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -740,6 +796,21 @@ typedef struct web0_pl_window_options_t {
   uint32_t shape;
   uint32_t shape_have;
   uint32_t cap;
+  // Since 0x00010008.
+  web0_pl_mode_t mode;
+  int32_t min_width;
+  int32_t min_height;
+  int32_t max_width;
+  int32_t max_height;
+  int32_t x;
+  int32_t y;
+  int32_t center;
+  web0_pl_str_t title;
+  uint32_t background;
+  int32_t has_background;
+  int32_t skip_taskbar;
+  int32_t show;
+  int64_t parent;
 } web0_pl_window_options_t;
 
 // The capabilities of the platform, the bits of `window_cap`: a shape a build
@@ -761,7 +832,9 @@ typedef struct web0_pl_window_options_t {
 #define WEB0_PL_WINCAP_SHOW_HIDE (1u << 11)
 
 // What a window event is. The mask of `window_on` holds the bits of the kinds
-// it wants; WEB0_PL_EVENT_ALL is every kind of this ABI.
+// it wants; WEB0_PL_EVENT_ALL is every kind of this ABI. The kinds behind
+// HIDDEN came with 0x00010008 (1303): a bit of them in a mask a host of
+// 0x00010007 reads is refused as one it does not know.
 typedef int32_t web0_pl_event_kind_t;
 enum {
   WEB0_PL_EVENT_MOVED = 0,
@@ -770,10 +843,23 @@ enum {
   WEB0_PL_EVENT_BLURRED = 3,
   WEB0_PL_EVENT_CLOSED = 4,
   WEB0_PL_EVENT_SHOWN = 5,
-  WEB0_PL_EVENT_HIDDEN = 6
+  WEB0_PL_EVENT_HIDDEN = 6,
+  // The first document of the window finished loading. A window of `show: 0`
+  // is shown after this one.
+  WEB0_PL_EVENT_READY = 7,
+  // The user, the system or the close box asked the window to close. A
+  // subscriber may keep the window open: the host of a builtin module hands
+  // the callback a function that prevents the close, and the window stays
+  // where any of them called it before every callback had run, or two seconds
+  // had passed. Nobody prevents it, the window closes, and CLOSED follows.
+  WEB0_PL_EVENT_CLOSE = 8,
+  // The text of the title bar changed.
+  WEB0_PL_EVENT_TITLE = 9,
+  // The page of the window stopped answering.
+  WEB0_PL_EVENT_UNRESPONSIVE = 10
 };
 
-#define WEB0_PL_EVENT_ALL 0x7fu
+#define WEB0_PL_EVENT_ALL 0x7ffu
 
 typedef struct web0_pl_event_t {
   web0_pl_event_kind_t kind;
@@ -920,10 +1006,68 @@ typedef web0_pl_status_t (*web0_pl_call_take_t)(web0_pl_env_t env,
 typedef void (*web0_pl_call_cancel_t)(web0_pl_env_t env,
                                       web0_pl_call_token_t token);
 
+// The window operations of 0x00010008 (1303), appended after the callbacks of
+// 0x00010007. A table that ends before one of them answers WEB0_PL_ERR_ABI to
+// it, and the groups above work as they did. What a call answers rides in the
+// result: the text of `window_title_get` is the `message` of it, borrowed for
+// the `call_take` call alone.
+typedef web0_pl_status_t (*web0_pl_window_title_get_t)(
+    web0_pl_env_t env,
+    const web0_pl_caller_t* caller,
+    int64_t window_id,
+    const web0_pl_call_t* call,
+    web0_pl_call_token_t* out_token);
+typedef web0_pl_status_t (*web0_pl_window_title_set_t)(
+    web0_pl_env_t env,
+    const web0_pl_caller_t* caller,
+    int64_t window_id,
+    web0_pl_str_t title,
+    const web0_pl_call_t* call,
+    web0_pl_call_token_t* out_token);
+typedef web0_pl_status_t (*web0_pl_window_focus_t)(
+    web0_pl_env_t env,
+    const web0_pl_caller_t* caller,
+    int64_t window_id,
+    const web0_pl_call_t* call,
+    web0_pl_call_token_t* out_token);
+typedef web0_pl_status_t (*web0_pl_window_minimize_t)(
+    web0_pl_env_t env,
+    const web0_pl_caller_t* caller,
+    int64_t window_id,
+    const web0_pl_call_t* call,
+    web0_pl_call_token_t* out_token);
+typedef web0_pl_status_t (*web0_pl_window_maximize_t)(
+    web0_pl_env_t env,
+    const web0_pl_caller_t* caller,
+    int64_t window_id,
+    const web0_pl_call_t* call,
+    web0_pl_call_token_t* out_token);
+typedef web0_pl_status_t (*web0_pl_window_restore_t)(
+    web0_pl_env_t env,
+    const web0_pl_caller_t* caller,
+    int64_t window_id,
+    const web0_pl_call_t* call,
+    web0_pl_call_token_t* out_token);
+// One round trip that changes what it names and leaves the rest alone: a null
+// `bounds` keeps the content area, a `title` with a null `data` keeps the
+// text, and a `shape_have` of 0 keeps the shape. The shape bits ask for the
+// `win:shape` capability next to `win:write`; a caller that lacks either has
+// the whole call refused.
+typedef web0_pl_status_t (*web0_pl_window_set_t)(
+    web0_pl_env_t env,
+    const web0_pl_caller_t* caller,
+    int64_t window_id,
+    const web0_pl_rect_t* bounds,
+    const web0_pl_str_t* title,
+    uint32_t shape,
+    uint32_t shape_have,
+    const web0_pl_call_t* call,
+    web0_pl_call_token_t* out_token);
+
 // What the host offers. The groups are appended card by card: registration
 // here, then the values and exceptions, the handles, the buffers, the pool of
-// the async work, the windows and the UI thread, and the callbacks, the
-// channels and the methods last.
+// the async work, the windows and the UI thread, the callbacks, the channels
+// and the methods, and the fast call last.
 struct web0_pl_host_t {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -995,6 +1139,19 @@ struct web0_pl_host_t {
   web0_pl_channel_emit_t channel_emit;
   web0_pl_channel_drop_t channel_drop;
   web0_pl_add_method_t add_method;
+  // The window operations of 0x00010008 (1303). A table that ends before
+  // these answers WEB0_PL_ERR_ABI to every one of them, and the groups above
+  // work as they did.
+  web0_pl_window_title_get_t window_title_get;
+  web0_pl_window_title_set_t window_title_set;
+  web0_pl_window_focus_t window_focus;
+  web0_pl_window_minimize_t window_minimize;
+  web0_pl_window_maximize_t window_maximize;
+  web0_pl_window_restore_t window_restore;
+  web0_pl_window_set_t window_set;
+  // The fast call (0307). A table that ends before it carries no fast entry,
+  // and the groups above work as they did.
+  web0_pl_fast_env_of_t fast_env_of;
 };
 
 // Hands the functions and the resource types of the plugin to the host.

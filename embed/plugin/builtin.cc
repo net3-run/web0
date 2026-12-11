@@ -14,23 +14,68 @@ namespace web0 {
 namespace {
 
 // The exports of `web0:window` (1603). The page sees the primitives of 1302;
-// the startup script only opens a window, as 1607 left it. The rest of the
-// window API of 1303 and the life cycle of 1604 are not here yet.
+// the startup script opens a window, and reads the state of the platform
+// (1303). A name of no capability is a constant the module carries, and a
+// capability a grant does not hold hides the functions around it.
 constexpr BuiltinExport kWindowExportLi[] = {
     {"open", kCapWinCreate, kCallerMain | kCallerPage | kCallerWorker},
-    {"close", kCapWinWrite, kCallerPage | kCallerWorker},
-    {"show", kCapWinWrite, kCallerPage | kCallerWorker},
-    {"hide", kCapWinWrite, kCallerPage | kCallerWorker},
-    {"move", kCapWinWrite, kCallerPage | kCallerWorker},
-    {"drag", kCapWinWrite, kCallerPage | kCallerWorker},
-    {"bounds", kCapWinRead, kCallerPage | kCallerWorker},
-    {"boundsSet", kCapWinWrite, kCallerPage | kCallerWorker},
-    {"ignoreMouse", kCapWinShape, kCallerPage | kCallerWorker},
-    {"shapeSet", kCapWinShape, kCallerPage | kCallerWorker},
-    {"on", kCapWinRead, kCallerPage | kCallerWorker},
-    {"off", kCapWinRead, kCallerPage | kCallerWorker},
+    {"close", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
+    {"show", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
+    {"hide", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
+    {"move", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
+    {"drag", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
+    {"bounds", kCapWinRead, kCallerMain | kCallerPage | kCallerWorker},
+    {"boundsSet", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
+    {"ignoreMouse", kCapWinShape, kCallerMain | kCallerPage | kCallerWorker},
+    {"shapeSet", kCapWinShape, kCallerMain | kCallerPage | kCallerWorker},
+    {"on", kCapWinRead, kCallerMain | kCallerPage | kCallerWorker},
+    {"off", kCapWinRead, kCallerMain | kCallerPage | kCallerWorker},
     // A worker has no window of its own: `self` belongs to a page.
     {"self", kCapWinRead, kCallerPage},
+    // The primitives of 1303. `title` reads with `win:read` and writes with
+    // `win:write`, where the write of a text is refused to a caller that
+    // holds the read alone. `set` is `win:write`, and its shape switches ask
+    // for `win:shape` next to it, where it names one.
+    {"title", kCapWinRead, kCallerMain | kCallerPage | kCallerWorker},
+    {"minimize", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
+    {"maximize", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
+    {"restore", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
+    {"focus", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
+    {"set", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
+    // The capabilities of the platform, a frozen snapshot of them. A caller
+    // that sees any function of the module sees this one.
+    {"cap", 0, kCallerMain | kCallerPage | kCallerWorker},
+    // The constants of 1303: the presets of the shape, the kinds of a window,
+    // and the ways a navigation goes. Numbers, never strings, and the same
+    // numbers the ABI carries. A constant needs no capability: the value is
+    // the one the module itself is about, not the window's to give.
+    {"MODE_NORMAL", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"MODE_FRAMELESS", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"MODE_TRANSPARENT", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"MODE_TOOL", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"MODE_PET", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"MODE_FULLSCREEN", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"TRUST_APP", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"TRUST_WEB", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"NAV_EXTERNAL", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"NAV_DENY", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"NAV_ALLOW", 0, kCallerMain | kCallerPage | kCallerWorker},
+};
+
+// The value of a constant of `web0:window`, by its name. The table of the
+// module carries the names; this one carries the numbers.
+constexpr BuiltinConstant kWindowConstantLi[] = {
+    {"MODE_NORMAL", WEB0_PL_MODE_NORMAL},
+    {"MODE_FRAMELESS", WEB0_PL_MODE_FRAMELESS},
+    {"MODE_TRANSPARENT", WEB0_PL_MODE_TRANSPARENT},
+    {"MODE_TOOL", WEB0_PL_MODE_TOOL},
+    {"MODE_PET", WEB0_PL_MODE_PET},
+    {"MODE_FULLSCREEN", WEB0_PL_MODE_FULLSCREEN},
+    {"TRUST_APP", WEB0_PL_TRUST_APP},
+    {"TRUST_WEB", WEB0_PL_TRUST_WEB},
+    {"NAV_EXTERNAL", WEB0_PL_NAV_EXTERNAL},
+    {"NAV_DENY", WEB0_PL_NAV_DENY},
+    {"NAV_ALLOW", WEB0_PL_NAV_ALLOW},
 };
 
 // The exports of `web0:app` (1603). The startup script keeps the calls of
@@ -154,6 +199,15 @@ std::string BuiltinNameOfUrl(std::string_view url) {
 bool IsBuiltinAvailable(const BuiltinModule& module,
                         BuiltinPlatform platform) {
   return (module.platform & static_cast<uint32_t>(platform)) != 0;
+}
+
+const BuiltinConstant* FindWindowConstant(std::string_view name) {
+  for (const BuiltinConstant& entry : kWindowConstantLi) {
+    if (entry.name == name) {
+      return &entry;
+    }
+  }
+  return nullptr;
 }
 
 std::vector<const BuiltinExport*> CropBuiltin(const BuiltinModule& module,

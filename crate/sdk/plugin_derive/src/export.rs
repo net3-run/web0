@@ -7,6 +7,7 @@ use quote::{format_ident, quote};
 use syn::{Attribute, Error, ImplItem, ItemFn, ItemImpl, LitByteStr, LitStr, Type};
 
 use crate::{
+  fast::{entry_ptr, fast_sig, tokens},
   meta,
   sig::{self, ExportAttr, FnSpec, MethodSpec, Receiver},
 };
@@ -25,14 +26,6 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
     });
   }
   let spec = FnSpec::parse(&item, attr)?;
-  // A fast entry of 0307 takes scalars and answers one: an `async fn` answers a
-  // Promise, which is no value of it.
-  if spec.is_async && attr.fast {
-    return Err(Error::new_spanned(
-      &item.sig.ident,
-      "an async function takes no fast entry: it answers a Promise",
-    ));
-  }
   // A reference is a borrow of a resource, or the bytes of a string or a slice: a
   // reference to a scalar is no signature of a plugin, and says so here rather
   // than at the trait of the resource.
@@ -46,13 +39,26 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
       ));
     }
   }
+  // The fast entry of 0307, where the signature allows one: a plain `#[export]`
+  // takes it as it comes, and `#[export(fast)]` makes the reason it does not a
+  // compile error.
+  let fast = fast_sig(&spec);
+  if attr.fast
+    && let Err(reason) = fast
+  {
+    return Err(Error::new_spanned(
+      &item.sig.ident,
+      format!("the function takes no fast entry: {reason}"),
+    ));
+  }
+  let fast_plan = fast.ok();
   let name = &spec.ident;
   let js_name = &spec.js_name;
   // The signature of a function named by `fn_li` is only known here: the
   // record carries no plugin, and the builder attaches it to the one of the
   // list. A function inside `#[plugin]` writes its record twice, and the
   // builder drops the duplicate.
-  meta::fn_record("", &spec, attr.fast)?;
+  meta::fn_record("", &spec, attr.fast || fast_plan.is_some())?;
   let js_name_lit = LitStr::new(js_name, Span::call_site());
   let desc = sig::desc_ident(name);
   let entry = format_ident!("__web0_entry_{}", sig::js_ident(name));
@@ -150,26 +156,20 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
   } else {
     quote!(<#ret as ::web0_plugin::JsType>::TAG)
   };
-  // A fast entry (0307) takes scalars only; the attribute asserts it now, for
-  // the arguments and for the value the function answers with.
-  let fast_check = if attr.fast {
-    let arg_check_li = spec.args.iter().map(|arg| {
-      let ty = &arg.ty;
-      quote!(check::<#ty>();)
-    });
-    let ret_check = (!is_unit(ret)).then(|| quote!(check::<#ret>();));
-    quote! {
-      const _: fn() = || {
-        fn check<T: ::web0_plugin::Fast>() {}
-        #(#arg_check_li)*
-        #ret_check
-      };
-    }
-  } else {
-    quote!()
-  };
+  // The fast entry of the signature, and its address in the tail of the
+  // descriptor: the tags of it tell the host what the entry takes.
+  let fast_tokens = fast_plan
+    .as_ref()
+    .map(|plan| tokens(&spec, plan))
+    .unwrap_or_default();
+  let fast_ptr = fast_plan.as_ref().map_or_else(
+    || entry_ptr(None),
+    |plan| {
+      let fast_ident = format_ident!("__web0_fast_{}", sig::js_ident(name));
+      entry_ptr(Some((plan, &fast_ident)))
+    },
+  );
   Ok(quote! {
-    #fast_check
     #item
 
     #[doc(hidden)]
@@ -201,6 +201,8 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
       }
     }
 
+    #fast_tokens
+
     /// The descriptor of the function, as the registration hands it over.
     #[doc(hidden)]
     pub static #desc: ::web0_plugin::raw::FnDesc = ::web0_plugin::raw::FnDesc {
@@ -212,6 +214,7 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
       ret_tag: #ret_tag,
       entry: ::core::option::Option::Some(#entry),
       arg_name_li: #arg_name_static.as_ptr(),
+      fast_entry: #fast_ptr,
     };
   })
 }
@@ -509,6 +512,9 @@ fn method_tokens(
       ret_tag: #ret_tag,
       entry: ::core::option::Option::Some(#entry),
       arg_name_li: #arg_name_static.as_ptr(),
+      // A method takes no fast entry: the receiver of it is a wrapper of V8,
+      // and unwrapping it goes through the host of the call.
+      fast_entry: ::core::ptr::null_mut(),
     };
   }
 }
@@ -538,11 +544,6 @@ fn take_export_attr(attr_li: &mut Vec<Attribute>) -> Option<Attribute> {
       .is_some_and(|segment| segment.ident == "export")
   })?;
   Some(attr_li.remove(at))
-}
-
-/// Whether the type answers with nothing.
-fn is_unit(ty: &syn::Type) -> bool {
-  matches!(ty, Type::Tuple(tuple) if tuple.elems.is_empty())
 }
 
 /// Whether the type is a `Vec`, which the rest of the arguments crosses as.

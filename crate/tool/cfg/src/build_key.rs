@@ -108,10 +108,13 @@ pub fn check<'a>(target: Target, feature_li: impl IntoIterator<Item = &'a str>) 
 }
 
 /// The key of a build: `<chromium_ver>-<triple>-<sha256_12>`. The digest
-/// covers the names given, presets and the flag of the host app left out,
-/// deduplicated, sorted and joined by commas; a preset is not expanded, a
-/// build that names it hashes its members. What iOS refuses is an error
-/// there, and a feature reached through an implication counts.
+/// covers the names given, the presets and the flag of the host app left
+/// out, deduplicated, sorted and joined by commas. The set comes in closed:
+/// the caller expands the presets and the implications first, as
+/// [`crate::manifest::Manifest::build_key`] and the scripts do, so a preset
+/// contributes its members while the preset names themselves stay out. What
+/// iOS refuses is an error there, and a feature reached through an
+/// implication counts once it is in the set.
 pub fn build_key<'a>(
   ver: &str,
   target: Target,

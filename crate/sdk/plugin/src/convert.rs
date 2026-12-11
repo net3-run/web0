@@ -1,7 +1,7 @@
 //! The three traits between Rust and JS, and their implementations for the
 //! types a plugin hands across.
 
-use core::{slice, str};
+use core::{any::type_name, slice, str};
 use std::sync::OnceLock;
 
 use web0_plugin_sys as sys;
@@ -373,21 +373,51 @@ impl<'scope> ToJs for Value<'scope> {
   }
 }
 
-mod sealed {
-  pub trait Sealed {}
+/// The number of a wider kind in the range of a narrow one. The host marshals
+/// the tag alone, so the range of the type the plugin names is checked here,
+/// and the fast entry of 0307 checks it again on the value of the call.
+pub fn narrow<W, N: TryFrom<W>>(wide: W) -> Result<N, JsError> {
+  N::try_from(wide).map_err(|_| {
+    JsError::range_error(format!(
+      "the number is out of the range of {}",
+      type_name::<N>()
+    ))
+  })
 }
 
-/// A type the fast entry of 0307 can take: a scalar and nothing else. The
-/// `fast` argument of `#[export]` asserts it when the plugin compiles.
-pub trait Fast: sealed::Sealed {}
+/// A scalar of a narrower type than its tag carries: the host marshals the
+/// tag, and the range of the type is checked on the way in.
+macro_rules! narrow_scalar {
+  ($rust:ty, $tag:expr, $field:ident) => {
+    impl JsType for $rust {
+      const TAG: sys::Tag = $tag;
+      const NAME: &'static str = "number";
+    }
 
-macro_rules! fast {
-  ($($rust:ty),+) => {
-    $(
-      impl sealed::Sealed for $rust {}
-      impl Fast for $rust {}
-    )+
+    impl<'scope> FromJs<'scope> for $rust {
+      unsafe fn from_slot(_env: &Env<'scope>, slot: &sys::Slot) -> Result<Self, JsError> {
+        if slot.tag != Self::TAG {
+          return Err(wrong::<Self>(slot));
+        }
+        // SAFETY: the tag says which member of the union holds the value.
+        narrow(unsafe { slot.u.$field })
+      }
+    }
+
+    impl ToJs for $rust {
+      unsafe fn to_slot(&self, _env: &Env<'_>) -> Result<sys::Slot, JsError> {
+        Ok(sys::Slot {
+          tag: Self::TAG,
+          u: sys::SlotU { $field: *self as _ },
+        })
+      }
+    }
   };
 }
 
-fast!(bool, i32, u32, i64, u64, f64);
+narrow_scalar!(i8, sys::TAG_I32, i32);
+narrow_scalar!(i16, sys::TAG_I32, i32);
+narrow_scalar!(u8, sys::TAG_U32, u32);
+narrow_scalar!(u16, sys::TAG_U32, u32);
+narrow_scalar!(isize, sys::TAG_I64, i64);
+narrow_scalar!(usize, sys::TAG_U64, u64);

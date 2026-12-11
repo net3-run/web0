@@ -145,7 +145,9 @@ const headRender = () => {
     dom.head_li.forEach((el, idx) => (el.textContent = text_li[idx]))
   },
   cpuRender = ({ cpu_li, cpu, load }) => {
-    const core_li = [...cpu_li]
+    // The plugin hands the shares over as the bytes of floats, the fake as a
+    // Float32Array, a watch push as an array: all read as shares here.
+    const core_li = [...new Float32Array(cpu_li.buffer ?? cpu_li)]
     dom.cpu.history_li.push(cpu)
     if (dom.cpu.history_li.length > HISTORY_LEN) dom.cpu.history_li.shift()
     dom.cpu.value.textContent = fmtPct(cpu)

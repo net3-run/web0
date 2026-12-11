@@ -202,11 +202,12 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 
 页面（主 frame 与同源子 frame）用 ESM 导入客户端带来的模块，没有全局 `web0`：`typeof web0` 与 `typeof window.web0` 都是 `"undefined"`，模块命名空间与 `__web0Bind` 的对象都是只读的。
 
-- `web0:window` 只在桌面提供，移动端没有窗口。导出 `open`（`win:create`）、`close`/`show`/`hide`/`move`/`drag`/`boundsSet`（`win:write`）、`bounds`/`on`/`off`/`self`（`win:read`）、`ignoreMouse`/`shapeSet`（`win:shape`）。没有对应授权时名字照样能导入，值是 `undefined`；窗口一个能力都没有时导入失败。`self` 只属于页面，worker 没有；worker 拿到的是模块级函数。
-- `web0:window` 的窗口调用返回 Promise：`open(opts)` 得 `{ id }`，`bounds()` 得 `{ x, y, width, height }`，其余得 `{ id }`；拒绝是 `name` 为 `NotAllowed`、`NoWindow` 或 `Unsupported` 的 `Error`，消息带窗口与原因。`on(kind_li, cb)` 订阅 `moved`/`resized`/`focused`/`blurred`/`closed`/`shown`/`hidden` 事件，返回订阅 id；`off(id)` 停掉。
+- `web0:window` 只在桌面提供，移动端没有窗口。导出 `open`（`win:create`）、`close`/`show`/`hide`/`move`/`drag`/`boundsSet`/`minimize`/`maximize`/`restore`/`focus`（`win:write`）、`bounds`/`on`/`off`/`self`/`title`（`win:read`）、`ignoreMouse`/`shapeSet`（`win:shape`）与 `set`（一次往返改边界、标题与形态开关，带形态开关时还要 `win:shape`）。没有对应授权时名字照样能导入，值是 `undefined`；窗口一个能力都没有时导入失败。`self` 只属于页面，worker 没有；worker 拿到的是模块级函数。
+- 窗口句柄是不透明对象：`open(opts)` 与 `self()` 得到的句柄没有可读的窗口 id，句柄可以直接传给模块里的纯函数。`open(opts)` 得句柄，`bounds()` 得 `{ x, y, width, height }`，`title(win)` 得标题文本，`title(win, text)` 改标题，其余 Promise 结算为 `undefined`；拒绝是 `name` 为 `NotAllowed`、`NoWindow` 或 `Unsupported` 的 `Error`，消息带窗口与原因。`on(kind_li, cb)` 订阅 `moved`/`resized`/`focused`/`blurred`/`closed`/`shown`/`hidden`，以及 `ready`（首个文档加载完成）、`title`（新标题在 `event.title`）、`unresponsive`；订阅 `close` 的回调多收一个 `prevent()` 函数，窗口在全部回调执行完（或两秒后）之前被任何一个 `prevent()` 保住。`off(id)` 停掉订阅。
+- `cap()` 同步返回平台能力表的冻结快照：`move`、`drag`、`transparent`、`on_top`、`ignore_mouse`、`forward_mouse`、`live_shape`、`show_hide` 等。`open` 的 opts 用数值常量：`MODE_NORMAL`、`MODE_FRAMELESS`、`MODE_TRANSPARENT`、`MODE_TOOL`、`MODE_PET`、`MODE_FULLSCREEN`、`TRUST_APP`、`TRUST_WEB`、`NAV_EXTERNAL`、`NAV_DENY`、`NAV_ALLOW`；`mode` 展开成形态开关，写出的开关覆盖预设的位，平台做不了的组合创建时拒绝并点名开关。`show: false` 的窗口由脚本在 `ready` 之后自己 `show`。
 - `web0:app` 在页面与 worker 里只导出只读常量：`arg_li`（冻结数组）、`app_dir`、`exe_dir`、`name`、`version`；`allow`、`loadPlugin`、`load`、`keepAlive`、`exit`、`on` 不在页面里。主脚本的 `web0:app` 另有 `name`、`loadPlugin` 与 `allow`。
 - 跨源子 frame、fenced frame 与隔离 world 没有内置模块；同源子 frame 用顶层窗口的授权；网页窗口的授权为空，`web0:window` 导入失败。窗口授权是 UI 线程在 main frame 提交前按 frame token 发布的快照，缺失时按无能力处理。
-- 窗口的标题、最小化、最大化、还原、聚焦与更多事件是 1303；保活、`exit` 与主脚本的 `on` 是 1604；`web0:window` 不导出 `title`、`minimize`、`maximize`、`restore`、`focus`、`set`、`ready`。
+- 保活、`exit` 与主脚本的 `on` 是 1604；页面与主脚本互发消息（`send`/`onMsg`/`postHost`/`onHostMsg`）是下一轮。
 
 ### 插件
 
@@ -221,6 +222,24 @@ console.log(greet('web0'));    // hello, web0
 
 `web0:` 后面是插件名。只有启动脚本的 `allow` 规则放行的来源能导入；没有 `allow` 调用时有一条隐式规则：`app://localhost` 能导入全部已加载插件，别的来源得到 403。导入是懒的：页面第一次导入某个插件，才为这个上下文建函数；上下文销毁时清掉函数并通知插件。
 
-插件是原生动态库，导出 C ABI 的 `web0_plugin_main` 登记函数。参数与返回值支持布尔、整数、浮点、字符串、二进制与指针；`value` 与异步的 `future` 还没有。函数在调用它的 JS 线程上同步执行。
+插件是原生动态库，导出 C ABI 的 `web0_plugin_main` 登记函数。参数与返回值支持布尔、整数、浮点、字符串、二进制与指针；同步直调，异步函数在页面里返回 Promise。
 
 插件名按 `<可执行文件目录>/plugin/<名字>/libweb0_<名字>.so` 查找，macOS 也找 `.dylib`，Windows 是 `.dll`；写路径时相对入口目录。加载失败、ABI 不符或模块重名只跳过并打日志，客户端照常启动。示例见 `embed/plugin/example/plugin.c`。
+
+### 插件开发台
+
+仓库自带插件的脚手架与构建器，从建工程到热重建两条命令：
+
+```bash
+bun script/pluginNew.js demo
+cd demo
+bun ../script/pluginBuild.js --watch --client '<启动 web0 的命令>'
+```
+
+- `pluginNew.js <name>` 从 `template/plugin/` 复制出工程：名字用小写字母、数字与下划线，`window` 与 `app` 是客户端保留的模块名，`--force` 覆盖非空目录。工程是独立 crate，模板带空 `[workspace]`，不并入所在目录的工作区。
+- `pluginBuild.js` 编译并把动态库归位到工程的 `out/plugin/<名字>/`，再按编译期导出的元数据生成纯 JS 的 JSDoc 存根 `web0.<名字>.js`，编辑器拿它补全与校验；页面照旧 `import ... from 'web0:<名字>'`。
+- `--target <triple>` 交叉构建，`--release` 进发布档，`--module <name>` 换页面里的模块名（给 `window` 这类保留名用），`--no-copy` 只生成存根，`--dry-run` 只打印命令行。
+- `--watch` 监听 `src/` 与 `Cargo.toml`，改动后自动重编、更新存根并重启 `--client` 给的客户端；构建失败保留旧客户端，页面停在能跑的版本上。
+- 构建目标：macOS 的 aarch64 与 x86_64、Linux 的 x86_64 与 aarch64、Windows 的 x86_64 与 aarch64、Android 的 aarch64 与 x86_64、iOS 真机与模拟器；各平台的交叉工具链由后续卡收口。
+
+SDK 与 ABI 的版本对照见 `web0_plugin` 的文档。

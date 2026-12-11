@@ -10,7 +10,6 @@
 #include <utility>
 
 #include "base/base_paths.h"
-#include "base/check.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/path_service.h"
@@ -31,7 +30,13 @@ int main(int argc, const char** argv) {
   // through a pipe, and is in the sandbox before anything of //content runs:
   // ContentMainRunnerImpl::Initialize() checks for it.
   base::FilePath exe_path;
-  CHECK(base::PathService::Get(base::FILE_EXE, &exe_path));
+  if (!base::PathService::Get(base::FILE_EXE, &exe_path)) {
+    // By hand, as the sandbox below: logging is not up yet, and an official
+    // build stops a CHECK without a word.
+    base::WriteFileDescriptor(
+        STDERR_FILENO, "web0: the path of the executable is not found\n");
+    std::abort();
+  }
   sandbox::SeatbeltExecServer::CreateFromArgumentsResult seatbelt =
       sandbox::SeatbeltExecServer::CreateFromArguments(exe_path.value().c_str(),
                                                        argc, argv);

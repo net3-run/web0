@@ -32,9 +32,9 @@ const MAC_BLOCK_LI: [(&str, u32); 7] = [
   ("ic10", 1024),
 ];
 
-/// The Retina blocks of the `.icns`, each the PNG of the block at the same
-/// index in `MAC_BLOCK_LI`: `ic11` is 32, `ic12` 64, `ic13` 256, `ic14` 512.
-const MAC_RETINA_LI: [(&str, usize); 4] = [("ic11", 1), ("ic12", 2), ("ic13", 4), ("ic14", 5)];
+/// The Retina blocks of the `.icns`, each the PNG of the base block at the
+/// side it names: `ic11` is 32, `ic12` 64, `ic13` 256, `ic14` 512.
+const MAC_RETINA_LI: [(&str, u32); 4] = [("ic11", 32), ("ic12", 64), ("ic13", 256), ("ic14", 512)];
 
 /// The Windows icon set: the sizes of a multi-resolution `.ico`.
 pub const WIN_SIDE_LI: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
@@ -189,11 +189,18 @@ pub fn mac(dir: impl AsRef<Path>, logo: &Logo, look: Look) -> Result<PathBuf> {
     png_li.push(png(&logo.render(look, side, false)?)?);
   }
   let mut block_li = Vec::with_capacity(MAC_BLOCK_LI.len() + MAC_RETINA_LI.len());
-  for (idx, (kind, _)) in MAC_BLOCK_LI.iter().enumerate() {
-    block_li.push((*kind, png_li[idx].as_slice()));
+  for ((kind, _), data) in MAC_BLOCK_LI.iter().zip(&png_li) {
+    block_li.push((*kind, data.as_slice()));
   }
-  for (kind, from) in MAC_RETINA_LI {
-    block_li.push((kind, png_li[from].as_slice()));
+  for (kind, side) in MAC_RETINA_LI {
+    // A Retina block repeats the PNG of the base block at its side.
+    let data = MAC_BLOCK_LI
+      .iter()
+      .zip(&png_li)
+      .find(|((_, at), _)| *at == side)
+      .expect("every retina side names a base block")
+      .1;
+    block_li.push((kind, data.as_slice()));
   }
   let path = write(dir, "AppIcon.icns", &icns(&block_li))?;
   cache.keep(Set::Mac.tag(), &key)?;

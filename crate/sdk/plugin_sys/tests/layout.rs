@@ -29,17 +29,21 @@ use web0_plugin_sys::{
   ChannelDesc, ChannelDrop, ChannelEmit, ChannelNew, ChannelRun, ClosureCall, ClosureDesc,
   ContextFn, CreateFn, DropFn, DropKeep, DropWeak, ERR_ABI, ERR_ARG, ERR_BORROW, ERR_CLOSED,
   ERR_KIND_CUSTOM, ERR_KIND_ERROR, ERR_KIND_RANGE, ERR_KIND_TYPE, ERR_NO_WINDOW, ERR_NOT_ALLOWED,
-  ERR_STATE, ERR_UNSUPPORTED, EVENT_BLURRED, EVENT_CLOSED, EVENT_FOCUSED, EVENT_HIDDEN,
-  EVENT_MOVED, EVENT_RESIZED, EVENT_SHOWN, Entry, Env, ErrKind, Event, EventCb, EventKind, FnDesc,
-  Future, FuturePoll, Handle, Host, Keep, Kept, KeyIntern, MAX_ARGS, MAX_EXTERNAL_BYTES, Nav, OK,
-  ObjDesc, ObjGet, ObjNew, ObjSet, OwnNew, OwnTake, PENDING, Plugin, Rect, Register, Release,
+  ERR_STATE, ERR_UNSUPPORTED, EVENT_BLURRED, EVENT_CLOSE, EVENT_CLOSED, EVENT_FOCUSED,
+  EVENT_HIDDEN, EVENT_MOVED, EVENT_READY, EVENT_RESIZED, EVENT_SHOWN, EVENT_TITLE,
+  EVENT_UNRESPONSIVE, Entry, Env, ErrKind, Event, EventCb, EventKind, FastEntry, FastEnvOf, FnDesc,
+  Future, FuturePoll, Handle, Host, Keep, Kept, KeyIntern, MAX_ARGS, MAX_EXTERNAL_BYTES,
+  MODE_FRAMELESS, MODE_FULLSCREEN, MODE_NORMAL, MODE_PET, MODE_TOOL, MODE_TRANSPARENT, Mode, Nav,
+  OK, ObjDesc, ObjGet, ObjNew, ObjSet, OwnNew, OwnTake, PENDING, Plugin, Rect, Register, Release,
   SHOW_FULLSCREEN, SHOW_MAXIMIZED, SHOW_MINIMIZED, SHOW_NORMAL, Show, Slot, SlotU, SpawnBlocking,
   Status, Str, TAG_BOOL, TAG_BUF, TAG_BUF_MUT, TAG_F64, TAG_FN, TAG_FUTURE, TAG_I32, TAG_I64,
   TAG_NONE, TAG_PTR, TAG_RES, TAG_STR, TAG_U32, TAG_U64, TAG_VALUE, THROW, Tag, ThrowError, Trust,
   UiPost, UiRun, UiTask, Value, ValueCall, Waker, WeakGet, WeakRef, WindowBoundsGet,
-  WindowBoundsSet, WindowCap, WindowClose, WindowCreate, WindowDrag, WindowHide, WindowIgnoreMouse,
-  WindowMove, WindowOff, WindowOn, WindowOptions, WindowShapeSet, WindowShow, WindowState,
-  abi_check, abi_major, callback_check, field_end, host_check, plugin_check, window_check,
+  WindowBoundsSet, WindowCap, WindowClose, WindowCreate, WindowDrag, WindowFocus, WindowHide,
+  WindowIgnoreMouse, WindowMaximize, WindowMinimize, WindowMove, WindowOff, WindowOn,
+  WindowOptions, WindowRestore, WindowSet, WindowShapeSet, WindowShow, WindowState, WindowTitleGet,
+  WindowTitleSet, abi_check, abi_major, callback_check, field_end, host_check, plugin_check,
+  window_check,
 };
 
 const HEADER: &str = concat!(
@@ -92,6 +96,16 @@ const CONST_LI: &[(&str, Status)] = &[
   ("WEB0_PL_EVENT_CLOSED", EVENT_CLOSED),
   ("WEB0_PL_EVENT_SHOWN", EVENT_SHOWN),
   ("WEB0_PL_EVENT_HIDDEN", EVENT_HIDDEN),
+  ("WEB0_PL_EVENT_READY", EVENT_READY),
+  ("WEB0_PL_EVENT_CLOSE", EVENT_CLOSE),
+  ("WEB0_PL_EVENT_TITLE", EVENT_TITLE),
+  ("WEB0_PL_EVENT_UNRESPONSIVE", EVENT_UNRESPONSIVE),
+  ("WEB0_PL_MODE_NORMAL", MODE_NORMAL),
+  ("WEB0_PL_MODE_FRAMELESS", MODE_FRAMELESS),
+  ("WEB0_PL_MODE_TRANSPARENT", MODE_TRANSPARENT),
+  ("WEB0_PL_MODE_TOOL", MODE_TOOL),
+  ("WEB0_PL_MODE_PET", MODE_PET),
+  ("WEB0_PL_MODE_FULLSCREEN", MODE_FULLSCREEN),
   ("WEB0_PL_ERR_KIND_ERROR", ERR_KIND_ERROR),
   ("WEB0_PL_ERR_KIND_TYPE", ERR_KIND_TYPE),
   ("WEB0_PL_ERR_KIND_RANGE", ERR_KIND_RANGE),
@@ -139,7 +153,7 @@ macro_rules! type_li {
       ("web0_pl_future_t", Future, [abi_version, struct_size, data, poll, drop]),
       ("web0_pl_fn_t", Entry, []),
       ("web0_pl_drop_t", DropFn, []),
-      ("web0_pl_fn_desc_t", FnDesc, [abi_version, struct_size, name, arg_tag_li, argc, ret_tag, entry, arg_name_li]),
+      ("web0_pl_fn_desc_t", FnDesc, [abi_version, struct_size, name, arg_tag_li, argc, ret_tag, entry, arg_name_li, fast_entry]),
       ("web0_pl_obj_desc_t", ObjDesc, [abi_version, struct_size, type_id, type_name, drop]),
       ("web0_pl_handle_t", Handle, []),
       ("web0_pl_closure_call_t", ClosureCall, []),
@@ -164,7 +178,8 @@ macro_rules! type_li {
       ("web0_pl_result_t", CallResult, [abi_version, struct_size, status, code, window_id, generation, cap, subscription, state, message]),
       ("web0_pl_trust_t", Trust, []),
       ("web0_pl_nav_t", Nav, []),
-      ("web0_pl_window_options_t", WindowOptions, [abi_version, struct_size, url, bounds, trust, nav, shape, shape_have, cap]),
+      ("web0_pl_mode_t", Mode, []),
+      ("web0_pl_window_options_t", WindowOptions, [abi_version, struct_size, url, bounds, trust, nav, shape, shape_have, cap, mode, min_width, min_height, max_width, max_height, x, y, center, title, background, has_background, skip_taskbar, show, parent]),
       ("web0_pl_event_kind_t", EventKind, []),
       ("web0_pl_event_t", Event, [kind, window_id, generation, state]),
       ("web0_pl_event_cb_t", EventCb, []),
@@ -187,6 +202,13 @@ macro_rules! type_li {
       ("web0_pl_ui_post_t", UiPost, []),
       ("web0_pl_call_take_t", CallTake, []),
       ("web0_pl_call_cancel_t", CallCancel, []),
+      ("web0_pl_window_title_get_t", WindowTitleGet, []),
+      ("web0_pl_window_title_set_t", WindowTitleSet, []),
+      ("web0_pl_window_focus_t", WindowFocus, []),
+      ("web0_pl_window_minimize_t", WindowMinimize, []),
+      ("web0_pl_window_maximize_t", WindowMaximize, []),
+      ("web0_pl_window_restore_t", WindowRestore, []),
+      ("web0_pl_window_set_t", WindowSet, []),
       ("web0_pl_add_fn_t", AddFn, []),
       ("web0_pl_add_obj_t", AddObj, []),
       ("web0_pl_add_method_t", AddMethod, []),
@@ -224,7 +246,7 @@ macro_rules! type_li {
       ("web0_pl_register_t", Register, []),
       ("web0_pl_context_fn_t", ContextFn, []),
       ("web0_pl_release_fn_t", Release, []),
-      ("web0_pl_host_t", Host, [abi_version, struct_size, add_fn, add_obj, key_intern, obj_new, obj_get, obj_set, arr_new, arr_get, arr_set, throw_error, own_new, own_take, borrow, attach, attached, keep, kept, drop_keep, weak_ref, weak_get, drop_weak, create_fn, buf_alloc, buf_commit, buf_abort, buf_new, buf_pin, buf_unpin, buf_live, buf_live_release, buf_live_alive, spawn_blocking, caller_get, window_cap, window_create, window_close, window_show, window_hide, window_bounds_get, window_bounds_set, window_move, window_drag, window_ignore_mouse, window_shape_set, window_on, window_off, ui_post, call_take, call_cancel, value_call, channel_new, channel_call, channel_emit, channel_drop, add_method]),
+      ("web0_pl_host_t", Host, [abi_version, struct_size, add_fn, add_obj, key_intern, obj_new, obj_get, obj_set, arr_new, arr_get, arr_set, throw_error, own_new, own_take, borrow, attach, attached, keep, kept, drop_keep, weak_ref, weak_get, drop_weak, create_fn, buf_alloc, buf_commit, buf_abort, buf_new, buf_pin, buf_unpin, buf_live, buf_live_release, buf_live_alive, spawn_blocking, caller_get, window_cap, window_create, window_close, window_show, window_hide, window_bounds_get, window_bounds_set, window_move, window_drag, window_ignore_mouse, window_shape_set, window_on, window_off, ui_post, call_take, call_cancel, value_call, channel_new, channel_call, channel_emit, channel_drop, add_method, window_title_get, window_title_set, window_focus, window_minimize, window_maximize, window_restore, window_set, fast_env_of]),
       ("web0_pl_plugin_t", Plugin, [abi_version, struct_size, plugin_name, register_fn, context_created, context_destroyed]),
     }
   };
@@ -671,8 +693,91 @@ unsafe extern "C" fn call_cancel(_env: *mut Env, _token: CallToken) {
   unimplemented!()
 }
 
+// The window operations of 1303: none of these runs, and each has the
+// signature the layout of the table reads.
+unsafe extern "C" fn window_title_get(
+  _env: *mut Env,
+  _caller: *const Caller,
+  _window_id: i64,
+  _call: *const Call,
+  _out_token: *mut CallToken,
+) -> Status {
+  unimplemented!()
+}
+
+unsafe extern "C" fn window_title_set(
+  _env: *mut Env,
+  _caller: *const Caller,
+  _window_id: i64,
+  _title: Str,
+  _call: *const Call,
+  _out_token: *mut CallToken,
+) -> Status {
+  unimplemented!()
+}
+
+unsafe extern "C" fn window_focus(
+  _env: *mut Env,
+  _caller: *const Caller,
+  _window_id: i64,
+  _call: *const Call,
+  _out_token: *mut CallToken,
+) -> Status {
+  unimplemented!()
+}
+
+unsafe extern "C" fn window_minimize(
+  _env: *mut Env,
+  _caller: *const Caller,
+  _window_id: i64,
+  _call: *const Call,
+  _out_token: *mut CallToken,
+) -> Status {
+  unimplemented!()
+}
+
+unsafe extern "C" fn window_maximize(
+  _env: *mut Env,
+  _caller: *const Caller,
+  _window_id: i64,
+  _call: *const Call,
+  _out_token: *mut CallToken,
+) -> Status {
+  unimplemented!()
+}
+
+unsafe extern "C" fn window_restore(
+  _env: *mut Env,
+  _caller: *const Caller,
+  _window_id: i64,
+  _call: *const Call,
+  _out_token: *mut CallToken,
+) -> Status {
+  unimplemented!()
+}
+
+unsafe extern "C" fn window_set(
+  _env: *mut Env,
+  _caller: *const Caller,
+  _window_id: i64,
+  _bounds: *const Rect,
+  _title: *const Str,
+  _shape: u32,
+  _shape_have: u32,
+  _call: *const Call,
+  _out_token: *mut CallToken,
+) -> Status {
+  unimplemented!()
+}
+
 unsafe extern "C" fn register(_host: *const Host) -> Status {
   OK
+}
+
+// The fast call of the host of the tests (0307): no isolate of the tests is
+// one of a context, so it answers none.
+unsafe extern "C" fn fast_env_of(_isolate: *mut c_void) -> *mut Env {
+  null_mut()
 }
 
 /// The table of the host as the tests hand it to a plugin.
@@ -735,6 +840,14 @@ const fn host(abi_version: u32, struct_size: u32) -> Host {
     channel_emit: Some(channel_emit),
     channel_drop: Some(channel_drop),
     add_method: Some(add_method),
+    window_title_get: Some(window_title_get),
+    window_title_set: Some(window_title_set),
+    window_focus: Some(window_focus),
+    window_minimize: Some(window_minimize),
+    window_maximize: Some(window_maximize),
+    window_restore: Some(window_restore),
+    window_set: Some(window_set),
+    fast_env_of: Some(fast_env_of),
   }
 }
 
@@ -907,8 +1020,17 @@ fn another_major_or_a_short_struct_is_refused() {
   let window_end = field_end::<CallCancel>(offset_of!(Host, call_cancel));
   assert!(window_end < size_of::<Host>());
   assert_eq!(offset_of!(Host, value_call), window_end);
+  // The callbacks and the channels end before the window operations of 1303,
+  // and the fast call of 0307 closes the table.
+  let callback_end = field_end::<AddMethod>(offset_of!(Host, add_method));
+  assert!(callback_end < size_of::<Host>());
+  assert_eq!(offset_of!(Host, window_title_get), callback_end);
   assert_eq!(
-    field_end::<AddMethod>(offset_of!(Host, add_method)),
+    field_end::<WindowSet>(offset_of!(Host, window_set)),
+    offset_of!(Host, fast_env_of)
+  );
+  assert_eq!(
+    field_end::<FastEnvOf>(offset_of!(Host, fast_env_of)),
     size_of::<Host>()
   );
 }
@@ -1005,14 +1127,16 @@ fn the_tables_carry_what_the_other_side_needs() {
   );
 
   // The callbacks and the channels are a third group: a table that ends at the
-  // windows answers ERR_ABI to each of them, and the groups above still work.
+  // windows of 1302 answers ERR_ABI to each of them, and the groups above
+  // still work. The window operations of 1303 are past it, so the window group
+  // is not whole either.
   let window_end = field_end::<CallCancel>(offset_of!(Host, call_cancel)) as u32;
   let short = Host {
     struct_size: window_end,
     ..full
   };
   assert_eq!(host_check(&short), OK);
-  assert_eq!(window_check(&short), OK);
+  assert_eq!(window_check(&short), ERR_ABI);
   assert_eq!(callback_check(&short), ERR_ABI);
   assert_eq!(callback_check(&full), OK);
   assert_eq!(
@@ -1025,6 +1149,23 @@ fn the_tables_carry_what_the_other_side_needs() {
   assert_eq!(
     callback_check(&Host {
       add_method: None,
+      ..full
+    }),
+    ERR_ARG
+  );
+  // A table that ends at the callbacks of 0308 is the host of 0x00010007: the
+  // window group is not whole on it, and the operations of 1303 answer ERR_ABI.
+  let callback_end = field_end::<AddMethod>(offset_of!(Host, add_method)) as u32;
+  let mid = Host {
+    struct_size: callback_end,
+    ..full
+  };
+  assert_eq!(host_check(&mid), OK);
+  assert_eq!(callback_check(&mid), OK);
+  assert_eq!(window_check(&mid), ERR_ABI);
+  assert_eq!(
+    window_check(&Host {
+      window_set: None,
       ..full
     }),
     ERR_ARG
@@ -1123,10 +1264,17 @@ fn the_header_is_c99_and_its_constants_agree() {
     field_end::<CallCancel>(offset_of!(Host, call_cancel)),
     field_end::<ValueCall>(offset_of!(Host, value_call)),
     field_end::<AddMethod>(offset_of!(Host, add_method)),
+    field_end::<WindowTitleGet>(offset_of!(Host, window_title_get)),
+    field_end::<WindowSet>(offset_of!(Host, window_set)),
+    field_end::<FastEntry>(offset_of!(FnDesc, fast_entry)),
+    field_end::<FastEnvOf>(offset_of!(Host, fast_env_of)),
     field_end::<DropFn>(offset_of!(ChannelDesc, drop)),
     field_end::<Str>(offset_of!(Caller, origin)),
     field_end::<WindowState>(offset_of!(CallResult, state)),
     field_end::<Str>(offset_of!(WindowOptions, url)),
+    field_end::<Mode>(offset_of!(WindowOptions, mode)),
+    field_end::<Str>(offset_of!(WindowOptions, title)),
+    field_end::<i64>(offset_of!(WindowOptions, parent)),
     field_end::<UiRun>(offset_of!(UiTask, run)),
     field_end::<WindowState>(offset_of!(Event, state)),
   ]
@@ -1276,6 +1424,8 @@ fn a_c_plugin_runs_the_protocol() {
       (*desc.arg_tag_li, *desc.arg_tag_li.add(1)),
       (TAG_U32, TAG_U32)
     );
+    // The plugin of C names no fast entry: the tail of the descriptor is null.
+    assert!(desc.fast_entry.is_null());
     // The names of the arguments came through, for the message of an error.
     assert_eq!(
       (text(*desc.arg_name_li), text(*desc.arg_name_li.add(1))),

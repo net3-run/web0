@@ -15,8 +15,10 @@
 #include "base/path_service.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
+#include "base/strings/stringprintf.h"
 #include "build/build_config.h"
 #include "web0/plugin/builtin.h"
+#include "web0/plugin/fast_call.h"
 #include "web0/plugin/plugin_env.h"
 
 namespace web0 {
@@ -106,6 +108,17 @@ bool ReadFunction(const web0_pl_fn_desc_t* desc,
       const char* name = UNSAFE_BUFFERS(desc->arg_name_li[at]);
       fn->arg_name_li.emplace_back(name ? name : "");
     }
+  }
+  // The fast entry of 0307 is read where the struct of the plugin carries
+  // it: an older plugin declares none. The tags must describe one the fast
+  // call takes, or the host refuses the function before any template of it.
+  const bool fasted =
+      desc->struct_size >= WEB0_PL_FIELD_END(web0_pl_fn_desc_t, fast_entry) &&
+      desc->fast_entry;
+  if (fasted && !FastOf(desc, method, fn)) {
+    LOG(WARNING) << "web0: the fast entry of " << fn->name
+                 << " does not match its tags";
+    return false;
   }
   return true;
 }
@@ -202,13 +215,9 @@ void PluginHost::Load(const std::vector<std::string>& plugin_li,
     plugin.struct_size = sizeof(plugin);
     Plugin built;
     built.library = library;
+    // The table of the host is a static of the process: it is always there.
     const web0_pl_host_t* host = PluginHostTable();
     loading_plugin_ = &built;
-    if (!host) {
-      loading_plugin_ = nullptr;
-      LOG(WARNING) << "web0: the host table is not there: " << path;
-      continue;
-    }
     const int status = main(host, &plugin);
     loading_plugin_ = nullptr;
     const bool abi = WEB0_PL_ABI_MAJOR(plugin.abi_version) ==
@@ -220,7 +229,12 @@ void PluginHost::Load(const std::vector<std::string>& plugin_li,
     if (status != WEB0_PL_OK || !abi ||
         plugin_size < WEB0_PL_FIELD_END(web0_pl_plugin_t, plugin_name) ||
         !plugin.plugin_name || plugin.plugin_name[0] == '\0') {
-      LOG(WARNING) << "web0: the plugin refused the host: " << path;
+      // Both versions in the log: a mismatch of the major is the usual
+      // reason, and the numbers say which side is behind.
+      LOG(WARNING) << "web0: the plugin refused the host: " << path << ", "
+                   << base::StringPrintf(
+                          "plugin ABI 0x%08x, host ABI 0x%08x",
+                          plugin.abi_version, WEB0_PL_ABI_VERSION);
       continue;
     }
     built.name = plugin.plugin_name;

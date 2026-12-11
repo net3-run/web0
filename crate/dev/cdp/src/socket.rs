@@ -46,9 +46,10 @@ const HEAD_MAX: usize = 14;
 /// The head of an HTTP answer ends within this many bytes, an empty line.
 pub(crate) const HTTP_HEAD_MAX: usize = 1 << 14;
 
-/// The most a frame may be long. The debugger is on the loopback and a
-/// message is JSON, a screenshot in base64 included.
-const MSG_MAX: usize = 1 << 30;
+/// The most a message may be, on the socket and on the pipe of `conn`
+/// alike. The debugger is on the loopback and a message is JSON, a
+/// screenshot in base64 included.
+pub(crate) const MSG_MAX: usize = 1 << 30;
 
 /// A payload goes out masked in blocks: a large one needs no buffer of its
 /// own size, and a length that lies allocates little before the stream ends.

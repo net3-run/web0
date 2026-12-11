@@ -5,6 +5,7 @@ use proc_macro::TokenStream;
 use syn::{DeriveInput, Error, Item, ItemMod, parse::Parser, parse_macro_input};
 
 mod export;
+mod fast;
 mod field;
 mod meta;
 mod plugin;

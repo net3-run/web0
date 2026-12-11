@@ -1,0 +1,828 @@
+//! What the page imports as `web0:sysinfo`: the readings of [`crate::sampler`]
+//! turned into the values and buffers of the plugin SDK. The arithmetic stays
+//! in the sampler; this file carries it across the boundary, and the watches
+//! that push a round to the page off its thread.
+
+use std::{
+  collections::BTreeMap,
+  mem::{size_of, size_of_val},
+  sync::{
+    Arc, Mutex, MutexGuard, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+  },
+  thread,
+  time::{Duration, Instant},
+};
+
+use web0_plugin::{
+  Env, FromJs, JsChannel, JsError, JsFunction, JsType, OwnedBuf, ToJs, plugin,
+  raw::{Slot, TAG_VALUE, Tag},
+};
+
+use crate::sampler::{self, ProcSort, Sample, Sampler, UNAVAILABLE_LI, proc_li};
+
+// The readings the page pulls.
+
+/// The system, the kernel, the host and the cpu, read once.
+#[derive(Debug, Clone, PartialEq, Eq, FromJs, ToJs)]
+pub struct Info {
+  /// The name of the system, as the platform spells it.
+  pub name: String,
+  /// The version of the kernel.
+  pub kernel: String,
+  /// The version of the system.
+  pub os_version: String,
+  /// The name of the host.
+  pub host_name: String,
+  /// The architecture the client runs on.
+  pub arch: String,
+  /// The time the host started, in seconds since the epoch.
+  pub boot_time: u64,
+  /// The model of the cpu, as the platform spells it.
+  pub cpu: String,
+  /// The cores the host reads, at least one.
+  pub core_count: u32,
+}
+
+/// Bytes of memory, the three of them agreeing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromJs, ToJs)]
+pub struct Mem {
+  /// Bytes.
+  pub total: u64,
+  /// Bytes.
+  pub used: u64,
+  /// Bytes.
+  pub available: u64,
+}
+
+/// The memory, the swap and the disks of one round.
+#[derive(Debug, Clone, PartialEq, Eq, FromJs, ToJs)]
+pub struct Memory {
+  /// The memory of the host.
+  pub memory: Mem,
+  /// The swap of the host.
+  pub swap: Mem,
+  /// Every disk the host mounts.
+  pub disk_li: Vec<Disk>,
+}
+
+/// One disk, its place and its rates.
+#[derive(Debug, Clone, PartialEq, Eq, FromJs, ToJs)]
+pub struct Disk {
+  /// The name of the disk, as the platform spells it.
+  pub name: String,
+  /// The place the disk is mounted at.
+  pub mount: String,
+  /// The kind of the disk, as the platform spells it.
+  pub kind: String,
+  /// Bytes.
+  pub total: u64,
+  /// Bytes.
+  pub available: u64,
+  /// Bytes a second, between the last two reads.
+  pub read_rate: u64,
+  /// Bytes a second, between the last two reads.
+  pub write_rate: u64,
+}
+
+/// One interface of the network, its rates in bytes a second.
+#[derive(Debug, Clone, PartialEq, Eq, FromJs, ToJs)]
+pub struct Net {
+  /// The name of the interface, as the platform spells it.
+  pub name: String,
+  /// Bytes a second, between the last two reads.
+  pub recv_rate: u64,
+  /// Bytes a second, between the last two reads.
+  pub send_rate: u64,
+}
+
+/// One sensor of temperature, as the platform reads it.
+#[derive(Debug, Clone, PartialEq, FromJs, ToJs)]
+pub struct Temperature {
+  /// The label of the sensor, as the platform spells it.
+  pub label: String,
+  /// Degrees Celsius, where the platform reads one.
+  pub temperature: Option<f64>,
+  /// The hottest the sensor saw, where the platform reads one.
+  pub max: Option<f64>,
+}
+
+/// One fan. `sysinfo` reads no fan, so the list stays empty on every platform.
+#[derive(Debug, Clone, PartialEq, Eq, FromJs, ToJs)]
+pub struct Fan {
+  /// The label of the fan, as the platform spells it.
+  pub label: String,
+  /// Rounds a minute.
+  pub speed: u32,
+}
+
+/// One row of the process table.
+#[derive(Debug, Clone, PartialEq, FromJs, ToJs)]
+pub struct Proc {
+  /// The id of the process.
+  pub pid: u32,
+  /// The name of the program, as the platform spells it.
+  pub name: String,
+  /// A share of the whole machine, 0 to 1.
+  pub cpu: f64,
+  /// Bytes.
+  pub memory: u64,
+  /// What the platform calls the state of the process.
+  pub status: String,
+  /// Seconds the process has run.
+  pub run_time: u64,
+}
+
+/// What the table leaves out of one process.
+#[derive(Debug, Clone, PartialEq, Eq, FromJs, ToJs)]
+pub struct ProcDetail {
+  /// The id of the process.
+  pub pid: u32,
+  /// The name of the program, as the platform spells it.
+  pub name: String,
+  /// What the platform calls the state of the process.
+  pub status: String,
+  /// The command line, its parts joined by a space.
+  pub cmd: String,
+  /// The program, where the platform shows it.
+  pub exe: String,
+  /// The working directory, where the platform shows it.
+  pub cwd: String,
+  /// The process that started this one, where the platform shows it.
+  pub parent_pid: Option<u32>,
+  /// Bytes a second, between the last two reads.
+  pub read_rate: u64,
+  /// Bytes a second, between the last two reads.
+  pub write_rate: u64,
+  /// Bytes.
+  pub virtual_memory: u64,
+  /// Seconds since the epoch.
+  pub start_time: u64,
+  /// Seconds of every core together.
+  pub accumulated_cpu_time: u64,
+}
+
+/// The shares of the cores, the share of the whole and the loads, as a watch
+/// pushes them.
+#[derive(Debug, Clone, PartialEq, FromJs, ToJs)]
+pub struct Cpu {
+  /// The share of every core, 0 to 1.
+  pub cpu_li: Vec<f64>,
+  /// The share of the whole machine, 0 to 1.
+  pub cpu: f64,
+  /// The load averages of the last 1, 5 and 15 minutes; zeros where the
+  /// system has none.
+  pub load: (f64, f64, f64),
+}
+
+/// The shares of the cores as the bytes of a `Float32Array`, with the share of
+/// the whole and the loads.
+#[derive(Debug, ToJs)]
+pub struct CpuBuf {
+  /// The share of every core, 0 to 1, as the bytes of floats: the page reads
+  /// them as `new Float32Array(cpu_li.buffer)`.
+  pub cpu_li: OwnedBuf,
+  /// The share of the whole machine, 0 to 1.
+  pub cpu: f64,
+  /// The load averages of the last 1, 5 and 15 minutes; zeros where the
+  /// system has none.
+  pub load: (f64, f64, f64),
+}
+
+// The shape reads back as nothing: the bytes belong to the page once the value
+// crossed, so only the `ToJs` derive runs, and the tag it needs is by hand.
+impl JsType for CpuBuf {
+  const TAG: Tag = TAG_VALUE;
+  const NAME: &'static str = "CpuBuf";
+}
+
+/// Everything of one round, as a watch pushes it.
+#[derive(Debug, Clone, PartialEq, FromJs, ToJs)]
+pub struct All {
+  /// The share of every core, 0 to 1.
+  pub cpu_li: Vec<f64>,
+  /// The share of the whole machine, 0 to 1.
+  pub cpu: f64,
+  /// The load averages of the last 1, 5 and 15 minutes; zeros where the
+  /// system has none.
+  pub load: (f64, f64, f64),
+  /// The memory of the host.
+  pub memory: Mem,
+  /// The swap of the host.
+  pub swap: Mem,
+  /// Every disk the host mounts.
+  pub disk_li: Vec<Disk>,
+  /// Every interface of the network.
+  pub net_li: Vec<Net>,
+  /// Every sensor of temperature the platform reads.
+  pub temperature_li: Vec<Temperature>,
+  /// Every fan, which `sysinfo` reads on no platform.
+  pub fan_li: Vec<Fan>,
+  /// The rows the round keeps for the table.
+  pub proc_count: u32,
+}
+
+/// Everything of one round, the shares of the cores as the bytes of a buffer
+/// the host holds.
+#[derive(Debug, ToJs)]
+pub struct AllBuf {
+  /// The share of every core, 0 to 1, as the bytes of floats: the page reads
+  /// them as `new Float32Array(cpu_li.buffer)`.
+  pub cpu_li: OwnedBuf,
+  /// The share of the whole machine, 0 to 1.
+  pub cpu: f64,
+  /// The load averages of the last 1, 5 and 15 minutes; zeros where the
+  /// system has none.
+  pub load: (f64, f64, f64),
+  /// The memory of the host.
+  pub memory: Mem,
+  /// The swap of the host.
+  pub swap: Mem,
+  /// Every disk the host mounts.
+  pub disk_li: Vec<Disk>,
+  /// Every interface of the network.
+  pub net_li: Vec<Net>,
+  /// Every sensor of temperature the platform reads.
+  pub temperature_li: Vec<Temperature>,
+  /// Every fan, which `sysinfo` reads on no platform.
+  pub fan_li: Vec<Fan>,
+  /// The rows the round keeps for the table.
+  pub proc_count: u32,
+}
+
+// The shape reads back as nothing, as the one above.
+impl JsType for AllBuf {
+  const TAG: Tag = TAG_VALUE;
+  const NAME: &'static str = "AllBuf";
+}
+
+// The state the exports read: one sampler of the host, and the round the
+// getters answer from.
+
+/// The sampler of the host and the round it read last. One sampler: the rates
+/// are differences between the reads of one.
+struct State {
+  sampler: Option<Sampler>,
+  round: Option<Sample>,
+}
+
+static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+
+/// The state, locked. A panic of a reader poisons the lock, and the state it
+/// left is still the one the next reader takes.
+fn state() -> MutexGuard<'static, State> {
+  STATE
+    .get_or_init(|| {
+      Mutex::new(State {
+        sampler: None,
+        round: None,
+      })
+    })
+    .lock()
+    .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The sampler, made on the first read of the host.
+fn sampler_of(state: &mut State) -> Result<&mut Sampler, JsError> {
+  if state.sampler.is_none() {
+    state.sampler = Some(Sampler::new().map_err(JsError::from_error)?);
+  }
+  // The branch above filled it when it was empty.
+  state
+    .sampler
+    .as_mut()
+    .ok_or_else(|| JsError::error("the sampler is not read"))
+}
+
+/// The round, read once when nothing has read the host yet.
+fn round_of(state: &mut State) -> Result<&Sample, JsError> {
+  if state.round.is_none() {
+    let round = sampler_of(state)?.sample();
+    state.round = Some(round);
+  }
+  state
+    .round
+    .as_ref()
+    .ok_or_else(|| JsError::error("the round is not read"))
+}
+
+/// Reads what the sampler knows, without reading the host again.
+fn with_sampler<R>(read: impl FnOnce(&Sampler) -> R) -> Result<R, JsError> {
+  let mut state = state();
+  Ok(read(sampler_of(&mut state)?))
+}
+
+/// Reads from the round the getters answer from: the last one, or a first one
+/// read now.
+fn with_round<R>(read: impl FnOnce(&Sample) -> Result<R, JsError>) -> Result<R, JsError> {
+  let mut state = state();
+  let round = round_of(&mut state)?;
+  read(round)
+}
+
+// The readings, carried from the shapes of the sampler to the shapes of the
+// page.
+
+/// The header, from what the sampler read once.
+fn info_of(info: &sampler::Info) -> Info {
+  Info {
+    name: info.name.clone(),
+    kernel: info.kernel.clone(),
+    os_version: info.os_version.clone(),
+    host_name: info.host_name.clone(),
+    arch: info.arch.clone(),
+    boot_time: info.boot_time,
+    cpu: info.cpu.clone(),
+    core_count: info.core_count as u32,
+  }
+}
+
+/// The bytes of a memory, as the page reads them.
+fn mem_of(mem: sampler::Memory) -> Mem {
+  Mem {
+    total: mem.total,
+    used: mem.used,
+    available: mem.available,
+  }
+}
+
+/// The loads of a round, as three numbers.
+fn load_of(round: &Sample) -> (f64, f64, f64) {
+  (
+    f64::from(round.load[0]),
+    f64::from(round.load[1]),
+    f64::from(round.load[2]),
+  )
+}
+
+/// The shares of the cores, as numbers.
+fn shares_of(round: &Sample) -> Vec<f64> {
+  round.cpu_li.iter().map(|share| f64::from(*share)).collect()
+}
+
+/// One disk, as the page reads it.
+fn disk_of(disk: &sampler::Disk) -> Disk {
+  Disk {
+    name: disk.name.clone(),
+    mount: disk.mount.clone(),
+    kind: disk.kind.clone(),
+    total: disk.total,
+    available: disk.available,
+    read_rate: disk.read_rate,
+    write_rate: disk.write_rate,
+  }
+}
+
+/// One interface, as the page reads it.
+fn net_of(net: &sampler::Net) -> Net {
+  Net {
+    name: net.name.clone(),
+    recv_rate: net.recv_rate,
+    send_rate: net.send_rate,
+  }
+}
+
+/// The interfaces of a round.
+fn net_li_of(round: &Sample) -> Vec<Net> {
+  round.net_li.iter().map(net_of).collect()
+}
+
+/// One sensor, as the page reads it.
+fn temperature_of(temperature: &sampler::Temperature) -> Temperature {
+  Temperature {
+    label: temperature.label.clone(),
+    temperature: temperature.temperature.map(f64::from),
+    max: temperature.max.map(f64::from),
+  }
+}
+
+/// The sensors of a round.
+fn temperature_li_of(round: &Sample) -> Vec<Temperature> {
+  round.temperature_li.iter().map(temperature_of).collect()
+}
+
+/// The fans, which `sysinfo` reads on no platform.
+fn fan_li() -> Vec<Fan> {
+  Vec::new()
+}
+
+/// The memory, the swap and the disks of a round.
+fn memory_of(round: &Sample) -> Memory {
+  Memory {
+    memory: mem_of(round.memory),
+    swap: mem_of(round.swap),
+    disk_li: round.disk_li.iter().map(disk_of).collect(),
+  }
+}
+
+/// The shares of the cores as the bytes the host holds: the page allocates
+/// them in its sandbox, the plugin fills them in place, and the value crosses
+/// once (0305). The bytes are the floats of the machine itself, which a
+/// `Float32Array` of the page reads as they are.
+fn cpu_buf(env: &Env<'_>, cpu_li: &[f32]) -> Result<OwnedBuf, JsError> {
+  let width = size_of::<f32>();
+  let mut bytes = OwnedBuf::new(env, size_of_val(cpu_li))?;
+  for (chunk, share) in bytes
+    .as_mut_slice()
+    .chunks_exact_mut(width)
+    .zip(cpu_li.iter())
+  {
+    chunk.copy_from_slice(&share.to_ne_bytes());
+  }
+  Ok(bytes)
+}
+
+/// The shares of the cores as a buffer, with the share of the whole and the
+/// loads.
+fn cpu_of(env: &Env<'_>, round: &Sample) -> Result<CpuBuf, JsError> {
+  Ok(CpuBuf {
+    cpu_li: cpu_buf(env, &round.cpu_li)?,
+    cpu: f64::from(round.cpu),
+    load: load_of(round),
+  })
+}
+
+/// Everything of one round, the shares of the cores as a buffer.
+fn all_buf(env: &Env<'_>, round: &Sample) -> Result<AllBuf, JsError> {
+  Ok(AllBuf {
+    cpu_li: cpu_buf(env, &round.cpu_li)?,
+    cpu: f64::from(round.cpu),
+    load: load_of(round),
+    memory: mem_of(round.memory),
+    swap: mem_of(round.swap),
+    disk_li: round.disk_li.iter().map(disk_of).collect(),
+    net_li: net_li_of(round),
+    temperature_li: temperature_li_of(round),
+    fan_li: fan_li(),
+    proc_count: proc_count_of(round),
+  })
+}
+
+/// The rows a round keeps for the table, which the sampler caps.
+fn proc_count_of(round: &Sample) -> u32 {
+  // The sampler caps the table at `PROC_MAX`, which fits a `u32`.
+  round.proc_li.len() as u32
+}
+
+/// One row of the table, as the page reads it.
+fn proc_of(proc: &sampler::Proc) -> Proc {
+  Proc {
+    pid: proc.pid,
+    name: proc.name.clone(),
+    cpu: f64::from(proc.cpu),
+    memory: proc.memory,
+    status: proc.status.clone(),
+    run_time: proc.run_time,
+  }
+}
+
+/// What the table leaves out of a process, as the page reads it.
+fn detail_of(detail: sampler::ProcDetail) -> ProcDetail {
+  ProcDetail {
+    pid: detail.pid,
+    name: detail.name,
+    status: detail.status,
+    cmd: detail.cmd,
+    exe: detail.exe,
+    cwd: detail.cwd,
+    parent_pid: detail.parent_pid,
+    read_rate: detail.read_rate,
+    write_rate: detail.write_rate,
+    virtual_memory: detail.virtual_memory,
+    start_time: detail.start_time,
+    accumulated_cpu_time: detail.accumulated_cpu_time,
+  }
+}
+
+/// The column a name names. An unknown name falls to the order the page falls
+/// to, the memory.
+fn sort_of(name: &str) -> ProcSort {
+  match name {
+    "cpu" => ProcSort::Cpu,
+    "name" => ProcSort::Name,
+    "pid" => ProcSort::Pid,
+    _ => ProcSort::Memory,
+  }
+}
+
+// The watches: a round pushed to the page off its thread, at an interval.
+
+/// What a watch reads, by the name the page gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+  Info,
+  Cpu,
+  Memory,
+  NetLi,
+  TemperatureLi,
+  FanLi,
+  All,
+}
+
+impl Kind {
+  /// The kind a name names, `None` for a name the plugin does not take.
+  fn of(name: &str) -> Option<Self> {
+    Some(match name {
+      "info" => Self::Info,
+      "cpu" => Self::Cpu,
+      "memory" => Self::Memory,
+      "net_li" => Self::NetLi,
+      "temperature_li" => Self::TemperatureLi,
+      "fan_li" => Self::FanLi,
+      "all" => Self::All,
+      _ => return None,
+    })
+  }
+}
+
+/// What one round of a watch pushes, by the kind of the watch. It crosses to
+/// the page as the answer of the getter of the same name.
+enum Push {
+  Info(Info),
+  Cpu(Cpu),
+  Memory(Memory),
+  NetLi(Vec<Net>),
+  TemperatureLi(Vec<Temperature>),
+  FanLi(Vec<Fan>),
+  All(All),
+}
+
+impl JsType for Push {
+  const TAG: Tag = TAG_VALUE;
+  const NAME: &'static str = "value";
+}
+
+impl ToJs for Push {
+  unsafe fn to_slot(&self, env: &Env<'_>) -> Result<Slot, JsError> {
+    match self {
+      Self::Info(info) => unsafe { info.to_slot(env) },
+      Self::Cpu(cpu) => unsafe { cpu.to_slot(env) },
+      Self::Memory(memory) => unsafe { memory.to_slot(env) },
+      Self::NetLi(net_li) => unsafe { net_li.to_slot(env) },
+      Self::TemperatureLi(temperature_li) => unsafe { temperature_li.to_slot(env) },
+      Self::FanLi(fan_li) => unsafe { fan_li.to_slot(env) },
+      Self::All(all) => unsafe { all.to_slot(env) },
+    }
+  }
+}
+
+impl Push {
+  /// Sends the push through the channel of the page: the arguments cross on
+  /// the thread of the function. `Ok(false)` when the page stopped the watch
+  /// while the round was read.
+  fn send(self, stop: &AtomicBool, channel: &JsChannel) -> Result<bool, ()> {
+    if stop.load(Ordering::Relaxed) {
+      return Ok(false);
+    }
+    channel.emit((self,)).map(|()| true).map_err(|_| ())
+  }
+}
+
+/// One round of a watch: the host is read on the thread of the watch, the
+/// round stays for the getters, and what the kind reads is pushed. The push
+/// leaves after the state is let go, so the thread of the page never waits on
+/// a reader of this plugin.
+fn tick(stop: &AtomicBool, kind: Kind, channel: &JsChannel) -> Result<bool, ()> {
+  let push = {
+    let mut state = state();
+    let sampler = sampler_of(&mut state).map_err(|_| ())?;
+    let round = sampler.sample();
+    let push = match kind {
+      Kind::Info => Push::Info(info_of(sampler.info())),
+      Kind::Cpu => Push::Cpu(Cpu {
+        cpu_li: shares_of(&round),
+        cpu: f64::from(round.cpu),
+        load: load_of(&round),
+      }),
+      Kind::Memory => Push::Memory(memory_of(&round)),
+      Kind::NetLi => Push::NetLi(net_li_of(&round)),
+      Kind::TemperatureLi => Push::TemperatureLi(temperature_li_of(&round)),
+      Kind::FanLi => Push::FanLi(fan_li()),
+      Kind::All => Push::All(All {
+        cpu_li: shares_of(&round),
+        cpu: f64::from(round.cpu),
+        load: load_of(&round),
+        memory: mem_of(round.memory),
+        swap: mem_of(round.swap),
+        disk_li: round.disk_li.iter().map(disk_of).collect(),
+        net_li: net_li_of(&round),
+        temperature_li: temperature_li_of(&round),
+        fan_li: fan_li(),
+        proc_count: proc_count_of(&round),
+      }),
+    };
+    state.round = Some(round);
+    push
+  };
+  push.send(stop, channel)
+}
+
+/// The thread of a watch: it reads the host at the interval and pushes what
+/// the kind reads through the channel, which carries it to the thread of the
+/// page. It stops when the page lets the watch go, and when the channel of the
+/// page is gone.
+fn watch_run(stop: Arc<AtomicBool>, kind: Kind, period: Duration, channel: JsChannel) {
+  let mut deadline = Instant::now() + period;
+  loop {
+    let now = Instant::now();
+    if deadline > now {
+      thread::sleep(deadline - now);
+    }
+    if stop.load(Ordering::Relaxed) {
+      return;
+    }
+    // The next round is one period after this one, and never before now: a
+    // slow read does not bunch the reads up.
+    deadline += period;
+    let now = Instant::now();
+    if deadline < now {
+      deadline = now + period;
+    }
+    match tick(&stop, kind, &channel) {
+      // Pushed: the watch goes on.
+      Ok(true) => {}
+      // The page stopped the watch, or its channel is gone, or the host
+      // cannot be read: the watch is over.
+      Ok(false) | Err(()) => return,
+    }
+  }
+}
+
+/// A watch the page holds: the flag its thread reads to stop.
+struct Watch {
+  stop: Arc<AtomicBool>,
+}
+
+/// The watches of the page, by id.
+static WATCH_LI: OnceLock<Mutex<BTreeMap<u64, Watch>>> = OnceLock::new();
+
+/// The id of the next watch. Zero names no watch.
+static WATCH_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The watches, locked. A panic of a reader poisons the lock, and the watches
+/// it left are still the ones the next reader takes.
+fn watch_li() -> MutexGuard<'static, BTreeMap<u64, Watch>> {
+  WATCH_LI
+    .get_or_init(|| Mutex::new(BTreeMap::new()))
+    .lock()
+    .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Keeps the callback of the page as a channel and starts the thread of the
+/// watch. The id it answers stops the watch with `unwatch`.
+fn watch_start(
+  env: &Env<'_>,
+  kind: String,
+  ms: u64,
+  callback: JsFunction<'_>,
+) -> Result<u64, JsError> {
+  let Some(kind) = Kind::of(&kind) else {
+    return Err(JsError::type_error(format!(
+      "wants info, cpu, memory, net_li, temperature_li, fan_li or all, got {kind}"
+    )));
+  };
+  if ms == 0 {
+    return Err(JsError::range_error(
+      "ms wants a count of milliseconds over zero",
+    ));
+  }
+  let channel = env.channel(&callback)?;
+  let stop = Arc::new(AtomicBool::new(false));
+  let id = WATCH_ID.fetch_add(1, Ordering::Relaxed);
+  let period = Duration::from_millis(ms);
+  let worker = stop.clone();
+  thread::Builder::new()
+    .name("sysinfo watch".into())
+    .spawn(move || watch_run(worker, kind, period, channel))
+    .map_err(JsError::from_error)?;
+  watch_li().insert(id, Watch { stop });
+  Ok(id)
+}
+
+/// The module the page imports as `web0:sysinfo`. Every getter answers a piece
+/// of one round of the sampler; the first getter reads the host, and a watch
+/// keeps reading it and pushes the same shapes off the thread of the page.
+#[plugin(name = "sysinfo")]
+pub mod api {
+  use std::sync::atomic::Ordering;
+
+  use web0_plugin::{Env, JsError, JsFunction, export};
+
+  use super::{
+    AllBuf, CpuBuf, Fan, Info, Memory, Net, Proc, ProcDetail, Temperature, UNAVAILABLE_LI, all_buf,
+    cpu_of, detail_of, info_of, memory_of, net_li_of, proc_li, proc_of, round_of, sampler_of,
+    sort_of, state, temperature_li_of, watch_li, watch_start, with_round, with_sampler,
+  };
+
+  /// The system, the kernel, the host and the cpu, read once.
+  #[export]
+  pub fn info() -> Result<Info, JsError> {
+    with_sampler(|sampler| info_of(sampler.info()))
+  }
+
+  /// The shares of the cores, as the bytes of a `Float32Array`, with the share
+  /// of the whole and the loads.
+  #[export]
+  pub fn cpu(env: &Env<'_>) -> Result<CpuBuf, JsError> {
+    with_round(|round| cpu_of(env, round))
+  }
+
+  /// The memory, the swap and the disks of the last round.
+  #[export]
+  pub fn memory() -> Result<Memory, JsError> {
+    with_round(|round| Ok(memory_of(round)))
+  }
+
+  /// Every interface of the network, its rates in bytes a second.
+  #[export]
+  pub fn net_li() -> Result<Vec<Net>, JsError> {
+    with_round(|round| Ok(net_li_of(round)))
+  }
+
+  /// Every sensor of temperature the platform reads; on a phone it reads none.
+  #[export]
+  pub fn temperature_li() -> Result<Vec<Temperature>, JsError> {
+    with_round(|round| Ok(temperature_li_of(round)))
+  }
+
+  /// The fans, which `sysinfo` reads on no platform: the page shows the place
+  /// as empty.
+  #[export]
+  pub fn fan_li() -> Vec<Fan> {
+    super::fan_li()
+  }
+
+  /// The lists this platform does not give: they answer empty all the same,
+  /// and the page marks their place.
+  #[export]
+  pub fn unavailable_li() -> Vec<&'static str> {
+    UNAVAILABLE_LI.to_vec()
+  }
+
+  /// Everything of one round, read again: the shares of the cores as the bytes
+  /// of a `Float32Array`, the loads, the memory, the swap, the disks, the
+  /// network, the temperatures, the fans and the rows of the table.
+  #[export]
+  pub fn all(env: &Env<'_>) -> Result<AllBuf, JsError> {
+    let mut state = state();
+    let sampler = sampler_of(&mut state)?;
+    let round = sampler.sample();
+    let out = all_buf(env, &round)?;
+    state.round = Some(round);
+    Ok(out)
+  }
+
+  /// The table of the last round, in the order of `sort` (`cpu`, `memory`,
+  /// `name` or `pid`; an unknown column falls to the memory), the rows whose
+  /// name or pid carries `filter`, without regard to the case.
+  #[export]
+  pub fn process_li(sort: String, filter: Option<String>) -> Result<Vec<Proc>, JsError> {
+    with_round(|round| {
+      Ok(
+        proc_li(
+          &round.proc_li,
+          sort_of(&sort),
+          filter.as_deref().unwrap_or(""),
+        )
+        .into_iter()
+        .map(proc_of)
+        .collect(),
+      )
+    })
+  }
+
+  /// What the table leaves out of the process `pid`, or nothing when it is
+  /// gone.
+  #[export]
+  pub fn process_detail(pid: u32) -> Result<Option<ProcDetail>, JsError> {
+    let mut state = state();
+    round_of(&mut state)?;
+    let sampler = sampler_of(&mut state)?;
+    Ok(sampler.process_detail(pid).map(detail_of))
+  }
+
+  /// Pushes what the getter `kind` reads (`info`, `cpu`, `memory`, `net_li`,
+  /// `temperature_li`, `fan_li` or `all`) to `callback` every `ms`
+  /// milliseconds, off the thread of the page, and answers the id of the
+  /// watch, which `unwatch` stops. The shares of the cores cross as numbers
+  /// here: the bytes of a buffer stay on the thread of the page.
+  #[export]
+  pub fn watch(
+    env: &Env<'_>,
+    kind: String,
+    ms: u64,
+    callback: JsFunction<'_>,
+  ) -> Result<u64, JsError> {
+    watch_start(env, kind, ms, callback)
+  }
+
+  /// Stops the watch `id`, and answers whether a watch was stopped.
+  #[export]
+  pub fn unwatch(id: u64) -> bool {
+    let Some(watch) = watch_li().remove(&id) else {
+      return false;
+    };
+    watch.stop.store(true, Ordering::Relaxed);
+    true
+  }
+}

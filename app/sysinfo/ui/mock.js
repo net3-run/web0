@@ -14,8 +14,9 @@
 //                              when it is gone
 //   unavailable_li()           the lists this platform does not give
 //   watch(kind, ms, onChange)  pushes what the getter `kind` returns every
-//                              `ms` milliseconds, off the thread of the page;
-//                              an id
+//                              `ms` milliseconds; the plugin pushes off the
+//                              thread of the page, the fake stands in with a
+//                              timer; an id
 //   unwatch(id)
 
 const CORE_COUNT = 10,

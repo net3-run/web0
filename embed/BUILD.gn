@@ -126,6 +126,32 @@ if (is_mac) {
       "//v8",
     ]
   }
+
+  # The V8 host test bench (0310): the plugin SDK on a real isolate. It loads
+  # `plugin/demo/libweb0_demo.dylib`, which `script/pluginBuild.js` makes
+  # before ninja runs (0310 二.7), and it links test_policy.cc in the place of
+  # the policy and the config of the client (0310 二.1).
+  test("web0_plugin_v8_test") {
+    sources = [
+      "plugin/test_policy.cc",
+      "plugin/test_policy.h",
+      "plugin/v8_test.cc",
+    ]
+    deps = [
+      ":plugin_context",
+      ":plugin_host",
+      "//base",
+      "//base/test:run_all_unittests",
+      "//base/test:test_support",
+      "//testing/gtest",
+      # The headers of the config name the options of a window, which name
+      # the geometry and the types of the native UI.
+      "//ui/gfx:native_ui_types",
+      "//ui/gfx/geometry:geometry",
+      "//url",
+      "//v8",
+    ]
+  }
 }
 
 # The plugin registry and the table the host hands a plugin (0302, 0303, 0304):
@@ -141,6 +167,8 @@ source_set("plugin_host") {
     "plugin/builtin.h",
     "plugin/callback.cc",
     "plugin/callback.h",
+    "plugin/fast_call.cc",
+    "plugin/fast_call.h",
     "plugin/handle.cc",
     "plugin/handle.h",
     "plugin/host_service.cc",
@@ -152,6 +180,24 @@ source_set("plugin_host") {
   ]
   public_deps = [ "//base" ]
   deps = [
+    "//url",
+    "//v8",
+  ]
+}
+
+# The plugin side of a JS context (0302-0308): one compilation, which the
+# client and the V8 host test (0310) both link. Its implementation calls the
+# policy and the config of the client (`web0/client/cap.h`, `config.h`,
+# `policy.h`, `security.h`): the client links the real answers, and
+# web0_plugin_v8_test links test_policy.cc instead (0310 二.1).
+source_set("plugin_context") {
+  sources = [
+    "plugin/plugin_context.cc",
+    "plugin/plugin_context.h",
+  ]
+  public_deps = [
+    ":plugin_host",
+    "//base",
     "//url",
     "//v8",
   ]
@@ -247,8 +293,6 @@ source_set("web0_client") {
     "client/window_write.h",
     "client/window_mgr.h",
     "platform/native_window.h",
-    "plugin/plugin_context.cc",
-    "plugin/plugin_context.h",
     "plugin/plugin_frame_observer.cc",
     "plugin/plugin_frame_observer.h",
     "plugin/plugin_loader.cc",
@@ -257,8 +301,10 @@ source_set("web0_client") {
 
   # Public: the headers of the client include the public headers of these,
   # and `gn check` accepts that only along public deps. The plugin side is
-  # public because `plugin_context.h` includes it.
+  # public because `plugin_context.h` includes the one, and the client's own
+  # sources include the other.
   public_deps = [
+    ":plugin_context",
     ":plugin_host",
     ":web0_core",
     "//base",

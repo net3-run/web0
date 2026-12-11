@@ -170,6 +170,27 @@ void BrowserMainParts::WindowEvent(const WindowEventInfo& event) {
   }
 }
 
+bool BrowserMainParts::WindowCloseRequested(Window* window) {
+  // The ask of the close goes to the subscribers of the page through the
+  // hub, and the answer comes back on this thread, where the window is.
+  // Nothing prevents a close where the hub is gone (1303).
+  if (!host_ui_) {
+    return true;
+  }
+  const int64_t id = window->id();
+  const uint32_t generation = window->generation();
+  return host_ui_->RequestClose(
+      id, base::BindPostTaskToCurrentDefault(base::BindOnce(
+              &BrowserMainParts::CloseDecidedOnUi, weak_self_, id, generation)));
+}
+
+void BrowserMainParts::CloseDecidedOnUi(int64_t id, uint32_t generation,
+                                        bool allowed) {
+  if (window_mgr_) {
+    window_mgr_->CloseDecided(id, generation, allowed);
+  }
+}
+
 void BrowserMainParts::StartHost() {
   if (!prewarm_ || !prewarm_->ready()) {
     LOG(ERROR) << "web0: the renderer of the host did not become ready";
@@ -185,18 +206,20 @@ void BrowserMainParts::StartHost() {
     return;
   }
   // The services outlive nothing: a call that arrives while the client shuts
-  // down is dropped by the weak pointer, and the script hears why.
+  // down is dropped by the weak pointer, and the script hears why. The script
+  // runs on the host thread: there the pointer is only asked whether it may
+  // still be valid, the one question of it that is safe off its sequence.
   const base::WeakPtr<BrowserMainParts> self = weak_self_;
   host::HostServices services;
   services.open_window = base::BindRepeating(
       [](base::WeakPtr<BrowserMainParts> parts,
          const host::OpenWindowOptions& ask, host::OpenWindowCallback done) {
-        if (!parts) {
-          std::move(done).Run(host::OpenWindowResult{0, "the client is closing"});
+        if (!parts.MaybeValid()) {
+          std::move(done).Run(host::OpenWindowResult{0, 1, "the client is closing"});
           return;
         }
-        // The script runs on the host thread; the window is made on the UI
-        // thread, and the closure comes back to the host thread.
+        // The window is made on the UI thread, and the closure comes back to
+        // the host thread.
         content::GetUIThreadTaskRunner({})->PostTask(
             FROM_HERE,
             base::BindOnce(
@@ -210,7 +233,7 @@ void BrowserMainParts::StartHost() {
       [](base::WeakPtr<BrowserMainParts> parts,
          const std::vector<std::string>& name_li,
          host::LoadPluginCallback done) {
-        if (!parts) {
+        if (!parts.MaybeValid()) {
           std::move(done).Run(host::PluginLoadResult{"the client is closing"});
           return;
         }
@@ -225,7 +248,7 @@ void BrowserMainParts::StartHost() {
       self);
   services.update_name = base::BindRepeating(
       [](base::WeakPtr<BrowserMainParts> parts, const std::string& name) {
-        if (!parts) {
+        if (!parts.MaybeValid()) {
           return;
         }
         content::GetUIThreadTaskRunner({})->PostTask(
@@ -235,7 +258,12 @@ void BrowserMainParts::StartHost() {
       self);
   host_ = std::make_unique<host::HostThread>(
       config.site.get(), config.start_script, config.arg_li,
-      base::BindOnce(&BrowserMainParts::HostDone, weak_factory_.GetWeakPtr()),
+      // The script ends on its own thread: the way back is made here, where
+      // the weak pointer was, and is looked at once the call is on the UI
+      // thread again.
+      base::BindPostTask(content::GetUIThreadTaskRunner({}),
+                         base::BindOnce(&BrowserMainParts::HostDoneOnUi,
+                                        weak_factory_.GetWeakPtr())),
       config.test, std::move(services));
   if (!host_->StartHost()) {
     exit_code_ = 1;
@@ -243,14 +271,7 @@ void BrowserMainParts::StartHost() {
   }
 }
 
-void BrowserMainParts::HostDone(bool ok, std::string error) {
-  content::GetUIThreadTaskRunner({})->PostTask(
-      FROM_HERE,
-      base::BindOnce(&BrowserMainParts::HostDoneOnUi, weak_self_, ok,
-                     std::move(error)));
-}
-
-void BrowserMainParts::HostDoneOnUi(bool ok, const std::string& error) {
+void BrowserMainParts::HostDoneOnUi(bool ok, std::string error) {
   if (!ok) {
     exit_code_ = 1;
     LOG(ERROR) << "web0: the startup script failed: " << error;
@@ -282,27 +303,6 @@ void BrowserMainParts::OpenWindowOnUi(const host::OpenWindowOptions& ask,
     std::move(done).Run(std::move(result));
     return;
   }
-  NativeWindowOptions opt = GetConfig().window;
-  if (ask.size) {
-    if (ask.size->width() > 0) {
-      opt.size.set_width(ask.size->width());
-    }
-    if (ask.size->height() > 0) {
-      opt.size.set_height(ask.size->height());
-    }
-  }
-  if (ask.frameless) {
-    opt.frameless = *ask.frameless;
-  }
-  if (ask.transparent) {
-    opt.transparent = *ask.transparent;
-  }
-  if (ask.on_top) {
-    opt.on_top = *ask.on_top;
-  }
-  if (ask.fullscreen) {
-    opt.fullscreen = *ask.fullscreen;
-  }
   const GURL url = AppPageUrl(ask.url);
   if (!url.is_valid()) {
     result.error = "the url of the window is not valid";
@@ -322,20 +322,37 @@ void BrowserMainParts::OpenWindowOnUi(const host::OpenWindowOptions& ask,
       return;
     }
   }
+  // One ask, one check: the same core the window_create ABI entry goes
+  // through, with the preset and the switches of the script (1303).
   create.url = url;
-  create.opt = opt;
   create.trust = ask.trust;
   create.nav = ask.nav;
   create.caller_cap = ask.caller_cap;
   create.caller_is_host = ask.caller_is_host;
-  // A caller hands a new window no more than it holds, and only a caller with
-  // `win:create` makes one at all (1602). The startup script speaks for the
-  // application and holds everything.
+  if (ask.size) {
+    create.size = *ask.size;
+  }
+  create.mode = ask.mode;
+  create.shape = ask.shape;
+  create.shape_have = ask.shape_have;
+  create.skip_taskbar = ask.skip_taskbar;
+  create.min_size = ask.min_size;
+  create.max_size = ask.max_size;
+  create.origin = ask.origin;
+  create.origin_have = ask.origin_have;
+  create.center = ask.center;
+  create.title = ask.title;
+  create.title_have = ask.title_have;
+  create.background = ask.background;
+  create.background_have = ask.background_have;
+  create.show = ask.show;
+  create.parent = ask.parent;
   web0_pl_status_t status = WEB0_PL_OK;
   Window* window =
       CreateWindowChecked(window_mgr_.get(), create, &result.error, &status);
   if (window) {
     result.id = window->id();
+    result.generation = window->generation();
   }
   std::move(done).Run(std::move(result));
 }
@@ -343,6 +360,10 @@ void BrowserMainParts::OpenWindowOnUi(const host::OpenWindowOptions& ask,
 void BrowserMainParts::LoadPluginOnUi(
     const std::vector<std::string>& name_li,
     host::LoadPluginCallback done) {
+  if (!window_mgr_) {
+    std::move(done).Run(host::PluginLoadResult{"the client is closing"});
+    return;
+  }
   // 0302 skips a plugin that is missing or refuses the host, with a line in
   // the log: the call itself still finishes.
   PluginHost::Get().Load(name_li, GetConfig().entry_dir);
@@ -353,8 +374,6 @@ void BrowserMainParts::UpdateNameOnUi(const std::string& name) {
   SetClientName(name);
 #if BUILDFLAG(IS_MAC)
   BuildMainMenu();
-#else
-  std::ignore = name;
 #endif
 }
 

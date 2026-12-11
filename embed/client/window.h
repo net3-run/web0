@@ -8,6 +8,7 @@
 #include "base/memory/scoped_refptr.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
 #include "web0/client/cap.h"
 #include "web0/client/file_dialog.h"
@@ -46,6 +47,26 @@ struct NativeWebKeyboardEvent;
 namespace web0 {
 
 class WindowManager;
+
+// What happened to a window, as the listeners of the manager get it. The
+// kinds the native window and the page make alike; the manager turns them
+// into the events of the plugins (1302, 1303). The close of the window is no
+// kind of this list: `WindowClosed` says it, once the window is gone.
+enum class WindowEventKind {
+  kMoved,
+  kResized,
+  kFocused,
+  kBlurred,
+  // The window came back, or went off the screen.
+  kShown,
+  kHidden,
+  // The first document of the window finished loading (1303).
+  kReady,
+  // The text of the title bar changed (1303).
+  kTitle,
+  // The page of the window stopped answering (1303).
+  kUnresponsive,
+};
 
 // One page: a WebContents in a native window. The window manager owns it;
 // the page asks for a window and the manager decides what that comes to.
@@ -87,11 +108,16 @@ class Window : public content::WebContentsDelegate,
   // Where a top level navigation that leaves the trusted origins goes.
   NavPolicy nav() const { return nav_; }
   content::WebContents* web_contents() const { return contents_.get(); }
+  // The native window, where another window of the client has to name this
+  // one to the platform: the parent of a new window, among others (1303).
+  NativeWindow* native() { return native_.get(); }
   // The content area and the state, as the UI thread has them now.
   gfx::Rect content_bounds() const;
   NativeWindowState state() const;
   bool is_on_top() const { return on_top_; }
   bool is_focused() const;
+  // The text of the title bar, as the window has it now (1303).
+  const std::u16string& title() const { return title_; }
   // The page the client shows in place of a load that did not come. It has
   // no origin, so the navigation policy lets it through by this URL alone.
   const GURL& error_page() const { return error_page_; }
@@ -109,11 +135,14 @@ class Window : public content::WebContentsDelegate,
   void SetContentBounds(const gfx::Rect& bounds);
   bool StartDrag();
   void SetIgnoreMouse(bool ignore, bool forward);
+  // The least and the most content size, where a side is not 0 (1303).
+  void SetMinMaxSize(const gfx::Size& min, const gfx::Size& max);
+  // The color the window shows under the page, packed 0xRRGGBBAA (1303).
+  void SetBackgroundColor(uint32_t background);
 
   // Shows the window again, takes it off the screen, and changes its runtime
-  // shape: the bits of WEB0_PL_SHAPE_* the caller wrote. The title and the
-  // minimize/maximize/restore/focus calls have no ABI entry of this card yet:
-  // they are here for the one that adds it.
+  // shape: the bits of WEB0_PL_SHAPE_* the caller wrote. The window of
+  // `show: false` comes on the screen here, once the page showed it (1303).
   void Show();
   void Hide();
   void SetShape(uint32_t shape, uint32_t shape_have);
@@ -122,12 +151,6 @@ class Window : public content::WebContentsDelegate,
   void Maximize();
   void Restore();
   void SetTitle(const std::u16string& title);
-
-  // The frame token of the last main-frame commit, where there was one.
-  bool has_frame() const { return has_frame_; }
-  uint64_t frame_hi() const { return frame_hi_; }
-  uint64_t frame_lo() const { return frame_lo_; }
-  void SetFrame(uint64_t token_hi, uint64_t token_lo);
 
  private:
   Window(WindowManager* manager,
@@ -140,6 +163,10 @@ class Window : public content::WebContentsDelegate,
 
   // The window covers the screen, or stops to, and the page is told.
   void SetFullscreen(bool fullscreen);
+
+  // Tells the manager of an event the native window or the page did not
+  // make: ready, title, unresponsive (1303).
+  void TellEvent(WindowEventKind kind, const std::u16string& title = std::u16string());
 
   // content::WebContentsDelegate:
   content::WebContents* AddNewContents(
@@ -222,6 +249,9 @@ class Window : public content::WebContentsDelegate,
 
   // content::WebContentsObserver:
   void TitleWasSet(content::NavigationEntry* entry) override;
+  // The first document of the window finished loading: the window is ready,
+  // and a script that kept it off the screen shows it now (1303).
+  void DocumentOnLoadCompletedInPrimaryMainFrame() override;
   // The window publishes the grant of its next main document here, before
   // the renderer commits it: a page may import a builtin module as soon as
   // its scripts run (1603).
@@ -239,6 +269,7 @@ class Window : public content::WebContentsDelegate,
       const std::optional<std::u16string>& untrusted_stack_trace) override;
 
   // NativeWindow::Observer:
+  bool CloseAsk() override;
   void WindowClosed() override;
   void WindowLeftFullscreen() override;
   void ZoomAsked(int step) override;
@@ -261,10 +292,10 @@ class Window : public content::WebContentsDelegate,
   // The window is on its way out: a write queued behind the close answers no
   // window.
   bool closing_ = false;
-  // The words of the frame token of the top document, where one committed.
-  bool has_frame_ = false;
-  uint64_t frame_hi_ = 0;
-  uint64_t frame_lo_ = 0;
+  // The text of the title bar, as the window has it now (1303).
+  std::u16string title_;
+  // The first document said it is ready, once (1303).
+  bool ready_sent_ = false;
   // The page of the last load that did not come, where one is showing.
   GURL error_page_;
   // The page asked for the fullscreen, and has not left it.

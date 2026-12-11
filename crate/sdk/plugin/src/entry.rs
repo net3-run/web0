@@ -4,7 +4,7 @@
 use core::{
   ffi::{CStr, c_char, c_void},
   mem::{offset_of, size_of},
-  ptr, slice,
+  ptr, slice, str,
 };
 #[cfg(panic = "unwind")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -102,6 +102,99 @@ pub(crate) fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, ()> {
   {
     Ok(f())
   }
+}
+
+/// Runs one call of a fast entry (0307): the env of the call comes from the
+/// isolate the options of the call name, and `f` reads the arguments of the
+/// fast form and answers the scalar. Where the call throws, or where no
+/// context lives on the isolate, the entry answers `zero`.
+///
+/// An exception thrown here is never turned into a second call of the
+/// function: the fast path enters the C function after the types are checked,
+/// and once it threw through the isolate, Turboshaft reads the exception slot
+/// and propagates it, without a fallback to the slow path. The zero answers
+/// the boundary of a context that is gone, which no env can throw from.
+///
+/// # Safety
+///
+/// `opts` is the one V8 passed to the fast entry of this call, and `f` borrows
+/// the bytes of its arguments, which live for the call.
+pub unsafe fn fast_run<R, F>(opts: *mut sys::FastApiCallbackOptions, zero: R, f: F) -> R
+where
+  F: for<'scope> FnOnce(&Env<'scope>) -> Result<R, JsError>,
+{
+  let Some(host) = host_table() else {
+    return zero;
+  };
+  let Some(env_of) = host.fast_env_of else {
+    return zero;
+  };
+  if opts.is_null() {
+    return zero;
+  }
+  // SAFETY: the options are the ones of this call.
+  let raw_env = unsafe { env_of((*opts).isolate) };
+  if raw_env.is_null() {
+    // No context lives on the isolate, so there is no env to throw from. The
+    // boundary shows on the functions of the main script isolate alone, which
+    // never take the fast path.
+    return zero;
+  }
+  // SAFETY: the env is the one of the call, and the host made it.
+  let env = unsafe { Env::from_raw(raw_env, host) };
+  // The env of the call under way, which the drop of a handle reads.
+  let frame = enter_call(raw_env);
+  // The frame of the call, inside the guard: a borrow of the arena that fails
+  // cannot unwind across the boundary of the entry.
+  let call = || {
+    let _frame = arena::enter();
+    f(&env)
+  };
+  let value = match guarded(call) {
+    Ok(Ok(value)) => value,
+    Ok(Err(error)) => {
+      if !error.is_pending() {
+        env.throw(&error);
+      }
+      zero
+    }
+    Err(()) => {
+      env.throw(&JsError::error("the plugin panicked"));
+      zero
+    }
+  };
+  drop(frame);
+  value
+}
+
+/// The text of the one byte string of a fast call, read where V8 keeps the
+/// bytes, without a copy.
+///
+/// # Safety
+///
+/// `raw` is the pointer V8 passed to the fast entry of this call, and the
+/// bytes of it live for the call, which is the lifetime the caller picks.
+pub unsafe fn fast_text<'call>(raw: *const sys::FastOneByteString) -> Result<&'call str, JsError> {
+  let Some(string) = (unsafe { raw.as_ref() }) else {
+    return Err(JsError::error("the string has no bytes"));
+  };
+  if string.data.is_null() {
+    // An empty string crosses with no bytes, as the slow path reads it.
+    if string.len == 0 {
+      return Ok("");
+    }
+    return Err(JsError::error("the string has no bytes"));
+  }
+  // SAFETY: the bytes of the string live for the call.
+  let bytes = unsafe { slice::from_raw_parts(string.data, string.len as usize) };
+  str::from_utf8(bytes).map_err(|_| JsError::error("the string is not UTF-8"))
+}
+
+/// The error of one argument of a fast call, with the place in front of its
+/// message, as the slow path writes it.
+#[doc(hidden)]
+pub fn arg_error(error: JsError, name: &str, at: &str) -> JsError {
+  error.at(&format!("{name}: the argument \"{at}\""))
 }
 
 /// Registers the descriptors of the plugin, one by one: the functions, then the

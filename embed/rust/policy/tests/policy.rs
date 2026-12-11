@@ -789,7 +789,7 @@ fn the_interface_builds_answers_and_says_what_is_wrong() {
     );
     assert_eq!(
       CStr::from_ptr(error.as_ptr()).to_string_lossy(),
-      "rule 1: `` is not an origin pattern: its bytes are not UTF-8"
+      "rule 1: the origin is not UTF-8"
     );
 
     // A rule whose origin is missing is a wrong rule, and the reason says so.
@@ -808,7 +808,7 @@ fn the_interface_builds_answers_and_says_what_is_wrong() {
     );
     assert_eq!(
       CStr::from_ptr(error.as_ptr()).to_string_lossy(),
-      "rule 1: `` is not an origin pattern: the origin is missing"
+      "rule 1: the origin is missing"
     );
 
     // A name of an allow list whose bytes are not UTF-8 is a wrong rule too.

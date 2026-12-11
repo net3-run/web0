@@ -17,6 +17,13 @@
 - (void)zoomInPage:(id)sender;
 - (void)zoomOutInPage:(id)sender;
 
+// Whether the window takes the keyboard focus. A window that does not stays
+// out of the key chain of the system (1303). YES until the owner says no.
+@property(nonatomic, readonly, assign) BOOL focusable;
+
+// Lets the owner say whether the window takes the keyboard focus.
+- (void)setFocusable:(BOOL)focusable;
+
 @end
 
 #endif  // WEB0_PLATFORM_MAC_WINDOW_MAC_H_

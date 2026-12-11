@@ -220,7 +220,7 @@ void PluginLoader::Start(const network::ResourceRequest& request) {
   }
   // A module name is a short ASCII identifier: one that is not UTF-8 names
   // nothing the client serves.
-  if (module.empty() || !base::IsStringUTF8(module)) {
+  if (!base::IsStringUTF8(module)) {
     Send(404, "text/plain; charset=utf-8",
          base::MakeRefCounted<base::RefCountedString>("no such module"), head);
     return;
@@ -306,7 +306,9 @@ void PluginLoader::Send(int status,
   }
   auto response = network::mojom::URLResponseHead::New();
   response->headers = std::move(headers);
-  response->mime_type = "text/javascript";
+  // The type of the body is the one of its headers, without the parameters: a
+  // refusal of the loader is text, a module is JavaScript.
+  response->mime_type = std::string(type.substr(0, type.find(';')));
   response->charset = "utf-8";
   response->parsed_headers =
       network::PopulateParsedHeaders(response->headers.get(), GURL());

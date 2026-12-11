@@ -14,11 +14,14 @@ use web0_cdp::{
 };
 
 /// What the binary takes, printed for `--help` and for a wrong use.
-const USAGE: &str = "web0-cdp --port <n> eval '<expression>'
-web0-cdp --port <n> screenshot <file.png>
+const USAGE: &str = "web0-cdp -p <n> | --port <n> | --port=<n> eval '<expression>'
+web0-cdp -p <n> | --port <n> | --port=<n> screenshot <file.png>
 The exit code: 0 what was asked came out, 2 a wrong use, 3 nothing
 answers on the port, 4 the page threw, 1 anything else.
 ";
+
+/// What is said where the port is missing, or is not a number.
+const PORT_TEXT: &str = "--port or -p wants a number";
 
 fn main() -> ExitCode {
   match run(env::args().skip(1)) {
@@ -30,22 +33,32 @@ fn main() -> ExitCode {
   }
 }
 
-/// The command line: `--port`, then `eval` with an expression or `screenshot`
+/// The command line: the port, then `eval` with an expression or `screenshot`
 /// with a file.
 fn run<I: Iterator<Item = String>>(arg_li: I) -> Result<ExitCode> {
   let mut port: Option<u16> = None;
   let mut rest_li = Vec::with_capacity(2);
   let mut arg_li = arg_li.into_iter();
   while let Some(arg) = arg_li.next() {
+    // `-p 9222`, `--port 9222` and `--port=9222` name the port alike.
+    let taken = match arg.as_str() {
+      "--port" | "-p" => Some(
+        arg_li
+          .next()
+          .ok_or_else(|| Error::Usage(PORT_TEXT.into()))?,
+      ),
+      _ => None,
+    };
+    if let Some(text) = arg.strip_prefix("--port=").or(taken.as_deref()) {
+      port = Some(
+        text
+          .parse()
+          .ok()
+          .ok_or_else(|| Error::Usage(PORT_TEXT.into()))?,
+      );
+      continue;
+    }
     match arg.as_str() {
-      "--port" | "-p" => {
-        port = Some(
-          arg_li
-            .next()
-            .and_then(|port| port.parse().ok())
-            .ok_or_else(|| Error::Usage("--port wants a number".into()))?,
-        );
-      }
       "--help" | "-h" => {
         writeln!(io::stdout(), "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);

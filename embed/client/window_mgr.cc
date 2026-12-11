@@ -72,6 +72,7 @@ bool ShapeSupported(const WindowCapabilities& capabilities,
       (!opt.frameless || capabilities.frameless) &&
       (!opt.transparent || capabilities.transparent) &&
       (!opt.on_top || capabilities.on_top) &&
+      (!opt.skip_taskbar || capabilities.skip_taskbar) &&
       (!opt.forward_mouse || capabilities.forward_mouse) &&
       (opt.accept_events || capabilities.ignore_mouse);
   if (!supported) {
@@ -81,13 +82,15 @@ bool ShapeSupported(const WindowCapabilities& capabilities,
 }
 
 // What a window of `trust` may look like. A web window is always ordinary:
-// nothing it loads may make it transparent, borderless or above the others.
+// nothing it loads may make it transparent, borderless or above the others,
+// and it stays in the task bar with the rest of them (1301, 1304).
 NativeWindowOptions ShapeFor(WindowTrust trust, NativeWindowOptions opt) {
   if (trust == WindowTrust::kWeb) {
     opt.frameless = false;
     opt.fullscreen = false;
     opt.transparent = false;
     opt.on_top = false;
+    opt.skip_taskbar = false;
     opt.accept_events = true;
     opt.forward_mouse = false;
     opt.resizable = true;
@@ -136,6 +139,17 @@ Window* WindowManager::Create(const GURL& url,
   if (!ShapeSupported(capabilities_, shaped)) {
     return nullptr;
   }
+  // The window the ask names as its parent must be there: a child without
+  // its parent is refused, never quietly re-rooted (1303).
+  Window* parent = nullptr;
+  if (opt.parent != 0) {
+    parent = Find(opt.parent);
+    if (!parent) {
+      LOG(WARNING) << "web0: the parent window " << opt.parent
+                   << " of the new window is not there";
+      return nullptr;
+    }
+  }
   // From here on `name` and `loadPlugin` of `web0:app` are too late (1606).
   MarkWindowCreated();
   const int64_t id = next_id_++;
@@ -143,6 +157,11 @@ Window* WindowManager::Create(const GURL& url,
       Window::Create(this, id, trust, cap, profile_, shaped, nav);
   Window* raw = window.get();
   window_li_.emplace(id, std::move(window));
+  if (parent) {
+    // The child stays above its parent, and moves with it, where the
+    // platform has windows that belong together (1303).
+    parent->native()->AddChildWindow(raw->native());
+  }
   // The window is in the table before the first navigation starts, so the
   // navigation policy finds the window it belongs to (1602).
   raw->LoadUrl(url);
@@ -388,6 +407,111 @@ bool WindowManager::SetShape(int64_t id, uint32_t shape, uint32_t shape_have) {
   return true;
 }
 
+// The thin calls of 1303: one window, one native call. The events of a call
+// come back through the window itself, as the notifications of the platform
+// fire.
+bool WindowManager::Focus(int64_t id) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  Window* window = Find(id);
+  if (!window) {
+    return false;
+  }
+  window->Focus();
+  return true;
+}
+
+bool WindowManager::Minimize(int64_t id) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  Window* window = Find(id);
+  if (!window) {
+    return false;
+  }
+  window->Minimize();
+  return true;
+}
+
+bool WindowManager::Maximize(int64_t id) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  Window* window = Find(id);
+  if (!window) {
+    return false;
+  }
+  window->Maximize();
+  return true;
+}
+
+bool WindowManager::Restore(int64_t id) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  Window* window = Find(id);
+  if (!window) {
+    return false;
+  }
+  window->Restore();
+  return true;
+}
+
+bool WindowManager::SetTitle(int64_t id, const std::u16string& title) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  Window* window = Find(id);
+  if (!window) {
+    return false;
+  }
+  window->SetTitle(title);
+  return true;
+}
+
+bool WindowManager::SetMinMaxSize(int64_t id,
+                                  const gfx::Size& min,
+                                  const gfx::Size& max) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  Window* window = Find(id);
+  if (!window) {
+    return false;
+  }
+  window->SetMinMaxSize(min, max);
+  return true;
+}
+
+bool WindowManager::SetBackgroundColor(int64_t id, uint32_t background) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  Window* window = Find(id);
+  if (!window) {
+    return false;
+  }
+  window->SetBackgroundColor(background);
+  return true;
+}
+
+bool WindowManager::RequestClose(int64_t id) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  Window* window = Find(id);
+  if (!window || window->is_closing()) {
+    // The window is gone, or is on its way out: the ask closes nothing, and
+    // the close box may go on as if it had.
+    return true;
+  }
+  if (observer_ && !observer_->WindowCloseRequested(window)) {
+    // The ask went out to the close subscribers of the page: their answer
+    // comes back through CloseDecided, on a later turn of the loop.
+    return false;
+  }
+  window->Close();
+  return true;
+}
+
+void WindowManager::CloseDecided(int64_t id, uint32_t generation,
+                                 bool allowed) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  Window* window = Find(id);
+  if (!window || window->generation() != generation || window->is_closing()) {
+    // The window of the ask is gone, or the id names another one now.
+    return;
+  }
+  if (allowed) {
+    window->Close();
+  }
+}
+
 int64_t WindowManager::FindByFrame(uint64_t token_hi,
                                    uint64_t token_lo) const {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
@@ -462,7 +586,6 @@ void WindowManager::OnMainFrameCommitted(Window* window) {
   // The old document is gone: every token of the window but the live one is
   // retired, and the live one is published again so no stale entry survives.
   ClearGrantsOf(window->id());
-  window->SetFrame(pending.token_hi, pending.token_lo);
   frame_li_.insert_or_assign({pending.token_hi, pending.token_lo},
                              window->id());
   GrantPublish(pending.token_hi, pending.token_lo, window->id(), window->cap(),
@@ -568,6 +691,19 @@ void WindowManager::OnWindowEvent(Window* window, NativeWindowEvent event) {
   observer_->WindowEvent(
       WindowEventInfo{WindowHandle{window->id(), window->generation()}, kind,
                   StateOf(window->id())});
+}
+
+void WindowManager::OnWindowKind(Window* window,
+                                 WindowEventKind kind,
+                                 const std::u16string& title) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!observer_ || !Find(window->id())) {
+    // The window is not in the table yet, or is on its way out.
+    return;
+  }
+  observer_->WindowEvent(WindowEventInfo{
+      WindowHandle{window->id(), window->generation()}, kind,
+      StateOf(window->id()), title});
 }
 
 void WindowManager::Drop(int64_t id, uint32_t generation) {

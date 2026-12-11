@@ -127,7 +127,7 @@ const META = [
 ].join('\n')
 
 test('a record parses into the fields of its kind', () => {
-  const [fn, swap, method, resource, full, constant, struct, field] =
+  const [fn, swap, later, method, resource, full, constant, struct, field] =
     metaParse(META)
   expect(fn[RECORD_KIND]).toBe(KIND_FN)
   expect(fn[FN_NAME]).toBe('add')
@@ -140,6 +140,8 @@ test('a record parses into the fields of its kind', () => {
   expect(fn[FN_FLAG_LI]).toEqual([])
   expect(swap[FN_ARG_LI]).toEqual([['p', '(u32,String)']])
   expect(swap[FN_RET]).toBe('(u32,String)')
+  expect(later[FN_NAME]).toBe('later')
+  expect(later[FN_FLAG_LI]).toEqual(['async'])
   expect(method[RECORD_KIND]).toBe(KIND_METHOD)
   expect(method[MT_TYPE]).toBe('Counter')
   expect(method[MT_NAME]).toBe('count')
@@ -296,7 +298,7 @@ test('the JSDoc stub of a plugin names its functions and types', () => {
   )
   expect(text).toContain('export async function later(ms) {}')
   expect(text).toContain('@returns {Promise<number>}')
-  expect(text).toContain('@type {number}\nexport const MODE = 0;')
+  expect(text).toContain('@type {number}\n */\nexport const MODE = 0;')
   expect(text).toContain(
     'The values of the constants are not known at build time.'
   )

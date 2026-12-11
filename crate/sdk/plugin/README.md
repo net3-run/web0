@@ -41,15 +41,16 @@ mod api {
 - 导出的函数返回 `Result<T, JsError>` 时，`Err` 变成 JS 异常；`JsError` 带种类（`Error`、`TypeError`、`RangeError` 或自定义类名）、消息与可选数值 `code`。
 - 入口在 `panic = "unwind"` 的构建里包一层捕获，panic 变成 JS 的 `Error`。
 - 结构体的属性键由宿主按进程驻留，插件侧用 `OnceLock<u32>` 记第一次拿到的 id，之后不再构造字符串。
-- `#[export(fast)]` 在编译期断言签名只含标量，供 0307 的 Fast API 使用。
+- 同步函数的参数与返回值落在 Fast API 支持集内（标量、`&str`、`Result<标量>`）时，`#[export]` 自动生成 0307 的快速入口，TurboFan 优化过的调用点直接进 Rust，其余走慢入口，两边语义一致。`#[export(fast)]` 是编译期强制断言：签名不可快时报错并说明原因。
 - 参数第一位可以是 `env: &Env`（或按值 `Env`），它拿到这次调用的上下文，不算参数、不进描述符。
 
 - [异步](#异步)
+- [窗口](#窗口)
 - [回调与通道](#回调与通道)
 - [强借用与重入](#强借用与重入)
-- [窗口](#窗口)
 - [字节与缓冲](#字节与缓冲)
 - [资源与句柄](#资源与句柄)
+- [版本](#版本)
 
 ## 异步
 
@@ -285,4 +286,12 @@ mod api {
 登记有两种写法：一是 `#[plugin(name = "math")] mod api { ... }`，模块里每个 `#[export]` 与 `#[resource]` 都登记；二是 `#[plugin(name = "math", fn_li = [math::add], obj_li = [math::Window])] mod api;`，登记别处写好的函数与资源类型，`const_li = [...]` 里的常量写进元数据。一个类型只属于一个插件，同一个 `type_id` 登记两次由宿主拒绝。Rust 的宏命名空间里一个名字不能同时是属性宏与 `!` 宏，所以后一种写成模块属性而不是 `plugin!(...)`。
 
 `web0_plugin_main` 由 `#[plugin]` 生成并导出；宿主按名字加载后完成握手与登记。编译时若设置了 `WEB0_META_OUT`，过程宏把函数名、参数名、类型、`///` 注释与常量按行追加到该文件，供 0309 生成纯 JS 的 JSDoc 存根。
+
+## 版本
+
+插件与宿主只在 ABI 主版本一致时握手：主版本不同，宿主拒载并在日志里打印两边的版本号。
+
+- SDK 版本 `0.1.0`：与仓库工作区同版，见根 `Cargo.toml` 的 `[workspace.package]`。
+- ABI 主版本 `1`：由 `embed/include/web0_plugin.h` 的 `WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION)` 给出，插件用同一头文件的常量应答。
+- ABI 次版本只表示表尾追加了什么：宿主按 `struct_size` 逐字段判断，旧插件没有的调用得 `Abi` 错误，其余不受影响。
 

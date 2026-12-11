@@ -54,6 +54,68 @@ inline PluginContext* ContextOf(v8::Local<v8::Context> context) {
       kPluginContextSlot, kPluginContextTag));
 }
 
+// The shared readers of the arguments of `web0:window`, for the page and for
+// the startup script alike (1303). The handle of a window is an object of no
+// readable id: the id and the generation live in private slots of it, where
+// the functions of the module read them and JS cannot.
+v8::Local<v8::Value> BuiltinWindowHandle(v8::Isolate* isolate,
+                                         v8::Local<v8::Context> context,
+                                         int64_t window_id,
+                                         uint32_t generation);
+// The window an argument names: the id of the private slot of a handle, or,
+// for a plain number or an object with an `id`, that value. 0 for no value.
+int64_t BuiltinWindowIdOf(v8::Local<v8::Context> context,
+                          v8::Local<v8::Value> value);
+// The capabilities of the platform, as a frozen object of the snapshot the
+// UI side published.
+v8::Local<v8::Value> BuiltinPlatformCap(v8::Isolate* isolate,
+                                        v8::Local<v8::Context> context,
+                                        uint32_t bits);
+// The shape switches an object names: every key written is a bit of the
+// shape, and a bit of `shape_have`, so a switch left out stays what it was.
+bool BuiltinShapeOf(v8::Isolate* isolate,
+                    v8::Local<v8::Context> context,
+                    v8::Local<v8::Value> value,
+                    uint32_t* shape,
+                    uint32_t* shape_have);
+// The rectangle of a window, as the `bounds` call answers with it.
+v8::Local<v8::Object> BuiltinRectValue(v8::Isolate* isolate,
+                                       v8::Local<v8::Context> context,
+                                       const web0_pl_rect_t& rect);
+// The answer of the `prevent` of a close callback: the ask of the close is
+// prevented, and the window stays (1303). The data of the function is the id
+// of the ask, as a word, so a function kept past its subscription names
+// nothing live. The pages and the startup script share it (1303).
+void BuiltinPreventClose(const v8::FunctionCallbackInfo<v8::Value>& info);
+// The readers of the arguments of `web0:window`, shared by the page and the
+// startup script (1303): the window id, the number and the boolean at `at`.
+// A reader answers false where the argument is not there or not of the kind;
+// a getter on the way may throw.
+int64_t BuiltinWindowIdArg(v8::Local<v8::Context> context,
+                           const v8::FunctionCallbackInfo<v8::Value>& info,
+                           int at);
+bool BuiltinIntArg(v8::Local<v8::Context> context,
+                   const v8::FunctionCallbackInfo<v8::Value>& info,
+                   int at,
+                   int32_t* out);
+bool BuiltinBoolArg(const v8::FunctionCallbackInfo<v8::Value>& info,
+                    int at,
+                    bool* out);
+// The kinds of events an `on` names: the mask of the ABI, or the names of
+// the kinds in an array.
+bool BuiltinEventMaskOf(v8::Isolate* isolate,
+                        v8::Local<v8::Context> context,
+                        v8::Local<v8::Value> value,
+                        uint32_t* mask);
+// The object of one event of a window, as the page and the startup script
+// read it (1303): the kind, the window, the snapshot of the state, and, for
+// a close ask, the function that prevents it as the second argument. Fills
+// `arg_li` and answers how many arguments the callback takes.
+int BuiltinEventArgs(v8::Isolate* isolate,
+                     v8::Local<v8::Context> context,
+                     const HostEvent& event,
+                     v8::Local<v8::Value> (&arg_li)[2]);
+
 // The web0 side of one JS context of a page: `__web0Bind` and the plugin
 // modules it has bound. It lives on the thread of the context, from
 // DidCreateScriptContext to WillReleaseScriptContext (0302).
@@ -137,11 +199,13 @@ class PluginContext {
 
  private:
   // One call of a builtin function: the promise the page waits for, and what
-  // the result of the call resolves it with (1603).
-  enum class BuiltinResult { kId, kBounds };
+  // the result of the call resolves it with (1603, 1303). `kHandle` answers
+  // the opaque handle of a window, `kBounds` its rectangle, `kTitle` its
+  // text, and `kVoid` nothing.
+  enum class BuiltinResult { kHandle, kBounds, kTitle, kVoid };
   struct BuiltinCallEntry {
     v8::Global<v8::Promise::Resolver> resolver;
-    BuiltinResult result = BuiltinResult::kId;
+    BuiltinResult result = BuiltinResult::kVoid;
   };
 
   // The object of `web0:<name>` for this context, made on first bind.
@@ -185,6 +249,10 @@ class PluginContext {
   bool Prepare(const Plugin& plugin, std::string_view name);
   void Throw(std::string_view text);
   void ThrowType(std::string_view text);
+  // Refuses the arguments of a call with a TypeError. The code of an argument
+  // may have thrown on its way here: that exception stays the one the page
+  // sees, and nothing is thrown over it.
+  void Refuse(std::string_view text);
   // Throws an Error that wears `name`: a refused builtin import names the
   // reason, as a refused promise does (1603).
   void ThrowNamed(std::string_view name, std::string_view text);

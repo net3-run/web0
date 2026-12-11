@@ -24,6 +24,8 @@
 
 #include "base/containers/span.h"
 
+#include "web0/include/web0_plugin.h"
+
 namespace web0 {
 
 // The bits of a caller kind, as the table names them.
@@ -62,6 +64,17 @@ struct BuiltinExport {
   uint32_t cap = 0;
   uint32_t caller = kCallerMain;
 };
+
+// A constant of `web0:window` (1303): the name a caller imports, and the
+// number the ABI carries for it. A constant needs no capability, so every
+// context of the module sees it.
+struct BuiltinConstant {
+  std::string_view name;
+  int32_t value;
+};
+
+// The constant of `web0:window` that `name` names, where there is one.
+const BuiltinConstant* FindWindowConstant(std::string_view name);
 
 // One module of the client: where it is available, and the exports before any
 // grant crops them.

@@ -21,6 +21,10 @@
 @property(nonatomic, copy) void (^onZoom)(NSInteger);
 // Runs when the window moves, is resized, or takes or loses the focus.
 @property(nonatomic, copy) void (^onEvent)(NSInteger);
+// Runs when the close box or the system asks the window to close, before it
+// does. YES, and the window goes; NO, and the ask went to the page, whose
+// answer closes the window later, or keeps it (1303).
+@property(nonatomic, copy) BOOL (^onCloseAsk)(void);
 @end
 
 @implementation Web0Window {
@@ -28,16 +32,41 @@
   void (^_onLeaveFullscreen)(void);
   void (^_onZoom)(NSInteger);
   void (^_onEvent)(NSInteger);
+  BOOL (^_onCloseAsk)(void);
+  BOOL _focusable;
 }
 
 @synthesize onClose = _onClose;
 @synthesize onLeaveFullscreen = _onLeaveFullscreen;
 @synthesize onZoom = _onZoom;
 @synthesize onEvent = _onEvent;
+@synthesize onCloseAsk = _onCloseAsk;
 
-// The close box and closeFromMenu: come here first. YES, and the window goes:
-// windowWillClose: is next.
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    // The window takes the keyboard focus until the owner says no.
+    _focusable = YES;
+  }
+  return self;
+}
+
+- (BOOL)focusable {
+  return _focusable;
+}
+
+- (void)setFocusable:(BOOL)focusable {
+  _focusable = focusable;
+}
+
+// The close box and closeFromMenu: come here first. The owner says whether
+// the window may close at once: where a subscriber of the page may prevent
+// the close, the ask went out, and the answer closes the window later, or
+// keeps it.
 - (BOOL)windowShouldClose:(id)sender {
+  if (self.onCloseAsk) {
+    return self.onCloseAsk();
+  }
   return YES;
 }
 
@@ -69,13 +98,14 @@
 }
 
 // A window with no border takes the keyboard as any other: a bare NSWindow
-// without one takes none.
+// without one takes none. A window the ask made unfocusable stays out of the
+// key chain (1303).
 - (BOOL)canBecomeKeyWindow {
-  return YES;
+  return _focusable;
 }
 
 - (BOOL)canBecomeMainWindow {
-  return YES;
+  return _focusable;
 }
 
 // Once: the handler is taken out before it runs, so the close of a closed
@@ -144,6 +174,31 @@ NSRect ToWindowServer(gfx::Rect rect) {
                     rect.width(), rect.height());
 }
 
+// The windows that stand out of the Dock hold the count here. macOS has no
+// window out of the Dock: NSApplicationActivationPolicy belongs to the
+// process, and Accessory is "The application doesn't appear in the Dock and
+// doesn't have a menu bar, but it may be activated programmatically or by
+// clicking on one of its windows" (Apple, NSApplication.ActivationPolicy).
+// So a window of `skip_taskbar` takes the whole application out with it, and
+// the tray item of 1305 takes through the same count, by SkipTaskbarAcquire
+// and SkipTaskbarRelease on the UI thread.
+int g_skip_taskbar = 0;
+
+// Puts the policy of the application where the count wants it. Only the turn
+// that actually changes the policy calls the system, and the ask is left
+// alone where the system refuses it: setActivationPolicy "Attempts to
+// modify the app's activation policy" (Apple) and answers NO there, so the
+// old policy stands.
+void UpdateAppPolicy() {
+  const NSApplicationActivationPolicy wanted =
+      g_skip_taskbar > 0 ? NSApplicationActivationPolicyAccessory
+                         : NSApplicationActivationPolicyRegular;
+  if ([NSApp activationPolicy] == wanted) {
+    return;
+  }
+  [NSApp setActivationPolicy:wanted];
+}
+
 }  // namespace
 
 // The window of macOS: an NSWindow around the native view of a WebContents,
@@ -157,6 +212,14 @@ class WindowMac final : public NativeWindow {
             std::u16string title,
             Observer* observer)
       : observer_(observer) {
+    // The ask of a window out of the Dock is one for the application while
+    // the window is up, counted from the first turn of the constructor, a
+    // window of `show: false` included (1304).
+    if (opt.skip_taskbar) {
+      skip_taskbar_ = true;
+      ++g_skip_taskbar;
+      UpdateAppPolicy();
+    }
     NSUInteger style = NSWindowStyleMaskBorderless;
     if (!opt.frameless) {
       style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -177,8 +240,20 @@ class WindowMac final : public NativeWindow {
     // A window let go of too small wrecks the view bindings of its page.
     window_.contentMinSize =
         NSMakeSize(opt.min_size.width(), opt.min_size.height());
-    // The desktop shows through where the page paints nothing.
-    if (opt.transparent) {
+    if (opt.max_size.width() > 0 || opt.max_size.height() > 0) {
+      const CGFloat max_w =
+          opt.max_size.width() > 0 ? opt.max_size.width() : CGFLOAT_MAX;
+      const CGFloat max_h =
+          opt.max_size.height() > 0 ? opt.max_size.height() : CGFLOAT_MAX;
+      window_.contentMaxSize = NSMakeSize(max_w, max_h);
+    }
+    window_.focusable = opt.focusable;
+    // The color the ask wrote, else the one of a transparent window, else
+    // the one of the system. Where both apply, the ask wins under the page
+    // and the desktop shows through where the page paints nothing.
+    if (opt.background_have) {
+      ApplyBackgroundColor(opt.background);
+    } else if (opt.transparent) {
       window_.opaque = NO;
       window_.backgroundColor = NSColor.clearColor;
     }
@@ -197,7 +272,11 @@ class WindowMac final : public NativeWindow {
     window_.delegate = window_;
     window_.contentView = view.GetNativeNSView();
     window_.title = base::SysUTF16ToNSString(title);
-    [window_ center];
+    // The ask of the close box and of the system: the owner says whether the
+    // window closes at once, or the page may prevent it (1303).
+    window_.onCloseAsk = ^BOOL {
+      return observer_->CloseAsk() ? YES : NO;
+    };
     window_.onClose = ^{
       Closed();
     };
@@ -211,7 +290,21 @@ class WindowMac final : public NativeWindow {
     window_.onEvent = ^(NSInteger event) {
       observer_->WindowEvent(static_cast<NativeWindowEvent>(event));
     };
-    [window_ makeKeyAndOrderFront:nil];
+    // Where the ask put the content origin, it is there; else the window
+    // centers itself.
+    if (opt.origin_have) {
+      const NSRect content =
+          ToWindowServer(gfx::Rect(opt.origin, opt.size));
+      [window_ setFrame:[window_ frameRectForContentRect:content]
+                display:YES];
+    } else if (opt.center) {
+      [window_ center];
+    }
+    // A window of `show: false` stays off the screen, and the script shows
+    // it once the first document of it is ready (1303).
+    if (opt.show) {
+      [window_ makeKeyAndOrderFront:nil];
+    }
     if (opt.fullscreen) {
       // A window goes to the fullscreen once it is on screen: the toggle is
       // for the turn of the loop after this one.
@@ -232,6 +325,12 @@ class WindowMac final : public NativeWindow {
     window_.onEvent = nil;
     [NSObject cancelPreviousPerformRequestsWithTarget:window_];
     [window_ close];
+    // The last window out of the Dock puts the application back into it, on
+    // this same turn of the UI thread (1304).
+    if (skip_taskbar_) {
+      --g_skip_taskbar;
+      UpdateAppPolicy();
+    }
   }
 
   // NativeWindow:
@@ -251,6 +350,23 @@ class WindowMac final : public NativeWindow {
 
   void SetTitle(const std::u16string& title) override {
     window_.title = base::SysUTF16ToNSString(title);
+  }
+
+  void SetMinMaxSize(const gfx::Size& min, const gfx::Size& max) override {
+    window_.contentMinSize = NSMakeSize(min.width(), min.height());
+    const CGFloat max_w = max.width() > 0 ? max.width() : CGFLOAT_MAX;
+    const CGFloat max_h = max.height() > 0 ? max.height() : CGFLOAT_MAX;
+    window_.contentMaxSize = NSMakeSize(max_w, max_h);
+  }
+
+  void SetBackgroundColor(uint32_t background) override {
+    ApplyBackgroundColor(background);
+  }
+
+  void AddChildWindow(NativeWindow* child) override {
+    auto* native = static_cast<WindowMac*>(child);
+    [window_ addChildWindow:native->window_
+                    ordered:NSWindowAbove];
   }
 
   void SetTransparent(bool transparent) override {
@@ -276,6 +392,10 @@ class WindowMac final : public NativeWindow {
 
   void SetForwardMouse(bool forward) override {
     [window_ setAcceptsMouseMovedEvents:forward];
+  }
+
+  void SetFocusable(bool focusable) override {
+    window_.focusable = focusable ? YES : NO;
   }
 
   void Focus() override {
@@ -372,6 +492,21 @@ class WindowMac final : public NativeWindow {
   }
 
  private:
+  // The color under the page, from the packed RGBA of the ABI: the alpha
+  // below the full one shows the desktop through the window, as the window
+  // server makes it.
+  void ApplyBackgroundColor(uint32_t background) {
+    const CGFloat alpha = ((background >> 0) & 0xff) / 255.0;
+    const CGFloat red = ((background >> 24) & 0xff) / 255.0;
+    const CGFloat green = ((background >> 16) & 0xff) / 255.0;
+    const CGFloat blue = ((background >> 8) & 0xff) / 255.0;
+    window_.opaque = alpha >= 1.0 ? YES : NO;
+    window_.backgroundColor = [NSColor colorWithSRGBRed:red
+                                                  green:green
+                                                   blue:blue
+                                                  alpha:alpha];
+  }
+
   // The window has closed.
   void Closed() { observer_->WindowClosed(); }
 
@@ -380,6 +515,8 @@ class WindowMac final : public NativeWindow {
 
   __strong Web0Window* window_ = nil;
   raw_ptr<Observer> observer_;
+  // This window is one the count of `g_skip_taskbar` carries.
+  bool skip_taskbar_ = false;
 };
 
 // static
@@ -395,14 +532,28 @@ WindowCapabilities PlatformWindowCapabilities() {
   WindowCapabilities cap;
   // The window server sets the origin of a window, sends the mouse below,
   // and keeps the moves of it coming while it does. The tray and the jump
-  // list of the Dock are not in this card; neither is a window out of it.
+  // list of the Dock are not in this card.
   cap.tray = false;
-  cap.skip_taskbar = false;
   cap.drag = false;
+  // A window can stand out of the Dock: the policy of the application
+  // switches while it runs, and the count above puts it back (1304).
+  cap.skip_taskbar = true;
   // An NSWindow shows, hides and changes its shape once it is up.
   cap.show_hide = true;
   cap.live_shape = true;
   return cap;
+}
+
+void SkipTaskbarAcquire() {
+  // One taker more, the tray of 1305 among them: the same count the windows
+  // of `skip_taskbar` carry.
+  ++g_skip_taskbar;
+  UpdateAppPolicy();
+}
+
+void SkipTaskbarRelease() {
+  --g_skip_taskbar;
+  UpdateAppPolicy();
 }
 
 bool OpenExternal(const GURL& url) {
@@ -410,4 +561,7 @@ bool OpenExternal(const GURL& url) {
   return ns_url && [[NSWorkspace sharedWorkspace] openURL:ns_url];
 }
 
+bool NativeWindow::Observer::CloseAsk() {
+  return true;
+}
 }  // namespace web0

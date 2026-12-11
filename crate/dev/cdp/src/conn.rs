@@ -46,8 +46,6 @@ pub struct TargetInfo {
   pub id: String,
   /// `page`, `iframe`, `worker`, ...
   pub kind: String,
-  pub title: String,
-  pub url: String,
 }
 
 impl TargetInfo {
@@ -57,8 +55,6 @@ impl TargetInfo {
     Some(Self {
       id: value.get(key)?.as_str()?.into(),
       kind: value.get("type")?.as_str()?.into(),
-      title: text(value, "title").into(),
-      url: text(value, "url").into(),
     })
   }
 }
@@ -124,11 +120,23 @@ impl Wire {
       #[cfg(unix)]
       Self::Pipe { read, .. } => {
         let mut text = Vec::new();
-        if read.read_until(0, &mut text)? == 0 {
+        // The same cap as a frame of the socket: a message that never ends
+        // grows the buffer no further.
+        let read = read
+          .by_ref()
+          .take(socket::MSG_MAX as u64 + 1)
+          .read_until(0, &mut text)?;
+        if read == 0 {
           return Err(Error::Closed);
         }
-        // The NUL ends the message; its absence is the debugger gone midway.
+        // The NUL ends the message; a message past the cap has none, the
+        // debugger gone midway ends the read before the cap.
         if text.pop() != Some(0) {
+          if read > socket::MSG_MAX {
+            return Err(Error::Ws(
+              "a message on the pipe is longer than a message can be".into(),
+            ));
+          }
           return Err(Error::Closed);
         }
         Ok(String::from_utf8(text)?)

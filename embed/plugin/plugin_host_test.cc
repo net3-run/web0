@@ -14,14 +14,18 @@
 #include "base/functional/bind.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/path_service.h"
+#include "base/strings/utf_string_conversions.h"
 #include "base/synchronization/waitable_event.h"
 #include "base/test/test_simple_task_runner.h"
+#include "base/time/time.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "v8/include/v8-fast-api-calls.h"
 #include "web0/client/window_write.h"
 #include "web0/include/web0_cap.h"
 #include "web0/plugin/async_task.h"
 #include "web0/plugin/builtin.h"
 #include "web0/plugin/callback.h"
+#include "web0/plugin/fast_call.h"
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"
@@ -130,6 +134,84 @@ TEST(PluginHost, LoadsAndDeduplicates) {
   EXPECT_EQ((*method_li)[0].entry(nullptr, move_li, 2, &moved), WEB0_PL_OK);
   EXPECT_EQ((moved.tag, moved.u.u32), (WEB0_PL_TAG_U32, 9u));
   EXPECT_EQ(PluginHost::Get().FindMethods(&point), nullptr);
+}
+
+// The fast call of 0307: the binding of an entry whose tags describe one, the
+// refusal of a lie, and the address of the information holding for the
+// process. The host of the test takes none of a real plugin through here:
+// the template that binds it is the one of the renderer (0310).
+
+// The entry of a test, whose address alone is read.
+void FastEntryOfTest() {}
+
+// The descriptor of a fast call of a test, of `tag_li` arguments and `ret`.
+web0_pl_fn_desc_t FastDescOf(const web0_pl_tag_t* tag_li,
+                             uint32_t argc,
+                             web0_pl_tag_t ret) {
+  web0_pl_fn_desc_t desc = {};
+  desc.struct_size = WEB0_PL_FIELD_END(web0_pl_fn_desc_t, fast_entry);
+  desc.arg_tag_li = tag_li;
+  desc.argc = argc;
+  desc.ret_tag = ret;
+  desc.fast_entry = reinterpret_cast<void*>(&FastEntryOfTest);
+  return desc;
+}
+
+TEST(PluginFast, AFastEntryWhoseTagsDescribeOneGetsItsBinding) {
+  static const web0_pl_tag_t tag_li[] = {WEB0_PL_TAG_U32, WEB0_PL_TAG_U32};
+  const web0_pl_fn_desc_t desc = FastDescOf(tag_li, 2, WEB0_PL_TAG_U32);
+  PluginFunction fn;
+  ASSERT_TRUE(FastOf(&desc, /*method=*/false, &fn));
+  EXPECT_EQ(fn.fast_entry, reinterpret_cast<void*>(&FastEntryOfTest));
+  ASSERT_NE(fn.c_fn, nullptr);
+  EXPECT_EQ(fn.c_fn->GetAddress(), reinterpret_cast<void*>(&FastEntryOfTest));
+  // The information of the call counts the arguments alone: the receiver and
+  // the options of the call ride beside them.
+  EXPECT_EQ(fn.c_fn->GetTypeInfo()->ArgumentCount(), 2u);
+  EXPECT_TRUE(fn.c_fn->GetTypeInfo()->HasOptions());
+  // The 64 bit integers of the tags cross as the BigInt of JS, the shape the
+  // slow path marshals them by.
+  EXPECT_EQ(fn.c_fn->GetTypeInfo()->GetInt64Representation(),
+            v8::CFunctionInfo::Int64Representation::kBigInt);
+  // A second entry of the same signature binds to the same information: the
+  // address of it holds for the process, as V8 caches the one it names.
+  PluginFunction other;
+  EXPECT_TRUE(FastOf(&desc, /*method=*/false, &other));
+  EXPECT_EQ(other.c_fn, fn.c_fn);
+  // A string argument crosses as the one byte string of the call.
+  static const web0_pl_tag_t str_li[] = {WEB0_PL_TAG_STR};
+  const web0_pl_fn_desc_t str_desc = FastDescOf(str_li, 1, WEB0_PL_TAG_U32);
+  PluginFunction str_fn;
+  EXPECT_TRUE(FastOf(&str_desc, /*method=*/false, &str_fn));
+  ASSERT_NE(str_fn.c_fn, nullptr);
+  EXPECT_NE(str_fn.c_fn, fn.c_fn);
+}
+
+TEST(PluginFast, ALieAboutTheTagsRefusesTheFastEntry) {
+  PluginFunction fn;
+  // A value of JS is no argument of the fast call.
+  static const web0_pl_tag_t value_li[] = {WEB0_PL_TAG_VALUE};
+  const web0_pl_fn_desc_t value_desc = FastDescOf(value_li, 1, WEB0_PL_TAG_U32);
+  EXPECT_FALSE(FastOf(&value_desc, /*method=*/false, &fn));
+  // A string crosses as an argument alone, never as the answer.
+  static const web0_pl_tag_t str_li[] = {WEB0_PL_TAG_U32};
+  const web0_pl_fn_desc_t str_desc = FastDescOf(str_li, 1, WEB0_PL_TAG_STR);
+  EXPECT_FALSE(FastOf(&str_desc, /*method=*/false, &fn));
+  // The receiver and the options of the call are the least an entry carries.
+  const web0_pl_fn_desc_t none_desc = FastDescOf(nullptr, 0, WEB0_PL_TAG_U32);
+  EXPECT_FALSE(FastOf(&none_desc, /*method=*/false, &fn));
+  // A method takes no fast entry on this host: the receiver of it goes
+  // through the host of the call.
+  static const web0_pl_tag_t res_li[] = {WEB0_PL_TAG_RES, WEB0_PL_TAG_U32};
+  const web0_pl_fn_desc_t method_desc = FastDescOf(res_li, 2, WEB0_PL_TAG_U32);
+  EXPECT_FALSE(FastOf(&method_desc, /*method=*/true, &fn));
+  // The refusals left nothing behind.
+  EXPECT_EQ(fn.fast_entry, nullptr);
+  EXPECT_EQ(fn.c_fn, nullptr);
+}
+
+TEST(PluginFast, TheEnvOfAFastCallIsNoneWithoutAnIsolate) {
+  EXPECT_EQ(FastEnvOf(nullptr), nullptr);
 }
 
 // A table of one test context, with the runner that stands for its sequence and
@@ -602,6 +684,15 @@ class FakeHostUi : public HostUi {
     return true;
   }
 
+  bool PostDelayedToUi(base::OnceClosure task, base::TimeDelta delay) override {
+    if (refuse_post) {
+      return false;
+    }
+    ++posted;
+    runner_->PostDelayedTask(FROM_HERE, std::move(task), delay);
+    return true;
+  }
+
   void RunWindowOp(const WindowOp& op, Done done) override {
     ++ops;
     last_op = op;
@@ -683,11 +774,55 @@ web0_pl_ui_task_t UiTaskOf() {
   return task;
 }
 
+// What the events of a test carried last, as the deliver read it.
+int g_delivered = 0;
+int32_t g_last_kind = -1;
+std::u16string g_last_title;
+uint64_t g_last_request = 0;
+// The switch of a test whose callback of a close prevents it.
+bool g_close_prevent = false;
+
+// The close asks a test delivered, and the one the callback of the page
+// prevented.
+int g_close_callbacks = 0;
+uint64_t g_close_request = 0;
+
+// The deliver of a context whose callback of a close prevents it, as a page
+// that keeps its window does (1303).
+void DeliverClosePrevent(void* /* dispatch */,
+                         const HostEventCallback& cb,
+                         const HostEvent& event) {
+  ++g_close_callbacks;
+  g_close_request = event.request;
+  if (event.request != 0) {
+    HostService::Get().PreventClose(event.request);
+  }
+  if (!cb.call) {
+    return;
+  }
+  web0_pl_event_t raw = {};
+  raw.kind = event.kind;
+  raw.window_id = event.window_id;
+  raw.generation = event.generation;
+  raw.state = web0_pl_window_state_t{
+      web0_pl_rect_t{event.state.bounds.x, event.state.bounds.y,
+                     event.state.bounds.width, event.state.bounds.height},
+      event.state.show, event.state.on_top, event.state.focused};
+  cb.call(nullptr, cb.data, &raw);
+}
+
 // The V8 side of the context of a test: it calls the callback of the
 // subscription, as a real context does on its runner.
 void DeliverToCallback(void* /* dispatch */,
                        const HostEventCallback& cb,
                        const HostEvent& event) {
+  ++g_delivered;
+  g_last_kind = event.kind;
+  g_last_title = base::UTF8ToUTF16(event.title);
+  g_last_request = event.request;
+  if (g_close_prevent && event.request != 0) {
+    HostService::Get().PreventClose(event.request);
+  }
   if (!cb.call) {
     return;
   }
@@ -1538,6 +1673,318 @@ TEST(PluginBuiltin, AGrantIsMissingUntilTheUiPublishesIt) {
   EXPECT_EQ(GrantOfToken(7, 8), std::nullopt);
   EXPECT_EQ(GrantOfOrigin("app://other"), std::nullopt);
   GrantReset();
+}
+
+// The pure checks of 1303: what an operation asks, what a preset expands
+// into, and what the platform has no way to make.
+TEST(HostService, TheActionsOfTheWindowOpsNameTheirCapabilities) {
+  EXPECT_EQ(WindowActionOf(WindowOpKind::kBoundsGet), WindowAction::kRead);
+  EXPECT_EQ(WindowActionOf(WindowOpKind::kTitleGet), WindowAction::kRead);
+  EXPECT_EQ(WindowActionOf(WindowOpKind::kIgnoreMouse), WindowAction::kShape);
+  EXPECT_EQ(WindowActionOf(WindowOpKind::kShapeSet), WindowAction::kShape);
+  EXPECT_EQ(WindowActionOf(WindowOpKind::kCreate), WindowAction::kCreate);
+  for (const WindowOpKind kind :
+       {WindowOpKind::kClose, WindowOpKind::kShow, WindowOpKind::kHide,
+        WindowOpKind::kBoundsSet, WindowOpKind::kMove, WindowOpKind::kDrag,
+        WindowOpKind::kTitleSet, WindowOpKind::kFocus,
+        WindowOpKind::kMinimize, WindowOpKind::kMaximize,
+        WindowOpKind::kRestore, WindowOpKind::kSet}) {
+    EXPECT_EQ(WindowActionOf(kind), WindowAction::kWrite);
+  }
+  // The shape switches of a `set` want `win:shape` next to `win:write`, and
+  // a caller that lacks either has the whole call refused.
+  WindowOp plain;
+  plain.kind = WindowOpKind::kSet;
+  EXPECT_FALSE(WindowOpWantsShape(plain));
+  WindowOp shaped = plain;
+  shaped.shape_have = WEB0_PL_SHAPE_TRANSPARENT;
+  EXPECT_TRUE(WindowOpWantsShape(shaped));
+  WindowOp not_a_set = shaped;
+  not_a_set.kind = WindowOpKind::kShapeSet;
+  EXPECT_FALSE(WindowOpWantsShape(not_a_set));
+}
+
+TEST(HostService, ThePresetsExpandIntoTheirShapeBits) {
+  uint32_t shape = 0;
+  uint32_t shape_have = 0;
+  bool skip_taskbar = false;
+  EXPECT_EQ(ExpandWindowMode(WEB0_PL_MODE_NORMAL, &shape, &shape_have,
+                             &skip_taskbar),
+            WEB0_PL_OK);
+  EXPECT_EQ(shape, 0u);
+  EXPECT_EQ(shape_have, 0u);
+  EXPECT_FALSE(skip_taskbar);
+  EXPECT_EQ(ExpandWindowMode(WEB0_PL_MODE_TRANSPARENT, &shape, &shape_have,
+                             &skip_taskbar),
+            WEB0_PL_OK);
+  EXPECT_EQ((shape | shape_have),
+            WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_TRANSPARENT);
+  EXPECT_EQ(ExpandWindowMode(WEB0_PL_MODE_PET, &shape, &shape_have,
+                             &skip_taskbar),
+            WEB0_PL_OK);
+  EXPECT_EQ((shape | shape_have),
+            WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_TRANSPARENT |
+                WEB0_PL_SHAPE_ON_TOP);
+  // The pets and the tools live out of the task bar, where the platform has
+  // one to stay out of.
+  EXPECT_TRUE(skip_taskbar);
+  EXPECT_EQ(ExpandWindowMode(WEB0_PL_MODE_FULLSCREEN, &shape, &shape_have,
+                             &skip_taskbar),
+            WEB0_PL_OK);
+  EXPECT_EQ(shape_have, WEB0_PL_SHAPE_FULLSCREEN);
+  EXPECT_EQ(ExpandWindowMode(99, &shape, &shape_have, &skip_taskbar),
+            WEB0_PL_ERR_ARG);
+  // A platform with no task bar keeps no window out of it.
+  EXPECT_EQ(SkipTaskbarStatus(0, true), WEB0_PL_ERR_UNSUPPORTED);
+  EXPECT_EQ(SkipTaskbarStatus(WEB0_PL_WINCAP_SKIP_TASKBAR, true), WEB0_PL_OK);
+  EXPECT_EQ(SkipTaskbarStatus(0, false), WEB0_PL_OK);
+}
+
+TEST(HostService, TheWindowOpsOf1303ReachTheUiThread) {
+  ContextFixture fixture;
+  for (const WindowOpKind kind :
+       {WindowOpKind::kTitleGet, WindowOpKind::kTitleSet,
+        WindowOpKind::kFocus, WindowOpKind::kMinimize,
+        WindowOpKind::kMaximize, WindowOpKind::kRestore, WindowOpKind::kSet}) {
+    fixture.Start(kind, &fixture.token);
+    fixture.ui.runner_->RunPendingTasks();
+    EXPECT_EQ(fixture.ui.last_op.kind, kind);
+    web0_pl_status_t status = WEB0_PL_OK;
+    HostResult result = fixture.Result(&status);
+    EXPECT_EQ(status, WEB0_PL_OK);
+    EXPECT_EQ(result.window_id, 5);
+  }
+  // The text a `title_get` asks for rides in the message of the result,
+  // which the UI side borrows for the take of the call.
+  fixture.ui.last_op.kind = WindowOpKind::kTitleGet;
+}
+
+TEST(HostService, ASetCarriesItsBoundsItsTitleAndItsShape) {
+  ContextFixture fixture;
+  WindowOp op;
+  op.kind = WindowOpKind::kSet;
+  op.window_id = 5;
+  op.bounds = HostRect{3, 4, 500, 400};
+  op.bounds_have = true;
+  op.title = "pet";
+  op.shape = WEB0_PL_SHAPE_TRANSPARENT;
+  op.shape_have = WEB0_PL_SHAPE_TRANSPARENT;
+  CallFixture call;
+  ASSERT_EQ(HostService::Get().StartOp(fixture.id, std::move(op), &call.call,
+                                       &fixture.token),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(fixture.ui.last_op.bounds.x, 3);
+  EXPECT_EQ(fixture.ui.last_op.bounds.height, 400);
+  EXPECT_TRUE(fixture.ui.last_op.bounds_have);
+  EXPECT_EQ(fixture.ui.last_op.title, "pet");
+  EXPECT_EQ(fixture.ui.last_op.shape, WEB0_PL_SHAPE_TRANSPARENT);
+  web0_pl_status_t status = WEB0_PL_OK;
+  fixture.Result(&status);
+  EXPECT_EQ(status, WEB0_PL_OK);
+}
+
+// The events of 1303 go through the slots of the events of 1302: one of a
+// kind in flight, the latest wins.
+TEST(HostService, TheEventsOf1303ShareTheSlotsOfTheEvents) {
+  ContextFixture fixture;
+  g_delivered = 0;
+  g_last_kind = -1;
+  g_last_title.clear();
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  const uint32_t mask = 1u << WEB0_PL_EVENT_READY | 1u << WEB0_PL_EVENT_TITLE |
+                        1u << WEB0_PL_EVENT_UNRESPONSIVE;
+  ASSERT_EQ(HostService::Get().Subscribe(fixture.id, 5, mask, cb, &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  HostWindowState state;
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_READY, state);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_TITLE, state, "hello");
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_TITLE, state, "pet");
+  // One task per kind, whatever the count of the events.
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 2u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_delivered, 2);
+  HostService::Get().Unsubscribe(fixture.id, subscription);
+  fixture.runner->RunPendingTasks();
+  // The title of the last one is the one the deliver saw.
+  EXPECT_EQ(g_last_kind, WEB0_PL_EVENT_TITLE);
+  EXPECT_EQ(g_last_title, u"pet");
+  // An unresponsive event after the subscription went reaches nothing.
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_UNRESPONSIVE, state);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 0u);
+}
+
+// The close ask of 1303: a window with no close subscriber closes at once,
+// under the call.
+TEST(HostService, ACloseAskWithoutSubscribersClosesAtOnce) {
+  ContextFixture fixture;
+  bool decided = false;
+  bool allowed = true;
+  HostWindowState state;
+  HostService::Get().RequestClose(
+      5, 3, state, base::BindOnce(
+                        [](bool* decided, bool* allowed, bool ok) {
+                          *decided = true;
+                          *allowed = ok;
+                        },
+                        &decided, &allowed));
+  EXPECT_TRUE(decided);
+  EXPECT_TRUE(allowed);
+  EXPECT_EQ(fixture.ui.runner_->NumPendingTasks(), 0u);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 0u);
+}
+
+// A close subscriber holds the window: the ask waits for its callback, and
+// the prevent of the callback keeps the window.
+TEST(HostService, ACloseSubscriberThatPreventsKeepsTheWindow) {
+  ContextFixture fixture;
+  g_sub_drops = 0;
+  g_delivered = 0;
+  g_close_prevent = true;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(
+                fixture.id, 5, 1u << WEB0_PL_EVENT_CLOSE, cb, &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  bool decided = false;
+  bool allowed = true;
+  HostWindowState state;
+  HostService::Get().RequestClose(
+      5, 3, state, base::BindOnce(
+                        [](bool* decided, bool* allowed, bool ok) {
+                          *decided = true;
+                          *allowed = ok;
+                        },
+                        &decided, &allowed));
+  // Nothing decided the ask yet: the callback of the subscriber has not run.
+  EXPECT_FALSE(decided);
+  // The callback runs on the runner of the context, and it prevents the
+  // close: the deliver of the test marks the ask prevented.
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_delivered, 1);
+  EXPECT_NE(g_last_request, 0u);
+  EXPECT_EQ(g_last_kind, WEB0_PL_EVENT_CLOSE);
+  // The last callback having run is reported to the UI thread, which decides.
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_TRUE(decided);
+  EXPECT_FALSE(allowed);
+  EXPECT_EQ(g_sub_drops, 0);
+  g_close_prevent = false;
+  HostService::Get().Unsubscribe(fixture.id, subscription);
+  fixture.runner->RunPendingTasks();
+}
+
+// A close subscriber that lets the window go: the ask decides for the close
+// once the last callback ran, and before the deadline.
+TEST(HostService, ACloseSubscriberWithoutAPreventLetsTheWindowGo) {
+  ContextFixture fixture;
+  g_close_prevent = false;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(
+                fixture.id, 5, 1u << WEB0_PL_EVENT_CLOSE, cb, &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  bool decided = false;
+  bool allowed = false;
+  HostWindowState state;
+  HostService::Get().RequestClose(
+      5, 3, state, base::BindOnce(
+                        [](bool* decided, bool* allowed, bool ok) {
+                          *decided = true;
+                          *allowed = ok;
+                        },
+                        &decided, &allowed));
+  fixture.runner->RunPendingTasks();
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_TRUE(decided);
+  EXPECT_TRUE(allowed);
+  HostService::Get().Unsubscribe(fixture.id, subscription);
+  fixture.runner->RunPendingTasks();
+}
+
+// A subscriber that never answers keeps the window no longer than the
+// deadline of the ask.
+TEST(HostService, ACloseAskTimesOutAndCloses) {
+  ContextFixture fixture;
+  g_close_prevent = false;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(
+                fixture.id, 5, 1u << WEB0_PL_EVENT_CLOSE, cb, &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  bool decided = false;
+  bool allowed = false;
+  HostWindowState state;
+  HostService::Get().RequestClose(
+      5, 3, state, base::BindOnce(
+                        [](bool* decided, bool* allowed, bool ok) {
+                          *decided = true;
+                          *allowed = ok;
+                        },
+                        &decided, &allowed));
+  // The callback of the subscriber never runs: the deadline decides, for the
+  // close, since nobody prevented anything.
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_TRUE(decided);
+  EXPECT_TRUE(allowed);
+  HostService::Get().Unsubscribe(fixture.id, subscription);
+  fixture.runner->RunPendingTasks();
+}
+
+// The deliver of a close ask that prevents: the ask the event carried is
+// marked, as the prevent of a page does.
+TEST(HostService, ACloseAskCarriesItsRequest) {
+  ContextFixture fixture;
+  HostContext info;
+  info.kind = CallerKind::kPage;
+  info.origin = "https://test";
+  info.runner = fixture.runner;
+  info.deliver = &DeliverClosePrevent;
+  const uint64_t id = HostService::Get().RegisterContext(std::move(info));
+  g_close_callbacks = 0;
+  g_close_request = 0;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(id, 5, 1u << WEB0_PL_EVENT_CLOSE, cb,
+                                         &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  bool decided = false;
+  bool allowed = true;
+  HostWindowState state;
+  HostService::Get().RequestClose(
+      5, 3, state, base::BindOnce(
+                        [](bool* decided, bool* allowed, bool ok) {
+                          *decided = true;
+                          *allowed = ok;
+                        },
+                        &decided, &allowed));
+  fixture.runner->RunPendingTasks();
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_TRUE(decided);
+  EXPECT_FALSE(allowed);
+  HostService::Get().UnregisterContext(id);
+  fixture.runner->RunPendingTasks();
 }
 
 }  // namespace

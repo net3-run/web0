@@ -1,0 +1,5 @@
+error: the function takes no fast entry: a fast entry calls no host, and an argument of Env is the table of the host
+ --> tests/fast/takes_the_env.rs:3:4
+  |
+3 | fn who(env: &web0_plugin::Env<'_>) -> u32 {
+  |    ^^^
