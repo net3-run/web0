@@ -13,3 +13,4 @@
 | 1606 | [启动 JS 的应用配置：应用名、插件与参数](../../done/16_main_script_capability/1606_app_config.md) | 1601, 0302, 1301, 1607 |
 | 1607 | [启动 JS 开窗：open](../../done/16_main_script_capability/1607_window_open.md) | 1301, 1601, 0208 |
 | 1608 | [启动 JS 的 allow：规则表与冻结](../../done/16_main_script_capability/1608_allow_policy.md) | 0206, 1601, 1606 |
+| 1610 | [主脚本运行时、生命周期与消息通道审查修订](./1610_main_runtime_review.md) | 1303, 1604, 1605, 0209 |

@@ -12,7 +12,7 @@
 
 ## 工期
 
-共 16 个工期、104 张卡。
+共 16 个工期、105 张卡。
 
 <!-- plan:phase start -->
 | 工期 | 名称 | 卡数 | 待开发 | 进行中 | 待审查 | 已归档 |
@@ -32,7 +32,7 @@
 | P13 | [窗口服务、托盘与跨平台形态](./13_window_tray_host/README.md) | 7 | 1 | 1 | 5 | 0 |
 | P14 | [应用脚手架、SVG 图标裁剪与跨 5 端 CLI](./14_app_scaffold_cli/README.md) | 8 | 5 | 0 | 3 | 0 |
 | P15 | [参考应用、离屏渲染与 AI 自动化](./15_demo_offscreen_automation/README.md) | 7 | 4 | 0 | 3 | 0 |
-| P16 | [主脚本、内置模块与能力模型](./16_main_script_capability/README.md) | 9 | 1 | 0 | 8 | 0 |
+| P16 | [主脚本、内置模块与能力模型](./16_main_script_capability/README.md) | 10 | 2 | 0 | 8 | 0 |
 <!-- plan:phase end -->
 
 ## 卡片格式与编号
