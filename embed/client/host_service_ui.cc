@@ -1,0 +1,481 @@
+#include "web0/client/host_service_ui.h"
+
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "base/functional/bind.h"
+#include "base/location.h"
+#include "base/logging.h"
+#include "base/notreached.h"
+#include "base/task/single_thread_task_runner.h"
+#include "content/public/browser/browser_thread.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/web_contents.h"
+#include "url/gurl.h"
+#include "url/origin.h"
+#include "web0/client/cap.h"
+#include "web0/client/config.h"
+#include "web0/client/window.h"
+#include "web0/client/window_create.h"
+
+namespace web0 {
+
+namespace {
+
+// The capability an operation asks for (1602).
+WindowAction ActionOf(WindowOpKind kind) {
+  switch (kind) {
+    case WindowOpKind::kCreate:
+      return WindowAction::kCreate;
+    case WindowOpKind::kBoundsGet:
+      return WindowAction::kRead;
+    case WindowOpKind::kIgnoreMouse:
+    case WindowOpKind::kShapeSet:
+      return WindowAction::kShape;
+    case WindowOpKind::kClose:
+    case WindowOpKind::kShow:
+    case WindowOpKind::kHide:
+    case WindowOpKind::kBoundsSet:
+    case WindowOpKind::kMove:
+    case WindowOpKind::kDrag:
+      return WindowAction::kWrite;
+  }
+  return WindowAction::kWrite;
+}
+
+// What the ABI calls the state of a window.
+int32_t ShowOf(NativeWindowState state) {
+  switch (state) {
+    case NativeWindowState::kNormal:
+      return WEB0_PL_SHOW_NORMAL;
+    case NativeWindowState::kMinimized:
+      return WEB0_PL_SHOW_MINIMIZED;
+    case NativeWindowState::kMaximized:
+      return WEB0_PL_SHOW_MAXIMIZED;
+    case NativeWindowState::kFullscreen:
+      return WEB0_PL_SHOW_FULLSCREEN;
+  }
+  NOTREACHED();
+  return WEB0_PL_SHOW_NORMAL;
+}
+
+// The capabilities of the platform, as the bits of WEB0_PL_WINCAP_*.
+uint32_t CapBitsOf(const WindowCapabilities& cap) {
+  uint32_t bits = 0;
+  const auto give = [&bits](bool on, uint32_t bit) {
+    if (on) {
+      bits |= bit;
+    }
+  };
+  give(cap.multi_window, WEB0_PL_WINCAP_MULTI_WINDOW);
+  give(cap.frameless, WEB0_PL_WINCAP_FRAMELESS);
+  give(cap.transparent, WEB0_PL_WINCAP_TRANSPARENT);
+  give(cap.on_top, WEB0_PL_WINCAP_ON_TOP);
+  give(cap.skip_taskbar, WEB0_PL_WINCAP_SKIP_TASKBAR);
+  give(cap.ignore_mouse, WEB0_PL_WINCAP_IGNORE_MOUSE);
+  give(cap.forward_mouse, WEB0_PL_WINCAP_FORWARD_MOUSE);
+  give(cap.move, WEB0_PL_WINCAP_MOVE);
+  give(cap.drag, WEB0_PL_WINCAP_DRAG);
+  give(cap.tray, WEB0_PL_WINCAP_TRAY);
+  give(cap.live_shape, WEB0_PL_WINCAP_LIVE_SHAPE);
+  give(cap.show_hide, WEB0_PL_WINCAP_SHOW_HIDE);
+  return bits;
+}
+
+// The bits of the ABI state, from a snapshot of the manager.
+HostWindowState ToHostState(const WindowState& state) {
+  HostWindowState out;
+  out.bounds = HostRect{state.bounds.x(), state.bounds.y(),
+                        state.bounds.width(), state.bounds.height()};
+  out.show = ShowOf(state.show);
+  out.on_top = state.on_top ? 1 : 0;
+  out.focused = state.focused ? 1 : 0;
+  return out;
+}
+
+gfx::Rect ToRect(const HostRect& rect) {
+  return gfx::Rect(rect.x, rect.y, rect.width, rect.height);
+}
+
+url::Origin OriginOf(const HostCaller& caller) {
+  return caller.origin.empty() ? url::Origin()
+                               : url::Origin::Create(GURL(caller.origin));
+}
+
+// The shape of a window the ask names, over the defaults of the config.
+NativeWindowOptions ShapeOf(const WindowOp& op, NativeWindowOptions opt) {
+  const auto wrote = [&op](uint32_t bit) {
+    return (op.shape_have & bit) != 0;
+  };
+  const auto set = [&op](uint32_t bit) { return (op.shape & bit) != 0; };
+  if (wrote(WEB0_PL_SHAPE_FRAMELESS)) {
+    opt.frameless = set(WEB0_PL_SHAPE_FRAMELESS);
+  }
+  if (wrote(WEB0_PL_SHAPE_DECORATED)) {
+    opt.frameless = !set(WEB0_PL_SHAPE_DECORATED);
+  }
+  if (wrote(WEB0_PL_SHAPE_TRANSPARENT)) {
+    opt.transparent = set(WEB0_PL_SHAPE_TRANSPARENT);
+  }
+  if (wrote(WEB0_PL_SHAPE_ON_TOP)) {
+    opt.on_top = set(WEB0_PL_SHAPE_ON_TOP);
+  }
+  if (wrote(WEB0_PL_SHAPE_FULLSCREEN)) {
+    opt.fullscreen = set(WEB0_PL_SHAPE_FULLSCREEN);
+  }
+  if (wrote(WEB0_PL_SHAPE_RESIZABLE)) {
+    opt.resizable = set(WEB0_PL_SHAPE_RESIZABLE);
+  }
+  if (wrote(WEB0_PL_SHAPE_ACCEPT_EVENTS)) {
+    opt.accept_events = set(WEB0_PL_SHAPE_ACCEPT_EVENTS);
+  }
+  if (wrote(WEB0_PL_SHAPE_FORWARD_MOUSE)) {
+    opt.forward_mouse = set(WEB0_PL_SHAPE_FORWARD_MOUSE);
+  }
+  if (op.bounds.width > 0) {
+    opt.size.set_width(op.bounds.width);
+  }
+  if (op.bounds.height > 0) {
+    opt.size.set_height(op.bounds.height);
+  }
+  return opt;
+}
+
+HostResult ErrorOf(web0_pl_status_t status, std::string message = {}) {
+  HostResult result;
+  result.status = status;
+  result.message = std::move(message);
+  return result;
+}
+
+}  // namespace
+
+HostServiceUi::HostServiceUi(WindowManager* manager) : manager_(manager) {}
+
+HostServiceUi::~HostServiceUi() = default;
+
+void HostServiceUi::Start() {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  alive_.store(true, std::memory_order_release);
+  // The snapshot a plugin reads at once: the UI thread checks again.
+  cap_bits_ = CapBitsOf(manager_->capabilities());
+  HostService::Get().PublishCapabilities(cap_bits_);
+  HostService::Get().SetUi(this);
+}
+
+void HostServiceUi::Stop() {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  alive_.store(false, std::memory_order_release);
+  manager_ = nullptr;
+  // The service cancels the calls that wait, and no task reaches this hub
+  // from here on.
+  HostService::Get().SetUi(nullptr);
+}
+
+bool HostServiceUi::PostToUi(base::OnceClosure task) {
+  // A hub that is closed takes nothing: the caller of the service cancels its
+  // call instead of waiting for a task that never runs.
+  if (!alive_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  // The task holds the hub: one that runs after the client shut down finds it
+  // closed, and the window manager is the null one by then.
+  return content::GetUIThreadTaskRunner({})->PostTask(
+      FROM_HERE, base::BindOnce(&HostServiceUi::RunPosted,
+                                base::WrapRefCounted(this), std::move(task)));
+}
+
+void HostServiceUi::RunPosted(base::OnceClosure task) {
+  if (!alive_.load(std::memory_order_acquire) || !manager_) {
+    return;
+  }
+  std::move(task).Run();
+}
+
+int64_t HostServiceUi::Resolve(const HostCaller& caller) const {
+  if (!manager_) {
+    return 0;
+  }
+  switch (caller.kind) {
+    case CallerKind::kHost:
+      // The main script speaks for the application; its hint is the window it
+      // means, where it names one.
+      return caller.window_id;
+    case CallerKind::kPage: {
+      const int64_t id =
+          manager_->FindByFrame(caller.token_hi, caller.token_lo);
+      if (id == 0) {
+        return 0;
+      }
+      Window* window = manager_->Find(id);
+      if (!window) {
+        return 0;
+      }
+      // The document that is in the window now is the one the context was
+      // made for: a navigation that moved it is another caller.
+      content::WebContents* contents = window->web_contents();
+      content::RenderFrameHost* frame =
+          contents ? contents->GetPrimaryMainFrame() : nullptr;
+      if (!frame || frame->GetLastCommittedOrigin() != OriginOf(caller)) {
+        return 0;
+      }
+      return id;
+    }
+    case CallerKind::kWorker: {
+      // A worker has no token the host can see: its origin names the window,
+      // and more than one window of that origin is no window at all.
+      const std::vector<Window*> window_li =
+          manager_->FindByOrigin(OriginOf(caller));
+      return window_li.size() == 1 ? window_li.front()->id() : 0;
+    }
+  }
+  return 0;
+}
+
+bool HostServiceUi::CheckWindow(const HostCaller& caller, int64_t window_id) {
+  if (!alive_.load(std::memory_order_acquire) || !manager_) {
+    return false;
+  }
+  const int64_t own = Resolve(caller);
+  if (caller.kind != CallerKind::kHost && own == 0) {
+    return false;
+  }
+  WindowCaller who;
+  who.is_host = caller.kind == CallerKind::kHost;
+  who.window_id = own;
+  who.origin = OriginOf(caller);
+  return manager_->Allow(who, WindowAction::kRead,
+                         window_id != 0 ? window_id : own);
+}
+
+HostResult HostServiceUi::Create(const WindowOp& op) const {
+  if (!manager_) {
+    return ErrorOf(WEB0_PL_ERR_STATE);
+  }
+  WindowCaller who;
+  who.is_host = op.caller.kind == CallerKind::kHost;
+  who.window_id = Resolve(op.caller);
+  who.origin = OriginOf(op.caller);
+  CapSet caller_cap = kNoCap;
+  if (who.is_host) {
+    caller_cap = AllCap();
+  } else {
+    Window* own = manager_->Find(who.window_id);
+    if (!own) {
+      return ErrorOf(WEB0_PL_ERR_NO_WINDOW);
+    }
+    caller_cap = own->cap();
+  }
+  if (!manager_->Allow(who, WindowAction::kCreate, who.window_id)) {
+    return ErrorOf(WEB0_PL_ERR_NOT_ALLOWED);
+  }
+  if ((op.trust != WEB0_PL_TRUST_APP && op.trust != WEB0_PL_TRUST_WEB) ||
+      (op.nav != WEB0_PL_NAV_EXTERNAL && op.nav != WEB0_PL_NAV_DENY &&
+       op.nav != WEB0_PL_NAV_ALLOW)) {
+    return ErrorOf(WEB0_PL_ERR_ARG);
+  }
+  // The bits a window comes up with are ones this ABI names, and ones the
+  // platform can make.
+  const web0_pl_status_t shape =
+      ShapeBitsStatus(cap_bits_, op.shape, op.shape_have, /*runtime=*/false);
+  if (shape != WEB0_PL_OK) {
+    return ErrorOf(shape);
+  }
+  WindowCreateAsk ask;
+  ask.url = AppPageUrl(op.url);
+  if (!ask.url.is_valid()) {
+    return ErrorOf(WEB0_PL_ERR_ARG);
+  }
+  ask.opt = ShapeOf(op, GetConfig().window);
+  ask.trust = op.trust == WEB0_PL_TRUST_WEB ? WindowTrust::kWeb
+                                            : WindowTrust::kApp;
+  ask.cap = static_cast<CapSet>(op.cap);
+  ask.nav = op.nav == WEB0_PL_NAV_ALLOW
+                ? NavPolicy::kAllow
+                : (op.nav == WEB0_PL_NAV_DENY ? NavPolicy::kDeny
+                                              : NavPolicy::kExternal);
+  ask.caller_cap = caller_cap;
+  ask.caller_is_host = who.is_host;
+  std::string error;
+  web0_pl_status_t status = WEB0_PL_OK;
+  Window* window = CreateWindowChecked(manager_, ask, &error, &status);
+  if (!window) {
+    return ErrorOf(status, std::move(error));
+  }
+  HostResult result;
+  result.window_id = window->id();
+  result.generation = window->generation();
+  result.cap = window->cap();
+  result.state = ToHostState(manager_->StateOf(window->id()));
+  return result;
+}
+
+void HostServiceUi::RunWindowOp(const WindowOp& op, Done done) {
+  if (!alive_.load(std::memory_order_acquire) || !manager_) {
+    std::move(done).Run(ErrorOf(WEB0_PL_ERR_STATE));
+    return;
+  }
+  if (op.kind == WindowOpKind::kCreate) {
+    std::move(done).Run(Create(op));
+    return;
+  }
+  const int64_t own = Resolve(op.caller);
+  if (op.caller.kind != CallerKind::kHost && own == 0) {
+    std::move(done).Run(ErrorOf(WEB0_PL_ERR_NO_WINDOW));
+    return;
+  }
+  const int64_t target = op.window_id != 0 ? op.window_id : own;
+  WindowCaller who;
+  who.is_host = op.caller.kind == CallerKind::kHost;
+  who.window_id = own;
+  who.origin = OriginOf(op.caller);
+  if (!manager_->Allow(who, ActionOf(op.kind), target)) {
+    std::move(done).Run(ErrorOf(WEB0_PL_ERR_NOT_ALLOWED));
+    return;
+  }
+  Window* window = manager_->Find(target);
+  if (!window) {
+    std::move(done).Run(ErrorOf(WEB0_PL_ERR_NO_WINDOW));
+    return;
+  }
+  HostResult result;
+  result.window_id = target;
+  result.generation = window->generation();
+  result.cap = window->cap();
+  switch (op.kind) {
+    case WindowOpKind::kCreate:
+      // Answered above.
+      break;
+    case WindowOpKind::kClose:
+      // The state is the one of the window before it goes: what the call
+      // answers is that the close was taken.
+      result.state = ToHostState(manager_->StateOf(target));
+      manager_->Close(target);
+      std::move(done).Run(std::move(result));
+      return;
+    case WindowOpKind::kShow:
+      if (!manager_->Show(target)) {
+        std::move(done).Run(ErrorOf(WEB0_PL_ERR_UNSUPPORTED));
+        return;
+      }
+      break;
+    case WindowOpKind::kHide:
+      if (!manager_->Hide(target)) {
+        std::move(done).Run(ErrorOf(WEB0_PL_ERR_UNSUPPORTED));
+        return;
+      }
+      break;
+    case WindowOpKind::kBoundsGet:
+      break;
+    case WindowOpKind::kDrag:
+      if (!manager_->StartDrag(target)) {
+        std::move(done).Run(ErrorOf(WEB0_PL_ERR_UNSUPPORTED));
+        return;
+      }
+      break;
+    case WindowOpKind::kIgnoreMouse:
+      if (!manager_->SetIgnoreMouse(target, op.ignore_mouse,
+                                    op.forward_mouse)) {
+        std::move(done).Run(ErrorOf(WEB0_PL_ERR_UNSUPPORTED));
+        return;
+      }
+      break;
+    case WindowOpKind::kShapeSet: {
+      const web0_pl_status_t shape =
+          ShapeBitsStatus(cap_bits_, op.shape, op.shape_have, /*runtime=*/true);
+      if (shape != WEB0_PL_OK) {
+        std::move(done).Run(ErrorOf(shape));
+        return;
+      }
+      if (!manager_->SetShape(target, op.shape, op.shape_have)) {
+        std::move(done).Run(ErrorOf(WEB0_PL_ERR_UNSUPPORTED));
+        return;
+      }
+      break;
+    }
+    case WindowOpKind::kMove:
+    case WindowOpKind::kBoundsSet: {
+      // The write lands on a later turn of the loop, after the last one of
+      // its kind: every waiter hears where the window landed (1301, 1302).
+      if (op.kind == WindowOpKind::kMove && !manager_->capabilities().move) {
+        std::move(done).Run(ErrorOf(WEB0_PL_ERR_UNSUPPORTED));
+        return;
+      }
+      auto wait = base::BindOnce(
+          [](scoped_refptr<HostServiceUi> self, int64_t window_id,
+             uint32_t generation, uint32_t cap, Done done, bool ok,
+             const gfx::Rect& /* bounds */) {
+            if (!self->alive_.load(std::memory_order_acquire) ||
+                !self->manager_) {
+              std::move(done).Run(ErrorOf(WEB0_PL_ERR_STATE));
+              return;
+            }
+            if (!ok) {
+              std::move(done).Run(ErrorOf(WEB0_PL_ERR_NO_WINDOW));
+              return;
+            }
+            HostResult result;
+            result.window_id = window_id;
+            result.generation = generation;
+            result.cap = cap;
+            result.state = ToHostState(self->manager_->StateOf(window_id));
+            std::move(done).Run(std::move(result));
+          },
+          base::WrapRefCounted(this), target, window->generation(),
+          window->cap(), std::move(done));
+      if (op.kind == WindowOpKind::kMove) {
+        manager_->MoveTo(target,
+                         gfx::Point(op.bounds.x, op.bounds.y),
+                         std::move(wait));
+      } else {
+        manager_->SetBounds(target, ToRect(op.bounds), std::move(wait));
+      }
+      return;
+    }
+  }
+  result.state = ToHostState(manager_->StateOf(target));
+  std::move(done).Run(std::move(result));
+}
+
+void HostServiceUi::OnWindowEvent(const WindowEventInfo& event) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!alive_.load(std::memory_order_acquire)) {
+    return;
+  }
+  int32_t kind = WEB0_PL_EVENT_MOVED;
+  switch (event.kind) {
+    case WindowEventKind::kMoved:
+      kind = WEB0_PL_EVENT_MOVED;
+      break;
+    case WindowEventKind::kResized:
+      kind = WEB0_PL_EVENT_RESIZED;
+      break;
+    case WindowEventKind::kFocused:
+      kind = WEB0_PL_EVENT_FOCUSED;
+      break;
+    case WindowEventKind::kBlurred:
+      kind = WEB0_PL_EVENT_BLURRED;
+      break;
+    case WindowEventKind::kShown:
+      kind = WEB0_PL_EVENT_SHOWN;
+      break;
+    case WindowEventKind::kHidden:
+      kind = WEB0_PL_EVENT_HIDDEN;
+      break;
+    case WindowEventKind::kClosed:
+      kind = WEB0_PL_EVENT_CLOSED;
+      break;
+  }
+  HostService::Get().WindowEvent(event.window.id, event.window.generation, kind,
+                                 ToHostState(event.state));
+}
+
+void HostServiceUi::OnWindowClosed(const WindowHandle& window) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  // The subscriptions hear `closed`, and go after it.
+  HostService::Get().WindowClosed(window.id, window.generation);
+}
+
+}  // namespace web0

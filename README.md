@@ -20,13 +20,16 @@
 - [构建客户端](#构建客户端)
 - [运行客户端](#运行客户端)
   - [命令行开关](#命令行开关)
-  - [配置文件](#配置文件)
+  - [启动脚本](#启动脚本)
+  - [窗口与能力](#窗口与能力)
+  - [页面里的内置模块](#页面里的内置模块)
+  - [插件](#插件)
 
 ## 仓库布局
 
 | 目录 | 内容 |
 |---|---|
-| `embed/` | 客户端与插件宿主，挂进内核构建图：`client/`、`platform/`、`include/` 是接 `//content` 与平台的 C++ 与 ObjC，`rust/` 是判定逻辑的树内 crate，先是策略引擎 `web0_policy` |
+| `embed/` | 客户端与插件宿主，挂进内核构建图：`client/`、`platform/`、`include/` 是接 `//content` 与平台的 C++ 与 ObjC，`rust/` 是判定逻辑的树内 crate：策略引擎 `web0_policy`、站点路径 `web0_site` 与能力词表 `web0_cap` |
 | `engine/` | 内核版本、同步配置与源码树 |
 | `crate/` | Rust 包，按给谁用分组：`sdk/` 是插件 SDK（`web0_plugin_sys`、`web0_plugin`、`web0_plugin_derive`），`tool/` 是应用脚手架的工具链（`web0_cfg`、`web0_icon`） |
 | `app/` | 应用，一个目录一个包：`sysinfo` 是参考应用，包旁边是清单 `web0.nt`、页面 `ui/`、图标 `asset/` |
@@ -147,20 +150,21 @@ macOS 上的客户端是一个 `web0.app`：可执行文件在 `Contents/MacOS/`
 
 ## 运行客户端
 
-每个位置参数开一个窗口：是网址就照开，否则当作文件路径，相对路径从工作目录算起。没有参数时读可执行文件旁边的 `client.json`，两样都没有就开一个空白页。
+入口只有一个：启动脚本 `.js` 或 `.mjs`。它的目录就是站点 `app://localhost/` 的根。不带参数时用工作目录的 `main.js`，没有就找可执行文件旁边的 `main.js`；两处都没有就报错退出。页面不再是命令行入口：加载哪个 HTML、开什么窗口，都由启动脚本 `import { open } from 'web0:window'` 后调 `open` 决定。
 
 ```bash
-engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./index.html https://example.com
+engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js
+engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 ```
 
-窗口只有内容区，没有地址栏与标签页。页面调用 `window.open` 也开新窗口：带标题栏，尺寸取页面要的，页面没写的那一边取配置里的窗口尺寸。最后一个窗口关掉，客户端就退出；⌘Q、⌘W 与 Dock 上的退出都先关窗口。退出时先销毁全部页面，再走 `//content` 的关停顺序。
+窗口只有内容区，没有地址栏与标签页。页面调用 `window.open` 不建窗口，返回 `null`：1604 接上启动脚本的 `new_window` 事件之后才由应用决定。透明窗口仍然接收鼠标：透明区域不会自动透传，要透传用页面 `import { shapeSet } from 'web0:window'` 后的 `shapeSet(win, { accept_events: false })`；拖拽由页面 pointer 事件加 `move` 完成，不用 `-webkit-app-region`，没有绝对定位的 Wayland 用 `drag` 回退（`move`、`drag` 同样从 `web0:window` 导入）。最后一个窗口关掉，客户端就退出；⌘Q、⌘W 与 Dock 上的退出都先关窗口。退出时先销毁全部页面，再走 `//content` 的关停顺序。
 
-- 默认的 `navigator.userAgent` 在 `Chrome/` 之前带 `<name>/<版本>`，`name` 取自配置文件，缺省是 `web0/0.1.0`；品牌列表多一项。给了 `--user-agent` 就原样用。
-- 本地文件按 `file://` 直接加载，遵守同源策略，页面取不到别的本地文件。多文件的应用走 `app://localhost/`：配置里 `app` 指向应用的目录，站点只有这一个来源，页面是安全上下文，可以 `fetch` 相对路径、开 Worker 与 Service Worker。路径不许跑出目录，符号链接指出去的一律拒绝。
+- 默认的 `navigator.userAgent` 在 `Chrome/` 之前带 `web0/0.1.0`；品牌列表多一项。这个版本在渲染器预热时就定了，启动脚本的 `name` 改不到它。给了 `--user-agent` 就原样用。
+- 页面走 `app://localhost/`：入口 JS 所在目录就是站点根，也是唯一的来源，页面是安全上下文，可以 `fetch` 相对路径、开 Worker 与 Service Worker。路径不许跑出目录，符号链接指出去的一律拒绝。`open` 的 `url` 写相对路径时从站点根算起。
 - 加载失败时窗口显示错误页，带重试链接，日志里有一行 `web0: <网址> did not load: <错误>`。
-- 配置文件读不了或有错时不起窗口，退出码是 `2`，原因写在标准错误输出里的一行 `web0: <文件>: <原因>`。
+- 入口不是 `.js`/`.mjs`、文件不存在、或它的目录打不开时不起窗口，退出码是 `2`，原因写在标准错误输出里的一行 `web0: <原因>`。
 - 退出不经过 AppKit。脚本用 `osascript -e 'tell application id "org.web0.client" to quit'` 结束客户端时，它向脚本报「用户已取消」（-128），进程照常退出，等进程结束就行，不要重试。
-- 页面的权限由配置里的 `policy` 规则表回答：规则只写允许，没有规则允许的一律拒绝，不弹提示。`getUserMedia` 与设备名问的是同一张表；屏幕捕获没有面板可选，一律拒绝。
+- 页面的权限由启动脚本的 `allow` 规则回答：规则只写允许，没有规则允许的一律拒绝，不弹提示。`getUserMedia` 与设备名问的是同一张表；屏幕捕获没有面板可选，一律拒绝。没有 `allow` 调用时只有一条隐式规则：`app://localhost` 能导入随包插件，任何页面都没有浏览器权限；`allow` 在它之上追加。规则在第一个窗口之前冻结，之后再加抛 `StateError`。
 - 脚本对话框不弹面板：`alert` 立即返回，`confirm` 得到 `false`，`prompt` 得到 `null`，离开确认直接放行。页面要自己的对话框，在页面里做。
 - 文件选择在 `file-dialog` 特性打开时弹系统的面板，关时页面得到「没有选中」。File System Access 的 `showOpenFilePicker` 一族走同一个面板。
 - 右键没有菜单：页面要自己的菜单就处理 `contextmenu` 事件。剪切、拷贝、粘贴与全选走 Edit 菜单和它们的快捷键，View 菜单里有缩放。
@@ -168,40 +172,71 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./index.html https://example
 
 ### 命令行开关
 
-其余开关原样交给 Chromium，下面是客户端自己的。带值的开关有两种写法：`--config=<文件>`，或者 `--config <文件>`。
+其余开关原样交给 Chromium，下面是客户端自己的。带值的开关有两种写法：`--window-size=1024,768`，或者 `--window-size 1024,768`。
 
-- `--config`：配置文件。不带时找可执行文件旁边的 `client.json`。命令行上的参数优先于配置文件。
 - `--window-size`：内容区的宽与高，单位是点，写成 `1024,768` 或 `1024x768`。每边至少 400 与 300，至多 16384。
 - `--frameless`：窗口没有标题栏与边框，页面自己画。⌘W 与 ⌘Q 照样关得掉它。
 - `--fullscreen`：启动就是全屏。
-- `--test`：测试模式，给一个页面或一个清单。页面写到控制台的内容转到标准输出，一行一条，形如 `info: 已就绪 (http://127.0.0.1/keys.html:10)`。给页面时不读配置文件。文件选择也不弹面板，要弹的内容写进日志，形如 `web0: file chooser, open .png`。
+- `--test`：测试模式，给一个启动脚本。它的 `console` 转到标准输出，页面写到控制台的内容也转到那里，一行一条。文件选择也不弹面板，要弹的内容写进日志，形如 `web0: file chooser, open .png`。
 
 窗口开在当前看不见的空间里（比如前台应用是全屏）时，Chromium 把它当作被遮挡，不出帧。测试模式自己追加 `--disable-backgrounding-occluded-windows` 与 `--disable-renderer-backgrounding`，要截图验证就用它启动；1502 之后走离屏渲染。
 
 测试模式读窗口尺寸要以页面自报的为准。锁屏时系统把桌面上的窗口按 0.9 报告给窗口服务器，还拒绝截取窗口图像，页面里的视口不受影响。
 
-### 配置文件
+### 启动脚本
 
-`client.json` 是一个 JSON 对象，允许注释。里面的相对路径以配置文件所在目录为起点。
+客户端把启动脚本当 ES 模块跑在 `Web0Host` 线程上，自己的 isolate，不占 UI 线程，也不与任何窗口的页面共用线程。入口的目录就是站点根，模块从 `app://localhost/` 与 `web0:` 读：静态 `import`、动态 `import()`、相对路径、循环依赖与顶层 await 都能用；`import.meta.url` 是模块的网址。运行时的全局是 `console`、`setTimeout`、`setInterval`、`clearTimeout`、`clearInterval` 与 `queueMicrotask`，没有 DOM、`fetch` 或 `TextEncoder`。
 
-```json
-{
-  "name": "Pet Demo",
-  "app": "../app",
-  "window": { "width": 1024, "height": 768 },
-  "policy": { "rule_li": [ { "origin": "app://*", "allow": ["*"] } ] }
-}
+启动脚本自己就是应用的配置：应用名、插件清单、权限与初始窗口都由它设置，没有第二份配置文件，也没有全局 `web0`；模块一律用 `import` 导入。
+
+- `console.log` 一行写成 `host: <内容>`；`--test` 时进标准输出，否则进客户端日志。
+- 入口完成（包括顶层 await）之后，如果没有任何窗口，客户端退出。入口抛错或顶层 await 拒绝时退出码是 1。
+- `open({ url, width, height, frameless, transparent, on_top, fullscreen, trust, nav, cap_li })` 建一个窗口，返回 Promise，建好后得到 `{ id }`；`url` 是相对站点根的路径或一个网址，没写的尺寸与开关取命令行缺省值。`trust` 是 `'app'`（缺省）或 `'web'`，`nav` 是 `'external'`（缺省）、`'deny'` 或 `'allow'`，`cap_li` 是新窗口的能力名单。
+- 启动脚本写 `import { name, loadPlugin, arg_li } from 'web0:app'`：`name(text)` 设应用名，`loadPlugin(name_li)` 加载随包插件，`arg_li` 是入口之后的命令行参数（冻结的数组）。`name` 与 `loadPlugin` 只能在建第一个窗口之前调用，之后抛 `StateError`。
+- `allow(origin, name_li)` 追加一条权限与模块导入的规则，只能在建第一个窗口之前调用；写错名字或模式当场抛 `Error`。
+- 启动脚本现在能读 `app://` 下的模块、打日志、用定时器、加载插件、声明规则，并 `import { open } from 'web0:window'` 开窗口。
+
+### 窗口与能力
+
+窗口分两类。应用窗口只加载受信任的来源，可以有特权形态；网页窗口加载任意网址，永远是带装饰、不透明、不置顶、不穿透、进任务栏的普通窗口，页面能力为空。
+
+受信任的来源是 `app://localhost` 与 `allow` 规则点到名的来源。应用窗口要加载别的来源，`open` 当场拒绝；`allow(origin, [])` 只给来源窗口、不给权限。
+
+能力是一张封闭的名单，写在 `cap_li` 里：
+
+- `win:read` 读自己的窗口，`win:write` 写自己的窗口，应用页面默认有这两项；
+- `win:shape` 改形态，`win:create` 开窗，`win:others` 操作别的窗口，`msg:host` 与主脚本互发消息，`app:lifecycle` 保活与结束进程，都要显式授予。
+
+`cap_li` 不写是应用页面的默认集，写成空列表是什么都不给。名单里有拼错的名字，`open` 拒绝并说明是哪一个。调用者给新窗口的能力不能超出自己持有的范围。
+
+应用窗口的顶层导航离开受信任的来源时，按 `nav` 处置：`external` 取消并交给系统浏览器（`http`、`https`、`mailto`、`tel`），`deny` 只取消，`allow` 放行。子 frame 不离开窗口，不在名单里的来源只是拿不到注入。`window.open` 不建窗口，返回 `null`；`http(s)` 的外链交给系统浏览器，其余拒绝。
+
+拒绝的形态统一：能力不够的调用抛 `name` 为 `NotAllowed` 的 `Error`，冻结之后再声明规则是 `StateError`，宿主侧同时打一行日志。调用者身份由宿主按 frame token 填，页面侧的内置模块见下。这套模型拦的是网页来源误用窗口与应用能力；单进程没有沙箱，渲染器被攻破就是整个进程被攻破，插件也完全是可信的原生代码。
+
+### 页面里的内置模块
+
+页面（主 frame 与同源子 frame）用 ESM 导入客户端带来的模块，没有全局 `web0`：`typeof web0` 与 `typeof window.web0` 都是 `"undefined"`，模块命名空间与 `__web0Bind` 的对象都是只读的。
+
+- `web0:window` 只在桌面提供，移动端没有窗口。导出 `open`（`win:create`）、`close`/`show`/`hide`/`move`/`drag`/`boundsSet`（`win:write`）、`bounds`/`on`/`off`/`self`（`win:read`）、`ignoreMouse`/`shapeSet`（`win:shape`）。没有对应授权时名字照样能导入，值是 `undefined`；窗口一个能力都没有时导入失败。`self` 只属于页面，worker 没有；worker 拿到的是模块级函数。
+- `web0:window` 的窗口调用返回 Promise：`open(opts)` 得 `{ id }`，`bounds()` 得 `{ x, y, width, height }`，其余得 `{ id }`；拒绝是 `name` 为 `NotAllowed`、`NoWindow` 或 `Unsupported` 的 `Error`，消息带窗口与原因。`on(kind_li, cb)` 订阅 `moved`/`resized`/`focused`/`blurred`/`closed`/`shown`/`hidden` 事件，返回订阅 id；`off(id)` 停掉。
+- `web0:app` 在页面与 worker 里只导出只读常量：`arg_li`（冻结数组）、`app_dir`、`exe_dir`、`name`、`version`；`allow`、`loadPlugin`、`load`、`keepAlive`、`exit`、`on` 不在页面里。主脚本的 `web0:app` 另有 `name`、`loadPlugin` 与 `allow`。
+- 跨源子 frame、fenced frame 与隔离 world 没有内置模块；同源子 frame 用顶层窗口的授权；网页窗口的授权为空，`web0:window` 导入失败。窗口授权是 UI 线程在 main frame 提交前按 frame token 发布的快照，缺失时按无能力处理。
+- 窗口的标题、最小化、最大化、还原、聚焦与更多事件是 1303；保活、`exit` 与主脚本的 `on` 是 1604；`web0:window` 不导出 `title`、`minimize`、`maximize`、`restore`、`focus`、`set`、`ready`。
+
+### 插件
+
+插件由启动脚本 `import { loadPlugin } from 'web0:app'` 后调 `loadPlugin([...])` 声明，页面按模块导入：
+
+```js
+import { add, greet } from 'web0:example';
+
+console.log(add(2, 3));        // 5
+console.log(greet('web0'));    // hello, web0
 ```
 
-- `name`：客户端名，是窗口标题的缺省值，也进 User-Agent。进 User-Agent 时只留下字母、数字、`.`、`_` 与 `-`，删完为空时用 `web0`。
-- `start`：启动时打开的页面，是相对配置文件的本地路径，或者一个网址。给了 `app` 时是从站点根算起的路径，不写就开站点的根。命令行上给了位置参数时以位置参数为准。
-- `new_window`：页面能否开新窗口，缺省为真。为假时 `window.open` 返回 `null`。
-- `window`：启动窗口的形态。`width` 与 `height` 是内容区尺寸，`frameless` 与 `fullscreen` 同上面的开关，取值是 `true` 或 `false`。
-- `policy`：权限与模块导入的规则表。`rule_li` 里每条是一个 `origin` 模式加一份 `allow` 名单，比如 `{ "origin": "https://*.example.com", "allow": ["camera", "plugin:sysinfo"] }`。规则只写允许，默认拒绝；写错的规则是配置错误，原因里说是第几条。模式的写法与权限名见 `embed/rust/policy/README.md`。
-- `app`：应用的目录，映射成站点 `app://localhost/`。相对配置文件；不是目录是配置错误。
-- `plugin_li`：插件列表，写插件名或库路径。写名时按 `<可执行文件目录>/plugin/<名字>/libweb0_<名字>.<后缀>` 查找，写路径时相对配置文件。
-- `plugin_scheme`：页面导入插件的协议名，缺省是 `web0`。
-- `origin_li`：允许导入插件的来源列表。
+`web0:` 后面是插件名。只有启动脚本的 `allow` 规则放行的来源能导入；没有 `allow` 调用时有一条隐式规则：`app://localhost` 能导入全部已加载插件，别的来源得到 403。导入是懒的：页面第一次导入某个插件，才为这个上下文建函数；上下文销毁时清掉函数并通知插件。
 
-`plugin_li`、`plugin_scheme`、`origin_li` 三项客户端现在只读取与保存，0302 接入之后才生效。
+插件是原生动态库，导出 C ABI 的 `web0_plugin_main` 登记函数。参数与返回值支持布尔、整数、浮点、字符串、二进制与指针；`value` 与异步的 `future` 还没有。函数在调用它的 JS 线程上同步执行。
+
+插件名按 `<可执行文件目录>/plugin/<名字>/libweb0_<名字>.so` 查找，macOS 也找 `.dylib`，Windows 是 `.dll`；写路径时相对入口目录。加载失败、ABI 不符或模块重名只跳过并打日志，客户端照常启动。示例见 `embed/plugin/example/plugin.c`。
 

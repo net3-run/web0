@@ -1,0 +1,1546 @@
+// The host of the plugin modules on its own: a library loads, its name registers
+// once, a second path of the same file is not loaded again, the futures of an
+// async function coalesce their wakes and go with their context (0306), and the
+// channels of the callbacks of the page run on the sequence of theirs (0308).
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "base/files/file_path.h"
+#include "base/functional/bind.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/path_service.h"
+#include "base/synchronization/waitable_event.h"
+#include "base/test/test_simple_task_runner.h"
+#include "testing/gtest/include/gtest/gtest.h"
+#include "web0/client/window_write.h"
+#include "web0/include/web0_cap.h"
+#include "web0/plugin/async_task.h"
+#include "web0/plugin/builtin.h"
+#include "web0/plugin/callback.h"
+#include "web0/plugin/host_service.h"
+#include "web0/plugin/plugin_context.h"
+#include "web0/plugin/plugin_host.h"
+
+namespace web0 {
+namespace {
+
+// The drops of the futures of a test, as the plugin of one frees them.
+int g_drops = 0;
+
+void CountDrop(void* /* data */) {
+  ++g_drops;
+}
+
+// A future of a test: the host of the test only reads its head and frees the
+// pointed address, which no drop of the test touches.
+web0_pl_future_t TestFuture() {
+  web0_pl_future_t future = {};
+  future.abi_version = WEB0_PL_ABI_VERSION;
+  future.struct_size = sizeof(future);
+  future.data = reinterpret_cast<void*>(1);
+  future.drop = &CountDrop;
+  return future;
+}
+
+TEST(PluginHost, LoadsAndDeduplicates) {
+  base::FilePath exe_dir;
+  ASSERT_TRUE(base::PathService::Get(base::DIR_EXE, &exe_dir));
+  const std::string path = exe_dir.AppendASCII("web0_example.so").value();
+  PluginHost::Get().Load({path, path}, base::FilePath());
+  const Plugin* plugin = PluginHost::Get().Find("example");
+  ASSERT_NE(plugin, nullptr);
+  ASSERT_EQ(plugin->fn_li.size(), 5u);
+  EXPECT_EQ(plugin->fn_li[0].name, "add");
+  EXPECT_EQ(plugin->fn_li[1].name, "greet");
+  EXPECT_EQ(plugin->fn_li[2].name, "fill");
+  EXPECT_EQ(plugin->fn_li[3].name, "short");
+  EXPECT_EQ(plugin->fn_li[4].name, "later");
+  // A buffer to write is an argument the host takes (0305).
+  const PluginFunction& fill = plugin->fn_li[2];
+  EXPECT_EQ(fill.arg_tag_li,
+            std::vector<web0_pl_tag_t>(
+                {WEB0_PL_TAG_BUF_MUT, WEB0_PL_TAG_U32}));
+  EXPECT_EQ(fill.arg_name_li, std::vector<std::string>({"bytes", "value"}));
+  EXPECT_EQ(fill.ret_tag, WEB0_PL_TAG_U32);
+  // The table of the last descriptor ends at its entry: its memory carries
+  // names, but the ABI says they are not there, so the host reads none.
+  EXPECT_TRUE(plugin->fn_li[3].arg_name_li.empty());
+
+  // An async function is a descriptor like the others, and its value is a
+  // future the host makes a Promise of (0306).
+  const PluginFunction& later = plugin->fn_li[4];
+  EXPECT_EQ(later.ret_tag, WEB0_PL_TAG_FUTURE);
+  EXPECT_EQ(later.arg_tag_li,
+            std::vector<web0_pl_tag_t>({WEB0_PL_TAG_U32}));
+  EXPECT_EQ(later.arg_name_li, std::vector<std::string>({"n"}));
+
+  // The names of the arguments came through with the tags (0303).
+  const PluginFunction& add = plugin->fn_li[0];
+  EXPECT_EQ(add.arg_tag_li, std::vector<web0_pl_tag_t>(
+                                {WEB0_PL_TAG_I32, WEB0_PL_TAG_I32}));
+  EXPECT_EQ(add.arg_name_li, std::vector<std::string>({"a", "b"}));
+  EXPECT_EQ(add.ret_tag, WEB0_PL_TAG_I32);
+
+  // The entry adds with no host call in between.
+  web0_pl_slot_t arg_li[2] = {};
+  arg_li[0].tag = WEB0_PL_TAG_I32;
+  arg_li[0].u.i32 = 2;
+  arg_li[1].tag = WEB0_PL_TAG_I32;
+  arg_li[1].u.i32 = 40;
+  web0_pl_slot_t ret = {};
+  ASSERT_NE(add.entry, nullptr);
+  EXPECT_EQ(add.entry(nullptr, arg_li, 2, &ret), WEB0_PL_OK);
+  EXPECT_EQ(ret.tag, WEB0_PL_TAG_I32);
+  EXPECT_EQ(ret.u.i32, 42);
+
+  // The resource type came through with its name and its drop (0304), and the
+  // table of the process finds it by the address the plugin named.
+  ASSERT_EQ(plugin->obj_li.size(), 1u);
+  const web0_pl_obj_desc_t& point = plugin->obj_li[0];
+  EXPECT_EQ(std::string(point.type_name), "point");
+  EXPECT_NE(point.drop, nullptr);
+  EXPECT_EQ(PluginHost::Get().FindObj(point.type_id), &point);
+  // A type no plugin registered is none.
+  EXPECT_EQ(PluginHost::Get().FindObj(&point), nullptr);
+
+  // The method of the type came through with the receiver of arg 0 (0308), and
+  // a type without methods answers none.
+  const std::vector<PluginFunction>* method_li =
+      PluginHost::Get().FindMethods(point.type_id);
+  ASSERT_NE(method_li, nullptr);
+  ASSERT_EQ(method_li->size(), 1u);
+  EXPECT_EQ((*method_li)[0].name, "move");
+  EXPECT_EQ((*method_li)[0].arg_tag_li,
+            std::vector<web0_pl_tag_t>(
+                {WEB0_PL_TAG_RES, WEB0_PL_TAG_U32}));
+  EXPECT_EQ((*method_li)[0].arg_name_li,
+            std::vector<std::string>({"self", "dx"}));
+  EXPECT_EQ((*method_li)[0].ret_tag, WEB0_PL_TAG_U32);
+  // The entry of the method reads the receiver slot and the one after it.
+  web0_pl_slot_t move_li[2] = {};
+  move_li[0].tag = WEB0_PL_TAG_RES;
+  move_li[1].tag = WEB0_PL_TAG_U32;
+  move_li[1].u.u32 = 9;
+  web0_pl_slot_t moved = {};
+  EXPECT_EQ((*method_li)[0].entry(nullptr, move_li, 2, &moved), WEB0_PL_OK);
+  EXPECT_EQ((moved.tag, moved.u.u32), (WEB0_PL_TAG_U32, 9u));
+  EXPECT_EQ(PluginHost::Get().FindMethods(&point), nullptr);
+}
+
+// A table of one test context, with the runner that stands for its sequence and
+// a poll that counts: the test decides when a task runs.
+struct AsyncFixture {
+  scoped_refptr<base::TestSimpleTaskRunner> runner =
+      base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  int polls = 0;
+  AsyncTable table;
+
+  AsyncFixture()
+      : table(runner,
+              base::BindRepeating(
+                  [](int* polls, FutureEntry& /* entry */) { ++*polls; },
+                  &polls)) {
+    g_drops = 0;
+  }
+  ~AsyncFixture() { table.Close(); }
+
+  uint64_t Add() { return table.Add(TestFuture()); }
+};
+
+TEST(PluginAsync, WakesOfOneFutureCoalesceIntoOnePoll) {
+  AsyncFixture fixture;
+  const uint64_t id = fixture.Add();
+  ASSERT_NE(id, 0u);
+  EXPECT_EQ(fixture.table.size(), 1u);
+  for (int at = 0; at < 100; ++at) {
+    AsyncTable::Wake(id);
+  }
+  // The hundred wakes posted one poll.
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(fixture.polls, 1);
+  // The poll left the future pending: the next wake posts the next poll.
+  AsyncTable::Wake(id);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(fixture.polls, 2);
+  fixture.table.Settle(id);
+  EXPECT_EQ(fixture.table.size(), 0u);
+  EXPECT_EQ(g_drops, 1);
+  // A waker of a future that settled names nothing.
+  AsyncTable::Wake(id);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 0u);
+}
+
+TEST(PluginAsync, CloseDropsEveryFutureOnceAndLateWakesDoNothing) {
+  AsyncFixture fixture;
+  uint64_t id_li[3] = {fixture.Add(), fixture.Add(), fixture.Add()};
+  ASSERT_EQ(fixture.table.size(), 3u);
+  fixture.table.Close();
+  EXPECT_TRUE(fixture.table.is_closed());
+  EXPECT_EQ(fixture.table.size(), 0u);
+  EXPECT_EQ(g_drops, 3);
+  // A second close drops nothing, and the host takes no new future.
+  fixture.table.Close();
+  EXPECT_EQ(g_drops, 3);
+  EXPECT_EQ(fixture.Add(), 0u);
+  // The wakers of the futures that went post nothing.
+  for (const uint64_t id : id_li) {
+    AsyncTable::Wake(id);
+  }
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 0u);
+  EXPECT_EQ(fixture.polls, 0);
+}
+
+TEST(PluginAsync, AQueuedPollOfAClosedFutureTouchesNothing) {
+  AsyncFixture fixture;
+  const uint64_t id = fixture.Add();
+  AsyncTable::Wake(id);
+  ASSERT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  // The context goes with the poll queued still: the task holds the entry, sees
+  // the close, and never reaches the poll of the context.
+  fixture.table.Close();
+  EXPECT_EQ(g_drops, 1);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(fixture.polls, 0);
+}
+
+TEST(PluginAsync, AContextWithoutARunnerWaitsForNothing) {
+  AsyncTable table(nullptr, base::RepeatingCallback<void(FutureEntry&)>());
+  EXPECT_FALSE(table.has_runner());
+  const uint64_t id = table.Add(TestFuture());
+  ASSERT_NE(id, 0u);
+  // A wake of it posts no task, and the close frees it.
+  AsyncTable::Wake(id);
+  table.Close();
+}
+
+// The work of a BlockingTask, and its drop, as the tests count them: the drop
+// frees the probe, as the drop of a plugin frees its block.
+struct BlockingProbe {
+  int* runs;
+  int* drops;
+};
+
+void CountBlockingRun(void* data) {
+  ++*static_cast<BlockingProbe*>(data)->runs;
+}
+
+void CountBlockingDrop(void* data) {
+  auto* probe = static_cast<BlockingProbe*>(data);
+  ++*probe->drops;
+  delete probe;
+}
+
+web0_pl_blocking_desc_t BlockingDescOf(BlockingProbe* probe) {
+  web0_pl_blocking_desc_t desc = {};
+  desc.abi_version = WEB0_PL_ABI_VERSION;
+  desc.struct_size = sizeof(desc);
+  desc.data = probe;
+  desc.run = &CountBlockingRun;
+  desc.drop = &CountBlockingDrop;
+  return desc;
+}
+
+TEST(PluginAsync, ABlockingTaskDropsOnceWithoutItsWork) {
+  int runs = 0;
+  int drops = 0;
+  {
+    scoped_refptr<BlockingTask> task = base::MakeRefCounted<BlockingTask>(
+        BlockingDescOf(new BlockingProbe{&runs, &drops}));
+    // No reference is left and the pool never ran it: the destructor drops the
+    // block once.
+  }
+  EXPECT_EQ(runs, 0);
+  EXPECT_EQ(drops, 1);
+}
+
+TEST(PluginAsync, ABlockingTaskDropsOnceWithItsWork) {
+  int runs = 0;
+  int drops = 0;
+  scoped_refptr<BlockingTask> task = base::MakeRefCounted<BlockingTask>(
+      BlockingDescOf(new BlockingProbe{&runs, &drops}));
+  task->Run();
+  // A second drop, of the run and of the release of the task, frees nothing.
+  task->DropNow();
+  task.reset();
+  EXPECT_EQ(runs, 1);
+  EXPECT_EQ(drops, 1);
+}
+
+TEST(PluginAsync, ABlockingTaskThePoolRefusedDropsOnTheCallerThread) {
+  int runs = 0;
+  int drops = 0;
+  scoped_refptr<BlockingTask> task = base::MakeRefCounted<BlockingTask>(
+      BlockingDescOf(new BlockingProbe{&runs, &drops}));
+  // The pool took no task, so the host drops the block itself: the reference a
+  // leaked task would keep drops nothing after it.
+  task->DropNow();
+  task.reset();
+  EXPECT_EQ(runs, 0);
+  EXPECT_EQ(drops, 1);
+}
+
+// The descriptors of the channel calls of a test: the run counts itself, and
+// the drop frees the probe once.
+struct ChannelProbe {
+  int* runs;
+  int* drops;
+};
+
+web0_pl_status_t CountChannelRun(web0_pl_env_t /* env */,
+                                 web0_pl_value_t /* fn */,
+                                 void* data) {
+  ++*static_cast<ChannelProbe*>(data)->runs;
+  return WEB0_PL_OK;
+}
+
+void CountChannelDrop(void* data) {
+  auto* probe = static_cast<ChannelProbe*>(data);
+  ++*probe->drops;
+  delete probe;
+}
+
+web0_pl_channel_desc_t ChannelDescOf(ChannelProbe* probe) {
+  web0_pl_channel_desc_t desc = {};
+  desc.abi_version = WEB0_PL_ABI_VERSION;
+  desc.struct_size = sizeof(desc);
+  desc.data = probe;
+  desc.run = &CountChannelRun;
+  desc.drop = &CountChannelDrop;
+  return desc;
+}
+
+// The wakes of the channel calls of a test.
+int g_channel_wakes = 0;
+
+void CountChannelWake(uint64_t /* ctx */) {
+  ++g_channel_wakes;
+}
+
+// The runner of a test channel, and the count of the calls that reached it.
+struct ChannelFixture {
+  std::shared_ptr<std::atomic<bool>> alive =
+      std::make_shared<std::atomic<bool>>(true);
+  scoped_refptr<base::TestSimpleTaskRunner> runner =
+      base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  int calls = 0;
+  int runs = 0;
+  int drops = 0;
+  ChannelTable table{alive};
+
+  ChannelFixture() {
+    g_channel_wakes = 0;
+    table.set_run(base::BindRepeating(
+        [](int* calls, ChannelEntry& /* entry */, ChannelTask& task) {
+          ++*calls;
+          task.Run(nullptr, 0);
+        },
+        &calls));
+    id = table.Add(v8::Global<v8::Function>(), runner);
+  }
+  ~ChannelFixture() { table.Close(nullptr); }
+
+  // The descriptor of one call, and the probe behind it.
+  web0_pl_channel_desc_t Start() {
+    return ChannelDescOf(new ChannelProbe{&runs, &drops});
+  }
+
+  uint64_t id = 0;
+};
+
+TEST(PluginCallback, AChannelRunsOneCallOnItsRunnerAndDropsItOnce) {
+  ChannelFixture fixture;
+  ASSERT_NE(fixture.id, 0u);
+  EXPECT_EQ(fixture.table.size(), 1u);
+  const web0_pl_channel_desc_t desc = fixture.Start();
+  const web0_pl_waker_t waker = {7, &CountChannelWake};
+  EXPECT_EQ(PostChannel(fixture.id, desc, waker), WEB0_PL_OK);
+  // One call, one task on the sequence of the context.
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(fixture.calls, 1);
+  EXPECT_EQ(fixture.runs, 1);
+  EXPECT_EQ(fixture.drops, 1);
+  EXPECT_EQ(g_channel_wakes, 1);
+  // A channel the process does not hold is closed, and the descriptor stays
+  // with the plugin.
+  web0_pl_channel_desc_t unknown = fixture.Start();
+  EXPECT_EQ(PostChannel(fixture.id + 1, unknown, waker),
+            WEB0_PL_ERR_CLOSED);
+  unknown.drop(unknown.data);
+  EXPECT_EQ(fixture.drops, 2);
+  // The call of a channel that is there again.
+  EXPECT_EQ(PostChannel(fixture.id, fixture.Start(), waker), WEB0_PL_OK);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(fixture.drops, 3);
+  EXPECT_EQ(g_channel_wakes, 2);
+}
+
+TEST(PluginCallback, TheCloseOfAContextCancelsItsCallsOnce) {
+  ChannelFixture fixture;
+  ASSERT_NE(fixture.id, 0u);
+  const web0_pl_waker_t waker = {7, &CountChannelWake};
+  EXPECT_EQ(PostChannel(fixture.id, fixture.Start(), waker), WEB0_PL_OK);
+  EXPECT_EQ(PostChannel(fixture.id, fixture.Start(), waker), WEB0_PL_OK);
+  // The close drops the descriptors of the calls that did not run, on this
+  // thread, once each. The queued tasks meet a cancelled task and do nothing.
+  fixture.table.Close(nullptr);
+  EXPECT_EQ(fixture.drops, 2);
+  EXPECT_EQ(fixture.runs, 0);
+  EXPECT_EQ(fixture.calls, 0);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(fixture.drops, 2);
+  EXPECT_EQ(g_channel_wakes, 0);
+  // A channel of a closed context is closed.
+  web0_pl_channel_desc_t desc = fixture.Start();
+  EXPECT_EQ(PostChannel(fixture.id, desc, waker), WEB0_PL_ERR_CLOSED);
+  desc.drop(desc.data);
+}
+
+TEST(PluginCallback, ADroppedChannelCancelsItsCallsAndAnswersClosed) {
+  ChannelFixture fixture;
+  ASSERT_NE(fixture.id, 0u);
+  const web0_pl_waker_t waker = {7, &CountChannelWake};
+  EXPECT_EQ(PostChannel(fixture.id, fixture.Start(), waker), WEB0_PL_OK);
+  EXPECT_TRUE(DropChannel(fixture.id));
+  EXPECT_FALSE(DropChannel(fixture.id));
+  // The retire and the call are two tasks of the sequence: the call meets a
+  // cancelled channel, and the descriptor drops once.
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(fixture.runs, 0);
+  EXPECT_EQ(fixture.calls, 0);
+  EXPECT_EQ(fixture.drops, 1);
+  EXPECT_EQ(g_channel_wakes, 0);
+  web0_pl_channel_desc_t desc = fixture.Start();
+  EXPECT_EQ(PostChannel(fixture.id, desc, waker), WEB0_PL_ERR_CLOSED);
+  desc.drop(desc.data);
+}
+
+TEST(PluginCallback, AChannelOfAShutContextAnswersClosed) {
+  ChannelFixture fixture;
+  ASSERT_NE(fixture.id, 0u);
+  // The flag of the context goes down before the close takes the channels: a
+  // call from another thread touches nothing.
+  fixture.alive->store(false);
+  const web0_pl_waker_t waker = {7, &CountChannelWake};
+  web0_pl_channel_desc_t desc = fixture.Start();
+  EXPECT_EQ(PostChannel(fixture.id, desc, waker), WEB0_PL_ERR_CLOSED);
+  desc.drop(desc.data);
+  fixture.table.Close(nullptr);
+  desc = fixture.Start();
+  EXPECT_EQ(PostChannel(fixture.id, desc, waker), WEB0_PL_ERR_CLOSED);
+  desc.drop(desc.data);
+}
+
+TEST(PluginCallback, AChannelWithoutARunnerLeavesTheDescriptorWithThePlugin) {
+  auto alive = std::make_shared<std::atomic<bool>>(true);
+  ChannelTable table(alive);
+  int calls = 0;
+  table.set_run(base::BindRepeating([](int* calls, ChannelEntry& /* entry */,
+                                       ChannelTask& task) {
+    ++*calls;
+    task.Run(nullptr, 0);
+  }, &calls));
+  const uint64_t id = table.Add(v8::Global<v8::Function>(), nullptr);
+  ASSERT_NE(id, 0u);
+  int runs = 0;
+  int drops = 0;
+  web0_pl_channel_desc_t desc = ChannelDescOf(new ChannelProbe{&runs, &drops});
+  const web0_pl_waker_t waker = {7, &CountChannelWake};
+  // A context without a sequence waits for nothing: the plugin keeps the
+  // descriptor, and the test frees it as the plugin would.
+  g_channel_wakes = 0;
+  EXPECT_EQ(PostChannel(id, desc, waker), WEB0_PL_ERR_STATE);
+  EXPECT_EQ(drops, 0);
+  if (desc.drop) {
+    desc.drop(desc.data);
+  }
+  EXPECT_EQ(drops, 1);
+  table.Close(nullptr);
+  EXPECT_EQ(PostChannel(id, ChannelDescOf(nullptr), waker),
+            WEB0_PL_ERR_CLOSED);
+}
+
+// A sequence that refuses every task, as one that shut down does.
+class RefusingTaskRunner : public base::TestSimpleTaskRunner {
+ public:
+  RefusingTaskRunner() = default;
+
+  bool PostDelayedTask(const base::Location& /* from_here */,
+                       base::OnceClosure /* task */,
+                       base::TimeDelta /* delay */) override {
+    return false;
+  }
+
+ protected:
+  ~RefusingTaskRunner() override = default;
+};
+
+// A sequence that runs its close under a post and then refuses it: the close
+// takes the call between the queue of it and the post of it.
+class ClosingTaskRunner : public base::TestSimpleTaskRunner {
+ public:
+  ClosingTaskRunner() = default;
+
+  void set_before_post(base::OnceClosure before_post) {
+    before_post_ = std::move(before_post);
+  }
+
+  bool PostDelayedTask(const base::Location& /* from_here */,
+                       base::OnceClosure /* task */,
+                       base::TimeDelta /* delay */) override {
+    if (before_post_) {
+      std::move(before_post_).Run();
+    }
+    return false;
+  }
+
+ protected:
+  ~ClosingTaskRunner() override = default;
+
+ private:
+  base::OnceClosure before_post_;
+};
+
+TEST(PluginCallback, ARefusedPostLeavesTheDescriptorWithThePlugin) {
+  auto alive = std::make_shared<std::atomic<bool>>(true);
+  auto runner = base::MakeRefCounted<RefusingTaskRunner>();
+  ChannelTable table(alive);
+  int calls = 0;
+  table.set_run(base::BindRepeating(
+      [](int* calls, ChannelEntry& /* entry */, ChannelTask& task) {
+        ++*calls;
+        task.Run(nullptr, 0);
+      },
+      &calls));
+  const uint64_t id = table.Add(v8::Global<v8::Function>(), runner);
+  ASSERT_NE(id, 0u);
+  int runs = 0;
+  int drops = 0;
+  web0_pl_channel_desc_t desc = ChannelDescOf(new ChannelProbe{&runs, &drops});
+  const web0_pl_waker_t waker = {7, &CountChannelWake};
+  g_channel_wakes = 0;
+  // The sequence took no task: the descriptor goes back to the plugin with the
+  // status, so the host neither runs nor drops it.
+  EXPECT_EQ(PostChannel(id, desc, waker), WEB0_PL_ERR_STATE);
+  EXPECT_EQ(runs, 0);
+  EXPECT_EQ(drops, 0);
+  EXPECT_EQ(calls, 0);
+  EXPECT_EQ(g_channel_wakes, 0);
+  // The plugin frees its allocation, once.
+  desc.drop(desc.data);
+  EXPECT_EQ(drops, 1);
+  table.Close(nullptr);
+}
+
+TEST(PluginCallback, ACloseThatTakesTheCallDropsItOnceAndThePostAnswersOk) {
+  auto alive = std::make_shared<std::atomic<bool>>(true);
+  auto runner = base::MakeRefCounted<ClosingTaskRunner>();
+  ChannelTable table(alive);
+  int calls = 0;
+  table.set_run(base::BindRepeating(
+      [](int* calls, ChannelEntry& /* entry */, ChannelTask& task) {
+        ++*calls;
+        task.Run(nullptr, 0);
+      },
+      &calls));
+  const uint64_t id = table.Add(v8::Global<v8::Function>(), runner);
+  ASSERT_NE(id, 0u);
+  // The close runs under the post and takes the call: the call is the host's,
+  // and it drops the descriptor once. The post answers OK, as a call that ran
+  // as far as the plugin can hear.
+  runner->set_before_post(base::BindOnce(
+      [](ChannelTable* table) { table->Close(nullptr); }, &table));
+  int runs = 0;
+  int drops = 0;
+  web0_pl_channel_desc_t desc = ChannelDescOf(new ChannelProbe{&runs, &drops});
+  const web0_pl_waker_t waker = {7, &CountChannelWake};
+  g_channel_wakes = 0;
+  EXPECT_EQ(PostChannel(id, desc, waker), WEB0_PL_OK);
+  EXPECT_EQ(runs, 0);
+  EXPECT_EQ(drops, 1);
+  EXPECT_EQ(calls, 0);
+  EXPECT_EQ(g_channel_wakes, 0);
+  EXPECT_EQ(table.size(), 0u);
+}
+
+TEST(PluginCallback, AFrameReleasesTheSlotDataOfTheCall) {
+  std::vector<std::unique_ptr<v8::String::Utf8Value>> text_li;
+  std::vector<std::shared_ptr<v8::BackingStore>> buf_li;
+  PluginHandle handle(nullptr);
+  BufferTable buffer(nullptr);
+  {
+    RetainFrame frame(text_li, buf_li, handle, buffer);
+    // The slots a call of a channel keeps: the text of a string and the store
+    // of a buffer, both of the call alone.
+    text_li.push_back(nullptr);
+    buf_li.push_back(nullptr);
+  }
+  EXPECT_TRUE(text_li.empty());
+  EXPECT_TRUE(buf_li.empty());
+}
+
+
+// The UI thread of a test: the tasks the service posts run when the test says
+// so, and the window operations answer what the test wrote.
+class FakeHostUi : public HostUi {
+ public:
+  FakeHostUi() : runner_(base::MakeRefCounted<base::TestSimpleTaskRunner>()) {}
+
+  bool PostToUi(base::OnceClosure task) override {
+    if (refuse_post) {
+      return false;
+    }
+    ++posted;
+    runner_->PostTask(FROM_HERE, std::move(task));
+    return true;
+  }
+
+  void RunWindowOp(const WindowOp& op, Done done) override {
+    ++ops;
+    last_op = op;
+    HostResult result;
+    result.window_id = op.window_id;
+    result.generation = 3;
+    result.cap = op.cap;
+    result.state.bounds = HostRect{10, 20, 800, 600};
+    result.state.show = WEB0_PL_SHOW_NORMAL;
+    result.state.focused = 1;
+    std::move(done).Run(result);
+  }
+
+  bool CheckWindow(const HostCaller& caller, int64_t window_id) override {
+    last_caller = caller;
+    last_window = window_id;
+    return check;
+  }
+
+  scoped_refptr<base::TestSimpleTaskRunner> runner_;
+  bool refuse_post = false;
+  bool check = true;
+  int posted = 0;
+  int ops = 0;
+  int64_t last_window = 0;
+  HostCaller last_caller;
+  WindowOp last_op;
+};
+
+// The wakes of the calls of a test, as the waker of a plugin counts them.
+int g_call_wakes = 0;
+
+void CountCallWake(uint64_t /* ctx */) {
+  ++g_call_wakes;
+}
+
+// The data of a subscription of a test: the drops, counted.
+int g_sub_drops = 0;
+int g_ui_runs = 0;
+int g_ui_drops = 0;
+
+void CountSubDrop(void* /* data */) {
+  ++g_sub_drops;
+}
+
+void CountEvent(web0_pl_env_t /* env */,
+                void* /* data */,
+                const web0_pl_event_t* /* event */) {}
+
+web0_pl_status_t RunUiTask(void* /* data */) {
+  ++g_ui_runs;
+  return WEB0_PL_OK;
+}
+
+void DropUiTask(void* /* data */) {
+  ++g_ui_drops;
+}
+
+// One call of a test, with the waker of a plugin and the struct of this ABI.
+struct CallFixture {
+  web0_pl_call_t call = {};
+
+  CallFixture() {
+    call.abi_version = WEB0_PL_ABI_VERSION;
+    call.struct_size = sizeof(call);
+    call.waker.ctx = 42;
+    call.waker.wake = &CountCallWake;
+    g_call_wakes = 0;
+  }
+};
+
+web0_pl_ui_task_t UiTaskOf() {
+  web0_pl_ui_task_t task = {};
+  task.struct_size = sizeof(task);
+  task.abi_version = WEB0_PL_ABI_VERSION;
+  task.data = reinterpret_cast<void*>(7);
+  task.run = &RunUiTask;
+  task.drop = &DropUiTask;
+  return task;
+}
+
+// The V8 side of the context of a test: it calls the callback of the
+// subscription, as a real context does on its runner.
+void DeliverToCallback(void* /* dispatch */,
+                       const HostEventCallback& cb,
+                       const HostEvent& event) {
+  if (!cb.call) {
+    return;
+  }
+  web0_pl_event_t raw = {};
+  raw.kind = event.kind;
+  raw.window_id = event.window_id;
+  raw.generation = event.generation;
+  raw.state.bounds = web0_pl_rect_t{event.state.bounds.x, event.state.bounds.y,
+                                    event.state.bounds.width,
+                                    event.state.bounds.height};
+  raw.state.show = event.state.show;
+  raw.state.on_top = event.state.on_top;
+  raw.state.focused = event.state.focused;
+  cb.call(nullptr, cb.data, &raw);
+}
+
+// The context of a test, with the runner that stands for its sequence.
+struct ContextFixture {
+  FakeHostUi ui;
+  scoped_refptr<base::TestSimpleTaskRunner> runner =
+      base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  uint64_t id = 0;
+
+  ContextFixture() {
+    g_call_wakes = 0;
+    HostService::Get().SetUi(&ui);
+    HostContext info;
+    info.kind = CallerKind::kPage;
+    info.origin = "https://test";
+    info.token_hi = 1;
+    info.token_lo = 2;
+    info.runner = runner;
+    info.deliver = &DeliverToCallback;
+    id = HostService::Get().RegisterContext(std::move(info));
+    HostService::Get().PublishCapabilities(0);
+  }
+
+  ~ContextFixture() {
+    HostService::Get().UnregisterContext(id);
+    HostService::Get().SetUi(nullptr);
+  }
+
+  HostResult Result(web0_pl_status_t* status = nullptr) {
+    HostResult result;
+    *status = HostService::Get().TakeCall(id, token, &result);
+    return result;
+  }
+  void Start(WindowOpKind kind, uint64_t* out_token) {
+    WindowOp op;
+    op.kind = kind;
+    op.window_id = 5;
+    CallFixture call;
+    EXPECT_EQ(HostService::Get().StartOp(id, std::move(op), &call.call,
+                                         out_token),
+              WEB0_PL_OK);
+  }
+  uint64_t token = 0;
+};
+
+TEST(HostService, OneTaskPerCallAndTakeReleasesTheSlot) {
+  ContextFixture fixture;
+  ASSERT_NE(fixture.id, 0u);
+  fixture.Start(WindowOpKind::kBoundsGet, &fixture.token);
+  // One call, one task on the UI thread.
+  EXPECT_EQ(fixture.ui.runner_->NumPendingTasks(), 1u);
+  // The result is not there before the UI thread ran the operation.
+  HostResult result;
+  EXPECT_EQ(HostService::Get().TakeCall(fixture.id, fixture.token, &result),
+            WEB0_PL_PENDING);
+  EXPECT_EQ(g_call_wakes, 0);
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(fixture.ui.ops, 1);
+  EXPECT_EQ(g_call_wakes, 1);
+  web0_pl_status_t status = WEB0_PL_OK;
+  result = fixture.Result(&status);
+  EXPECT_EQ(status, WEB0_PL_OK);
+  EXPECT_EQ(result.window_id, 5);
+  EXPECT_EQ(result.generation, 3u);
+  EXPECT_EQ(result.state.bounds.width, 800);
+  // The token named the slot once: a second take finds nothing.
+  EXPECT_EQ(HostService::Get().TakeCall(fixture.id, fixture.token, &result),
+            WEB0_PL_ERR_CLOSED);
+  EXPECT_EQ(HostService::Get().CallCount(), 0u);
+}
+
+TEST(HostService, AZeroWakerFreesTheSlotOnCompletion) {
+  ContextFixture fixture;
+  WindowOp op;
+  op.kind = WindowOpKind::kShow;
+  op.window_id = 5;
+  uint64_t token = 0;
+  EXPECT_EQ(HostService::Get().StartOp(fixture.id, std::move(op), nullptr,
+                                       &token),
+            WEB0_PL_OK);
+  ASSERT_NE(token, 0u);
+  fixture.ui.runner_->RunPendingTasks();
+  // Nothing waits for a fire-and-forget call: the host freed the slot.
+  EXPECT_EQ(HostService::Get().CallCount(), 0u);
+  EXPECT_EQ(g_call_wakes, 0);
+}
+
+TEST(HostService, TheCloseOfAContextCancelsEveryCall) {
+  ContextFixture fixture;
+  uint64_t first = 0;
+  uint64_t second = 0;
+  fixture.Start(WindowOpKind::kShow, &first);
+  fixture.Start(WindowOpKind::kHide, &second);
+  ASSERT_NE(first, second);
+  EXPECT_EQ(HostService::Get().CallCount(), 2u);
+  HostService::Get().UnregisterContext(fixture.id);
+  EXPECT_EQ(HostService::Get().CallCount(), 0u);
+  HostResult result;
+  EXPECT_EQ(HostService::Get().TakeCall(fixture.id, first, &result),
+            WEB0_PL_ERR_CLOSED);
+  // The tasks of the UI thread are still there: they complete slots that are
+  // gone, and touch nothing.
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(HostService::Get().CallCount(), 0u);
+  // The fixture unregisters a context that is gone already: a no-op.
+}
+
+TEST(HostService, ACancelLetsTheSlotGoAndTheLateResultIsDropped) {
+  ContextFixture fixture;
+  fixture.Start(WindowOpKind::kBoundsGet, &fixture.token);
+  HostService::Get().CancelCall(fixture.id, fixture.token);
+  EXPECT_EQ(HostService::Get().CallCount(), 0u);
+  fixture.ui.runner_->RunPendingTasks();
+  // The operation ran, and its result went nowhere.
+  EXPECT_EQ(fixture.ui.ops, 1);
+  EXPECT_EQ(g_call_wakes, 0);
+}
+
+TEST(HostService, TheCapabilitiesAreASnapshotWithNoTask) {
+  ContextFixture fixture;
+  HostService::Get().PublishCapabilities(WEB0_PL_WINCAP_MOVE |
+                                         WEB0_PL_WINCAP_SHOW_HIDE);
+  EXPECT_EQ(HostService::Get().Capabilities(),
+            WEB0_PL_WINCAP_MOVE | WEB0_PL_WINCAP_SHOW_HIDE);
+  EXPECT_EQ(fixture.ui.runner_->NumPendingTasks(), 0u);
+}
+
+TEST(HostService, ASubscriptionDeliversEventsAndDropsOnce) {
+  ContextFixture fixture;
+  g_sub_drops = 0;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  EXPECT_EQ(HostService::Get().Subscribe(fixture.id, 5, WEB0_PL_EVENT_ALL, cb,
+                                        &subscription),
+            WEB0_PL_OK);
+  ASSERT_NE(subscription, 0u);
+  // The UI thread checks the identity before an event goes anywhere.
+  EXPECT_EQ(fixture.ui.runner_->NumPendingTasks(), 1u);
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(fixture.ui.last_window, 5);
+  EXPECT_EQ(fixture.ui.last_caller.kind, CallerKind::kPage);
+  EXPECT_EQ(HostService::Get().SubscriptionCount(), 1u);
+
+  HostWindowState state;
+  state.bounds = HostRect{0, 0, 100, 100};
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  // Two events of one kind while a task is in flight are one task.
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  fixture.runner->RunPendingTasks();
+  // Stopping the subscription drops its data once, on the runner of the
+  // context, after the callbacks that may be running.
+  HostService::Get().Unsubscribe(fixture.id, subscription);
+  EXPECT_EQ(g_sub_drops, 0);
+  EXPECT_EQ(HostService::Get().SubscriptionCount(), 0u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_sub_drops, 1);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_RESIZED, state);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 0u);
+}
+
+// The UI thread of a test that holds the post of the service until the test
+// lets it go.
+class BlockingHostUi : public FakeHostUi {
+ public:
+  bool PostToUi(base::OnceClosure task) override {
+    entered_.Signal();
+    release_.Wait();
+    return FakeHostUi::PostToUi(std::move(task));
+  }
+
+  base::WaitableEvent entered_{base::WaitableEvent::ResetPolicy::AUTOMATIC,
+                               base::WaitableEvent::InitialState::NOT_SIGNALED};
+  base::WaitableEvent release_{base::WaitableEvent::ResetPolicy::AUTOMATIC,
+                               base::WaitableEvent::InitialState::NOT_SIGNALED};
+};
+
+TEST(HostService, AShutdownWhileAPostIsUnderWayDropsOnceAndAnswersState) {
+  BlockingHostUi ui;
+  scoped_refptr<base::TestSimpleTaskRunner> runner =
+      base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  HostService::Get().SetUi(&ui);
+  HostContext info;
+  info.kind = CallerKind::kPage;
+  info.origin = "https://test";
+  info.runner = runner;
+  const uint64_t id = HostService::Get().RegisterContext(std::move(info));
+  g_call_wakes = 0;
+  g_ui_runs = 0;
+  g_ui_drops = 0;
+  CallFixture call;
+  const web0_pl_ui_task_t task = UiTaskOf();
+  uint64_t token = 0;
+  // The shutdown starts after the post is under way: the entry of the call and
+  // its post are one critical section, so the cancel comes after both.
+  std::thread shutdown([&ui] {
+    ui.entered_.Wait();
+    ui.release_.Signal();
+    HostService::Get().SetUi(nullptr);
+  });
+  EXPECT_EQ(HostService::Get().PostUiTask(id, task, &call.call, &token),
+            WEB0_PL_OK);
+  shutdown.join();
+  // The block of the task went once, on this thread; the slot waits for the
+  // take with ERR_STATE.
+  EXPECT_EQ(g_ui_runs, 0);
+  EXPECT_EQ(g_ui_drops, 1);
+  EXPECT_EQ(g_call_wakes, 1);
+  HostResult result;
+  EXPECT_EQ(HostService::Get().TakeCall(id, token, &result), WEB0_PL_OK);
+  EXPECT_EQ(result.status, WEB0_PL_ERR_STATE);
+  EXPECT_EQ(HostService::Get().CallCount(), 0u);
+  // The queued task sees the task cancelled: it runs nothing and drops nothing
+  // again.
+  ui.runner_->RunPendingTasks();
+  EXPECT_EQ(g_ui_runs, 0);
+  EXPECT_EQ(g_ui_drops, 1);
+  HostService::Get().UnregisterContext(id);
+  HostService::Get().SetUi(nullptr);
+}
+
+TEST(HostService, AForeignContextCannotTakeACall) {
+  ContextFixture fixture;
+  fixture.Start(WindowOpKind::kShow, &fixture.token);
+  HostResult result;
+  EXPECT_EQ(HostService::Get().TakeCall(fixture.id + 1, fixture.token, &result),
+            WEB0_PL_ERR_ARG);
+  EXPECT_EQ(HostService::Get().CallCount(), 1u);
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(HostService::Get().TakeCall(fixture.id, fixture.token, &result),
+            WEB0_PL_OK);
+}
+
+TEST(HostService, AnOutOfRangeMaskIsRefused) {
+  ContextFixture fixture;
+  HostEventCallback cb;
+  cb.call = &CountEvent;
+  uint64_t subscription = 7;
+  EXPECT_EQ(HostService::Get().Subscribe(fixture.id, 5, 0, cb, &subscription),
+            WEB0_PL_ERR_ARG);
+  EXPECT_EQ(HostService::Get().Subscribe(fixture.id, 5, WEB0_PL_EVENT_ALL + 1,
+                                        cb, &subscription),
+            WEB0_PL_ERR_ARG);
+  EXPECT_EQ(subscription, 7u);
+  EXPECT_EQ(HostService::Get().SubscriptionCount(), 0u);
+}
+
+TEST(HostService, NoEventFollowsTheCloseOfAWindow) {
+  ContextFixture fixture;
+  g_sub_drops = 0;
+  HostEventCallback cb;
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(fixture.id, 5, WEB0_PL_EVENT_ALL, cb,
+                                        &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  HostService::Get().WindowClosed(5, 1);
+  // The closed event and the removal are two tasks of the runner.
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 2u);
+  // An event of the window that closed adds nothing: the subscription is
+  // closing from the same critical section that queued those two.
+  HostWindowState state;
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 2u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_sub_drops, 1);
+  EXPECT_EQ(HostService::Get().SubscriptionCount(), 0u);
+}
+
+TEST(HostService, AShortUiTaskIsRefusedBeforeItsFields) {
+  ContextFixture fixture;
+  web0_pl_ui_task_t task = UiTaskOf();
+  task.struct_size = WEB0_PL_FIELD_END(web0_pl_ui_task_t, drop) - 1;
+  CallFixture call;
+  uint64_t token = 0;
+  EXPECT_EQ(HostService::Get().PostUiTask(fixture.id, task, &call.call, &token),
+            WEB0_PL_ERR_ABI);
+  EXPECT_EQ(token, 0u);
+  EXPECT_EQ(fixture.ui.runner_->NumPendingTasks(), 0u);
+  // A full struct with no run or no drop is malformed, and the block stays
+  // with the plugin.
+  g_ui_drops = 0;
+  task.struct_size = sizeof(task);
+  task.run = nullptr;
+  EXPECT_EQ(HostService::Get().PostUiTask(fixture.id, task, &call.call, &token),
+            WEB0_PL_ERR_ARG);
+  EXPECT_EQ(g_ui_drops, 0);
+}
+
+uint64_t g_off_context = 0;
+uint64_t g_off_subscription = 0;
+bool g_in_callback = false;
+bool g_dropped_in_callback = false;
+
+void OffInCallback(web0_pl_env_t /* env */,
+                   void* /* data */,
+                   const web0_pl_event_t* /* event */) {
+  g_in_callback = true;
+  HostService::Get().Unsubscribe(g_off_context, g_off_subscription);
+  g_in_callback = false;
+}
+
+void DropWatched(void* /* data */) {
+  if (g_in_callback) {
+    g_dropped_in_callback = true;
+  }
+  ++g_sub_drops;
+}
+
+TEST(HostService, AnOffInsideTheCallbackDropsAfterIt) {
+  ContextFixture fixture;
+  g_sub_drops = 0;
+  g_in_callback = false;
+  g_dropped_in_callback = false;
+  HostEventCallback cb;
+  cb.call = &OffInCallback;
+  cb.drop = &DropWatched;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(fixture.id, 5, WEB0_PL_EVENT_ALL, cb,
+                                        &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  g_off_context = fixture.id;
+  g_off_subscription = subscription;
+  HostWindowState state;
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  ASSERT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  // The callback stops its own subscription: the drop follows it on the
+  // runner, never inside it.
+  fixture.runner->RunPendingTasks();
+  EXPECT_FALSE(g_dropped_in_callback);
+  EXPECT_EQ(g_sub_drops, 0);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_sub_drops, 1);
+  EXPECT_FALSE(g_dropped_in_callback);
+}
+
+TEST(HostService, TheShapeBitsAreChecked) {
+  const uint32_t cap = WEB0_PL_WINCAP_FRAMELESS | WEB0_PL_WINCAP_TRANSPARENT |
+                       WEB0_PL_WINCAP_LIVE_SHAPE;
+  EXPECT_EQ(ShapeBitsStatus(cap, WEB0_PL_SHAPE_TRANSPARENT,
+                            WEB0_PL_SHAPE_TRANSPARENT, /*runtime=*/true),
+            WEB0_PL_OK);
+  // A bit the ABI does not name is malformed.
+  EXPECT_EQ(ShapeBitsStatus(cap, 1u << 30, 1u << 30, /*runtime=*/true),
+            WEB0_PL_ERR_ARG);
+  // A bit the platform cannot make is unsupported.
+  EXPECT_EQ(ShapeBitsStatus(cap, WEB0_PL_SHAPE_ON_TOP, WEB0_PL_SHAPE_ON_TOP,
+                            /*runtime=*/true),
+            WEB0_PL_ERR_UNSUPPORTED);
+  // The runtime needs the platform to change a shape at all.
+  EXPECT_EQ(ShapeBitsStatus(WEB0_PL_WINCAP_FRAMELESS, WEB0_PL_SHAPE_FRAMELESS,
+                            WEB0_PL_SHAPE_FRAMELESS, /*runtime=*/true),
+            WEB0_PL_ERR_UNSUPPORTED);
+  // The shape a window comes up with needs no live shape.
+  EXPECT_EQ(ShapeBitsStatus(WEB0_PL_WINCAP_FRAMELESS, WEB0_PL_SHAPE_FRAMELESS,
+                            WEB0_PL_SHAPE_FRAMELESS, /*runtime=*/false),
+            WEB0_PL_OK);
+  EXPECT_EQ(ShapeBitsStatus(0, 0, 0, /*runtime=*/true), WEB0_PL_OK);
+}
+
+TEST(HostService, ACoalescedWriteAnswersEveryWaiterOnce) {
+  WindowWrite<int> write;
+  int first = 0;
+  int second = 0;
+  const auto count = [](int* n, bool ok, const gfx::Rect& bounds) {
+    if (ok && bounds.width() == 10) {
+      ++*n;
+    }
+  };
+  // The first write of the turn posts it; the next one replaces the value.
+  EXPECT_TRUE(write.Add(1, base::BindOnce(count, &first)));
+  EXPECT_FALSE(write.Add(2, base::BindOnce(count, &second)));
+  EXPECT_EQ(write.value(), 2);
+  std::vector<WindowWrite<int>::Done> waiters = write.TakeWaiters();
+  EXPECT_FALSE(write.posted());
+  WindowWrite<int>::Answer(std::move(waiters), true, gfx::Rect(0, 0, 10, 20));
+  EXPECT_EQ(first, 1);
+  EXPECT_EQ(second, 1);
+  // A turn of its own starts again after the last one went.
+  EXPECT_TRUE(write.Add(3, {}));
+  // A write that did not land answers every waiter too, once.
+  int failed = 0;
+  const auto count_failed = [](int* n, bool ok, const gfx::Rect& /* bounds */) {
+    if (!ok) {
+      ++*n;
+    }
+  };
+  EXPECT_FALSE(write.Add(4, base::BindOnce(count_failed, &failed)));
+  WindowWrite<int>::Answer(write.TakeWaiters(), false, gfx::Rect());
+  EXPECT_EQ(failed, 1);
+}
+
+TEST(HostService, ARefusedSubscriptionPostsNoEventAndDropsOnce) {
+  ContextFixture fixture;
+  fixture.ui.check = false;
+  g_sub_drops = 0;
+  HostEventCallback cb;
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(fixture.id, 5, WEB0_PL_EVENT_ALL, cb,
+                                        &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  // The refusal answers the drop on the runner of the context, once.
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_sub_drops, 1);
+  EXPECT_EQ(HostService::Get().SubscriptionCount(), 0u);
+  HostWindowState state;
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 0u);
+}
+
+TEST(HostService, TheCloseOfAWindowEmitsClosedThenDrops) {
+  ContextFixture fixture;
+  g_sub_drops = 0;
+  HostEventCallback cb;
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(fixture.id, 5, WEB0_PL_EVENT_ALL, cb,
+                                        &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  HostService::Get().WindowClosed(5, 2);
+  // The closed event and the removal are two tasks of the runner, in order.
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 2u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_sub_drops, 1);
+  EXPECT_EQ(HostService::Get().SubscriptionCount(), 0u);
+}
+
+TEST(HostService, AUiTaskRunsAndDropsOnce) {
+  ContextFixture fixture;
+  g_ui_runs = 0;
+  g_ui_drops = 0;
+  CallFixture call;
+  const web0_pl_ui_task_t task = UiTaskOf();
+  uint64_t token = 0;
+  EXPECT_EQ(HostService::Get().PostUiTask(fixture.id, task, &call.call, &token),
+            WEB0_PL_OK);
+  EXPECT_EQ(fixture.ui.runner_->NumPendingTasks(), 1u);
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(g_ui_runs, 1);
+  EXPECT_EQ(g_ui_drops, 1);
+  HostResult result;
+  EXPECT_EQ(HostService::Get().TakeCall(fixture.id, token, &result),
+            WEB0_PL_OK);
+  EXPECT_EQ(g_call_wakes, 1);
+}
+
+TEST(HostService, AUiTaskThatNeverRanFreesOnThisThread) {
+  ContextFixture fixture;
+  g_ui_runs = 0;
+  g_ui_drops = 0;
+  CallFixture call;
+  const web0_pl_ui_task_t task = UiTaskOf();
+  uint64_t token = 0;
+  ASSERT_EQ(HostService::Get().PostUiTask(fixture.id, task, &call.call, &token),
+            WEB0_PL_OK);
+  HostService::Get().CancelCall(fixture.id, token);
+  // The cancel came before the UI thread ran the task: the block goes here.
+  EXPECT_EQ(g_ui_runs, 0);
+  EXPECT_EQ(g_ui_drops, 1);
+  // A task cancelled before it runs does nothing when its turn comes.
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(g_ui_runs, 0);
+  EXPECT_EQ(g_ui_drops, 1);
+}
+
+TEST(HostService, AUiTaskTheHostRefusedStaysWithThePlugin) {
+  ContextFixture fixture;
+  fixture.ui.refuse_post = true;
+  g_ui_drops = 0;
+  CallFixture call;
+  const web0_pl_ui_task_t task = UiTaskOf();
+  uint64_t token = 0;
+  EXPECT_EQ(HostService::Get().PostUiTask(fixture.id, task, &call.call, &token),
+            WEB0_PL_ERR_STATE);
+  // The task is the one of the plugin still: the host dropped nothing.
+  EXPECT_EQ(g_ui_drops, 0);
+  EXPECT_EQ(HostService::Get().CallCount(), 0u);
+}
+
+TEST(HostService, AShortStructIsRefusedAtTheBoundary) {
+  ContextFixture fixture;
+  web0_pl_call_t call = {};
+  call.abi_version = WEB0_PL_ABI_VERSION;
+  call.struct_size = WEB0_PL_FIELD_END(web0_pl_call_t, waker) - 1;
+  EXPECT_FALSE(CallStructOkay(&call));
+  call.struct_size = sizeof(call);
+  EXPECT_TRUE(CallStructOkay(&call));
+  EXPECT_TRUE(CallStructOkay(nullptr));
+
+  web0_pl_caller_t caller = {};
+  caller.abi_version = WEB0_PL_ABI_VERSION;
+  caller.struct_size = WEB0_PL_FIELD_END(web0_pl_caller_t, origin) - 1;
+  EXPECT_FALSE(CallerStructOkay(&caller));
+  caller.struct_size = sizeof(caller);
+  EXPECT_TRUE(CallerStructOkay(&caller));
+
+  web0_pl_result_t result = {};
+  result.abi_version = WEB0_PL_ABI_VERSION;
+  result.struct_size = WEB0_PL_FIELD_END(web0_pl_result_t, status) - 1;
+  EXPECT_FALSE(ResultStructOkay(&result));
+  result.struct_size = sizeof(result);
+  EXPECT_TRUE(ResultStructOkay(&result));
+  result.abi_version += 0x1'0000;
+  EXPECT_FALSE(ResultStructOkay(&result));
+
+  // The call itself refuses the short descriptor before it reads the waker.
+  WindowOp op;
+  op.kind = WindowOpKind::kShow;
+  uint64_t token = 0;
+  call.abi_version = WEB0_PL_ABI_VERSION;
+  call.struct_size = WEB0_PL_FIELD_END(web0_pl_call_t, waker) - 1;
+  EXPECT_EQ(HostService::Get().StartOp(fixture.id, std::move(op), &call, &token),
+            WEB0_PL_ERR_ABI);
+  EXPECT_EQ(token, 0u);
+}
+
+// The modules of the client (1603): the table, the reserved names, the crop
+// of a grant, and the source a page imports. None of it needs V8 or Blink.
+namespace {
+
+const BuiltinExport* ExportOf(const BuiltinModule& module,
+                              std::string_view name) {
+  for (const BuiltinExport& entry : module.export_li) {
+    if (entry.name == name) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+bool HasExport(const std::vector<const BuiltinExport*>& export_li,
+               std::string_view name) {
+  return std::any_of(export_li.begin(), export_li.end(),
+                     [name](const BuiltinExport* entry) {
+                       return entry->name == name;
+                     });
+}
+
+TEST(PluginBuiltin, TheTableNamesTheModulesAndTheirExports) {
+  const BuiltinModule* window = FindBuiltin("window");
+  ASSERT_NE(window, nullptr);
+  EXPECT_EQ(window->id, BuiltinModuleId::kWindow);
+  const BuiltinModule* app = FindBuiltin("app");
+  ASSERT_NE(app, nullptr);
+  EXPECT_EQ(app->id, BuiltinModuleId::kApp);
+
+  // `open` needs `win:create` and belongs to the three contexts; `self` is
+  // the page alone, and needs `win:read`.
+  const BuiltinExport* open = ExportOf(*window, "open");
+  ASSERT_NE(open, nullptr);
+  EXPECT_EQ(open->cap, kCapWinCreate);
+  EXPECT_EQ(open->caller, kCallerMain | kCallerPage | kCallerWorker);
+  const BuiltinExport* self = ExportOf(*window, "self");
+  ASSERT_NE(self, nullptr);
+  EXPECT_EQ(self->cap, kCapWinRead);
+  EXPECT_EQ(self->caller, kCallerPage);
+  const BuiltinExport* bounds = ExportOf(*window, "bounds");
+  ASSERT_NE(bounds, nullptr);
+  EXPECT_EQ(bounds->cap, kCapWinRead);
+  // The calls of 1303 and the life cycle of 1604 are not exports of this
+  // card.
+  for (const char* name :
+       {"title", "minimize", "maximize", "restore", "focus", "set", "ready",
+        "keepAlive", "exit", "load"}) {
+    EXPECT_EQ(ExportOf(*window, name), nullptr) << name;
+    EXPECT_EQ(ExportOf(*app, name), nullptr) << name;
+  }
+
+  // The startup script keeps the calls of 1606; a page reads constants.
+  EXPECT_EQ(ExportOf(*app, "loadPlugin")->caller, kCallerMain);
+  EXPECT_EQ(ExportOf(*app, "allow")->caller, kCallerMain);
+  EXPECT_EQ(ExportOf(*app, "name")->caller,
+            kCallerMain | kCallerPage | kCallerWorker);
+  EXPECT_EQ(ExportOf(*app, "arg_li")->cap, 0u);
+
+  EXPECT_TRUE(IsBuiltinName("window"));
+  EXPECT_TRUE(IsBuiltinName("app"));
+  EXPECT_FALSE(IsBuiltinName("myapp"));
+  EXPECT_FALSE(IsBuiltinName("win"));
+}
+
+TEST(PluginBuiltin, AReservedNameIsNoPlugin) {
+  EXPECT_TRUE(PluginHost::IsReservedName("window"));
+  EXPECT_TRUE(PluginHost::IsReservedName("app"));
+  EXPECT_FALSE(PluginHost::IsReservedName("example"));
+  // The host refuses the name before it looks for a library of it: no plugin
+  // answers `window` or `app` whatever the config names.
+  EXPECT_EQ(PluginHost::Get().Find("window"), nullptr);
+  EXPECT_EQ(PluginHost::Get().Find("app"), nullptr);
+}
+
+TEST(PluginBuiltin, AReservedNameInTheConfigIsSkipped) {
+  // A name of a module of the client is refused before any path is resolved:
+  // the config cannot take the name from the builtin.
+  PluginHost::Get().Load({"window"}, base::FilePath());
+  EXPECT_EQ(PluginHost::Get().Find("window"), nullptr);
+}
+
+TEST(PluginBuiltin, ALibraryNamedWindowIsSkipped) {
+  base::FilePath exe_dir;
+  ASSERT_TRUE(base::PathService::Get(base::DIR_EXE, &exe_dir));
+  const std::string reserved = exe_dir.AppendASCII("web0_reserved.so").value();
+  PluginHost::Get().Load({reserved}, base::FilePath());
+  // The library names itself after a module of the client: the host logs and
+  // skips it, and the builtin name answers no plugin.
+  EXPECT_EQ(PluginHost::Get().Find("window"), nullptr);
+  EXPECT_EQ(PluginHost::Get().Find("app"), nullptr);
+  // The table took the plugins of the earlier Load, and a second Load of
+  // another library appends to it: the latch that stopped a second Load is
+  // gone, and the paths themselves are what dedups.
+  const std::string example = exe_dir.AppendASCII("web0_example.so").value();
+  PluginHost::Get().Load({example}, base::FilePath());
+  EXPECT_NE(PluginHost::Get().Find("example"), nullptr);
+}
+
+TEST(PluginBuiltin, TheCapabilityBitsAreTheVocabulary) {
+  // The bits the table holds are the ones `web0_cap.h` answers for the names:
+  // the vocabulary in Rust stays the authority.
+  const auto bit = [](std::string_view name) {
+    return web0_cap_of_name(web0_cap_text_t{name.data(), name.size()});
+  };
+  EXPECT_EQ(bit("win:read"), static_cast<int32_t>(kCapWinRead));
+  EXPECT_EQ(bit("win:write"), static_cast<int32_t>(kCapWinWrite));
+  EXPECT_EQ(bit("win:shape"), static_cast<int32_t>(kCapWinShape));
+  EXPECT_EQ(bit("win:create"), static_cast<int32_t>(kCapWinCreate));
+}
+
+TEST(PluginBuiltin, OneUrlRuleForBothLoaders) {
+  // The four spellings of one module, and the ones that name no module.
+  EXPECT_EQ(BuiltinNameOfUrl("web0:app"), "app");
+  EXPECT_EQ(BuiltinNameOfUrl("web0:app/"), "app");
+  EXPECT_EQ(BuiltinNameOfUrl("web0://app"), "app");
+  EXPECT_EQ(BuiltinNameOfUrl("web0://app/"), "app");
+  EXPECT_EQ(BuiltinNameOfUrl("web0:myapp"), "myapp");
+  EXPECT_EQ(BuiltinNameOfUrl("web0:app/foo"), "");
+  EXPECT_EQ(BuiltinNameOfUrl("web0://app/foo"), "");
+  EXPECT_EQ(BuiltinNameOfUrl("web0:app//"), "");
+  EXPECT_EQ(BuiltinNameOfUrl("web0:"), "");
+  EXPECT_EQ(BuiltinNameOfUrl("https://app/"), "");
+}
+
+TEST(PluginBuiltin, TheGrantCropsTheExports) {
+  const BuiltinModule* window = FindBuiltin("window");
+  ASSERT_NE(window, nullptr);
+  const BuiltinPlatform platform = BuiltinPlatformOfBuild();
+  const uint32_t all = kCapWinRead | kCapWinWrite | kCapWinShape |
+                       kCapWinCreate;
+  // A page with the default set sees the read and write calls, and no
+  // `open`, no shape call.
+  const std::vector<const BuiltinExport*> read_write = CropBuiltin(
+      *window, kCallerPage, kCapWinRead | kCapWinWrite, platform);
+  EXPECT_TRUE(HasExport(read_write, "self"));
+  EXPECT_TRUE(HasExport(read_write, "bounds"));
+  EXPECT_TRUE(HasExport(read_write, "boundsSet"));
+  EXPECT_TRUE(HasExport(read_write, "close"));
+  EXPECT_FALSE(HasExport(read_write, "open"));
+  EXPECT_FALSE(HasExport(read_write, "ignoreMouse"));
+  EXPECT_FALSE(HasExport(read_write, "shapeSet"));
+  // Every grant of the table sees every page export.
+  const std::vector<const BuiltinExport*> every =
+      CropBuiltin(*window, kCallerPage, all, platform);
+  EXPECT_TRUE(HasExport(every, "open"));
+  EXPECT_TRUE(HasExport(every, "ignoreMouse"));
+  EXPECT_TRUE(HasExport(every, "shapeSet"));
+  // A page export that is not the page's is not in a worker set.
+  const std::vector<const BuiltinExport*> worker =
+      CropBuiltin(*window, kCallerWorker, all, platform);
+  EXPECT_FALSE(HasExport(worker, "self"));
+  EXPECT_TRUE(HasExport(worker, "bounds"));
+  // No grant, no call: the constants of `web0:app` are the ones left.
+  EXPECT_TRUE(CropBuiltin(*window, kCallerPage, 0, platform).empty());
+  const BuiltinModule* app = FindBuiltin("app");
+  ASSERT_NE(app, nullptr);
+  const std::vector<const BuiltinExport*> constants =
+      CropBuiltin(*app, kCallerPage, 0, platform);
+  EXPECT_TRUE(HasExport(constants, "arg_li"));
+  EXPECT_TRUE(HasExport(constants, "app_dir"));
+  EXPECT_FALSE(HasExport(constants, "loadPlugin"));
+  EXPECT_FALSE(HasExport(constants, "allow"));
+  // The same mask crops a direct `__web0Bind`: a smaller grant sees less than
+  // the source that was made for the larger one.
+  const std::vector<const BuiltinExport*> direct =
+      CropBuiltin(*window, kCallerPage, kCapWinRead, platform);
+  EXPECT_TRUE(HasExport(direct, "bounds"));
+  EXPECT_FALSE(HasExport(direct, "close"));
+}
+
+TEST(PluginBuiltin, TheSourceNamesOnlyTheCroppedExports) {
+  const BuiltinModule* window = FindBuiltin("window");
+  ASSERT_NE(window, nullptr);
+  const BuiltinPlatform platform = BuiltinPlatformOfBuild();
+  const std::string source = BuiltinSource(
+      *window, kCallerPage, kCapWinRead | kCapWinWrite, platform);
+  EXPECT_NE(source.find("const __web0_m = __web0Bind(\"window\");"),
+            std::string::npos);
+  EXPECT_NE(source.find("export const self = __web0_m.self;"),
+            std::string::npos);
+  EXPECT_NE(source.find("export const bounds = __web0_m.bounds;"),
+            std::string::npos);
+  EXPECT_EQ(source.find("open"), std::string::npos);
+  EXPECT_EQ(source.find("ignoreMouse"), std::string::npos);
+  EXPECT_EQ(source.find("title"), std::string::npos);
+  EXPECT_NE(source.find("export {};\n"), std::string::npos);
+  // The source of a page is written for the largest grant, and the object is
+  // cropped again at bind: a name out of the grant is exported and reads
+  // `undefined`, never a module that failed to load.
+  const uint32_t every_cap =
+      kCapWinRead | kCapWinWrite | kCapWinShape | kCapWinCreate;
+  const std::string full =
+      BuiltinSource(*window, kCallerPage, every_cap, platform);
+  EXPECT_NE(full.find("export const open = __web0_m.open;"),
+            std::string::npos);
+  EXPECT_NE(full.find("export const ignoreMouse"), std::string::npos);
+  const std::vector<const BuiltinExport*> read_only =
+      CropBuiltin(*window, kCallerPage, kCapWinRead, platform);
+  EXPECT_FALSE(HasExport(read_only, "open"));
+  EXPECT_FALSE(HasExport(read_only, "ignoreMouse"));
+  // No grant: the bind is there, and no export.
+  const std::string empty = BuiltinSource(*window, kCallerPage, 0, platform);
+  EXPECT_EQ(empty.find("export const"), std::string::npos);
+  EXPECT_NE(empty.find("__web0Bind(\"window\")"), std::string::npos);
+
+  const BuiltinModule* app = FindBuiltin("app");
+  ASSERT_NE(app, nullptr);
+  const std::string page = BuiltinSource(*app, kCallerPage, kCapWinRead,
+                                         platform);
+  EXPECT_NE(page.find("export const arg_li = __web0_m.arg_li;"),
+            std::string::npos);
+  EXPECT_NE(page.find("export const app_dir"), std::string::npos);
+  EXPECT_NE(page.find("export const exe_dir"), std::string::npos);
+  EXPECT_NE(page.find("export const version"), std::string::npos);
+  EXPECT_EQ(page.find("loadPlugin"), std::string::npos);
+  EXPECT_EQ(page.find("allow"), std::string::npos);
+  // The main script sees the calls of 1606 and the constants.
+  const std::string main =
+      BuiltinSource(*app, kCallerMain, kCapWinRead, platform);
+  EXPECT_NE(main.find("export const loadPlugin"), std::string::npos);
+  EXPECT_NE(main.find("export const allow"), std::string::npos);
+  EXPECT_NE(main.find("export const name"), std::string::npos);
+  EXPECT_NE(main.find("export const version"), std::string::npos);
+  // The main script opens a window and nothing more of `web0:window`.
+  const std::string main_window =
+      BuiltinSource(*window, kCallerMain, kCapWinCreate, platform);
+  EXPECT_NE(main_window.find("export const open"), std::string::npos);
+  EXPECT_EQ(main_window.find("export const bounds"), std::string::npos);
+  EXPECT_EQ(main_window.find("export const self"), std::string::npos);
+}
+
+TEST(PluginBuiltin, TheNamesAreExact) {
+  EXPECT_NE(FindBuiltin("app"), nullptr);
+  // No substring match: `myapp` is no module of the client, and neither is
+  // `win`.
+  EXPECT_EQ(FindBuiltin("myapp"), nullptr);
+  EXPECT_EQ(FindBuiltin("win"), nullptr);
+  EXPECT_EQ(FindBuiltin("app2"), nullptr);
+  EXPECT_EQ(FindBuiltin(""), nullptr);
+}
+
+TEST(PluginBuiltin, AMobileBuildHasNoWindow) {
+  // `window` is a desktop module; `app` is on every platform.
+  EXPECT_EQ(FindBuiltin("window", BuiltinPlatform::kMobile), nullptr);
+  EXPECT_NE(FindBuiltin("app", BuiltinPlatform::kMobile), nullptr);
+  const BuiltinModule* window =
+      FindBuiltin("window", BuiltinPlatform::kDesktop);
+  ASSERT_NE(window, nullptr);
+  EXPECT_FALSE(IsBuiltinAvailable(*window, BuiltinPlatform::kMobile));
+  EXPECT_TRUE(
+      CropBuiltin(*window, kCallerPage, kCapWinRead, BuiltinPlatform::kMobile)
+          .empty());
+  EXPECT_TRUE(
+      BuiltinSource(*window, kCallerPage, kCapWinRead, BuiltinPlatform::kMobile)
+          .empty());
+  // A mobile loader finds no builtin and no plugin of the name: the request
+  // is a 404, not a module.
+  EXPECT_TRUE(PluginHost::IsReservedName("window"));
+  EXPECT_EQ(PluginHost::Get().Find("window"), nullptr);
+  // `app` is served on the mobile build all the same.
+  const BuiltinModule* app = FindBuiltin("app", BuiltinPlatform::kMobile);
+  ASSERT_NE(app, nullptr);
+  EXPECT_FALSE(BuiltinSource(*app, kCallerPage, 0, BuiltinPlatform::kMobile)
+                   .empty());
+}
+
+TEST(PluginBuiltin, AGrantIsMissingUntilTheUiPublishesIt) {
+  GrantReset();
+  // No entry: no capability, never a default.
+  EXPECT_EQ(GrantOfToken(1, 2), std::nullopt);
+  EXPECT_EQ(GrantOfOrigin("app://localhost"), std::nullopt);
+
+  GrantPublish(1, 2, 7, kCapWinRead | kCapWinWrite, "app://localhost");
+  ASSERT_TRUE(GrantOfToken(1, 2).has_value());
+  EXPECT_EQ(*GrantOfToken(1, 2), kCapWinRead | kCapWinWrite);
+  // One window of the origin: a worker resolves it.
+  ASSERT_TRUE(GrantOfOrigin("app://localhost").has_value());
+  EXPECT_EQ(*GrantOfOrigin("app://localhost"), kCapWinRead | kCapWinWrite);
+
+  // A second window of the same origin: a worker has no window any more.
+  GrantPublish(3, 4, 8, 0, "app://localhost");
+  EXPECT_EQ(GrantOfOrigin("app://localhost"), std::nullopt);
+  // Two entries of one window that disagree on the grant (a stale token) are
+  // no answer either: a worker never gains a capability from one of them.
+  GrantPublish(9, 10, 20, kCapWinRead, "app://stale");
+  GrantPublish(11, 12, 20, kCapWinWrite, "app://stale");
+  EXPECT_EQ(GrantOfOrigin("app://stale"), std::nullopt);
+  GrantClear(9, 10);
+  GrantClear(11, 12);
+  // A navigation clears the grant of the frame that went. The other window of
+  // the origin is still the one a worker resolves, with its own empty set.
+  GrantClear(1, 2);
+  EXPECT_EQ(GrantOfToken(1, 2), std::nullopt);
+  ASSERT_TRUE(GrantOfOrigin("app://localhost").has_value());
+  EXPECT_EQ(*GrantOfOrigin("app://localhost"), 0u);
+  // The second window goes too: the origin names no window at all.
+  GrantClear(3, 4);
+  EXPECT_EQ(GrantOfOrigin("app://localhost"), std::nullopt);
+
+  // The window going clears every entry that named it.
+  GrantPublish(5, 6, 9, kCapWinRead, "app://other");
+  GrantPublish(7, 8, 9, kCapWinRead, "app://other");
+  GrantClearWindow(9);
+  EXPECT_EQ(GrantOfToken(5, 6), std::nullopt);
+  EXPECT_EQ(GrantOfToken(7, 8), std::nullopt);
+  EXPECT_EQ(GrantOfOrigin("app://other"), std::nullopt);
+  GrantReset();
+}
+
+}  // namespace
+
+}  // namespace
+}  // namespace web0

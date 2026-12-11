@@ -2,4 +2,277 @@
 
 web0 的插件 SDK。用 Rust 写函数，编译成动态库，页面里的 JS 直接调用。
 
-调用同步直调，也支持异步；二进制零拷贝，Rust 侧的对象交给 V8 的垃圾回收管理。只依赖 `web0_plugin_sys`，不依赖 serde 与 tokio。
+调用同步直调，也支持异步；二进制零拷贝，Rust 侧的对象交给 V8 的垃圾回收管理。只依赖 `web0_plugin_sys` 与过程宏 `web0_plugin_derive`，不依赖 serde 与 tokio。
+
+```rust
+use web0_plugin::{export, plugin};
+
+#[plugin(name = "math")]
+mod api {
+  use web0_plugin::export;
+
+  /// 两个数相加。
+  #[export]
+  pub fn add(a: u32, b: u32) -> u32 {
+    a + b
+  }
+
+  /// 平面上的一个点，按 `{ x, y }` 过界。
+  #[derive(web0_plugin::FromJs, web0_plugin::ToJs)]
+  pub struct Point {
+    x: f64,
+    y: f64,
+  }
+}
+```
+
+页面里 `import { add } from 'web0:math'` 后直接调用。
+
+- 转换 trait（`FromJs`/`ToJs`）的读写方法是 `unsafe fn`：槽要么是宿主为这次调用填好的，要么是本 crate 从这样的槽做出的，手写 `impl` 要自己承担这个约定；SDK 的 derive 与宏已经处理好。
+- 参数与返回值：布尔、各宽度整数、`f64`、`String`、`&str`（借用宿主的字节，调用内有效）、`Option<T>`、2–4 元组（定长 JS 数组）、`Vec<T>`（JS 数组）、`Value`（原样透传）与结构体（对象，字段名即属性名，`#[web0(js_name = "...")]` 可改名）。
+- 二进制用 `Buf<'_>`（只读）、`MutBuf<'_>`（可写）、`OwnedBuf`（插件给 JS 的字节）与 `PinnedBuf`（跨调用的只读字节）；`Vec<u8>` 仍是 JS 数字数组，不特化。
+- 整数先判类型再判范围：类型不符是 `TypeError`，越界是 `RangeError`，消息带函数名与参数名。
+- `i64`/`u64` 在 ±2^53 以内按 JS number 过界，超出按 BigInt；入参与返回同一个约定。
+- `Vec<T>` 先读数组的 `length`，再按下标逐个转换；超过 `1 << 20` 个元素拒绝。稀疏数组的空洞与 `null` 由 `T` 决定：`Option<T>` 收空槽，其余类型报缺失。
+- `undefined`、`null` 与省略的参数都进空槽；`Option<T>` 因此得 `None`，必填参数缺失报 `TypeError`。
+- 签名末尾的 `Rest<Value>` 或 `Vec<Value>` 收下多传的参数。
+- 导出的函数返回 `Result<T, JsError>` 时，`Err` 变成 JS 异常；`JsError` 带种类（`Error`、`TypeError`、`RangeError` 或自定义类名）、消息与可选数值 `code`。
+- 入口在 `panic = "unwind"` 的构建里包一层捕获，panic 变成 JS 的 `Error`。
+- 结构体的属性键由宿主按进程驻留，插件侧用 `OnceLock<u32>` 记第一次拿到的 id，之后不再构造字符串。
+- `#[export(fast)]` 在编译期断言签名只含标量，供 0307 的 Fast API 使用。
+- 参数第一位可以是 `env: &Env`（或按值 `Env`），它拿到这次调用的上下文，不算参数、不进描述符。
+
+## 异步
+
+`#[export]` 的 `async fn` 在页面里返回 Promise。宿主在入口返回后当场轮询一次：就绪就结算，挂起才等唤醒，很快就完成的异步函数没有事件循环往返。
+
+```rust
+#[web0_plugin::plugin(name = "io")]
+mod api {
+  use web0_plugin::{JsError, PinnedBuf, export, spawn_blocking};
+
+  /// 在线程池里算，结果回到 JS 线程。
+  #[export]
+  pub async fn digest(text: String) -> Result<u64, JsError> {
+    spawn_blocking(move || text.len() as u64).await
+  }
+
+  /// 钉住 JS 的字节，pin 随 future 活着，跨 await 仍可读。
+  #[export]
+  pub async fn sum(bytes: PinnedBuf) -> u64 {
+    bytes.iter().copied().map(u64::from).sum()
+  }
+}
+```
+
+- future 必须是 `'static`：`Env`、`&T`、`Buf<'_>`、`Value<'_>` 不能跨 `.await`，编译期就会报错。跨 await 的值用 `Js<T>`（宿主句柄）或 `PinnedBuf`（钉住的字节）；`PinnedBuf` 实现了 `FromJs`，可以直接写成参数。
+- `spawn_blocking(f)` 把 `f` 交给宿主的线程池，结果经 waker 回到 JS 线程。`f` 与结果都要求 `Send + 'static`，所以闭包不能带 `PinnedBuf`、`Js` 或 `Env`。闭包 panic 在 `panic = "unwind"` 的构建里变成 `Err(JsError)`，其他构建直接中止进程；future 被 drop 后不再唤醒。
+- 唤醒可以来自任意线程，同一 future 的多次唤醒合并成一次轮询。任务完成前 future 被 drop（上下文销毁）时不再唤醒。
+- 上下文销毁时未完成的 future 立即 drop，pin 与未提交的分配随字节表释放。页面丢弃 Promise 不取消任务，第一版的取消只来自上下文销毁。
+
+## 窗口
+
+插件按宿主给的调用方身份操作窗口：主脚本是 `HOST`，页面是它所在窗口的 `PAGE`，worker 按来源站点找到唯一的窗口。身份来自上下文，页面的 JS 给不了。
+
+```rust
+#[web0_plugin::plugin(name = "shell")]
+mod api {
+  use web0_plugin::{Env, JsError, WindowOptions, export};
+
+  /// 开一个窗口，显示它，读回内容区。
+  #[export]
+  pub async fn open() -> Result<i64, JsError> {
+    let id = web0_plugin::host::create_window(WindowOptions::new("index.html"))
+      .await?;
+    web0_plugin::host::window(id).show().await?;
+    let state = web0_plugin::host::window(id).bounds().await?;
+    Ok(i64::from(state.bounds.width))
+  }
+
+  /// 这次调用是谁。
+  #[export]
+  pub fn who(env: &Env) -> Result<String, JsError> {
+    Ok(env.caller()?.origin)
+  }
+}
+```
+
+- `Env::caller()` 与 `Env::capabilities()` 是仅有的两个同步调用：前者返回 `Caller`（种类、窗口提示、上下文 id、token 与来源），后者返回平台能力 `WindowCapabilities`。二者不往返 UI 线程，UI 线程总会再判一次。
+- 其余操作返回 `Call<T>`：`create_window` 与 `Window` 的 `show`、`hide`、`close`、`bounds`、`set_bounds`、`move_to`、`drag`、`ignore_mouse`、`set_shape`。第一次轮询把操作交给宿主并寄存 waker，之后轮询取结果；`Call` 是 `!Send`，只在 JS 线程上轮询，Drop 时取消这次调用。
+- future 是 `'static`，`Env` 不能跨 `.await`：异步函数里用模块级函数 `web0_plugin::host::create_window`、`window(id)`、`run_on_ui`，它们取当前轮询的环境。同步入口里也可以用 `Env` 上的同名方法。
+- 失败映射为 `HostError`：`NotAllowed`、`NoWindow`、`Unsupported`、`State`、`Closed`、`Abi`、`Arg`。它实现了 `From<HostError> for JsError`，在返回 `Result<_, JsError>` 的函数里 `?` 直接转成 JS 异常。
+- `Window::on(mask, cb)` 订阅事件，`off(sub)` 停止；`EVENT_*` 是种类掩码，`WindowEvent` 带种类、窗口、generation 与当时的窗口状态。回调在上下文的线程上跑，抛出的异常被宿主吞掉并记日志。
+- `run_on_ui(f)` 返回 `RunOnUi<F, R>`：`f` 与结果都要求 `Send + 'static`，UI 线程上没有 V8，也没有宿主调用。
+- 窗口创建与每次操作都在 UI 线程上按能力模型重判：页面只能对自己或被 `win:others` 允许的窗口做事，子集授予、可信来源与 web 窗口的普通形态都不因插件而放宽。平台不支持的形态返回 `Unsupported`，不会静默丢弃。
+- worker 目前只有来源站点，没有公开 token：同源窗口多于一个时按 `NoWindow` 拒绝，由后续补丁补上完整 token。同源子 frame 的上下文用顶层 frame 的 token，所以窗口调用落到它所在的窗口。
+- 宿主表停在 `spawn_blocking` 的旧客户端（`0x00010005`）没有这一组：每个窗口调用立即得到 `HostError::Abi`，旧组的函数与异步不受影响。
+- `HostError` 带宿主给的消息与数值码，`From<HostError> for JsError` 把它们一起放进 JS 异常。
+
+## 回调与通道
+
+页面把一个函数传给插件。插件在 JS 线程上同步调用它，也可以把函数留在上下文里，从别的线程把自己的工作投回这个线程。
+
+```rust
+#[web0_plugin::plugin(name = "hooks")]
+mod api {
+  use std::sync::OnceLock;
+
+  use web0_plugin::{Env, JsChannel, JsError, JsFunction, Value, export};
+
+  static DONE: OnceLock<JsChannel> = OnceLock::new();
+
+  /// 页面登记一个回调；通道是 `'static`，留给异步函数用。
+  #[export]
+  pub fn listen(env: &Env<'_>, done: JsFunction<'_>) -> Result<u32, JsError> {
+    DONE
+      .set(env.channel(&done)?)
+      .map_err(|_| JsError::error("the plugin listens once"))?;
+    Ok(0)
+  }
+
+  /// 同步调用，带 this 与两个参数。
+  #[export]
+  pub fn ask(
+    env: &Env<'_>,
+    f: JsFunction<'_>,
+    this: Value,
+    a: u32,
+    b: u32,
+  ) -> Result<u32, JsError> {
+    env.call(&f, Some(this), (a, b))
+  }
+
+  /// 从插件自己的线程投递一次调用，结果经 waker 回到 JS 线程。
+  #[export]
+  pub async fn ping(n: u32) -> Result<u32, JsError> {
+    let channel = DONE.get().ok_or_else(|| JsError::error("nothing listens"))?;
+    let answer: u32 = channel.call_async((n,)).await?;
+    Ok(answer)
+  }
+}
+```
+
+- `JsFunction<'scope>` 是 `TAG_FN`，只在本次调用内有效，且 `!Send`；`env.keep(&f)` 得 `Js<JsFunction>` 跨调用，`env.attach` 可以把它挂进资源的私有槽。
+- `env.call(f, this, args)` 的 `this` 是 `Option<Value>`，`args` 是 0–4 元组；返回值按 `FromJs` 读，页面抛出的异常变成 `JsError`，有文本时由 `JsError::pending_text` 带上。调用会跑任意 JS，可能重入插件甚至关掉上下文，SDK 在调用返回后重查上下文，不碰旧状态。
+- `env.channel(&f)` 得 `JsChannel`：`Send + Sync + 'static`，只持进程内的 id，最后一个引用 drop 时调 `channel_drop`。`call_async(args)` 返回 future：首次轮询投递，参数在函数的线程上封送，函数线程上的唤醒回到 JS 线程再轮询；`emit(args)` 只投递，不等结果。参数要求 `ToJs + Send + 'static`。
+- future 是 `'static`，`Env` 与 `JsFunction` 不能跨 `.await`：把通道放进插件自己的静态变量，异步函数从那里取。
+- 通道关闭或上下文销毁之后得到 `Closed`；没有序列的上下文得到 `State`。
+- 宿主表停在 `call_cancel` 的旧客户端（`0x00010006`）没有这一组：`env.call` 与 `env.channel` 得到 `Abi`，带方法的插件在登记时得到 `Abi`，方法不会被静默丢掉。
+
+## 强借用与重入
+
+`&mut T` 的借用横跨整个嵌套调用：函数或方法在持有它时调用页面的函数，回调里再借同一个资源得到 `TypeError`（“the resource is borrowed”），不是两块别名。这是安全边界。
+
+借用期间包装对象由句柄强引用保住，不会在嵌套调用里被回收；借用由调用帧统一归还，抛异常的调用也一样。
+
+## 字节与缓冲
+
+```rust
+#[web0_plugin::plugin(name = "bytes")]
+mod api {
+  use web0_plugin::{Buf, MutBuf, OwnedBuf, export};
+
+  /// 读 JS 的字节，不拷贝。
+  #[export]
+  pub fn sum(bytes: Buf<'_>) -> u64 {
+    bytes.iter().copied().map(u64::from).sum()
+  }
+
+  /// 原地写 JS 的字节。
+  #[export]
+  pub fn fill(mut bytes: MutBuf<'_>, value: u32) -> u32 {
+    bytes.fill(value as u8);
+    bytes.len() as u32
+  }
+
+  /// 宿主在 V8 沙箱里分配，插件原地填，提交一次。
+  #[export]
+  pub fn make(env: &web0_plugin::Env, len: u32) -> Result<OwnedBuf, web0_plugin::JsError> {
+    let mut bytes = OwnedBuf::new(env, len as usize)?;
+    bytes.as_mut_slice().fill(7);
+    Ok(bytes)
+  }
+}
+```
+
+- `Buf<'_>` 是 `TAG_BUF`：宿主把 `ArrayBuffer` 或视图的 backing store 留到这次调用结束，读的是 JS 的那块内存；非缓冲的值与共享缓冲传进来都是 `TypeError`。
+- `MutBuf<'_>` 是 `TAG_BUF_MUT`：宿主拒绝共享、已 detach、不可变与用户可 resize 的缓冲；同一 store 与本次调用的任何借用冲突（先读后写、先写后读、写两次）都被拒，被 pin 钉住的 store 也不能写。JS 侧看到 `TypeError`，`ERR_BORROW` 是宿主内部的判断。持有它期间不要再经 `obj_get`/`arr_get`/`obj_set`/`arr_set` 访问页面对象：getter 与 proxy trap 可以在那一刻 `transfer()` 或 `resize()`。
+- `OwnedBuf::new(env, len)` 让宿主在沙箱内分配 `len` 个清零字节，用 `as_mut_slice()` 原地写，`as_slice()` 读；`OwnedBuf` 没有 `Deref`，所以 `&buf` 不会在提交时把字节挪走。返回值过界时提交一次，`len` 等于分配长度，`u8.buffer.byteLength` 因而正好是填的字节数。`OwnedBuf::from(Vec<u8>)` 与 `From<Box<[u8]>>` 由宿主拷贝一次，值保留自己的字节，提交之前取出的切片在提交之后仍然有效。提交失败时字节仍归插件，未提交就 drop 的走 `buf_abort`。
+- 构建开了 `V8_ENABLE_SANDBOX`，插件不把自己的内存交给 V8：没有「插件分配、V8 释放」这条路。
+- `env.pin(value)` 得到 `PinnedBuf`，把 backing store 钉住跨调用；它是 `!Send`，`Drop` 只在它自己的上下文的调用里解钉，离开调用或在别的上下文里 drop 的留给上下文关闭。钉住期间 JS 不得写同一个缓冲，同一 store 也不能被可写借用。
+- 上下文关闭会释放宿主的分配与 pin：`OwnedBuf` 与 `PinnedBuf` 读到空切片（长度为 0），`Drop` 不再调用宿主。
+- `Vec<u8>` 仍按 `Vec<T>` 走 JS 数组，二进制一律用上述类型。
+
+## 资源与句柄
+
+一个结构体标上 `#[web0_plugin::resource]` 就成了可以交给 JS 持有的不透明资源：V8 回收包装对象时，宿主调这个类型的 `drop`，值在 JS 线程上按 Rust 的规则析构。插件不用登记生命周期，也不写 `unsafe impl Send`。
+
+```rust
+#[web0_plugin::plugin(name = "doc")]
+mod api {
+  use web0_plugin::{Own, Take, export};
+
+  /// 一个窗口，值的字节数报给 V8 的外部内存账。
+  #[web0_plugin::resource(external_size = Window::bytes)]
+  pub struct Window {
+    pub count: u32,
+  }
+
+  impl Window {
+    fn bytes(&self) -> usize {
+      4096
+    }
+  }
+
+  /// 给 JS 一个窗口。
+  #[export]
+  pub fn open() -> Own<Window> {
+    Own::new(Window { count: 0 })
+  }
+
+  /// 共享借用，读。
+  #[export]
+  pub fn count(window: &Window) -> u32 {
+    window.count
+  }
+
+  /// 独占借用，写；重入同一个值会当场报错，而不是两块别名。
+  #[export]
+  pub fn bump(window: &mut Window) {
+    window.count += 1;
+  }
+
+  /// 给窗口挂一个回调：私有槽，JS 看不见。
+  #[export]
+  pub fn on(env: &web0_plugin::Env, window: &Window, cb: web0_plugin::Value)
+    -> Result<(), web0_plugin::JsError>
+  {
+    let key = env.key("on");
+    env.attach(window.value(env)?, key, &cb)
+  }
+
+  /// 收回窗口：JS 那边立刻关闭，值回到 Rust，函数返回时就释放。
+  #[export]
+  pub fn close(window: Take<Window>) -> u32 {
+    window.count
+  }
+}
+```
+
+- `Own::new(value)` 让 JS 拥有值，包装对象在返回值过界时建立；函数里要先用到这个对象（比如给它挂回调）时写 `env.own(value)`，当场建立。
+- `&T` 是共享借用，`&mut T` 是独占借用，借用都在本次调用内有效。同一调用里再借一次冲突的值报 `TypeError`，不是未定义行为。
+- `Take<T>` 显式收回：包装对象当场关闭，值回到 Rust 并在作用域结束时释放，窗口、文件、连接因此不用等回收。已经收回的句柄再传进来报 `TypeError`。收回之后包装对象对插件不再是可用的资源，所以 `Take<T>` 上没有 `value()`。
+- 句柄是上下文的 id，不是某一次调用的值字：值可以存在插件的槽里，下一次调用照样能凭句柄要回对象。`Own::value(env)`、`Js::value(env)`、`Ref::value(env)` 与 `RefMut::value(env)` 都要传当前这次调用的 `env`。
+- `#[resource(external_size = path::to::f)]` 报出值持有的堆外字节，V8 据此更早触发回收；一个值最多报 1 TeiB，超出的由宿主拒绝，值留在插件手里。`#[resource(type_name = "...")]` 改错误消息里的类型名。
+- `env.keep(&value)` 得到强句柄 `Js<T>`，跨调用留住一个 JS 值；`env.weak_ref(&value)` 得到 `WeakJs<T>`，只观察、不阻止回收，值没了就读到 `None`。两者都标着 `!Send`，只能在上下文的线程上用。
+- `env.attach(obj, key, &value)` 与 `env.attached::<T>(obj, key, ...)` 读写 V8 的私有槽：JS 枚举不到也读不到。句柄把回调存在自己的私有槽里，“句柄 → 回调 → 句柄”的环就整个留在 V8 堆里，回收器一次收掉，Rust 侧不需要 `Trace`。
+资源类型可以有方法：`#[export] impl T` 为每个标了 `#[export]` 的方法生成入口，接收者是 `&self` 或 `&mut self`，其余参数与返回值同普通函数。方法挂在包装对象的原型上，页面写 `counter.add(2)`，`obj.constructor` 是 `undefined`，页面不能自己 `new`。接收者的借用就是这次调用的借用，横跨方法里再次调用的页面函数。`async fn` 方法、按值 `self`、非 `Resource` 类型与同类型内重名都在展开期报错。
+
+- `env.create_function(move |env, arg| ...)` 把闭包做成 JS 函数，参数以值过界（用 `arg.get::<Value>(0, "x")` 读），答案按返回类型封送；JS 不再引用这个函数或上下文销毁时，闭包被丢弃。
+- 上下文销毁时宿主按闭包、资源、强句柄与弱句柄的顺序立刻释放，不等回收；释放函数与闭包的析构里不能再调宿主。
+
+上下文有生命周期时，`#[plugin]` 的 `context_created = path` 与 `context_destroyed = path` 把插件的两个回调写进插件表：前者在上下文第一次导入插件时调用，后者在上下文销毁时调用，参数与 `web0_pl_context_fn_t`、`web0_pl_release_fn_t` 相同。后者只在插件的状态里释放东西，不能再调宿主。
+
+登记有两种写法：一是 `#[plugin(name = "math")] mod api { ... }`，模块里每个 `#[export]` 与 `#[resource]` 都登记；二是 `#[plugin(name = "math", fn_li = [math::add], obj_li = [math::Window])] mod api;`，登记别处写好的函数与资源类型，`const_li = [...]` 里的常量写进元数据。一个类型只属于一个插件，同一个 `type_id` 登记两次由宿主拒绝。Rust 的宏命名空间里一个名字不能同时是属性宏与 `!` 宏，所以后一种写成模块属性而不是 `plugin!(...)`。
+
+`web0_plugin_main` 由 `#[plugin]` 生成并导出；宿主按名字加载后完成握手与登记。编译时若设置了 `WEB0_META_OUT`，过程宏把函数名、参数名、类型、`///` 注释与常量按行追加到该文件，供 0309 生成纯 JS 的 JSDoc 存根。

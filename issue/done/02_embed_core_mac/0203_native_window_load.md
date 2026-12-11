@@ -1,5 +1,7 @@
 # 0203 原生窗口与页面加载：本地文件或网址
 
+> 2026-12-09 后续修订：`new_window` 配置已删除，页面 `window.open` 一律返回 `null`，新窗口由启动脚本的 `new_window` 事件接管（1604）。见 `0207` 与 1602。
+
 目标包: embed
 目标文件: ./embed/client/config.h, ./embed/client/config.cc, ./embed/client/window.h, ./embed/client/window.cc, ./embed/client/browser_main_parts.h, ./embed/client/browser_main_parts.cc, ./embed/client/browser_client.cc, ./embed/client/content_main_delegate.cc, ./embed/client/main.cc, ./embed/platform/native_window.h, ./embed/platform/mac/window_mac.mm, ./embed/platform/mac/menu_mac.h, ./embed/platform/mac/menu_mac.mm, ./embed/platform/mac/window_mac.h, ./embed/BUILD.gn
 前置依赖: 0202
@@ -18,7 +20,7 @@
    - `start`：相对配置文件的本地路径，或一个网址。是 `.js` 或 `.mjs` 脚本时由 1604 的主脚本运行时接管，本卡只处理页面与网址。
    - `app`：映射成 `app://` 的本地目录（0205）。
    - `plugin_li`：插件名称或库路径列表。写插件名按 `<可执行文件目录>/plugin/<名字>/libweb0_<名字>.<后缀>` 查找（Windows 无 `lib` 前缀，iOS 为随包 framework）；写路径则相对 `client.json`。`window` 与 `app` 是内置模块，不用写。
-   - `plugin_scheme`：ESM 按需导入的协议名，默认 `web0`（页面以 `import { ... } from 'web0:<插件>'` 导入）。本卡不向 `globalThis` 挂任何东西；只读的全局 `web0` 由 1603 另加。
+   - `plugin_scheme`：ESM 按需导入的协议名，默认 `web0`（页面以 `import { ... } from 'web0:<插件>'` 导入）。本卡不向 `globalThis` 挂任何东西；内置模块由 1603 以 `import` 提供。
    - `origin_li`：允许导入插件的来源列表。
    - `window`：尺寸、全屏、无边框。形态字段由 1604 再扩。
 

@@ -1,0 +1,851 @@
+#include "web0/plugin/host_service.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "base/functional/bind.h"
+#include "base/location.h"
+#include "base/logging.h"
+#include "base/no_destructor.h"
+#include "base/synchronization/lock.h"
+#include "base/task/sequenced_task_runner.h"
+#include "base/time/time.h"
+
+namespace web0 {
+
+namespace {
+
+// The ids of the process, from 1: 0 is no id. An id is never given twice, so a
+// token or a subscription never names another call or another window.
+uint64_t NextId() {
+  static std::atomic<uint64_t> next{1};
+  uint64_t id = next.fetch_add(1, std::memory_order_relaxed);
+  while (id == 0) {
+    id = next.fetch_add(1, std::memory_order_relaxed);
+  }
+  return id;
+}
+
+// Whether a struct of the plugin is one this ABI reads: the same major
+// version, and long enough for the fields the call names.
+bool StructOkay(uint32_t abi_version, uint32_t struct_size, size_t need) {
+  return WEB0_PL_ABI_MAJOR(abi_version) ==
+             WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION) &&
+         struct_size >= need;
+}
+
+web0_pl_waker_t WakerOf(const web0_pl_call_t* call) {
+  if (!call) {
+    return web0_pl_waker_t{};
+  }
+  return call->waker;
+}
+
+// The kinds of the events of this ABI: moved, resized, focused, blurred,
+// closed, shown and hidden.
+constexpr int kEventKindCount = 7;
+
+// The event of a window for a kind of the ABI, 0 where the kind is unknown.
+uint32_t KindBit(int32_t kind) {
+  if (kind < 0 || kind >= kEventKindCount) {
+    return 0;
+  }
+  return 1u << kind;
+}
+
+// Drops the data of a subscription, on the thread of its context.
+void DropCallback(const HostEventCallback& cb) {
+  if (cb.drop) {
+    cb.drop(cb.data);
+  }
+}
+
+}  // namespace
+
+bool CallerStructOkay(const web0_pl_caller_t* caller) {
+  return !caller ||
+         StructOkay(caller->abi_version, caller->struct_size,
+                    WEB0_PL_FIELD_END(web0_pl_caller_t, origin));
+}
+
+bool CallStructOkay(const web0_pl_call_t* call) {
+  return !call ||
+         StructOkay(call->abi_version, call->struct_size,
+                    WEB0_PL_FIELD_END(web0_pl_call_t, waker));
+}
+
+bool ResultStructOkay(const web0_pl_result_t* result) {
+  if (!result) {
+    return false;
+  }
+  return result->struct_size >= WEB0_PL_FIELD_END(web0_pl_result_t, status) &&
+         WEB0_PL_ABI_MAJOR(result->abi_version) ==
+             WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION);
+}
+
+bool ShapeBitsKnown(uint32_t shape, uint32_t shape_have) {
+  return ((shape | shape_have) & ~kShapeAll) == 0;
+}
+
+web0_pl_status_t ShapeBitsStatus(uint32_t cap_bits,
+                                 uint32_t shape,
+                                 uint32_t shape_have,
+                                 bool runtime) {
+  if (!ShapeBitsKnown(shape, shape_have)) {
+    return WEB0_PL_ERR_ARG;
+  }
+  if (shape_have == 0) {
+    return WEB0_PL_OK;
+  }
+  if (runtime && (cap_bits & WEB0_PL_WINCAP_LIVE_SHAPE) == 0) {
+    return WEB0_PL_ERR_UNSUPPORTED;
+  }
+  // The capability of one bit: the decoration has two spellings, and the
+  // mouse has the bits of the platform it changes.
+  const auto supported = [cap_bits](uint32_t bit) {
+    switch (bit) {
+      case WEB0_PL_SHAPE_FRAMELESS:
+      case WEB0_PL_SHAPE_DECORATED:
+        return (cap_bits & WEB0_PL_WINCAP_FRAMELESS) != 0;
+      case WEB0_PL_SHAPE_TRANSPARENT:
+        return (cap_bits & WEB0_PL_WINCAP_TRANSPARENT) != 0;
+      case WEB0_PL_SHAPE_ON_TOP:
+        return (cap_bits & WEB0_PL_WINCAP_ON_TOP) != 0;
+      case WEB0_PL_SHAPE_ACCEPT_EVENTS:
+        return (cap_bits & WEB0_PL_WINCAP_IGNORE_MOUSE) != 0;
+      case WEB0_PL_SHAPE_FORWARD_MOUSE:
+        return (cap_bits & WEB0_PL_WINCAP_FORWARD_MOUSE) != 0;
+      case WEB0_PL_SHAPE_RESIZABLE:
+      case WEB0_PL_SHAPE_FULLSCREEN:
+        return true;
+      default:
+        return false;
+    }
+  };
+  for (uint32_t bit = 1; bit <= WEB0_PL_SHAPE_FORWARD_MOUSE; bit <<= 1) {
+    if ((shape_have & bit) != 0 && !supported(bit)) {
+      return WEB0_PL_ERR_UNSUPPORTED;
+    }
+  }
+  return WEB0_PL_OK;
+}
+
+// static
+HostService& HostService::Get() {
+  static base::NoDestructor<HostService> service;
+  return *service;
+}
+
+HostService::HostService() = default;
+
+HostService::~HostService() = default;
+
+void HostService::SetUi(HostUi* ui) {
+  std::vector<std::shared_ptr<UiCall>> ui_li;
+  std::vector<web0_pl_waker_t> wake_li;
+  std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>,
+                        HostEventCallback>>
+      drop_li;
+  {
+    base::AutoLock lock(lock_);
+    ui_ = ui;
+    if (ui) {
+      return;
+    }
+    // The client is closing: nothing waits for a UI thread that is gone. A
+    // call that waits hears ERR_STATE, once the wake runs outside the lock;
+    // the blocks that never ran free themselves here, on the thread that
+    // named them.
+    for (auto& [token, call] : call_li_) {
+      if (call.ui) {
+        ui_li.push_back(call.ui);
+      }
+      int expected = Call::kPending;
+      if (!call.state.compare_exchange_strong(expected, Call::kDone)) {
+        continue;
+      }
+      HostResult result;
+      result.status = WEB0_PL_ERR_STATE;
+      call.result = std::move(result);
+      if (call.waker.ctx != 0 && call.waker.wake) {
+        wake_li.push_back(call.waker);
+      }
+    }
+    // A slot nobody waits for goes at once; one with a waker stays for the
+    // take that follows the wake.
+    for (auto it = call_li_.begin(); it != call_li_.end();) {
+      if (it->second.waker.ctx == 0 || !it->second.waker.wake) {
+        it = call_li_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto& [id, subscription] : subscription_li_) {
+      if (subscription.dropped) {
+        continue;
+      }
+      subscription.dropped = true;
+      scoped_refptr<base::SequencedTaskRunner> runner;
+      const auto context = context_li_.find(subscription.context);
+      if (context != context_li_.end()) {
+        runner = context->second->info.runner;
+      }
+      drop_li.emplace_back(std::move(runner), subscription.cb);
+    }
+    subscription_li_.clear();
+  }
+  for (const web0_pl_waker_t& waker : wake_li) {
+    waker.wake(waker.ctx);
+  }
+  for (auto& [runner, cb] : drop_li) {
+    if (runner) {
+      runner->PostTask(FROM_HERE, base::BindOnce(&DropCallback, cb));
+    } else {
+      DropCallback(cb);
+    }
+  }
+  for (const std::shared_ptr<UiCall>& ui_call : ui_li) {
+    int expected = UiCall::kQueued;
+    if (ui_call->state.compare_exchange_strong(expected, UiCall::kCancelled)) {
+      if (ui_call->drop) {
+        ui_call->drop(ui_call->data);
+      }
+      ui_call->data = nullptr;
+      ui_call->drop = nullptr;
+    }
+  }
+}
+
+void HostService::PublishCapabilities(uint32_t bits) {
+  base::AutoLock lock(lock_);
+  cap_ = bits;
+}
+
+uint32_t HostService::Capabilities() const {
+  base::AutoLock lock(lock_);
+  return cap_;
+}
+
+uint64_t HostService::RegisterContext(HostContext info) {
+  const uint64_t id = NextId();
+  auto context = std::make_shared<Context>();
+  context->id = id;
+  context->info = std::move(info);
+  context->alive = std::make_shared<std::atomic<bool>>(true);
+  base::AutoLock lock(lock_);
+  context_li_.emplace(id, std::move(context));
+  return id;
+}
+
+void HostService::UnregisterContext(uint64_t id) {
+  std::vector<HostEventCallback> drop_li;
+  std::vector<std::shared_ptr<UiCall>> ui_li;
+  {
+    base::AutoLock lock(lock_);
+    const auto at = context_li_.find(id);
+    if (at == context_li_.end()) {
+      return;
+    }
+    at->second->alive->store(false, std::memory_order_release);
+    for (auto it = call_li_.begin(); it != call_li_.end();) {
+      if (it->second.context != id) {
+        ++it;
+        continue;
+      }
+      if (it->second.ui) {
+        ui_li.push_back(it->second.ui);
+      }
+      it = call_li_.erase(it);
+    }
+    for (auto it = subscription_li_.begin(); it != subscription_li_.end();) {
+      if (it->second.context != id) {
+        ++it;
+        continue;
+      }
+      if (!it->second.dropped) {
+        it->second.dropped = true;
+        drop_li.push_back(it->second.cb);
+      }
+      it = subscription_li_.erase(it);
+    }
+    context_li_.erase(at);
+  }
+  // The data of the plugin goes back on the thread that is closing.
+  for (const HostEventCallback& cb : drop_li) {
+    DropCallback(cb);
+  }
+  for (const std::shared_ptr<UiCall>& ui_call : ui_li) {
+    int expected = UiCall::kQueued;
+    if (ui_call->state.compare_exchange_strong(expected, UiCall::kCancelled)) {
+      if (ui_call->drop) {
+        ui_call->drop(ui_call->data);
+      }
+      ui_call->data = nullptr;
+      ui_call->drop = nullptr;
+    }
+  }
+}
+
+std::shared_ptr<const HostService::Context> HostService::FindContext(
+    uint64_t id) const {
+  base::AutoLock lock(lock_);
+  const auto at = context_li_.find(id);
+  return at == context_li_.end() ? nullptr : at->second;
+}
+
+bool HostService::CallerOf(uint64_t id, HostCaller* out) const {
+  if (!out) {
+    return false;
+  }
+  const std::shared_ptr<const Context> context = FindContext(id);
+  if (!context || !context->alive->load(std::memory_order_acquire)) {
+    return false;
+  }
+  out->kind = context->info.kind;
+  out->window_id = 0;
+  out->context = id;
+  out->token_hi = context->info.token_hi;
+  out->token_lo = context->info.token_lo;
+  out->origin = context->info.origin;
+  return true;
+}
+
+HostUi* HostService::CurrentUi() const {
+  base::AutoLock lock(lock_);
+  return ui_;
+}
+
+bool HostService::PostToUiLocked(HostUi* ui, base::OnceClosure task) {
+  // The caller holds `lock_`: the entry of a call and its post are one
+  // critical section with `SetUi(nullptr)`. The UI side only posts, it never
+  // runs the task under this call.
+  if (!ui) {
+    return false;
+  }
+  return ui->PostToUi(std::move(task));
+}
+
+uint64_t HostService::AddCallLocked(uint64_t context,
+                                    const web0_pl_waker_t& waker) {
+  // The caller holds `lock_`.
+  if (!context_li_.contains(context)) {
+    return 0;
+  }
+  const uint64_t token = NextId();
+  // A call holds an atomic of its state, so it is built in place.
+  Call& call = call_li_[token];
+  call.context = context;
+  call.waker = waker;
+  return token;
+}
+
+web0_pl_status_t HostService::StartOp(uint64_t context,
+                                      WindowOp op,
+                                      const web0_pl_call_t* call,
+                                      uint64_t* out_token) {
+  if (!out_token) {
+    return WEB0_PL_ERR_ARG;
+  }
+  if (!CallStructOkay(call)) {
+    return WEB0_PL_ERR_ABI;
+  }
+  uint64_t token = 0;
+  {
+    base::AutoLock lock(lock_);
+    const auto at = context_li_.find(context);
+    if (at == context_li_.end() || !ui_) {
+      return WEB0_PL_ERR_STATE;
+    }
+    const HostContext& info = at->second->info;
+    if (!info.runner) {
+      // No sequence wakes the plugin: a call that waits would wait for a wake
+      // that never comes, so it is refused here (1302).
+      return WEB0_PL_ERR_ARG;
+    }
+    // The identity comes from the registration: the caller struct of the
+    // plugin is a shape, and its window id a hint for the host alone.
+    op.caller.kind = info.kind;
+    op.caller.context = context;
+    op.caller.token_hi = info.token_hi;
+    op.caller.token_lo = info.token_lo;
+    op.caller.origin = info.origin;
+    if (info.kind != CallerKind::kHost) {
+      op.caller.window_id = 0;
+    }
+    token = AddCallLocked(context, WakerOf(call));
+    if (token == 0) {
+      return WEB0_PL_ERR_STATE;
+    }
+    // The entry and the post are one critical section: a shutdown that lands
+    // between them cannot cancel the slot and then have the post go out.
+    if (!PostToUiLocked(ui_,
+                        base::BindOnce(&HostService::RunOpOnUi, token,
+                                       std::move(op)))) {
+      call_li_.erase(token);
+      return WEB0_PL_ERR_STATE;
+    }
+  }
+  *out_token = token;
+  return WEB0_PL_OK;
+}
+
+web0_pl_status_t HostService::TakeCall(uint64_t context,
+                                       uint64_t token,
+                                       HostResult* out) {
+  if (!out) {
+    return WEB0_PL_ERR_ARG;
+  }
+  base::AutoLock lock(lock_);
+  const auto at = call_li_.find(token);
+  if (at == call_li_.end()) {
+    return WEB0_PL_ERR_CLOSED;
+  }
+  Call& call = at->second;
+  if (call.context != context) {
+    return WEB0_PL_ERR_ARG;
+  }
+  const int state = call.state.load(std::memory_order_acquire);
+  if (state == Call::kPending) {
+    return WEB0_PL_PENDING;
+  }
+  if (state == Call::kCancelled) {
+    call_li_.erase(at);
+    return WEB0_PL_ERR_CLOSED;
+  }
+  *out = std::move(call.result);
+  call_li_.erase(at);
+  return WEB0_PL_OK;
+}
+
+void HostService::CancelCall(uint64_t context, uint64_t token) {
+  std::shared_ptr<UiCall> ui;
+  {
+    base::AutoLock lock(lock_);
+    const auto at = call_li_.find(token);
+    if (at == call_li_.end() || at->second.context != context) {
+      return;
+    }
+    Call& call = at->second;
+    int expected = Call::kPending;
+    if (call.state.compare_exchange_strong(expected, Call::kCancelled)) {
+      ui = call.ui;
+    }
+    call_li_.erase(at);
+  }
+  if (!ui) {
+    return;
+  }
+  // The task never ran: its block goes on this thread, once. A task that is
+  // running keeps it, and frees it on the UI thread.
+  int expected = UiCall::kQueued;
+  if (ui->state.compare_exchange_strong(expected, UiCall::kCancelled)) {
+    if (ui->drop) {
+      ui->drop(ui->data);
+    }
+    ui->data = nullptr;
+    ui->drop = nullptr;
+  }
+}
+
+web0_pl_status_t HostService::PostUiTask(uint64_t context,
+                                         const web0_pl_ui_task_t& task,
+                                         const web0_pl_call_t* call,
+                                         uint64_t* out_token) {
+  if (!out_token) {
+    return WEB0_PL_ERR_ARG;
+  }
+  // The fields of a short struct are not there: the length decides before a
+  // field past it is read.
+  if (!StructOkay(task.abi_version, task.struct_size,
+                  WEB0_PL_FIELD_END(web0_pl_ui_task_t, drop))) {
+    return WEB0_PL_ERR_ABI;
+  }
+  if (!task.run || !task.drop) {
+    return WEB0_PL_ERR_ARG;
+  }
+  auto ui = std::make_shared<UiCall>();
+  ui->data = task.data;
+  ui->run = task.run;
+  ui->drop = task.drop;
+  uint64_t token = 0;
+  {
+    base::AutoLock lock(lock_);
+    const auto at = context_li_.find(context);
+    if (at == context_li_.end() || !ui_) {
+      return WEB0_PL_ERR_STATE;
+    }
+    if (!at->second->info.runner) {
+      // Without the sequence of the context, the result of the task wakes no
+      // future: the call is refused before it is made.
+      return WEB0_PL_ERR_ARG;
+    }
+    token = AddCallLocked(context, WakerOf(call));
+    if (token == 0) {
+      return WEB0_PL_ERR_STATE;
+    }
+    call_li_[token].ui = ui;
+    // The slot and its post are one critical section (1302). On a refusal the
+    // entry is erased here, and the block stays with the plugin, which frees
+    // it once.
+    if (!PostToUiLocked(
+            ui_, base::BindOnce(&HostService::RunUiTask, token, std::move(ui)))) {
+      call_li_.erase(token);
+      return WEB0_PL_ERR_STATE;
+    }
+  }
+  *out_token = token;
+  return WEB0_PL_OK;
+}
+
+// static
+void HostService::Complete(uint64_t token, HostResult result) {
+  HostService& service = Get();
+  web0_pl_waker_t waker = {};
+  {
+    base::AutoLock lock(service.lock_);
+    const auto at = service.call_li_.find(token);
+    if (at == service.call_li_.end()) {
+      // Cancelled while the UI thread ran it: the result goes nowhere.
+      return;
+    }
+    Call& call = at->second;
+    int expected = Call::kPending;
+    if (!call.state.compare_exchange_strong(expected, Call::kDone)) {
+      return;
+    }
+    call.result = std::move(result);
+    waker = call.waker;
+    if (waker.ctx == 0 || !waker.wake) {
+      // Fire and forget: no future waits for the slot.
+      service.call_li_.erase(at);
+      return;
+    }
+  }
+  // The wake posts on the runner of the context: it runs outside the lock,
+  // where a plugin that completes at once cannot deadlock the service.
+  waker.wake(waker.ctx);
+}
+
+// static
+void HostService::RunOpOnUi(uint64_t token, WindowOp op) {
+  HostService& service = Get();
+  HostUi* ui = service.CurrentUi();
+  if (!ui) {
+    HostResult result;
+    result.status = WEB0_PL_ERR_STATE;
+    Complete(token, std::move(result));
+    return;
+  }
+  ui->RunWindowOp(op, base::BindOnce(&HostService::Complete, token));
+}
+
+// static
+void HostService::RunUiTask(uint64_t token, std::shared_ptr<UiCall> ui) {
+  int expected = UiCall::kQueued;
+  if (!ui->state.compare_exchange_strong(expected, UiCall::kRunning)) {
+    // Cancelled before it ran: its block went with the cancel.
+    return;
+  }
+  const base::TimeTicks start = base::TimeTicks::Now();
+  HostResult result;
+  result.status = ui->run ? ui->run(ui->data) : WEB0_PL_ERR_ARG;
+  const base::TimeDelta took = base::TimeTicks::Now() - start;
+  if (took > base::Milliseconds(16)) {
+    LOG(WARNING) << "web0: a UI task of a plugin took "
+                 << took.InMilliseconds() << "ms";
+  }
+  // The task ran: its block goes here, exactly once.
+  if (ui->drop) {
+    ui->drop(ui->data);
+  }
+  ui->data = nullptr;
+  ui->drop = nullptr;
+  ui->state.store(UiCall::kDone, std::memory_order_release);
+  Complete(token, std::move(result));
+}
+
+web0_pl_status_t HostService::Subscribe(uint64_t context,
+                                        int64_t window_id,
+                                        uint32_t kind_mask,
+                                        const HostEventCallback& cb,
+                                        uint64_t* out_subscription) {
+  if (!out_subscription || !cb.call) {
+    return WEB0_PL_ERR_ARG;
+  }
+  if (kind_mask == 0 || (kind_mask & ~WEB0_PL_EVENT_ALL) != 0) {
+    return WEB0_PL_ERR_ARG;
+  }
+  const uint64_t subscription = NextId();
+  HostCaller caller;
+  {
+    base::AutoLock lock(lock_);
+    const auto at = context_li_.find(context);
+    if (at == context_li_.end() || !ui_) {
+      return WEB0_PL_ERR_STATE;
+    }
+    if (!at->second->info.runner) {
+      return WEB0_PL_ERR_ARG;
+    }
+    caller.kind = at->second->info.kind;
+    caller.context = context;
+    caller.token_hi = at->second->info.token_hi;
+    caller.token_lo = at->second->info.token_lo;
+    caller.origin = at->second->info.origin;
+    Subscription entry;
+    entry.id = subscription;
+    entry.context = context;
+    entry.window_id = window_id;
+    entry.kind_mask = kind_mask;
+    entry.cb = cb;
+    subscription_li_.emplace(subscription, std::move(entry));
+    // The subscription and its check are one critical section: a shutdown
+    // that lands between them cannot drop the data and then have the check go
+    // out.
+    if (!PostToUiLocked(
+            ui_, base::BindOnce(&HostService::CheckSubscription, subscription,
+                                ui_, std::move(caller), window_id))) {
+      // The UI is gone: the subscription never was, and its data stays with
+      // the plugin, which frees it.
+      subscription_li_.erase(subscription);
+      return WEB0_PL_ERR_STATE;
+    }
+  }
+  *out_subscription = subscription;
+  return WEB0_PL_OK;
+}
+
+// static
+void HostService::CheckSubscription(uint64_t subscription,
+                                    HostUi* ui,
+                                    HostCaller caller,
+                                    int64_t window_id) {
+  const bool allowed = ui && ui->CheckWindow(caller, window_id);
+  Get().SubscriptionChecked(subscription, allowed);
+}
+
+void HostService::SubscriptionChecked(uint64_t subscription, bool allowed) {
+  HostEventCallback cb;
+  scoped_refptr<base::SequencedTaskRunner> runner;
+  bool drop = false;
+  {
+    base::AutoLock lock(lock_);
+    const auto at = subscription_li_.find(subscription);
+    if (at == subscription_li_.end()) {
+      // Unsubscribed, or the context closed, while the check ran: the data
+      // went with that.
+      return;
+    }
+    if (allowed) {
+      at->second.active = true;
+      return;
+    }
+    cb = at->second.cb;
+    at->second.dropped = true;
+    const auto context = context_li_.find(at->second.context);
+    if (context != context_li_.end()) {
+      runner = context->second->info.runner;
+    }
+    subscription_li_.erase(at);
+    drop = true;
+  }
+  if (!drop) {
+    return;
+  }
+  // The refusal drops the data on the thread of the context, where a value of
+  // the plugin lives.
+  if (runner) {
+    runner->PostTask(FROM_HERE,
+                     base::BindOnce(&DropCallback, std::move(cb)));
+  } else {
+    DropCallback(cb);
+  }
+}
+
+void HostService::Unsubscribe(uint64_t context, uint64_t subscription) {
+  HostEventCallback cb;
+  scoped_refptr<base::SequencedTaskRunner> runner;
+  {
+    base::AutoLock lock(lock_);
+    const auto at = subscription_li_.find(subscription);
+    if (at == subscription_li_.end() || at->second.context != context) {
+      return;
+    }
+    cb = at->second.cb;
+    at->second.dropped = true;
+    const auto context_at = context_li_.find(at->second.context);
+    if (context_at != context_li_.end()) {
+      runner = context_at->second->info.runner;
+    }
+    subscription_li_.erase(at);
+  }
+  // The drop goes on the runner of the context, after the callback that may
+  // be running: a callback that stops its own subscription does not free its
+  // data under itself.
+  if (runner) {
+    runner->PostTask(FROM_HERE, base::BindOnce(&DropCallback, cb));
+  } else {
+    DropCallback(cb);
+  }
+}
+
+size_t HostService::SubscriptionCount() const {
+  base::AutoLock lock(lock_);
+  return subscription_li_.size();
+}
+
+size_t HostService::CallCount() const {
+  base::AutoLock lock(lock_);
+  return call_li_.size();
+}
+
+void HostService::WindowEvent(int64_t window_id,
+                              uint32_t generation,
+                              int32_t kind,
+                              const HostWindowState& state) {
+  const uint32_t bit = KindBit(kind);
+  if (bit == 0) {
+    return;
+  }
+  HostEvent event;
+  event.kind = kind;
+  event.window_id = window_id;
+  event.generation = generation;
+  event.state = state;
+  std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>, uint64_t>>
+      post_li;
+  {
+    base::AutoLock lock(lock_);
+    for (auto& [id, subscription] : subscription_li_) {
+      if (!subscription.active || subscription.closing ||
+          subscription.window_id != window_id ||
+          (subscription.kind_mask & bit) == 0) {
+        continue;
+      }
+      subscription.latest[kind] = event;
+      subscription.latest_have[kind] = true;
+      if (subscription.posted[kind]) {
+        // One task of this kind is in flight: it takes the latest event.
+        continue;
+      }
+      subscription.posted[kind] = true;
+      const auto context = context_li_.find(subscription.context);
+      if (context == context_li_.end() ||
+          !context->second->alive->load(std::memory_order_acquire)) {
+        subscription.posted[kind] = false;
+        continue;
+      }
+      if (context->second->info.runner) {
+        post_li.emplace_back(context->second->info.runner, id);
+      } else {
+        subscription.posted[kind] = false;
+      }
+    }
+  }
+  for (auto& [runner, id] : post_li) {
+    runner->PostTask(FROM_HERE,
+                     base::BindOnce(&HostService::DeliverEvent, id, kind));
+  }
+}
+
+// static
+void HostService::DeliverEvent(uint64_t subscription, int32_t kind) {
+  HostService& service = Get();
+  HostEventCallback cb;
+  HostEvent event;
+  void* dispatch = nullptr;
+  EventDeliverFn deliver = nullptr;
+  {
+    base::AutoLock lock(service.lock_);
+    const auto at = service.subscription_li_.find(subscription);
+    if (at == service.subscription_li_.end()) {
+      return;
+    }
+    Subscription& entry = at->second;
+    if (!entry.active || !entry.posted[kind] || !entry.latest_have[kind]) {
+      entry.posted[kind] = false;
+      return;
+    }
+    event = entry.latest[kind];
+    entry.latest_have[kind] = false;
+    entry.posted[kind] = false;
+    cb = entry.cb;
+    const auto context = service.context_li_.find(entry.context);
+    if (context != service.context_li_.end() &&
+        context->second->alive->load(std::memory_order_acquire)) {
+      dispatch = context->second->info.dispatch;
+      deliver = context->second->info.deliver;
+    }
+  }
+  if (cb.call && deliver) {
+    deliver(dispatch, cb, event);
+  }
+}
+
+void HostService::WindowClosed(int64_t window_id, uint32_t generation) {
+  // The closed event goes first, and the subscriptions go after it: both are
+  // tasks of the runner of their context, which keeps the order.
+  WindowEvent(window_id, generation, WEB0_PL_EVENT_CLOSED, HostWindowState());
+  std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>, uint64_t>>
+      post_li;
+  std::vector<HostEventCallback> drop_li;
+  {
+    base::AutoLock lock(lock_);
+    for (auto it = subscription_li_.begin(); it != subscription_li_.end();) {
+      if (it->second.window_id != window_id) {
+        ++it;
+        continue;
+      }
+      // No event of another kind follows `closed`, which is queued already:
+      // the flag and the removal are one critical section.
+      it->second.closing = true;
+      const auto context = context_li_.find(it->second.context);
+      if (context != context_li_.end() && context->second->info.runner &&
+          context->second->alive->load(std::memory_order_acquire)) {
+        post_li.emplace_back(context->second->info.runner, it->first);
+        ++it;
+        continue;
+      }
+      if (!it->second.dropped) {
+        it->second.dropped = true;
+        drop_li.push_back(it->second.cb);
+      }
+      it = subscription_li_.erase(it);
+    }
+  }
+  for (auto& [runner, id] : post_li) {
+    runner->PostTask(FROM_HERE,
+                     base::BindOnce(&HostService::CloseSubscription, id));
+  }
+  for (const HostEventCallback& cb : drop_li) {
+    DropCallback(cb);
+  }
+}
+
+// static
+void HostService::CloseSubscription(uint64_t subscription) {
+  HostService& service = Get();
+  HostEventCallback cb;
+  {
+    base::AutoLock lock(service.lock_);
+    const auto at = service.subscription_li_.find(subscription);
+    if (at == service.subscription_li_.end()) {
+      return;
+    }
+    cb = at->second.cb;
+    at->second.dropped = true;
+    service.subscription_li_.erase(at);
+  }
+  // The window is gone: the callback data goes on the thread of the context,
+  // after the closed event that went first.
+  DropCallback(cb);
+}
+
+}  // namespace web0

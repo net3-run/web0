@@ -10,7 +10,7 @@
 
 ## 二、核心设计与规范要求
 
-1. 根 README：产品形态（`web0`、`client.json`、插件系统）、构建流程（`bun script/chromiumSync.js --init --sync` → `bun patch.js --apply` → `bun script/build.js --features <列表>`）、特性矩阵入口、基准摘要（指向 1202 的 `./issue/bench_summary.md`）。旧的三层封装与外部运行时对接的描述全部清除。
+1. 根 README：产品形态（`web0`、启动脚本即配置、插件系统）、构建流程（`bun script/chromiumSync.js --init --sync` → `bun patch.js --apply` → `bun script/build.js --features <列表>`）、特性矩阵入口、基准摘要（指向 1202 的 `./issue/bench_summary.md`）。旧的三层封装与外部运行时对接的描述全部清除。
 2. `web0_plugin` 的 README：C ABI 与 Rust SDK 的关系、快速上手（0309 的 `script/pluginNew.js`）、值与错误、异步、快速调用、回调与对象的能力边界、各平台插件产物的目标三元组、ABI 主版本与 `web0_plugin` 版本的对照表（0301）。
 3. 中文写在 `i18n/zh/README.md`，`README.mdt` 开头放徽章（未发 crates.io 前不放 crates.io 与 docs.rs 徽章），用 `${ ./片段.md }` 相对引用避免硬编码 `zh`；文档里的示例命令与真实脚本一致。
 4. 全仓按 `./skill/doc.md` 过一遍：代码注释、示例、文档三者同步；引用外部依赖用绝对链接。

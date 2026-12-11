@@ -22,7 +22,8 @@
 2. 内置精简项目模板 `./template/app/`：
    - `web0.nt`：带详细中文/英文注释的 NestedText 默认配置，默认 `link_mode: dylib`、`engine_preset: preset-standard`；
    - `ui/index.html` + `ui/main.js`：纯 JS（无 TS、无 `class`）、ESM 按需导入示例，开箱即带 `ui/.web0/` JSDoc 补全存根指引；
-   - `main.js`：应用根目录下的主脚本（1604 的入口），默认 `start` 指向它。它用默认注入的 `web0.window.open` 创建初始窗口，窗口参数取自 `web0.app.window_opt`（清单 `window` 块的只读副本，1603）；页面里不写配置就能用全局的 `web0`（1603）。
+   - `main.js`：应用根目录下的主脚本（1604 的入口），默认 `start` 指向它。它先 `import { allow } from 'web0:app'` 并调 `allow('app://localhost', ['*'])` 声明权限，再 `import { open } from 'web0:window'` 创建初始窗口，窗口参数直接写在 `open` 的参数里；页面同样用 `import` 拿内置模块（1603）。同一个模板在移动端 `import { load } from 'web0:app'`，用动态 `import('web0:window')` 是否成功判断平台。
+   - 模板的权限只写一行 `allow('app://localhost', ['*'])`，注释说明 `*` 是全部权限与插件，正式应用按需收窄；权限与窗口形态都写在这一个启动脚本里。
 3. 分层照 Tauri 的 CLI：一个 `enum Commands` 列出全部子命令，每个子命令一个文件，只管参数与打印；跨子命令共用的逻辑放 `helpers/`，对 cargo 的调用单独包一层（Tauri 叫 `interface/rust`），换构建后端时只改这一处。`web0 dev` 吸收 `web0-cdp` 的 `run`（1504）之后，也是这样一个子命令文件。
 4. 清晰报错与零静默降级：退出码常量化，参数冲突（如 iOS 启用 `jit` 或无签名证书做 `ipa`）在启动构建前第一时间拦截并打印原因。
 

@@ -102,8 +102,8 @@ std::optional<int> ContentMainDelegate::PreBrowserMain() {
     return exit_code;
   }
 
-  // The config of the process, for the browser process alone: the command
-  // line over the file of the config. What went wrong ends the client here,
+  // The config of the process, for the browser process alone: the entry and
+  // the switches of the command line. What went wrong ends the client here,
   // before a window is there to say it.
   Config config = LoadConfig(*base::CommandLine::ForCurrentProcess());
   if (!config.error.empty()) {

@@ -14,10 +14,12 @@
 2. 事件循环：iOS 的 UI 泵是 `MessagePumpCFRunLoop`（`message_pump.cc:205-210`，注释原话是 native runloop 必需），跑在调用 `ContentMain` 的线程，即 UIKit 主线程；0202 已定客户端拥有消息循环、不换泵。startup tasks 在 iOS 与 Android 一样异步推进（`browser_main_loop.cc:1008` 的 `IS_ANDROID||IS_IOS` 分支与 `:1021`），引擎 ready 语义沿用 1002 的二选一结论。
 3. 输入：文本输入走 1101 摘钩子后的 `UIView<UITextInput>` 路径，软键盘、中文输入法与选区手柄沿用 1101 的真机结论；多点触控经 RWHV 的手势链；`UIApplicationDidEnterBackgroundNotification` 时压内存并停合成，回前台恢复。
 4. 上屏：Graphite + Dawn Metal（0503），CAMetalLayer 承载；外接屏幕与缩放变化只验证不清退。
+5. 应用的入口是启动脚本（1601、1604）：清单 `start` 是 `.js` 时主脚本线程跑它，脚本调 `allow` 声明权限、调 `load(url)` 决定唯一的视图加载什么；`start` 是页面时直接加载它。移动端没有 `web0:window`，没有多窗口、移动、置顶与穿透，能力表里这些全为假。只有 `UIViewController` 里那一个视图，`load` 只是导航同一个 `WebContents`。
 
 ## 三、测试
 
 - 真机与模拟器各一遍：网页加载、惯性滚动帧率、软键盘中文输入、前后台切换不崩溃。
+- `start: "main.js"` 时脚本调 `load('app://localhost/index.html')` 后视图显示该页；`web0:window` 为 `undefined`。
 
 ## 四、相对参考路径
 

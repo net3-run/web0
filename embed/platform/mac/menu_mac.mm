@@ -97,7 +97,7 @@ NSMenu* WindowMenu() {
 
 void BuildMainMenu() {
   NSArray<NSMenu*>* menu_li = @[
-    AppMenu(base::SysUTF8ToNSString(GetConfig().name)), FileMenu(), EditMenu(),
+    AppMenu(base::SysUTF8ToNSString(ClientName())), FileMenu(), EditMenu(),
     ViewMenu(), WindowMenu()
   ];
   NSMenu* main = [[NSMenu alloc] initWithTitle:@""];

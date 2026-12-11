@@ -4,8 +4,5 @@ version: 0.1.0
 logo: asset/logo.svg
 ui_dir: ui
 start: index.html
-window:
-  width: 1280
-  height: 800
 plugin_li:
   - sysinfo

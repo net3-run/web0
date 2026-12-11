@@ -4,6 +4,7 @@
 #include "web0_plugin.h"
 
 static const web0_pl_tag_t ADD_TAG_LI[] = {WEB0_PL_TAG_U32, WEB0_PL_TAG_U32};
+static const char* const ADD_NAME_LI[] = {"lhs", "rhs"};
 
 static web0_pl_status_t add(web0_pl_env_t env,
                             const web0_pl_slot_t* arg_li,
@@ -20,7 +21,7 @@ static const web0_pl_fn_desc_t ADD = {
     WEB0_PL_ABI_VERSION, sizeof(web0_pl_fn_desc_t),
     "add",               ADD_TAG_LI,
     2,                   WEB0_PL_TAG_U32,
-    add};
+    add,                 ADD_NAME_LI};
 
 // The address of a static tells the type apart in the process.
 static const web0_pl_obj_desc_t POINT = {
@@ -53,13 +54,13 @@ WEB0_PL_EXPORT int web0_plugin_main(const web0_pl_host_t* host,
   // The fields the plugin needs of the host.
   if (host->struct_size < WEB0_PL_FIELD_END(web0_pl_host_t, add_obj))
     return WEB0_PL_ERR_ABI;
-  // The fields the host needs of the plugin.
-  if (size < WEB0_PL_FIELD_END(web0_pl_plugin_t, plugin_name))
+  // The fields the host needs of the plugin: the name, and the registration it
+  // calls. A table shorter than either is an ABI this plugin cannot answer.
+  if (size < WEB0_PL_FIELD_END(web0_pl_plugin_t, register_fn))
     return WEB0_PL_ERR_ABI;
   out->abi_version = WEB0_PL_ABI_VERSION;
   out->plugin_name = "cdemo";
-  if (size >= WEB0_PL_FIELD_END(web0_pl_plugin_t, register_fn))
-    out->register_fn = register_api;
+  out->register_fn = register_api;
   if (size >= WEB0_PL_FIELD_END(web0_pl_plugin_t, context_destroyed)) {
     out->context_created = created;
     out->context_destroyed = destroyed;

@@ -10,8 +10,6 @@ pub type Result<T> = StdResult<T, Error>;
 pub enum Error {
   #[error(transparent)]
   Nt(#[from] serde_nt::Error),
-  #[error(transparent)]
-  Json(#[from] sonic_rs::Error),
   #[error("unknown target {0:?}")]
   Target(Box<str>),
   #[error("unknown feature {0:?}")]

@@ -1,6 +1,6 @@
 use std::{iter, result::Result as StdResult};
 
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, de};
 use strum::EnumString;
 
 use crate::{
@@ -8,9 +8,6 @@ use crate::{
   error::{Error, Result},
   target::Target,
 };
-
-/// The scheme the pages import the plugins by.
-const SCHEME: &str = "web0";
 
 /// How a build gets the engine and the plugins.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, EnumString)]
@@ -31,28 +28,6 @@ impl<'de> Deserialize<'de> for LinkMode {
     let text = <&str>::deserialize(de)?;
     Self::try_from(text)
       .map_err(|_| de::Error::unknown_variant(text, &["dylib", "static", "rebuild"]))
-  }
-}
-
-/// The size and the look of the first window.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Window {
-  pub width: u32,
-  pub height: u32,
-  pub fullscreen: bool,
-  /// No title bar and no border, the page draws what it wants.
-  pub frameless: bool,
-}
-
-impl Default for Window {
-  fn default() -> Self {
-    Self {
-      width: 1024,
-      height: 768,
-      fullscreen: false,
-      frameless: false,
-    }
   }
 }
 
@@ -139,21 +114,6 @@ pub struct Ios {
   pub provisioning: String,
 }
 
-/// The app as the client reads it at run time: `client.json`, beside the
-/// executable. Every text borrows from the manifest, nothing is copied.
-#[derive(Debug, Serialize)]
-pub struct Client<'a> {
-  pub name: &'a str,
-  /// Where the pages are, the site of `app://`.
-  pub app: &'a str,
-  /// A page in `app`, or a URL.
-  pub start: &'a str,
-  pub plugin_li: &'a [String],
-  pub plugin_scheme: &'a str,
-  pub origin_li: &'a [String],
-  pub window: Window,
-}
-
 /// The manifest of an app, `web0.nt`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -210,13 +170,6 @@ pub struct Manifest {
   pub win_banner: String,
   #[serde(default)]
   pub plugin_li: Vec<String>,
-  #[serde(default = "scheme")]
-  pub plugin_scheme: String,
-  /// The origins allowed to import the plugins.
-  #[serde(default)]
-  pub origin_li: Vec<String>,
-  #[serde(default)]
-  pub window: Window,
   #[serde(default)]
   pub macos: Macos,
   #[serde(default)]
@@ -271,24 +224,6 @@ impl Manifest {
   pub fn build_key(&self, target: Target) -> Result<String> {
     build_key::build_key(&self.engine_ver, target, self.feature_li())
   }
-
-  /// What the client reads at run time.
-  pub fn client(&self) -> Client<'_> {
-    Client {
-      name: &self.name,
-      app: &self.ui_dir,
-      start: &self.start,
-      plugin_li: &self.plugin_li,
-      plugin_scheme: &self.plugin_scheme,
-      origin_li: &self.origin_li,
-      window: self.window,
-    }
-  }
-
-  /// `client.json` of the app.
-  pub fn client_json(&self) -> Result<String> {
-    Ok(sonic_rs::to_string_pretty(&self.client())?)
-  }
 }
 
 fn ui_dir() -> String {
@@ -296,7 +231,7 @@ fn ui_dir() -> String {
 }
 
 fn start() -> String {
-  "index.html".into()
+  "main.js".into()
 }
 
 fn preset() -> String {
@@ -309,8 +244,4 @@ fn logo() -> String {
 
 fn crop() -> [f32; 4] {
   [0.0, 0.0, 1.0, 1.0]
-}
-
-fn scheme() -> String {
-  SCHEME.into()
 }

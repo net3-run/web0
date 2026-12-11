@@ -93,7 +93,8 @@ pub fn perm_li() -> &'static [&'static str] {
   PERM_LI
 }
 
-/// A rule of the config before the engine compiles it.
+/// A rule as the client hands it over, before the engine compiles it. The
+/// startup script makes them with `allow` of `web0:app` (1602).
 #[derive(Debug)]
 pub struct Rule<'a> {
   /// The origin pattern: whose page the rule is about.
@@ -112,7 +113,7 @@ pub enum Ask<'a> {
 }
 
 impl<'a> Ask<'a> {
-  /// What a name of the config asks for. `plugin:` tells a module. The rest
+  /// What a name of a rule asks for. `plugin:` tells a module. The rest
   /// is a permission, whether the vocabulary has it or not: one it does not
   /// have is allowed by `*` alone.
   pub fn new(name: &'a str) -> Self {
@@ -123,7 +124,7 @@ impl<'a> Ask<'a> {
   }
 }
 
-/// The policy: the rules of the config, compiled once.
+/// The policy: the rules the client handed over, compiled once.
 #[derive(Debug)]
 pub struct Policy {
   rule_li: Vec<Compiled>,
@@ -139,6 +140,14 @@ impl Policy {
       .map(|(at, rule)| Compiled::new(rule).map_err(|why| Error { rule: at + 1, why }))
       .collect::<Result<_, _>>()?;
     Ok(Self { rule_li })
+  }
+
+  /// Whether a rule is about the page at `site`: a page of that origin may
+  /// enter an application window. The names of the rule say what the page
+  /// may do there; a rule with no name is a page with a window and nothing
+  /// more.
+  pub fn trusted(&self, site: Site<'_>) -> bool {
+    self.rule_li.iter().any(|rule| rule.origin.matches(site))
   }
 
   /// Whether the page at `site` gets what it asks for: some rule is about
@@ -187,7 +196,7 @@ enum Allow {
 }
 
 impl Allow {
-  /// What a name of the config allows. A name that is neither in the
+  /// What a name of a rule allows. A name that is neither in the
   /// vocabulary nor a module is the error.
   fn new(name: &str) -> Result<Self, Why> {
     if name == ANY {

@@ -2,6 +2,11 @@
 #define WEB0_CLIENT_RENDERER_CLIENT_H_
 
 #include "content/public/renderer/content_renderer_client.h"
+#include "v8/include/v8-forward.h"
+
+namespace content {
+class RenderFrame;
+}  // namespace content
 
 namespace web0 {
 
@@ -12,6 +17,9 @@ class RendererClient : public content::ContentRendererClient {
  public:
   // content::ContentRendererClient:
   void RenderThreadStarted() override;
+  void RenderFrameCreated(content::RenderFrame* render_frame) override;
+  void DidInitializeWorkerContextOnWorkerThread(
+      v8::Local<v8::Context> context) override;
 };
 
 }  // namespace web0

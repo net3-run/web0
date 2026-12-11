@@ -1,0 +1,9 @@
+[package]
+name = "web0_cap"
+homepage = "https://atomgit.com/net3/web0/blob/main/embed/rust/cap/README.md"
+description = "The capability vocabulary of web0: the small closed set of names a window or a caller may hold"
+keywords = ["webview", "chromium", "capability", "permission", "web0"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true

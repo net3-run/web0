@@ -1,5 +1,5 @@
-//! `web0.nt` of an app: the fields a manifest may leave out, the errors the
-//! targets and the crop raise, and the `client.json` the client reads.
+//! `web0.nt` of an app: the fields a manifest may leave out, and the errors
+//! the targets and the crop raise.
 
 use std::fs;
 
@@ -41,13 +41,6 @@ icon_trim: yes
 plugin_li:
   - window
   - tray
-origin_li:
-  - app://localhost
-plugin_scheme: web0
-window:
-  width: 1280
-  height: 800
-  frameless: yes
 macos:
   category: public.app-category.productivity
   min_os: 14.0
@@ -70,14 +63,11 @@ fn full() -> Manifest {
 fn the_fields_a_manifest_leaves_out_take_the_defaults() {
   let app = minimal();
   assert_eq!(app.ui_dir, "ui");
-  assert_eq!(app.start, "index.html");
+  assert_eq!(app.start, "main.js");
   assert_eq!(app.link_mode, LinkMode::Dylib);
   assert_eq!(app.engine_preset, "preset-standard");
-  assert_eq!(app.plugin_scheme, "web0");
   assert_eq!(app.icon_crop, [0.0, 0.0, 1.0, 1.0]);
   assert!(!app.icon_trim);
-  assert_eq!(app.window.width, 1024);
-  assert!(!app.window.fullscreen);
   assert_eq!(app.macos.min_os, "13.0");
   assert_eq!(app.linux.category, "Utility");
   assert_eq!(app.android.min_sdk, 29);
@@ -96,11 +86,17 @@ fn a_manifest_reads_every_field_it_names() {
   assert_eq!(app.feature_li, ["webgl", "svg"]);
   assert_eq!(app.icon_bg, "1a73e8");
   assert!(app.icon_trim);
-  assert_eq!(app.window.width, 1280);
-  assert!(app.window.frameless);
   assert_eq!(app.macos.category, "public.app-category.productivity");
   assert_eq!(app.android.min_sdk, 31);
   assert_eq!(app.ios.team, "TEAM123");
+}
+
+#[test]
+fn the_keys_the_config_lost_are_not_keys_of_the_manifest() {
+  for key in ["origin_li", "plugin_scheme", "policy", "new_window"] {
+    let text = format!("name: demo\nid: org.example.demo\nversion: 1.0.0\n{key}: x\n");
+    assert!(Manifest::parse(&text).is_err(), "{key}");
+  }
 }
 
 #[test]
@@ -171,31 +167,12 @@ fn the_third_link_mode_is_rebuild() {
 }
 
 #[test]
-fn the_client_json_carries_what_the_client_reads() {
-  let text = full().client_json().expect("json");
-  let json: sonic_rs::Value = sonic_rs::from_str(&text).expect("json reads back");
-  assert_eq!(json["name"], "demo");
-  assert_eq!(json["app"], "web");
-  assert_eq!(json["start"], "main.html");
-  assert_eq!(json["plugin_scheme"], "web0");
-  assert_eq!(json["plugin_li"][1], "tray");
-  assert_eq!(json["origin_li"][0], "app://localhost");
-  assert_eq!(json["window"]["width"], 1280);
-  // What the build needs is not what the client needs.
-  let text = text.as_str();
-  assert!(!text.contains("engine_ver"));
-  assert!(!text.contains("icon_crop"));
-  assert!(!text.contains("min_sdk"));
-}
-
-#[test]
 fn the_reference_app_passes_the_checker_on_every_target() {
   // `app/sysinfo` writes the necessary only: what it leaves out is a default.
   let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../app/sysinfo/web0.nt");
   let text = fs::read_to_string(path).expect("the manifest of the demo");
   let app = Manifest::parse(&text).expect("it parses");
   assert_eq!(app.plugin_li, ["sysinfo"]);
-  assert_eq!((app.window.width, app.window.height), (1280, 800));
   assert_eq!(app.logo, "asset/logo.svg");
   for target in TargetSet::ALL.iter() {
     app

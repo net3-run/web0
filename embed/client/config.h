@@ -18,49 +18,44 @@ class CommandLine;
 namespace web0 {
 
 // The switches of the client. The rest of the command line goes to //content.
-inline constexpr char kSwitchConfig[] = "config";
 inline constexpr char kSwitchFrameless[] = "frameless";
 inline constexpr char kSwitchFullscreen[] = "fullscreen";
 inline constexpr char kSwitchTest[] = "test";
 inline constexpr char kSwitchWindowSize[] = "window-size";
 
-// The file of the config beside the executable, read where no switch names
-// one.
-inline constexpr base::FilePath::CharType kConfigName[] =
-    FILE_PATH_LITERAL("client.json");
-
-// What the client runs, and how.
+// What the client runs, and how. There is no file of the config: the entry is
+// a startup script, and its directory is the site of `app://localhost/`. What
+// the script sets at run time — the name, the plugin modules, the permissions, the
+// windows — is 1602, 1603 and 1606.
 struct Config {
-  // What went wrong with the file of the config: the client opens nothing
-  // and says it. Empty when all is well.
+  // What went wrong with the entry. The client opens nothing and says it.
   std::string error;
-  // The page or the URL of every window to open.
-  std::vector<GURL> start_li;
-  // The name of the client: in the User-Agent, in the title of a window until
-  // its page has one, and in the menus. `web0` where nothing names it.
+  // The startup script: an `app://localhost/` URL. The host runtime runs it;
+  // every window is one it opens (1601, 1603).
+  GURL start_script;
+  // The arguments after the entry, for the startup script (1606).
+  std::vector<std::string> arg_li;
+  // The name of the client until the startup script names it: in the
+  // User-Agent, in the title of a window until its page has one, and in the
+  // menus. `web0` where nothing names it.
   std::string name = "web0";
-  // The site of `app://localhost/` (0205), where the config names a directory
-  // of pages. Nothing where it names none: then the scheme serves nothing.
+  // The directory of the entry: the site of `app://` and where a plugin path
+  // starts.
+  base::FilePath dir;
+  // The site of `app://localhost/` (0205): the directory of the startup
+  // script. Its `entry_dir` is where relative plugin paths start.
   std::unique_ptr<Site> site;
-  // How the windows come up.
+  base::FilePath entry_dir;
+  // The defaults `open` of `web0:window` begins from: the command line switches
+  // over the built-in values.
   NativeWindowOptions window;
-  // A page asking for a new window gets one.
-  bool new_window = true;
-  // The rules of the policy as the config writes them (0206): whose page
-  // may use a permission or import a module.
-  std::vector<PolicyRule> policy_rule_li;
-  // The same rules, compiled once by the engine at the end of the load. With
-  // no rule it allows nothing. Nothing where the config is wrong.
-  std::unique_ptr<Policy> policy;
+  // The policy of the process is not here: the rules the startup script
+  // declares with `allow` of `web0:app` (1602) live behind the functions
+  // below, so that every thread reads the same snapshot.
   // The test mode: what a page logs goes to the standard output, and a
   // window out of sight is not throttled. The scripts of the tests read the
   // pages that way.
   bool test = false;
-  // The plugins to load, the scheme the pages import them by, and the
-  // origins allowed to (0302). Read here, used from that card on.
-  std::vector<std::string> plugin_li;
-  std::string plugin_scheme = "web0";
-  std::vector<std::string> origin_li;
 };
 
 // The command line as the process got it, switches and arguments in their
@@ -69,15 +64,49 @@ struct Config {
 // stood right after a switch.
 void SetArgv(int argc, const char* const* argv);
 
-// The config of the command line over the one of its file: the one the
-// switch names, else `client.json` beside the executable where there is one.
-// `error` says what went wrong; the rest is not to be read then.
+// The config of the command line. The first argument is the entry, a startup
+// script whose directory is the site. With no argument the entry is `main.js`
+// in the working directory, else beside the executable. The arguments after
+// the entry go to it. `error` says what went wrong; the rest is not to be read
+// then.
 Config LoadConfig(const base::CommandLine& command_line);
 
 // The config of the process: the one of the startup, set once before
 // anything of the client runs.
 void SetConfig(Config config);
 const Config& GetConfig();
+
+// The rules the startup script added, compiled once and read from every
+// thread. A snapshot is what a permission or an import checks.
+std::shared_ptr<const Policy> PolicySnapshot();
+// Adds a rule of `web0:app`'s `allow` and compiles the whole table again.
+// False where the origin or a name is wrong, or where the first window is
+// already there; `error` says why.
+bool AddPolicyRule(const std::string& origin,
+                   const std::vector<std::string>& allow_li,
+                   std::string* error);
+
+// The name of the client, as the User-Agent, the menus and a window title
+// without a page title read it: `name` of `web0:app` sets it from the host thread,
+// so it lives behind a lock.
+std::string ClientName();
+void SetClientName(std::string name);
+
+// The directory of the startup script, as UTF-8: the root of the site and
+// what `app_dir` of `web0:app` answers (1603). Empty where the config loaded
+// no site.
+std::string AppDir();
+// The directory of the executable, as UTF-8: what `exe_dir` of `web0:app`
+// answers. Empty where the path service cannot name it.
+std::string ExeDir();
+// The version of the client, as the user agent writes it: `version` of
+// `web0:app`.
+std::string ClientVersion();
+
+// Whether a window has been made. `name` of `web0:app` is for before it: after
+// the first window the name is what the pages and the menus already show.
+bool HasWindow();
+void MarkWindowCreated();
 
 }  // namespace web0
 

@@ -36,10 +36,14 @@
 #include "third_party/blink/public/mojom/input/pointer_lock_result.mojom.h"
 #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
+#include "third_party/skia/include/core/SkColor.h"
+#include "ui/base/mojom/window_show_state.mojom.h"
 #include "ui/base/page_transition_types.h"
 #include "url/origin.h"
 #include "web0/client/config.h"
 #include "web0/client/policy.h"
+#include "web0/client/security.h"
+#include "web0/client/window_mgr.h"
 #include "web0/platform/native_window.h"
 #include "web0/web0_buildflags.h"
 
@@ -136,39 +140,64 @@ void LoadErrorPage(base::WeakPtr<content::WebContents> contents,
 }  // namespace
 
 // static
-std::unique_ptr<Window> Window::Create(content::BrowserContext* profile,
-                                       const GURL& url,
+std::unique_ptr<Window> Window::Create(WindowManager* manager,
+                                       int64_t id,
+                                       WindowTrust trust,
+                                       CapSet cap,
+                                       content::BrowserContext* profile,
                                        const NativeWindowOptions& opt,
-                                       Observer* observer) {
+                                       NavPolicy nav) {
   content::WebContents::CreateParams create(profile);
-  std::unique_ptr<Window> window = base::WrapUnique(
-      new Window(content::WebContents::Create(create), opt, observer));
-  if (!url.is_empty()) {
-    content::NavigationController::LoadURLParams load(url);
-    load.transition_type = ui::PAGE_TRANSITION_TYPED;
-    window->contents_->GetController().LoadURLWithParams(load);
+  return base::WrapUnique(
+      new Window(manager, id, trust, cap, content::WebContents::Create(create),
+                 opt, nav));
+}
+
+void Window::LoadUrl(const GURL& url) {
+  if (url.is_empty()) {
+    return;
   }
-  return window;
+  content::NavigationController::LoadURLParams load(url);
+  load.transition_type = ui::PAGE_TRANSITION_TYPED;
+  contents_->GetController().LoadURLWithParams(load);
 }
 
 // static
 std::unique_ptr<Window> Window::Adopt(
+    WindowManager* manager,
+    int64_t id,
+    WindowTrust trust,
+    CapSet cap,
     std::unique_ptr<content::WebContents> contents,
     const NativeWindowOptions& opt,
-    Observer* observer) {
-  return base::WrapUnique(new Window(std::move(contents), opt, observer));
+    NavPolicy nav) {
+  return base::WrapUnique(new Window(manager, id, trust, cap,
+                                     std::move(contents), opt, nav));
 }
 
-Window::Window(std::unique_ptr<content::WebContents> contents,
+Window::Window(WindowManager* manager,
+               int64_t id,
+               WindowTrust trust,
+               CapSet cap,
+               std::unique_ptr<content::WebContents> contents,
                const NativeWindowOptions& opt,
-               Observer* observer)
+               NavPolicy nav)
     : WebContentsObserver(contents.get()),
       contents_(std::move(contents)),
-      observer_(observer) {
+      manager_(manager),
+      id_(id),
+      trust_(trust),
+      cap_(cap),
+      nav_(nav),
+      on_top_(opt.on_top) {
   contents_->SetDelegate(this);
+  // A transparent window shows the desktop where the page paints nothing.
+  if (opt.transparent) {
+    contents_->SetPageBaseBackgroundColor(SK_ColorTRANSPARENT);
+  }
   // The name of the client is the title until the page has one.
   native_ = NativeWindow::Create(contents_->GetNativeView(), opt,
-                                 base::UTF8ToUTF16(GetConfig().name), this);
+                                 base::UTF8ToUTF16(ClientName()), this);
 }
 
 Window::~Window() {
@@ -185,7 +214,8 @@ Window::~Window() {
 
 void Window::Close() {
   // WindowClosed() follows from inside, under the call of the native close.
-  // The owner drops this window on a later turn of the loop, not under it.
+  // The manager drops this window on a later turn of the loop, not under it.
+  closing_ = true;
   native_->Close();
 }
 
@@ -195,11 +225,202 @@ void Window::SetFullscreen(bool fullscreen) {
   }
   is_fullscreen_ = fullscreen;
   native_->SetFullscreen(fullscreen);
-  // The page hears what the screen is now, as in content_shell.
-  contents_->GetPrimaryMainFrame()
-      ->GetRenderViewHost()
-      ->GetWidget()
-      ->SynchronizeVisualProperties();
+  // The page hears what the screen is now, as in content_shell. A frame that
+  // is gone has nothing to tell: the window server still holds the shape.
+  content::RenderFrameHost* frame = contents_->GetPrimaryMainFrame();
+  if (!frame) {
+    return;
+  }
+  content::RenderViewHost* view = frame->GetRenderViewHost();
+  if (!view) {
+    return;
+  }
+  content::RenderWidgetHost* widget = view->GetWidget();
+  if (widget) {
+    widget->SynchronizeVisualProperties();
+  }
+}
+
+void Window::MoveTo(const gfx::Point& origin) {
+  native_->MoveTo(origin);
+}
+
+void Window::SetContentBounds(const gfx::Rect& bounds) {
+  native_->SetContentBoundsInScreen(bounds);
+}
+
+void Window::Show() {
+  native_->Show();
+}
+
+void Window::Hide() {
+  native_->Hide();
+}
+
+void Window::SetShape(uint32_t shape, uint32_t shape_have) {
+  const auto wrote = [shape_have](uint32_t bit) {
+    return (shape_have & bit) != 0;
+  };
+  const auto set = [shape](uint32_t bit) { return (shape & bit) != 0; };
+  // The decoration has two spellings: frameless, and its opposite. The one
+  // the caller wrote last wins, so decorated is applied after frameless.
+  if (wrote(WEB0_PL_SHAPE_FRAMELESS)) {
+    native_->SetDecorated(!set(WEB0_PL_SHAPE_FRAMELESS));
+  }
+  if (wrote(WEB0_PL_SHAPE_DECORATED)) {
+    native_->SetDecorated(set(WEB0_PL_SHAPE_DECORATED));
+  }
+  if (wrote(WEB0_PL_SHAPE_TRANSPARENT)) {
+    // The page paints on what the window shows through: the base background
+    // of the page follows the shape, and the renderer lays it out again.
+    const bool transparent = set(WEB0_PL_SHAPE_TRANSPARENT);
+    native_->SetTransparent(transparent);
+    contents_->SetPageBaseBackgroundColor(transparent
+                                              ? std::optional<SkColor>(
+                                                    SK_ColorTRANSPARENT)
+                                              : std::nullopt);
+    if (content::RenderFrameHost* frame = contents_->GetPrimaryMainFrame()) {
+      if (content::RenderViewHost* view = frame->GetRenderViewHost()) {
+        if (content::RenderWidgetHost* widget = view->GetWidget()) {
+          widget->SynchronizeVisualProperties();
+        }
+      }
+    }
+  }
+  if (wrote(WEB0_PL_SHAPE_ON_TOP)) {
+    on_top_ = set(WEB0_PL_SHAPE_ON_TOP);
+    native_->SetOnTop(on_top_);
+  }
+  if (wrote(WEB0_PL_SHAPE_RESIZABLE)) {
+    native_->SetResizable(set(WEB0_PL_SHAPE_RESIZABLE));
+  }
+  if (wrote(WEB0_PL_SHAPE_ACCEPT_EVENTS)) {
+    native_->SetAcceptEvents(set(WEB0_PL_SHAPE_ACCEPT_EVENTS));
+  }
+  if (wrote(WEB0_PL_SHAPE_FORWARD_MOUSE)) {
+    native_->SetForwardMouse(set(WEB0_PL_SHAPE_FORWARD_MOUSE));
+  }
+  if (wrote(WEB0_PL_SHAPE_FULLSCREEN)) {
+    SetFullscreen(set(WEB0_PL_SHAPE_FULLSCREEN));
+  }
+}
+
+void Window::Focus() {
+  native_->Focus();
+}
+
+void Window::Minimize() {
+  native_->Minimize();
+}
+
+void Window::Maximize() {
+  native_->Maximize();
+}
+
+void Window::Restore() {
+  native_->Restore();
+}
+
+void Window::SetTitle(const std::u16string& title) {
+  native_->SetTitle(title);
+}
+
+void Window::SetFrame(uint64_t token_hi, uint64_t token_lo) {
+  has_frame_ = true;
+  frame_hi_ = token_hi;
+  frame_lo_ = token_lo;
+}
+
+bool Window::StartDrag() {
+  native_->StartDrag();
+  return true;
+}
+
+void Window::SetIgnoreMouse(bool ignore, bool forward) {
+  native_->SetIgnoreMouse(ignore, forward);
+}
+
+gfx::Rect Window::content_bounds() const {
+  return native_->GetContentBoundsInScreen();
+}
+
+NativeWindowState Window::state() const {
+  return native_->GetState();
+}
+
+bool Window::is_focused() const {
+  return native_->IsFocused();
+}
+
+void Window::SetContentsBounds(content::WebContents* /* source */,
+                               const gfx::Rect& bounds) {
+  // The Window Management API and `window.moveTo`/`resizeTo` come here
+  // without asking `CanUseWindowingControls`: the capability is checked
+  // again, and the size is kept in the range of a window, so that a page
+  // cannot send its window off the screen or make it unbounded (1602).
+  static const std::optional<CapSet> kWrite = CapOfName("win:write");
+  if (trust_ != WindowTrust::kApp || !kWrite || !HasCap(cap_, *kWrite)) {
+    return;
+  }
+  content::RenderFrameHost* frame = contents_->GetPrimaryMainFrame();
+  if (!frame || !IsTrustedOrigin(frame->GetLastCommittedOrigin())) {
+    return;
+  }
+  gfx::Rect clamped = bounds;
+  clamped.set_width(
+      std::clamp(clamped.width(), kWindowMinWidth, kWindowMaxWidth));
+  clamped.set_height(
+      std::clamp(clamped.height(), kWindowMinHeight, kWindowMaxHeight));
+  native_->SetContentBoundsInScreen(clamped);
+}
+
+std::optional<gfx::Rect> Window::GetWindowBoundsInScreen() {
+  return native_->GetWindowBoundsInScreen();
+}
+
+ui::mojom::WindowShowState Window::GetWindowShowState() const {
+  switch (native_->GetState()) {
+    case NativeWindowState::kNormal:
+      return ui::mojom::WindowShowState::kNormal;
+    case NativeWindowState::kMinimized:
+      return ui::mojom::WindowShowState::kMinimized;
+    case NativeWindowState::kMaximized:
+      return ui::mojom::WindowShowState::kMaximized;
+    case NativeWindowState::kFullscreen:
+      return ui::mojom::WindowShowState::kFullscreen;
+  }
+}
+
+bool Window::GetIsAlwaysOnTopPopup() {
+  return on_top_;
+}
+
+bool Window::CanUseWindowingControls(
+    content::RenderFrameHost* requesting_frame) {
+  // The page of an application window may move and size its own window as
+  // far as `win:write` reaches; the page of a web window has no window
+  // capability at all (1602). Only the top document of a trusted origin
+  // speaks for the window; a frame inside it does not.
+  static const std::optional<CapSet> kWrite = CapOfName("win:write");
+  return trust_ == WindowTrust::kApp && kWrite && HasCap(cap_, *kWrite) &&
+         requesting_frame && requesting_frame == contents_->GetPrimaryMainFrame() &&
+         IsTrustedOrigin(requesting_frame->GetLastCommittedOrigin());
+}
+
+void Window::MinimizeFromWebAPI() {
+  native_->Minimize();
+}
+
+void Window::MaximizeFromWebAPI() {
+  native_->Maximize();
+}
+
+void Window::RestoreFromWebAPI() {
+  native_->Restore();
+}
+
+void Window::SetResizableFromWebAPI(bool resizable) {
+  native_->SetResizable(resizable);
 }
 
 content::WebContents* Window::AddNewContents(
@@ -210,10 +431,12 @@ content::WebContents* Window::AddNewContents(
     const blink::mojom::WindowFeatures& feature,
     bool /* user_gesture */,
     bool* /* was_blocked */) {
-  // The page goes in a window of its own, as large as it asked to be: a side
-  // it did not name is the one of the config, as //content takes 0 for a
-  // side not named. Whatever the config, it has a title bar (a page draws
-  // nothing around a window it asked for) and is not fullscreen.
+  // A page's own window.open does not get here: IsWebContentsCreationOverridden
+  // says //content makes none. What does get here is a WebContents //content
+  // made for another reason (view-source); it goes in a window of its own, as
+  // large as it asked to be: a side it did not name is the one of the config,
+  // as //content takes 0 for a side not named. Whatever the config, it has a
+  // title bar and is not fullscreen.
   // `was_blocked` is null where the page keeps its opener, and is left alone
   // where nothing is blocked.
   NativeWindowOptions opt = GetConfig().window;
@@ -230,11 +453,11 @@ content::WebContents* Window::AddNewContents(
   }
   opt.frameless = false;
   opt.fullscreen = false;
-  std::unique_ptr<Window> window =
-      Window::Adopt(std::move(new_contents), opt, observer_);
-  content::WebContents* contents = window->contents_.get();
-  observer_->WindowOpened(std::move(window));
-  return contents;
+  // A window a page made is a web window: the manager makes it ordinary
+  // whatever it asked for (1301).
+  Window* window =
+      manager_->Adopt(std::move(new_contents), opt, WindowTrust::kWeb);
+  return window ? window->web_contents() : nullptr;
 }
 
 bool Window::IsWebContentsCreationOverridden(
@@ -244,9 +467,38 @@ bool Window::IsWebContentsCreationOverridden(
     const GURL& /* opener_url */,
     const std::string& /* frame_name */,
     const GURL& /* target_url */) {
-  // The config says no window from a page: //content makes none, and the
-  // page gets null from window.open().
-  return !GetConfig().new_window;
+  // A page never opens a window itself: //content makes none, and the page
+  // gets null from window.open(). 1602 adds the routing rules, and a
+  // startup script a window of its own through `new_window`.
+  return true;
+}
+
+content::WebContents* Window::CreateCustomWebContents(
+    content::RenderFrameHost* /* opener */,
+    content::SiteInstance* /* source_site_instance */,
+    bool /* is_new_browsing_instance */,
+    const GURL& /* opener_url */,
+    const std::string& /* frame_name */,
+    const GURL& target_url,
+    ui::mojom::WindowOpenDisposition /* disposition */,
+    const blink::mojom::WindowFeatures& /* feature */,
+    const content::StoragePartitionConfig& /* partition_config */,
+    content::SessionStorageNamespaceHandle* /* session_storage_namespace */) {
+  // The one place where the window a page asked for is turned down. A page
+  // of the web goes to the browser of the system; anything else is refused.
+  // The startup script may take the decision over when it listens for
+  // `new_window` (1604).
+  if (target_url.SchemeIsHTTPOrHTTPS()) {
+    LOG(INFO) << "web0: " << target_url.possibly_invalid_spec()
+              << " goes to the browser of the system";
+    if (!OpenInSystemBrowser(target_url)) {
+      LOG(WARNING) << "web0: the system browser did not take "
+                   << target_url.possibly_invalid_spec();
+    }
+  } else {
+    LOG(INFO) << "web0: no window for " << target_url.possibly_invalid_spec();
+  }
+  return nullptr;
 }
 
 void Window::CloseContents(content::WebContents* /* source */) {
@@ -408,8 +660,19 @@ void Window::RequestPointerLock(content::WebContents* web_contents,
 }
 
 void Window::EnterFullscreenModeForTab(
-    content::RenderFrameHost* /* requesting_frame */,
+    content::RenderFrameHost* requesting_frame,
     const blink::mojom::FullscreenOptions& /* opt */) {
+  // Fullscreen is a shape, and the page asks for it outside the shapes of
+  // `open` and `shapeSet`: the same rule holds here. A web window never goes
+  // fullscreen, and a frame inside the page cannot ask for it (1602).
+  static const std::optional<CapSet> kShape = CapOfName("win:shape");
+  if (trust_ != WindowTrust::kApp || !kShape || !HasCap(cap_, *kShape) ||
+      !requesting_frame ||
+      requesting_frame != contents_->GetPrimaryMainFrame() ||
+      !IsTrustedOrigin(requesting_frame->GetLastCommittedOrigin())) {
+    LOG(WARNING) << "web0: the page may not put its window fullscreen";
+    return;
+  }
   SetFullscreen(true);
 }
 
@@ -426,11 +689,37 @@ bool Window::IsFullscreenForTabOrPending(
 void Window::TitleWasSet(content::NavigationEntry* entry) {
   // The title of the page, and the name of the client where it has none.
   const std::u16string title = entry ? entry->GetTitle() : std::u16string();
-  native_->SetTitle(title.empty() ? base::UTF8ToUTF16(GetConfig().name)
+  native_->SetTitle(title.empty() ? base::UTF8ToUTF16(ClientName())
                                   : title);
 }
 
+void Window::ReadyToCommitNavigation(content::NavigationHandle* navigation) {
+  // The main frame that is about to commit names this window to the plugin
+  // calls of its page (1302), and the grant of the window goes with it before
+  // the renderer can run a script of the document (1603). Registering it
+  // earlier would name a document that is not there; later is a race with the
+  // first import.
+  if (!navigation->IsInPrimaryMainFrame()) {
+    return;
+  }
+  content::RenderFrameHost* frame = navigation->GetRenderFrameHost();
+  if (!frame) {
+    return;
+  }
+  const blink::LocalFrameToken token = frame->GetFrameToken();
+  manager_->OnMainFrameReadyToCommit(
+      this, token.value().GetHighForSerialization(),
+      token.value().GetLowForSerialization(),
+      url::Origin::Create(navigation->GetURL()));
+}
+
 void Window::DidFinishNavigation(content::NavigationHandle* navigation) {
+  // The old document is gone once the main frame commits: its token and grant
+  // go, and the token of the document that is there now is published again.
+  // A restore from the back/forward cache comes here too (1603).
+  if (navigation->IsInPrimaryMainFrame() && navigation->HasCommitted()) {
+    manager_->OnMainFrameCommitted(this);
+  }
   // A load that did not come: the page says so, with the link to try it
   // again. Over the blank page //content puts in the place of a load that
   // failed, else beside the page that was there. A load given up on purpose
@@ -444,11 +733,13 @@ void Window::DidFinishNavigation(content::NavigationHandle* navigation) {
   const GURL url = navigation->GetURL();
   LOG(WARNING) << "web0: " << url.possibly_invalid_spec()
                << " did not load: " << net::ErrorToString(error_code);
+  // The page the client shows in its place has no origin: the navigation
+  // policy lets it through by this mark, and by nothing else (1602).
+  error_page_ = ErrorPage(url, net::ErrorToString(error_code) + ": " +
+                                   net::ErrorToShortString(error_code));
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE,
-      base::BindOnce(&LoadErrorPage, contents_->GetWeakPtr(),
-                     ErrorPage(url, net::ErrorToString(error_code) + ": " +
-                                        net::ErrorToShortString(error_code)),
+      base::BindOnce(&LoadErrorPage, contents_->GetWeakPtr(), error_page_,
                      navigation->HasCommitted()));
 }
 
@@ -464,14 +755,13 @@ void Window::PrimaryMainFrameRenderProcessGone(base::TerminationStatus status) {
   const GURL url = contents_->GetLastCommittedURL();
   LOG(WARNING) << "web0: the renderer of " << url.possibly_invalid_spec()
                << " is gone, status " << static_cast<int>(status);
+  error_page_ = ErrorPage(url, "The renderer of the page is gone (status " +
+                                   base::NumberToString(
+                                       static_cast<int>(status)) +
+                                   ").");
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE,
-      base::BindOnce(
-          &LoadErrorPage, contents_->GetWeakPtr(),
-          ErrorPage(url, "The renderer of the page is gone (status " +
-                             base::NumberToString(static_cast<int>(status)) +
-                             ")."),
-          false));
+      FROM_HERE, base::BindOnce(&LoadErrorPage, contents_->GetWeakPtr(),
+                                error_page_, false));
 }
 
 void Window::OnDidAddMessageToConsole(
@@ -492,7 +782,9 @@ void Window::OnDidAddMessageToConsole(
 }
 
 void Window::WindowClosed() {
-  observer_->WindowClosed(this);
+  // The window server has closed the window, and the manager lets it go on a
+  // later turn of the loop: not under the call that closed it.
+  manager_->OnWindowClosed(this);
 }
 
 void Window::WindowLeftFullscreen() {
@@ -529,6 +821,15 @@ void Window::ZoomAsked(int step) {
     content::HostZoomMap::SetZoomLevel(contents_.get(),
                                        blink::ZoomFactorToZoomLevel(*next));
   }
+}
+
+void Window::WindowEvent(NativeWindowEvent event) {
+  // The native window reports the focus of the first window from inside its
+  // constructor, before this one has it: there is nothing to tell yet.
+  if (!native_) {
+    return;
+  }
+  manager_->OnWindowEvent(this, event);
 }
 
 }  // namespace web0

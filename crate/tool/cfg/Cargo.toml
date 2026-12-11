@@ -16,9 +16,11 @@ serde = { version = "1.0.229", default-features = false, features = [
 ] }
 serde_nt = "0.2.2"
 sha2 = { version = "0.11.3", default-features = false }
-sonic-rs = "0.5.12"
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.21"
+
+[dev-dependencies]
+sonic-rs = "0.5.12"
 
 # The vector test reads the repository, not the package.
 [package.metadata.notice]

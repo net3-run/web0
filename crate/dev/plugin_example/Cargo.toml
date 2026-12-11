@@ -1,0 +1,14 @@
+[package]
+name = "web0_plugin_example"
+description = "The example plugin of web0: the fixture of the SDK and of the V8 host test (0309, 0310)"
+keywords = ["webview", "chromium", "plugin", "example", "web0"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+web0_plugin = { path = "../../sdk/plugin" }

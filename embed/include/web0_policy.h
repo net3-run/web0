@@ -34,7 +34,8 @@ typedef struct {
   size_t len;
 } web0_policy_text_t;
 
-// One rule as the config has it.
+// One rule as the client hands it over: the startup script makes them with
+// `allow` of `web0:app` (1602).
 typedef struct {
   // The origin pattern. Null is a wrong rule, as one that is not a pattern.
   const char* origin;
@@ -71,11 +72,16 @@ web0_policy_t* web0_policy_new(const web0_policy_rule_t* rule_li,
 void web0_policy_free(web0_policy_t* policy);
 
 // Whether the policy lets the page at `site` have what `name` names, as the
-// config writes it: a permission, or `plugin:<module>`. False where anything
+// a rule writes it: a permission, or `plugin:<module>`. False where anything
 // is missing or wrong.
 bool web0_policy_allows(const web0_policy_t* policy,
                         const web0_policy_site_t* site,
                         web0_policy_text_t name);
+
+// Whether a rule of the policy is about the page at `site`: the page may
+// enter an application window. False where anything is missing or wrong.
+bool web0_policy_trusted(const web0_policy_t* policy,
+                         const web0_policy_site_t* site);
 
 #ifdef __cplusplus
 }

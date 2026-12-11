@@ -121,7 +121,13 @@ pub unsafe extern "C" fn web0_policy_new(
   error: *mut c_char,
   error_len: usize,
 ) -> *mut Handle {
-  let rule_in_li: &[RuleIn] = if rule_count == 0 || rule_li.is_null() {
+  // A count with no list is a caller bug, not an empty policy: an empty
+  // policy denies everything, which would hide the bug.
+  if rule_count != 0 && rule_li.is_null() {
+    unsafe { put_error(error, error_len, "the rules are missing") };
+    return null_mut();
+  }
+  let rule_in_li: &[RuleIn] = if rule_count == 0 {
     &[]
   } else {
     unsafe { from_raw_parts(rule_li, rule_count) }
@@ -182,6 +188,34 @@ pub unsafe extern "C" fn web0_policy_free(policy: *mut Handle) {
   if !policy.is_null() {
     drop(unsafe { Box::from_raw(policy) });
   }
+}
+
+/// Whether a rule of the policy is about the page at `site`: the page may
+/// enter an application window. False where anything is missing or wrong.
+///
+/// # Safety
+///
+/// `policy` and `site` are null, or what the caller keeps alive for the call,
+/// with the bytes their spans name.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web0_policy_trusted(policy: *const Handle, site: *const SiteIn) -> bool {
+  if policy.is_null() || site.is_null() {
+    return false;
+  }
+  let site_in = unsafe { &*site };
+  let (Some(scheme), Some(host)) = (unsafe { text_of(site_in.scheme) }, unsafe {
+    text_of(site_in.host)
+  }) else {
+    return false;
+  };
+  let site = Site {
+    scheme,
+    host,
+    port: (site_in.port != 0).then_some(site_in.port),
+    opaque: site_in.opaque,
+    fenced: site_in.fenced,
+  };
+  unsafe { &*policy }.policy.trusted(site)
 }
 
 /// Whether the policy lets the page at `site` have what `name` names, as the

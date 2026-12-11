@@ -4,6 +4,7 @@
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/resource/resource_bundle.h"
 #include "web0/client/site.h"
+#include "web0/plugin/plugin_host.h"
 
 namespace web0 {
 
@@ -23,6 +24,13 @@ void ContentClient::AddAdditionalSchemes(Schemes* schemes) {
   schemes->standard_schemes.push_back(kAppScheme);
   schemes->secure_schemes.push_back(kAppScheme);
   schemes->service_worker_schemes.push_back(kAppScheme);
+
+  // The plugin modules (0302): a standard scheme of the process, so
+  // that `web0:<name>` has an origin and a fetch; secure and CORS enabled,
+  // so that a module of it may be imported by a page.
+  schemes->standard_schemes.push_back(kPluginScheme);
+  schemes->secure_schemes.push_back(kPluginScheme);
+  schemes->cors_enabled_schemes.push_back(kPluginScheme);
 }
 
 std::u16string ContentClient::GetLocalizedString(int message_id) {

@@ -996,16 +996,19 @@ test('the mount module keeps the Chrome groups out of an embedding build', async
 test('the visibility rule lets the client reach the switch constants', async () => {
   const { root_dir, embed_dir, state_path } = await setup(),
     { rule_li } = await import('./rule/contentGn.js'),
+    rule = rule_li.find(
+      ({ id }) => id === 'content_common_switches_visibility'
+    ),
     file = join(root_dir, 'content/public/common/BUILD.gn')
   await write(file, COMMON_GN)
   await gitInit(root_dir)
-  const plan = await patchPlan(rule_li, root_dir, embed_dir, {
+  const plan = await patchPlan([rule], root_dir, embed_dir, {
     tag: '',
     rule_map: {}
   })
   expect(stateLi(plan)).toEqual([ST_NONE])
   const [code] = await patchApply(
-    rule_li,
+    [rule],
     root_dir,
     embed_dir,
     state_path,
@@ -1019,7 +1022,7 @@ test('the visibility rule lets the client reach the switch constants', async () 
       '  visibility = [ "//content/*", "//web0/*" ]'
     )
   ])
-  expect(await patchCheck(rule_li, root_dir, embed_dir, state_path)).toEqual([
+  expect(await patchCheck([rule], root_dir, embed_dir, state_path)).toEqual([
     0,
     ['patch: 1 rules, unapplied 0, applied 1']
   ])
@@ -1032,12 +1035,57 @@ test('the visibility rule lets the client reach the switch constants', async () 
   const src = join(ROOT, 'engine/src')
   if (!existsSync(join(src, 'content/public/common/BUILD.gn'))) return
   const [state] = stateLi(
-    await patchPlan(rule_li, src, join(ROOT, 'embed/patch'), {
+    await patchPlan([rule], src, join(ROOT, 'embed/patch'), {
       tag: '',
       rule_map: {}
     })
   )
   expect([ST_NONE, ST_DONE]).toContain(state)
+})
+
+test('the browser visibility rule lets the client start the renderer early', async () => {
+  const { root_dir, embed_dir, state_path } = await setup(),
+    { rule_li } = await import('./rule/contentGn.js'),
+    rule = rule_li.find(({ id }) => id === 'content_browser_visibility'),
+    file = join(root_dir, 'content/browser/BUILD.gn'),
+    body =
+      'source_set("browser") {\n' +
+      '  # Only the public target should depend on this. All other targets (even\n' +
+      '  # internal content ones) should depend on the public one.\n' +
+      '  visibility = [\n' +
+      '    ":content_sms_parser_fuzzer",\n' +
+      '  ]\n' +
+      '}\n'
+  await write(file, body)
+  await gitInit(root_dir)
+  expect(
+    stateLi(
+      await patchPlan([rule], root_dir, embed_dir, { tag: '', rule_map: {} })
+    )
+  ).toEqual([ST_NONE])
+  const [code] = await patchApply(
+    [rule],
+    root_dir,
+    embed_dir,
+    state_path,
+    '161.0.8207.0'
+  )
+  expect([code, await read(file)]).toEqual([
+    0,
+    body.replace(
+      '  visibility = [\n',
+      '  visibility = [\n    "//web0:web0_client",\n'
+    )
+  ])
+  expect(await patchCheck([rule], root_dir, embed_dir, state_path)).toEqual([
+    0,
+    ['patch: 1 rules, unapplied 0, applied 1']
+  ])
+  expect(await patchRevert(root_dir, state_path)).toEqual([
+    0,
+    ['content/browser/BUILD.gn']
+  ])
+  expect(await read(file)).toBe(body)
 })
 
 test('the single process rules give the utility thread a run loop and keep the audio notifier safe', async () => {

@@ -9,12 +9,21 @@
 #include "base/strings/string_util.h"
 #include "build/buildflag.h"
 #include "components/embedder_support/user_agent_utils.h"
+#include "content/public/browser/navigation_throttle_registry.h"
+#include "content/public/browser/page_navigator.h"
+#include "content/public/browser/web_contents.h"
+#include "net/base/isolation_info.h"
 #include "services/network/public/mojom/url_loader_factory.mojom.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "web0/client/browser_main_parts.h"
 #include "web0/client/config.h"
+#include "web0/client/security.h"
 #include "web0/client/site.h"
 #include "web0/client/site_loader.h"
+#include "web0/client/window.h"
+#include "web0/client/window_mgr.h"
+#include "web0/plugin/plugin_host.h"
+#include "web0/plugin/plugin_loader.h"
 #include "web0/web0_buildflags.h"
 
 namespace web0 {
@@ -22,8 +31,7 @@ namespace web0 {
 namespace {
 
 // The version of the client in its user agent, until the manifest of an app
-// gives it.
-constexpr char kBrandVersion[] = "0.1.0";
+// gives it. The string itself is `ClientVersion` of the config (1603).
 constexpr char kBrandMajorVersion[] = "0";
 // The name of the client where its config has none that a user agent takes.
 constexpr char kDefaultBrand[] = "web0";
@@ -34,7 +42,7 @@ constexpr std::string_view kEngineToken = "Chrome/";
 // config as a product token, with every other character left out.
 std::string Brand() {
   std::string brand;
-  for (const char c : GetConfig().name) {
+  for (const char c : ClientName()) {
     if (base::IsAsciiAlphaNumeric(c) || c == '.' || c == '_' || c == '-') {
       brand.push_back(c);
     }
@@ -68,7 +76,7 @@ std::string BrowserClient::GetUserAgent() {
   }
   const size_t at = user_agent.rfind(kEngineToken);
   if (at != std::string::npos) {
-    user_agent.insert(at, Brand() + "/" + kBrandVersion + " ");
+    user_agent.insert(at, Brand() + "/" + ClientVersion() + " ");
   }
   return user_agent;
 }
@@ -84,7 +92,7 @@ blink::UserAgentMetadata BrowserClient::GetUserAgentMetadata() {
       embedder_support::GetUserAgentBrandMajorVersionList(brand);
   metadata.brand_full_version_list =
       embedder_support::GetUserAgentBrandFullVersionList(
-          blink::UserAgentBrandVersion(Brand(), kBrandVersion));
+          blink::UserAgentBrandVersion(Brand(), ClientVersion()));
   return metadata;
 }
 
@@ -119,10 +127,12 @@ void BrowserClient::RegisterNonNetworkWorkerMainResourceURLLoaderFactories(
     network::mojom::RequestDestination /* request_destination */,
     NonNetworkURLLoaderFactoryMap* factories) {
   // A worker of the site, and no other: the site is one origin.
-  if (!HasSite() || !request_initiator || !Site::IsOrigin(*request_initiator)) {
-    return;
+  if (HasSite() && request_initiator && Site::IsOrigin(*request_initiator)) {
+    factories->emplace(kAppScheme, CreateSiteLoaderFactory());
+    // The worker has no frame of its own: a builtin module it imports is
+    // cropped by the one window of its origin (1603).
+    factories->emplace(kPluginScheme, CreatePluginLoaderFactory());
   }
-  factories->emplace(kAppScheme, CreateSiteLoaderFactory());
 }
 
 void BrowserClient::RegisterNonNetworkServiceWorkerUpdateURLLoaderFactories(
@@ -131,10 +141,9 @@ void BrowserClient::RegisterNonNetworkServiceWorkerUpdateURLLoaderFactories(
   // There is no initiator to look at here. Only a page of the site can
   // register a service worker whose script is of the site: the script and the
   // page must be of one origin.
-  if (!HasSite()) {
-    return;
+  if (HasSite()) {
+    factories->emplace(kAppScheme, CreateSiteLoaderFactory());
   }
-  factories->emplace(kAppScheme, CreateSiteLoaderFactory());
 }
 
 void BrowserClient::RegisterNonNetworkSubresourceURLLoaderFactories(
@@ -145,11 +154,88 @@ void BrowserClient::RegisterNonNetworkSubresourceURLLoaderFactories(
   // Only a page of the site, or a worker of it, is given a loader of the
   // scheme. A page of another origin that asks for `app://localhost/` gets
   // nothing to read the answer with, whatever it does with it.
-  if (!HasSite() || !request_initiator_origin ||
-      !Site::IsOrigin(*request_initiator_origin)) {
-    return;
+  if (HasSite() && request_initiator_origin &&
+      Site::IsOrigin(*request_initiator_origin)) {
+    factories->emplace(kAppScheme, CreateSiteLoaderFactory());
   }
-  factories->emplace(kAppScheme, CreateSiteLoaderFactory());
+  // The plugin and builtin modules. The loader asks the policy with the
+  // origin of the frame or worker that asks, so a page of another origin is
+  // given the factory but not the module (0302); the grant of the window is
+  // the token of the frame, never a value of JS (1603).
+  factories->emplace(kPluginScheme, CreatePluginLoaderFactory());
+}
+
+void BrowserClient::CreateThrottlesForNavigation(
+    content::NavigationThrottleRegistry& registry) {
+  // The throttle looks at the window that is loading: a web window has no
+  // say, an application window leaves the app only as its script decided.
+  AddNavigationThrottle(registry);
+}
+
+bool BrowserClient::HandleExternalProtocol(
+    const GURL& url,
+    base::RepeatingCallback<content::WebContents*()> web_contents_getter,
+    content::FrameTreeNodeId /* frame_tree_node_id */,
+    content::NavigationUIData* /* navigation_data */,
+    bool is_primary_main_frame,
+    bool /* is_in_fenced_frame_tree */,
+    network::mojom::WebSandboxFlags /* sandbox_flags */,
+    ui::PageTransition /* page_transition */,
+    bool has_user_gesture,
+    const std::optional<url::Origin>& initiating_origin,
+    content::RenderFrameHost* /* initiator_document */,
+    const net::IsolationInfo& /* isolation_info */,
+    mojo::PendingRemote<network::mojom::URLLoaderFactory>* /* out_factory */) {
+  // There is no panel that asks the user. Only the top level of an
+  // application window may hand a scheme to the system, and only for the
+  // schemes that have a handler a user would expect: anything else is
+  // refused, and the log says so. A web window's page is not of the app and
+  // gets no hand-off at all.
+  content::WebContents* contents =
+      web_contents_getter ? web_contents_getter.Run() : nullptr;
+  WindowManager* windows = BrowserMainParts::WindowTable();
+  const Window* window =
+      windows ? windows->FindByContents(contents) : nullptr;
+  // The hand-off is for the app's own page, not for whatever a remote
+  // document put in an application window: the source says who asks, as it
+  // does for every capability. A scheme that starts an application of the
+  // system needs a gesture the user made.
+  const bool app = window && window->trust() == WindowTrust::kApp;
+  const bool app_origin =
+      initiating_origin.has_value() && Site::IsOrigin(*initiating_origin);
+  const bool gestured =
+      url.SchemeIsHTTPOrHTTPS() || has_user_gesture;
+  const bool hand_off =
+      app && app_origin && is_primary_main_frame && gestured && IsHandOffUrl(url);
+  if (!hand_off) {
+    LOG(INFO) << "web0: " << url.possibly_invalid_spec()
+              << " is not handed to the system";
+    return true;
+  }
+  LOG(INFO) << "web0: " << url.possibly_invalid_spec()
+            << " goes to the browser of the system";
+  if (!OpenInSystemBrowser(url)) {
+    LOG(WARNING) << "web0: the system browser did not take "
+                 << url.possibly_invalid_spec();
+  }
+  return true;
+}
+
+void BrowserClient::OpenURL(
+    content::SiteInstance* /* site_instance */,
+    const content::OpenURLParams& params,
+    base::OnceCallback<void(content::WebContents*)> callback) {
+  // Nothing of //content makes a window of its own. Only the app's own page
+  // hands a URL to the system; a remote document or a web window has no
+  // hand-off. The callback says no WebContents came of it.
+  const bool app =
+      params.initiator_origin && Site::IsOrigin(*params.initiator_origin);
+  if (app && params.url.SchemeIsHTTPOrHTTPS()) {
+    OpenInSystemBrowser(params.url);
+  } else {
+    LOG(INFO) << "web0: no window for " << params.url.possibly_invalid_spec();
+  }
+  std::move(callback).Run(nullptr);
 }
 
 }  // namespace web0

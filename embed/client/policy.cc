@@ -169,13 +169,24 @@ bool Policy::Allows(const url::Origin& origin,
                             web0_policy_text_t{name.data(), name.size()});
 }
 
+bool Policy::Trusted(const url::Origin& origin) const {
+  const web0_policy_site_t site{
+      web0_policy_text_t{origin.scheme().data(), origin.scheme().size()},
+      web0_policy_text_t{origin.host().data(), origin.host().size()},
+      origin.port(),
+      origin.opaque(),
+      false,
+  };
+  return web0_policy_trusted(raw_, &site);
+}
+
 bool IsAllowed(const url::Origin& origin,
                blink::PermissionType type,
                bool fenced) {
   // No policy where the config has none or is wrong: nothing is allowed.
   // Neither for a type that names no permission: the bound of the enum, and
   // nothing else.
-  const Policy* policy = GetConfig().policy.get();
+  const std::shared_ptr<const Policy> policy = PolicySnapshot();
   const std::string_view name = NameOf(type);
   return policy && !name.empty() && policy->Allows(origin, fenced, name);
 }
@@ -183,7 +194,7 @@ bool IsAllowed(const url::Origin& origin,
 bool IsModuleAllowed(const url::Origin& origin,
                      std::string_view module,
                      bool fenced) {
-  const Policy* policy = GetConfig().policy.get();
+  const std::shared_ptr<const Policy> policy = PolicySnapshot();
   return policy && policy->Allows(origin, fenced,
                                   std::string(kModule) + std::string(module));
 }

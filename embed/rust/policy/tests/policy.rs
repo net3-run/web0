@@ -507,6 +507,30 @@ fn the_error_says_what_is_wrong() {
   );
 }
 
+#[test]
+fn a_rule_marks_its_origins_trusted_and_grants_only_what_it_names() {
+  let table = policy(&[("https://app.example.com", &[])]);
+  let page = site("https", "app.example.com", None);
+  // The origin may have an application window...
+  assert!(table.trusted(page));
+  // ...and nothing more: the empty allow list grants no name.
+  assert!(!table.allows(page, Ask::Perm("camera")));
+  assert!(!table.trusted(site("https", "other.example.com", None)));
+  // An opaque origin is nobody's, a rule about `*` included.
+  let opaque = Site {
+    opaque: true,
+    ..page
+  };
+  assert!(!policy(&[("*", &["camera"])]).trusted(opaque));
+}
+
+#[test]
+fn a_wildcard_rule_is_trusted() {
+  let policy = policy(&[("*", &["camera"])]);
+  assert!(policy.trusted(site("https", "somewhere.example", Some(8443))));
+  assert!(policy.trusted(site("app", "other", None)));
+}
+
 // The interface as the header of the client writes it, built here again so
 // that the test looks at it the way C++ does.
 #[derive(Clone, Copy)]
@@ -540,6 +564,7 @@ unsafe extern "C" {
   ) -> *mut c_void;
   fn web0_policy_free(policy: *mut c_void);
   fn web0_policy_allows(policy: *const c_void, site: *const SiteIn, name: TextIn) -> bool;
+  fn web0_policy_trusted(policy: *const c_void, site: *const SiteIn) -> bool;
 }
 
 /// `text` as a C string that stays for the test.
@@ -601,6 +626,8 @@ fn the_interface_builds_answers_and_says_what_is_wrong() {
 
     assert!(web0_policy_allows(policy, &site, span(&camera)));
     assert!(web0_policy_allows(policy, &site, span(&geolocation)));
+    // The same table says which origins may have an application window.
+    assert!(web0_policy_trusted(policy, &site));
     // The domain itself is not under the domain.
     let at_apex = SiteIn {
       host: span(&apex),
@@ -830,5 +857,13 @@ fn the_interface_builds_answers_and_says_what_is_wrong() {
     assert!(!policy.is_null());
     assert!(!web0_policy_allows(policy, &site, span(&camera)));
     web0_policy_free(policy);
+
+    // A count with no list is a wrong call, not an empty policy that would
+    // deny everything and hide the bug.
+    assert!(web0_policy_new(null(), 2, error.as_mut_ptr(), error.len()).is_null());
+    assert_eq!(
+      CStr::from_ptr(error.as_ptr()).to_string_lossy(),
+      "the rules are missing"
+    );
   }
 }

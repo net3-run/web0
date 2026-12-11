@@ -4,14 +4,14 @@
 
 应用清单与构建目标的模型，脚手架 CLI 与打包流程共用这一份。
 
-一个 web0 应用由 `web0.nt` 描述：名字、包 ID、版本、前端页面、引擎特性、图标裁剪，以及五端的打包参数。这个 crate 读它，校验目标平台能不能用这组特性，算出引擎构建键，再生成客户端运行期读的 `client.json`。
+一个 web0 应用由 `web0.nt` 描述：名字、包 ID、版本、前端页面、引擎特性、图标裁剪，以及五端的打包参数。这个 crate 读它，校验目标平台能不能用这组特性，算出引擎构建键。应用的运行期配置不在这里：入口是一个启动脚本，应用名、插件、权限与窗口形态都由它自己设置。
 
 没有命令行，也没有文件读写：输入是文本，输出是值，怎么用由调用方决定。
 
 - [读取清单](#读取清单)
 - [目标](#目标)
 - [构建键](#构建键)
-- [校验与运行期配置](#校验与运行期配置)
+- [校验](#校验)
 - [清单字段](#清单字段)
 
 ## 读取清单
@@ -27,9 +27,6 @@ link_mode: static
 engine_preset: preset-minimal
 feature_li:
   - webgl
-window:
-  width: 1280
-  frameless: yes
 plugin_li:
   - window
 ```
@@ -38,11 +35,11 @@ plugin_li:
 use web0_cfg::manifest::Manifest;
 
 let app = Manifest::parse(text)?;
-assert_eq!(app.start, "index.html");
-assert_eq!(app.window.width, 1280);
+assert_eq!(app.start, "main.js");
+assert_eq!(app.plugin_li, ["window"]);
 ```
 
-没写的字段取默认值：`ui_dir` 是 `ui`，`start` 是 `index.html`，`link_mode` 是 `dylib`，`engine_preset` 是 `preset-standard`，图标不裁。字段表见下面的「清单字段」。
+没写的字段取默认值：`ui_dir` 是 `ui`，`start` 是 `main.js`，`link_mode` 是 `dylib`，`engine_preset` 是 `preset-standard`，图标不裁。字段表见下面的「清单字段」。
 
 ## 目标
 
@@ -79,26 +76,25 @@ assert!(key.starts_with("161.0.8207.0-aarch64-apple-darwin-"));
 
 iOS 不能开 JIT。清单里写了 `jit`，或者写了蕴含 JIT 的 `jit-baseline`，`check` 与 `build_key` 都返回错误。
 
-## 校验与运行期配置
+## 校验
 
 ```rust
 use web0_cfg::target::Target;
 
 app.check(Target::IosArm64)?;        // 特性、裁剪框都在规则内
-let json = app.client_json()?;       // 客户端读的那份
 ```
 
-`check` 做三件事：表里有没有这几个特性名，这组特性在目标平台上能不能编（iOS 的 JIT），图标裁剪框是不是落在单位方框里且有面积，留白与圆角是不是比例值。`client_json` 只留运行期要用的字段：名字、页面目录、起始页、插件、协议名、允许的来源、`window` 一整节（尺寸、全屏、无边框）。引擎版本、构建参数、各端打包参数都不进。
+`check` 做三件事：表里有没有这几个特性名，这组特性在目标平台上能不能编（iOS 的 JIT），图标裁剪框是不是落在单位方框里且有面积，留白与圆角是不是比例值。应用怎么启动、窗口多大、加载哪些插件都不在这里：这些由启动脚本决定，清单只管打包时放什么。
 
 ## 清单字段
 
 基本信息：
 
-- `name`：应用名，进 User-Agent 和窗口标题。
+- `name`：应用名，进安装包与系统里显示的名字；运行期的 User-Agent 与窗口标题由启动脚本的 `web0.app.name` 决定。
 - `id`：反向域名，Apple 上是 bundle id，Android 上是 application id。
 - `version`：版本号。
 - `ui_dir`：前端页面目录，默认 `ui`。
-- `start`：起始页，相对 `ui_dir` 或一个网址，默认 `index.html`。
+- `start`：入口，相对 `ui_dir`，是启动脚本或页面，默认 `main.js`。
 - `link_mode`：`dylib`、`static` 或 `rebuild`，默认 `dylib`。
 
 引擎与裁剪：
@@ -118,15 +114,9 @@ let json = app.client_json()?;       // 客户端读的那份
 - `icon_trim`：只取 SVG 实际画了东西的那一块（含描边）当裁切框，默认否；打开后 `icon_crop` 不生效。图形在画布上只占一小块时用它，四周的大片留白不会跟着进图标。
 - `splash`、`tray_icon`、`dmg_bg`、`win_banner`：启动图、托盘图与两张安装器展示图。
 
-窗口：
+插件：
 
-- `window`：`width` 与 `height` 默认 1024 乘 768，`fullscreen` 默认否，`frameless` 默认否（没有标题栏与边框，页面自己画）。
-
-插件与安全：
-
-- `plugin_li`：插件名或库路径。
-- `plugin_scheme`：页面导入插件用的协议，默认 `web0`。
-- `origin_li`：允许导入插件的来源。
+- `plugin_li`：打包时要带上的插件库，写名字或路径；运行期由启动脚本用 `web0.app.plugins` 决定加载哪些。
 
 五端打包参数各一节：`macos`（分类、最低系统版本、授权文件、签名标识）、`win`（公司、描述、版权）、`linux`（桌面分类、关键词）、`android`（最低与目标 SDK、keystore、key alias）、`ios`（team、描述文件）。
 

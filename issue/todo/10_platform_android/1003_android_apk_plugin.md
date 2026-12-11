@@ -6,12 +6,12 @@
 
 ## 一、闭环目标
 
-组装 `android_apk("web0_apk")`：`libclient.so` 与插件 `.so` 进 `lib/<abi>/`，pak、ICU 与 V8 快照进 assets，清单与调试开关落位；`client.json` 与应用网页目录放进 APK；说明 0404 两种资源模式在 APK 里的差异。
+组装 `android_apk("web0_apk")`：`libclient.so` 与插件 `.so` 进 `lib/<abi>/`，pak、ICU 与 V8 快照进 assets，调试开关落位；应用网页目录与启动脚本 `main.js` 放进 APK；说明 0404 两种资源模式在 APK 里的差异。
 
 ## 二、核心设计与规范要求
 
 1. APK 组成照 content_shell_apk 的形态（`content/shell/android/BUILD.gn:218-227`）：`shared_libraries` 放 `libclient.so` 与各插件 `.so`；`android_assets` 放 pak、V8 快照与 ICU（样板 `content_shell_assets` 是 `:178-187` 的 `content_shell.pak` 加 `//gin:v8_snapshot_assets` 加 `//third_party/icu:icu_assets`）；`android_manifest` 用自己的 `AndroidManifest.xml`；`command_line_flags_file`（`:225`）供调试注入 `--single-process` 等开关。模板是 `build/config/android/rules.gni:3622` 的 `android_apk`。
-2. `client.json` 与网页目录放 APK assets（`assets/client.json` 与 `assets/app/`），客户端经 `OpenApkAsset` 一类入口读：ICU 的先例是 `assets/icudtl.dat`（`icu_util.cc:128`、`:150`），locale pak 从 APK asset 打开见 `resource_bundle_android.cc:98-106`。`start` 指向 assets 内相对路径或网址。
+2. 网页目录与启动脚本放 APK assets（`assets/app/`，入口是 `assets/app/main.js`），客户端经 `OpenApkAsset` 一类入口读：ICU 的先例是 `assets/icudtl.dat`（`icu_util.cc:128`、`:150`），locale pak 从 APK asset 打开见 `resource_bundle_android.cc:98-106`。入口脚本用相对 `import` 加载同一目录的模块。
 3. 插件：Rust 插件编 `aarch64-linux-android` 与 `x86_64-linux-android` 两个 cdylib，随包进 `lib/<abi>/`；加载走 `base::LoadNativeLibrary`（`native_library.h:73`），Android 上最终是 `dlopen`（`native_library_posix.cc:35`），按名取 `web0_plugin_main`；Java 侧加载可对照 `LibraryLoader.java:574-588`。插件与引擎同版本发布、随 APK 更新：Google Play 政策禁止运行期下载原生代码（`.so`），按需分发只能走 Play Feature Delivery，本产品不用，插件随版本整包更新。
 4. 16 KB 页对齐：Android 15 起上架要求；引擎与插件 `.so` 落实对齐，产物用 `readelf -l` 抽查（所用 NDK 版本的默认对齐值先核实，不足则显式加链接参数）。
 5. 两种资源模式（0404）在 APK 里的差异：zstd 内嵌模式下 APK 不含外置 pak、快照与 ICU；`ext-res` 模式下三者外置成 assets，且 `android_assets` 必须 `disable_compression = true`（`content_shell_assets` 的先例 `:181`），apk 内不解压才能被直接 mmap。crwebview 的 AAR 重打包路线（`../git/crwebview/BUILD.gn:141` 的 `dist_aar`、`:147` 的 `libwebviewchromium` 依赖、`README.md:21` 的 `noCompress` 说明）只作对照，本产品不发 AAR。

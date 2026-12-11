@@ -9,7 +9,10 @@
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "url/gurl.h"
+#include "web0/client/cap.h"
 #include "web0/client/file_dialog.h"
+#include "web0/client/window_kind.h"
+#include "web0/include/web0_plugin.h"
 #include "web0/platform/native_window.h"
 
 namespace content {
@@ -19,6 +22,8 @@ class NavigationEntry;
 class NavigationHandle;
 class RenderFrameHost;
 class RenderWidgetHost;
+class SessionStorageNamespaceHandle;
+class StoragePartitionConfig;
 class WebContents;
 struct DropData;
 struct MediaStreamRequest;
@@ -40,52 +45,98 @@ struct NativeWebKeyboardEvent;
 
 namespace web0 {
 
-// One page: a WebContents in a native window. The owner hears when the window
-// is gone, by the close box or by the page, and decides what goes then. A
-// page of this window asking for a new window gets one from here.
+class WindowManager;
+
+// One page: a WebContents in a native window. The window manager owns it;
+// the page asks for a window and the manager decides what that comes to.
 class Window : public content::WebContentsDelegate,
                public content::WebContentsObserver,
                public NativeWindow::Observer {
  public:
-  class Observer {
-   public:
-    // A page asked for a new window and got one: the owner takes it.
-    virtual void WindowOpened(std::unique_ptr<Window> window) = 0;
-
-    // The window has closed. The call comes from inside the native close:
-    // the owner lets `window` go later, not under the call.
-    virtual void WindowClosed(Window* window) = 0;
-
-   protected:
-    ~Observer() = default;
-  };
-
-  // A window on the screen that loads `url`.
-  static std::unique_ptr<Window> Create(content::BrowserContext* profile,
-                                        const GURL& url,
+  // A window on the screen, before anything is loaded: the manager puts it
+  // in its table and then asks for the first page, so that the navigation
+  // policy already finds the window (1602).
+  static std::unique_ptr<Window> Create(WindowManager* manager,
+                                        int64_t id,
+                                        WindowTrust trust,
+                                        CapSet cap,
+                                        content::BrowserContext* profile,
                                         const NativeWindowOptions& opt,
-                                        Observer* observer);
+                                        NavPolicy nav = NavPolicy::kExternal);
 
   // A window on the screen around a WebContents that //content made: a page
   // asked for a new window. What it loads is //content's to start.
   static std::unique_ptr<Window> Adopt(
+      WindowManager* manager,
+      int64_t id,
+      WindowTrust trust,
+      CapSet cap,
       std::unique_ptr<content::WebContents> contents,
       const NativeWindowOptions& opt,
-      Observer* observer);
+      NavPolicy nav = NavPolicy::kExternal);
 
   Window(const Window&) = delete;
   Window& operator=(const Window&) = delete;
   ~Window() override;
 
+  int64_t id() const { return id_; }
+  uint32_t generation() const { return generation_; }
+  WindowTrust trust() const { return trust_; }
+  // What a caller with this window in hand may do with it (1602).
+  CapSet cap() const { return cap_; }
+  // Where a top level navigation that leaves the trusted origins goes.
+  NavPolicy nav() const { return nav_; }
   content::WebContents* web_contents() const { return contents_.get(); }
+  // The content area and the state, as the UI thread has them now.
+  gfx::Rect content_bounds() const;
+  NativeWindowState state() const;
+  bool is_on_top() const { return on_top_; }
+  bool is_focused() const;
+  // The page the client shows in place of a load that did not come. It has
+  // no origin, so the navigation policy lets it through by this URL alone.
+  const GURL& error_page() const { return error_page_; }
 
-  // Closes the window; the owner hears of it after.
+  // Loads `url` in the page of the window.
+  void LoadUrl(const GURL& url);
+
+  // Closes the window; the manager hears of it after. A write of the content
+  // area that is queued behind the close answers no window (1302).
   void Close();
+  bool is_closing() const { return closing_; }
+
+  // The content origin, in screen points, and the mouse that goes below.
+  void MoveTo(const gfx::Point& origin);
+  void SetContentBounds(const gfx::Rect& bounds);
+  bool StartDrag();
+  void SetIgnoreMouse(bool ignore, bool forward);
+
+  // Shows the window again, takes it off the screen, and changes its runtime
+  // shape: the bits of WEB0_PL_SHAPE_* the caller wrote. The title and the
+  // minimize/maximize/restore/focus calls have no ABI entry of this card yet:
+  // they are here for the one that adds it.
+  void Show();
+  void Hide();
+  void SetShape(uint32_t shape, uint32_t shape_have);
+  void Focus();
+  void Minimize();
+  void Maximize();
+  void Restore();
+  void SetTitle(const std::u16string& title);
+
+  // The frame token of the last main-frame commit, where there was one.
+  bool has_frame() const { return has_frame_; }
+  uint64_t frame_hi() const { return frame_hi_; }
+  uint64_t frame_lo() const { return frame_lo_; }
+  void SetFrame(uint64_t token_hi, uint64_t token_lo);
 
  private:
-  Window(std::unique_ptr<content::WebContents> contents,
+  Window(WindowManager* manager,
+         int64_t id,
+         WindowTrust trust,
+         CapSet cap,
+         std::unique_ptr<content::WebContents> contents,
          const NativeWindowOptions& opt,
-         Observer* observer);
+         NavPolicy nav);
 
   // The window covers the screen, or stops to, and the page is told.
   void SetFullscreen(bool fullscreen);
@@ -106,8 +157,29 @@ class Window : public content::WebContentsDelegate,
       const GURL& opener_url,
       const std::string& frame_name,
       const GURL& target_url) override;
+  content::WebContents* CreateCustomWebContents(
+      content::RenderFrameHost* opener,
+      content::SiteInstance* source_site_instance,
+      bool is_new_browsing_instance,
+      const GURL& opener_url,
+      const std::string& frame_name,
+      const GURL& target_url,
+      ui::mojom::WindowOpenDisposition disposition,
+      const blink::mojom::WindowFeatures& feature,
+      const content::StoragePartitionConfig& partition_config,
+      content::SessionStorageNamespaceHandle* session_storage_namespace) override;
   void CloseContents(content::WebContents* source) override;
   void ActivateContents(content::WebContents* contents) override;
+  void SetContentsBounds(content::WebContents* source,
+                         const gfx::Rect& bounds) override;
+  std::optional<gfx::Rect> GetWindowBoundsInScreen() override;
+  ui::mojom::WindowShowState GetWindowShowState() const override;
+  bool GetIsAlwaysOnTopPopup() override;
+  bool CanUseWindowingControls(content::RenderFrameHost* requesting_frame) override;
+  void MinimizeFromWebAPI() override;
+  void MaximizeFromWebAPI() override;
+  void RestoreFromWebAPI() override;
+  void SetResizableFromWebAPI(bool resizable) override;
   bool HandleKeyboardEvent(content::WebContents* source,
                            const input::NativeWebKeyboardEvent& event) override;
   // A drag from outside over the page: let in while the feature `drag-drop`
@@ -150,6 +222,10 @@ class Window : public content::WebContentsDelegate,
 
   // content::WebContentsObserver:
   void TitleWasSet(content::NavigationEntry* entry) override;
+  // The window publishes the grant of its next main document here, before
+  // the renderer commits it: a page may import a builtin module as soon as
+  // its scripts run (1603).
+  void ReadyToCommitNavigation(content::NavigationHandle* navigation) override;
   void DidFinishNavigation(
       content::NavigationHandle* navigation_handle) override;
   void PrimaryMainFrameRenderProcessGone(
@@ -166,10 +242,31 @@ class Window : public content::WebContentsDelegate,
   void WindowClosed() override;
   void WindowLeftFullscreen() override;
   void ZoomAsked(int step) override;
+  void WindowEvent(NativeWindowEvent event) override;
 
   std::unique_ptr<content::WebContents> contents_;
   std::unique_ptr<NativeWindow> native_;
-  raw_ptr<Observer> observer_;
+  raw_ptr<WindowManager> manager_;
+  const int64_t id_;
+  const uint32_t generation_ = 1;
+  const WindowTrust trust_;
+  // What a caller may do with this window (1602). An application page gets
+  // `win:read` and `win:write` unless the startup script says otherwise; a
+  // web window gets nothing.
+  const CapSet cap_;
+  // Where a top level navigation that leaves the trusted origins goes.
+  const NavPolicy nav_;
+  // The window stays above the others.
+  bool on_top_;
+  // The window is on its way out: a write queued behind the close answers no
+  // window.
+  bool closing_ = false;
+  // The words of the frame token of the top document, where one committed.
+  bool has_frame_ = false;
+  uint64_t frame_hi_ = 0;
+  uint64_t frame_lo_ = 0;
+  // The page of the last load that did not come, where one is showing.
+  GURL error_page_;
   // The page asked for the fullscreen, and has not left it.
   bool is_fullscreen_ = false;
   // The request for files the page has up, if any.

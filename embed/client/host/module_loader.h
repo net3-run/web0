@@ -1,0 +1,90 @@
+#ifndef WEB0_CLIENT_HOST_MODULE_LOADER_H_
+#define WEB0_CLIENT_HOST_MODULE_LOADER_H_
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "base/memory/raw_ptr.h"
+#include "url/gurl.h"
+#include "v8/include/v8-forward.h"
+#include "v8/include/v8-isolate.h"
+#include "v8/include/v8-persistent-handle.h"
+
+namespace web0 {
+class Site;
+}  // namespace web0
+
+namespace web0::host {
+
+class Runtime;
+
+// The embedder data slot of the context that holds the ModuleLoader. Slot 0
+// is the debugger's in V8 and gin; the runtime keeps 2.
+inline constexpr int kLoaderSlot = 1;
+
+// The ES modules of the startup script: the files of `app://localhost/`
+// and the modules the client brings (`web0:window`, `web0:app`). A module is
+// compiled once and kept; a specifier resolves against the URL of the module
+// that imports it. Nothing else outside the site is readable (1601).
+class ModuleLoader {
+ public:
+  ModuleLoader(v8::Isolate* isolate,
+               v8::Local<v8::Context> context,
+               Site* site,
+               Runtime* runtime);
+  ModuleLoader(const ModuleLoader&) = delete;
+  ModuleLoader& operator=(const ModuleLoader&) = delete;
+  ~ModuleLoader();
+
+  // The module at `url`, compiled and kept. An empty result has a pending
+  // exception that says what is wrong. `web0:window` and `web0:app` are the
+  // modules the client itself brings.
+  v8::MaybeLocal<v8::Module> Load(const GURL& url);
+
+  // Lets the modules and the context go, on the thread of the isolate.
+  void Reset();
+
+  // The callbacks V8 asks for.
+  static v8::MaybeLocal<v8::Module> Resolve(
+      v8::Local<v8::Context> context,
+      v8::Local<v8::String> specifier,
+      v8::Local<v8::FixedArray> attributes,
+      v8::Local<v8::Module> referrer);
+  static v8::MaybeLocal<v8::Promise> Import(
+      v8::Local<v8::Context> context,
+      v8::Local<v8::Data> host_defined_options,
+      v8::Local<v8::Value> resource_name,
+      v8::Local<v8::String> specifier,
+      v8::Local<v8::FixedArray> attributes);
+
+ private:
+  struct ImportState;
+
+  // The module at `url`, with a rejected promise where it does not load.
+  v8::MaybeLocal<v8::Promise> ImportAt(const GURL& url);
+  // The module of `web0:<name>`, made by the client: no file is read.
+  v8::MaybeLocal<v8::Module> LoadBuiltin(const GURL& url);
+  static v8::MaybeLocal<v8::Promise> EvaluateBuiltin(
+      v8::Local<v8::Context> context,
+      v8::Local<v8::Module> module);
+  // The URL a specifier names, from the URL of the module that imports it.
+  static v8::MaybeLocal<v8::String> ResolveUrl(v8::Local<v8::Context> context,
+                                               v8::Local<v8::Value> referrer,
+                                               v8::Local<v8::String> specifier);
+
+  // A dynamic import whose promise has not settled. It is let go in Reset
+  // where the runtime stops before the module does.
+  void Forget(ImportState* state);
+
+  v8::Isolate* isolate_;
+  v8::Global<v8::Context> context_;
+  raw_ptr<Site> site_;
+  raw_ptr<Runtime> runtime_;
+  std::map<std::string, v8::Global<v8::Module>, std::less<>> cache_;
+  std::vector<ImportState*> pending_;
+};
+
+}  // namespace web0::host
+
+#endif  // WEB0_CLIENT_HOST_MODULE_LOADER_H_

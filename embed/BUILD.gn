@@ -7,6 +7,7 @@ import("//build/buildflag_header.gni")
 import("//build/config/mac/rules.gni")
 import("//build/rust/rust_static_library.gni")
 import("//device/vr/buildflags/buildflags.gni")
+import("//testing/test.gni")
 import("//third_party/icu/config.gni")
 import("//tools/grit/repack.gni")
 import("//tools/v8_context_snapshot/v8_context_snapshot.gni")
@@ -39,6 +40,29 @@ rust_static_library("policy") {
   visibility = [ ":web0_client" ]
 }
 
+# The capability vocabulary, in Rust (1602): the closed set of names a
+# caller or a window may hold, and the check that a grant is a subset of the
+# caller's own. The same sources are a crate of the cargo workspace, where
+# the tests of the engine run.
+rust_static_library("cap") {
+  crate_root = "rust/cap/src/lib.rs"
+  sources = [
+    "rust/cap/src/error.rs",
+    "rust/cap/src/ffi.rs",
+    "rust/cap/src/lib.rs",
+  ]
+  edition = "2024"
+
+  # The C interface of the vocabulary takes the pointers of the caller.
+  allow_unsafe = true
+  visibility = [
+    ":web0_client",
+    # The host test checks the bits the builtin table names against the
+    # vocabulary itself (1603).
+    ":web0_plugin_host_test",
+  ]
+}
+
 # The site engine, in Rust (0205): which file of the application directory a
 # path names, whether the file system keeps it inside, and the type of a file
 # by its extension. The same sources are a crate of the cargo workspace, where
@@ -56,6 +80,81 @@ rust_static_library("site") {
   # The C interface of the engine takes the pointers of the caller.
   allow_unsafe = true
   visibility = [ ":web0_client" ]
+}
+
+# The plugin of the tests (0302): a loadable library that registers two
+# functions through the host table.
+loadable_module("web0_plugin_example") {
+  sources = [ "plugin/example/plugin.c" ]
+  output_name = "web0_example"
+  deps = []
+}
+
+# A library that names itself after a module of the client: the host refuses
+# it and keeps the builtin (1603).
+loadable_module("web0_plugin_reserved") {
+  sources = [ "plugin/example/reserved.c" ]
+  output_name = "web0_reserved"
+  deps = []
+}
+
+if (is_mac) {
+  test("web0_plugin_host_test") {
+    sources = [
+      "client/window_write.h",
+      "plugin/handle_test.cc",
+      "plugin/plugin_host_test.cc",
+    ]
+    # The headers the test includes are headers of the client's own test
+    # fixture: the deps of what they include are public to it.
+    public_deps = [
+      "//base",
+      # The write of a window is coalesced by a header the test of the
+      # service exercises without //content.
+      "//ui/gfx/geometry:geometry",
+    ]
+    deps = [
+      ":cap",
+      ":plugin_host",
+      ":web0_plugin_example",
+      ":web0_plugin_reserved",
+      "//base/test:run_all_unittests",
+      "//base/test:test_support",
+      "//testing/gtest",
+      # The table of the handles holds the globals of V8, and the test of it
+      # reads its header.
+      "//v8",
+    ]
+  }
+}
+
+# The plugin registry and the table the host hands a plugin (0302, 0303, 0304):
+# the loader test links these without the rest of the client, where Blink comes
+# in.
+source_set("plugin_host") {
+  sources = [
+    "plugin/async_task.cc",
+    "plugin/async_task.h",
+    "plugin/buffer.cc",
+    "plugin/buffer.h",
+    "plugin/builtin.cc",
+    "plugin/builtin.h",
+    "plugin/callback.cc",
+    "plugin/callback.h",
+    "plugin/handle.cc",
+    "plugin/handle.h",
+    "plugin/host_service.cc",
+    "plugin/host_service.h",
+    "plugin/plugin_env.cc",
+    "plugin/plugin_env.h",
+    "plugin/plugin_host.cc",
+    "plugin/plugin_host.h",
+  ]
+  public_deps = [ "//base" ]
+  deps = [
+    "//url",
+    "//v8",
+  ]
 }
 
 # The engine behind the layer: what the C++ of the layer includes and links.
@@ -102,6 +201,8 @@ source_set("web0_client") {
     "client/browser_client.h",
     "client/browser_main_parts.cc",
     "client/browser_main_parts.h",
+    "client/cap.cc",
+    "client/cap.h",
     "client/clipboard.cc",
     "client/clipboard.h",
     "client/config.cc",
@@ -112,6 +213,17 @@ source_set("web0_client") {
     "client/content_main_delegate.h",
     "client/file_dialog.cc",
     "client/file_dialog.h",
+    "client/host/host_thread.cc",
+    "client/host/host_thread.h",
+    "client/host/module_loader.cc",
+    "client/host/module_loader.h",
+    "client/host/prewarm.cc",
+    "client/host/prewarm.h",
+    "client/host/runtime.cc",
+    "client/host/runtime.h",
+    "client/host/window_open.h",
+    "client/host_service_ui.cc",
+    "client/host_service_ui.h",
     "client/permission.cc",
     "client/permission.h",
     "client/policy.cc",
@@ -120,24 +232,43 @@ source_set("web0_client") {
     "client/profile.h",
     "client/renderer_client.cc",
     "client/renderer_client.h",
+    "client/security.cc",
+    "client/security.h",
     "client/site.cc",
     "client/site.h",
     "client/site_loader.cc",
     "client/site_loader.h",
     "client/window.cc",
     "client/window.h",
+    "client/window_create.cc",
+    "client/window_create.h",
+    "client/window_kind.h",
+    "client/window_mgr.cc",
+    "client/window_write.h",
+    "client/window_mgr.h",
     "platform/native_window.h",
+    "plugin/plugin_context.cc",
+    "plugin/plugin_context.h",
+    "plugin/plugin_frame_observer.cc",
+    "plugin/plugin_frame_observer.h",
+    "plugin/plugin_loader.cc",
+    "plugin/plugin_loader.h",
   ]
 
   # Public: the headers of the client include the public headers of these,
-  # and `gn check` accepts that only along public deps.
+  # and `gn check` accepts that only along public deps. The plugin side is
+  # public because `plugin_context.h` includes it.
   public_deps = [
+    ":plugin_host",
     ":web0_core",
     "//base",
     "//content/public/app",
     "//content/public/browser",
     "//content/public/common",
+    "//content/public/renderer",
+    "//gin",
     "//third_party/blink/public/common",
+    "//v8",
     # The definition of the file chooser, in a target of its own there: a
     # header of the client includes it.
     "//third_party/blink/public/mojom:android_mojo_bindings",
@@ -153,10 +284,12 @@ source_set("web0_client") {
   ]
 
   deps = [
+    ":cap",
     ":policy",
     ":site",
     ":web0_buildflags",
     "//base:compiler_specific",
+    "//content/browser",
     "//components/embedder_support:user_agent",
     # The clipboard in memory of the feature `clipboard` off.
     "//components/headless/clipboard",
@@ -172,9 +305,13 @@ source_set("web0_client") {
     "//services/network/public/cpp:cpp_base",
     "//services/network/public/mojom",
     "//services/network/public/mojom:url_loader_base",
+    # The color a transparent page paints nothing on.
+    "//skia:skia_core_public_headers",
     # The definitions of the media streams and of the features a page asks of
     # a window, in targets of their own in //third_party/blink/public/mojom.
     "//third_party/blink/public/mojom:mojom_platform",
+    # The state of a window, as the page asks for it.
+    "//ui/base/mojom:ui_base_types",
     "//ui/display",
   ]
 
@@ -308,6 +445,15 @@ if (is_mac) {
     outputs = [ "{{bundle_resources_dir}}/{{source_file_part}}" ]
   }
 
+  # The plugin of the tests goes where the client looks for a plugin by name
+  # (0302): plugin/example/libweb0_example.so beside the executable.
+  bundle_data("web0_plugin_example_data") {
+    sources = [ "$root_out_dir/web0_example.so" ]
+    public_deps = [ ":web0_plugin_example" ]
+    outputs =
+        [ "{{bundle_executable_dir}}/plugin/example/libweb0_example.so" ]
+  }
+
   # The client of macOS: one bundle, one executable that holds the whole
   # engine. There is no framework and no helper: the client runs in a
   # single process (0202).
@@ -317,13 +463,17 @@ if (is_mac) {
 
     deps = [
       ":web0_client",
+      ":web0_plugin_example",
       "//base",
       "//content/public/app",
       "//sandbox/mac:seatbelt",
     ]
 
     info_plist = "platform/mac/Info.plist"
-    bundle_deps = [ ":web0_resources" ]
+    bundle_deps = [
+      ":web0_plugin_example_data",
+      ":web0_resources",
+    ]
   }
 } else {
   # Linux, Windows, Android and iOS take their shape from their own cards.

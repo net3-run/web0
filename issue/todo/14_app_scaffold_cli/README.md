@@ -11,3 +11,4 @@
 | 1405 | [5 端组包、静态壳与签名（web0_pack）](./1405_web0_pack.md) | 0309, 1401, 1403, 1404 |
 | 1406 | [Docker + cargo-zigbuild 交叉编译模板](./1406_cross_docker_zigbuild.md) | 1405 |
 | 1407 | [统一脚手架 CLI（web0_cli / clap_args）](./1407_web0_cli.md) | 1405, 1406 |
+| 1408 | [清单不再生成应用配置](../../done/14_app_scaffold_cli/1408_no_client_json.md) | 0208 |

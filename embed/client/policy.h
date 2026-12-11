@@ -15,15 +15,15 @@ enum class PermissionType;
 
 namespace web0 {
 
-// One rule of the config before the engine compiles it: whose page, and
-// what the page may do there.
+// One rule before the engine compiles it: whose page, and what the page may
+// do there. The startup script's `allow` of `web0:app` makes them (1602).
 struct PolicyRule {
   std::string origin;
   std::vector<std::string> allow_li;
 };
 
-// The policy of the process: the rules of the config, compiled once by the
-// engine in Rust (0206). From then on it only answers.
+// The policy of the process: the rules the startup script declared, compiled
+// once by the engine in Rust (0206). From then on it only answers.
 class Policy {
  public:
   // Compiles `rule_li`. Nothing where a rule is wrong, and `error` says
@@ -41,6 +41,11 @@ class Policy {
   bool Allows(const url::Origin& origin,
               bool fenced,
               std::string_view name) const;
+
+  // Whether a rule is about the page of `origin`: a page of that origin may
+  // enter an application window. A rule with no name is a page with a window
+  // and nothing more.
+  bool Trusted(const url::Origin& origin) const;
 
  private:
   explicit Policy(web0_policy_t* raw);

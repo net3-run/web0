@@ -69,6 +69,36 @@ class BrowserClient : public content::ContentBrowserClient {
       int render_frame_id,
       const std::optional<url::Origin>& request_initiator_origin,
       NonNetworkURLLoaderFactoryMap* factories) override;
+  // The top level navigation of an application window that leaves the
+  // trusted origins (1602): to the browser of the system, nowhere, or
+  // through, as the window says.
+  void CreateThrottlesForNavigation(
+      content::NavigationThrottleRegistry& registry) override;
+  // A scheme the engine does not load, `mailto:` among them. There is no
+  // panel that asks: the client decides, and a page cannot make the system
+  // ask (1602).
+  bool HandleExternalProtocol(
+      const GURL& url,
+      base::RepeatingCallback<content::WebContents*()> web_contents_getter,
+      content::FrameTreeNodeId frame_tree_node_id,
+      content::NavigationUIData* navigation_data,
+      bool is_primary_main_frame,
+      bool is_in_fenced_frame_tree,
+      network::mojom::WebSandboxFlags sandbox_flags,
+      ui::PageTransition page_transition,
+      bool has_user_gesture,
+      const std::optional<url::Origin>& initiating_origin,
+      content::RenderFrameHost* initiator_document,
+      const net::IsolationInfo& isolation_info,
+      mojo::PendingRemote<network::mojom::URLLoaderFactory>* out_factory)
+      override;
+  // A URL that //content opens without a WebContents of its own. Nothing of
+  // //content makes a window here (1602): http(s) goes to the browser of the
+  // system, the rest is refused.
+  void OpenURL(content::SiteInstance* site_instance,
+               const content::OpenURLParams& params,
+               base::OnceCallback<void(content::WebContents*)> callback)
+      override;
 };
 
 }  // namespace web0

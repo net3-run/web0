@@ -1,5 +1,7 @@
 # 0206 策略引擎：来源通配符与规则表
 
+> 2026-12-09 后续修订：规则不再来自 `client.json` 的 `policy`。启动脚本 `import { allow } from 'web0:app'` 后调 `allow(origin, name_li)` 建立规则，第一次建窗之前编译并冻结；引擎本身不变。见 `issue/todo/16_main_script_capability/1602_capability_model.md` 与 `0207`。
+
 目标包: embed, web0_policy
 目标文件: ./embed/rust/policy/src/lib.rs, ./embed/rust/policy/src/error.rs, ./embed/rust/policy/src/ffi.rs, ./embed/rust/policy/src/origin.rs, ./embed/rust/policy/tests/policy.rs, ./embed/rust/policy/examples/rule.rs, ./embed/rust/policy/Cargo.toml, ./embed/rust/policy/README.mdt, ./embed/rust/policy/i18n/zh/README.md, ./embed/include/web0_policy.h, ./embed/client/policy.h, ./embed/client/policy.cc, ./embed/client/permission.h, ./embed/client/permission.cc, ./embed/client/config.h, ./embed/client/config.cc, ./embed/client/window.cc, ./embed/BUILD.gn, ./Cargo.toml, ./Cargo.lock
 前置依赖: 0202

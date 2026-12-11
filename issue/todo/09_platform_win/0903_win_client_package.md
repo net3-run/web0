@@ -11,7 +11,7 @@ Windows x64 与 arm64 上 `executable("web0")` 连同资源成包，`jit` 开与
 ## 二、核心设计与规范要求
 
 1. GN 目标：`embed/BUILD.gn` 在 `is_win` 下加 `executable("web0")`，样板是 content_shell 的同名目标（`content/shell/BUILD.gn:752`）：`/SUBSYSTEM:WINDOWS` 与延迟加载配置（`content/shell/BUILD.gn:785-791`）、初始栈 `/STACK:0x800000`（`content/shell/BUILD.gn:795`）；`data_deps` 带 pak 与 V8 快照（`content/shell/BUILD.gn:772-774`）与 `crashpad_handler`（`content/shell/BUILD.gn:798-800`）。
-2. 产物目录布局（`engine/out/<build_key>`）：`web0.exe`、`web0.pak`、`icudtl.dat`、`v8_context_snapshot.bin`、`crashpad_handler.com`；`client.json` 与插件 `.dll` 由 1203 整理进发布目录。
+2. 产物目录布局（`engine/out/<build_key>`）：`web0.exe`、`web0.pak`、`icudtl.dat`、`v8_context_snapshot.bin`、`crashpad_handler.com`；插件 `.dll` 由 1203 整理进发布目录。
 3. 两种构型回归：`jit` 开（默认构建 `preset-full,jit`）与 `jit-baseline`（0501，只留 Sparkplug）；`jit-baseline` 加 `wasm` 时确认命令行已带 `--wasm-jitless`。
 4. 插件端到端与 0803 同口径：页面调用同步、异步、缓冲三类函数，结果打印到标准输出，脚本比对；插件 `.dll` 目标 `x86_64-pc-windows-msvc` 与 `aarch64-pc-windows-msvc`。
 5. 基线登记 `./issue/baseline_win.md`：裸体积与 zstd 压缩体积、冷启动、常驻内存，两个架构 × 两种构型；口径与 0803、1004、1104 一致，汇总进 1202。
