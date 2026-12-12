@@ -7,10 +7,10 @@
 use std::{
   cmp::Reverse,
   path::Path,
-  thread,
   time::{Duration, Instant},
 };
 
+use parking_lot::{Condvar, Mutex};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use sysinfo::Components;
 use sysinfo::{Disks, MINIMUM_CPU_UPDATE_INTERVAL, Networks, Pid, ProcessesToUpdate, System};
@@ -143,6 +143,11 @@ pub const PROC_MAX: usize = 400;
 /// comes sooner.
 pub const MIN_PERIOD: Duration = MINIMUM_CPU_UPDATE_INTERVAL;
 
+/// The wait of a read for the interval between two reads: the instant is the
+/// whole state, and the read waits for it in one wait, not in slices.
+static READ_WAIT: Mutex<()> = Mutex::new(());
+static READ_CV: Condvar = Condvar::new();
+
 /// Reads the host. Kept between the reads: CPU usage and the rates are
 /// differences between two of them.
 pub struct Sampler {
@@ -212,21 +217,39 @@ impl Sampler {
     })
   }
 
-  /// Reads the host again. CPU usage and the rates are taken over the time
-  /// since the read before.
+  /// Reads the host again, waiting the interval between two reads out. CPU
+  /// usage and the rates are taken over the time since the read before.
+  ///
+  /// The first read has nothing behind it: it waits nothing and answers the
+  /// zero rates of a first read, which keeps a page that asks once out of a
+  /// wait of the interval.
   pub fn sample(&mut self) -> Sample {
-    // CPU usage is a difference over an interval, and `sysinfo` keeps its old
-    // numbers for a read that comes too soon: a read after another waits the
-    // interval out, so the numbers mean something from the second read on. The
-    // first read has nothing behind it: it waits nothing and answers the zero
-    // rates of a first read, which keeps a page that asks once out of a sleep
-    // of the interval.
     if let Some(at) = self.at {
-      let elapsed = at.elapsed();
-      if elapsed < MIN_PERIOD {
-        thread::sleep(MIN_PERIOD - elapsed);
+      let ready = at + MIN_PERIOD;
+      let mut guard = READ_WAIT.lock();
+      loop {
+        let now = Instant::now();
+        if now >= ready {
+          break;
+        }
+        READ_CV.wait_until(&mut guard, ready);
       }
     }
+    self.read()
+  }
+
+  /// Reads the host when the interval since the read before is out, and answers
+  /// nothing when it is not: the round of the read before still stands, and a
+  /// watch that ticks inside the interval pushes it rather than wait.
+  pub fn sample_ready(&mut self) -> Option<Sample> {
+    if self.at.is_some_and(|at| at.elapsed() < MIN_PERIOD) {
+      return None;
+    }
+    Some(self.read())
+  }
+
+  /// Reads the host, and nothing waits here: the caller says when.
+  fn read(&mut self) -> Sample {
     let now = Instant::now();
     // The span the rates of this read are counted over.
     let elapsed = self.at.map_or(Duration::ZERO, |at| now - at);
