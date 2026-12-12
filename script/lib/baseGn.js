@@ -1,8 +1,42 @@
 // The `args.gn` lines every feature set shares. `script/lib/gnArg.js` puts
 // them together with the lines of the features.
 
-// An official build rewrites `chrome_pgo_phase` and a Chromium build that is
-// not official turns `dcheck_always_on` on, so both are written out.
+// Every baseline entry is written out although upstream derives most of
+// them. The derivation stays here so that a later round does not "simplify"
+// an entry away and change the build:
+//   is_official_build = true
+//       is_debug = !is_official_build, so this is a release build, and
+//       BUILDCONFIG.gn asserts that the two are never true together.
+//   is_component_build = false
+//       the default is is_debug && ..., already false; written to pin it off
+//       for every target.
+//   symbol_level = 0
+//       an official build defaults to 2, the full debug info of a build whose
+//       crashes are reported upstream.
+//   blink_symbol_level = 0
+//       the default is -1, auto-set from the release level of Blink.
+//   v8_symbol_level = 0
+//       the default follows symbol_level; written so a moved symbol_level
+//       cannot bring the symbols of V8 back.
+//   chrome_pgo_phase = 0
+//       pgo.gni rewrites it to 2 on an official mac build with DCHECKs off,
+//       where it would look for a profile the embedding build does not have.
+//   dcheck_always_on = false
+//       the default is (build_with_chromium && !is_official_build) ||
+//       dcheck_is_configurable, on for a Chromium build that is not official.
+//   treat_warnings_as_errors = false
+//       upstream turns warnings into errors for the toolchain it ships; a
+//       fork keeps warnings out of a release build.
+//
+// `use_thin_lto` is not written: it derives from is_official_build,
+// chrome_pgo_phase != 1 and the host, and takes the upstream official value
+// here, with GN doing the final link (0105). The explicit inputs above keep
+// it there.
+//
+// Names that never appear: `enable_nacl` and `use_crashpad` are nowhere in
+// 161, `enable_safe_browsing` became `safe_browsing_mode`, and
+// `enable_service_discovery` is a variable of the chrome/ layer. WebSQL,
+// AppCache, FTP and PPAPI left upstream already.
 export const BASE_LI = [
     ['is_official_build', true],
     ['is_component_build', false],
@@ -45,7 +79,8 @@ export const BASE_LI = [
   // build. `chrome_wide_echo_cancellation_supported = false` takes
   // `SYSTEM_LOOPBACK_AS_AEC_REFERENCE` with it, and `media/audio/mac/
   // audio_manager_mac.cc` reads `kSystemLoopbackAsAecReference` without the
-  // guard of that flag, see 0401.
+  // guard of that flag, see 0401. `is_p2p_enabled = false` fails the same way
+  // and goes with the webrtc patch (0604).
   //
   // An entry is [name, value], or the same with the `target_os` values it is
   // written for in third place.
@@ -79,7 +114,8 @@ export const BASE_LI = [
     // dead code there. Tint writes the shaders of Dawn for one backend each
     // and Metal reads MSL alone. The CGL and the SwiftShader switch of ANGLE
     // change nothing once GL and Vulkan are off, they are left to upstream.
-    // The other platforms take theirs in their own cards.
+    // `enable_remoting` is a switch of the Chrome layer, not of a content
+    // embedding. The other platforms take theirs in their own cards.
     ['angle_enable_gl', false, ['mac']],
     ['angle_enable_vulkan', false, ['mac']],
     ['angle_build_vulkan_system_info', false, ['mac']],

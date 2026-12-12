@@ -20,7 +20,7 @@
 | P01 | [骨架、同步与工具台](./01_repo_pipeline/README.md) | 8 | 0 | 0 | 3 | 5 |
 | P02 | [macOS 客户端内核](./02_embed_core_mac/README.md) | 9 | 0 | 0 | 9 | 0 |
 | P03 | [插件 C ABI 与 Rust SDK](./03_plugin_abi/README.md) | 12 | 0 | 0 | 12 | 0 |
-| P04 | [Tier A 原生 GN 裁剪与资源内嵌](./04_trim_tier_a/README.md) | 5 | 5 | 0 | 0 | 0 |
+| P04 | [Tier A 原生 GN 裁剪与资源内嵌](./04_trim_tier_a/README.md) | 5 | 4 | 0 | 1 | 0 |
 | P05 | [V8 分层裁剪与 Graphite + Dawn](./05_modern_v8_gpu/README.md) | 4 | 4 | 0 | 0 | 0 |
 | P06 | [Tier B 特征补丁原子裁剪](./06_trim_tier_b_img_blink/README.md) | 11 | 11 | 0 | 0 | 0 |
 | P07 | [Tier C 深水区微内核裁剪](./07_trim_tier_c_deep/README.md) | 6 | 6 | 0 | 0 | 0 |
@@ -28,10 +28,10 @@
 | P09 | [Windows 客户端](./09_platform_win/README.md) | 3 | 3 | 0 | 0 | 0 |
 | P10 | [Android 客户端](./10_platform_android/README.md) | 4 | 4 | 0 | 0 | 0 |
 | P11 | [iOS 客户端（无 JIT）](./11_platform_ios/README.md) | 4 | 4 | 0 | 0 | 0 |
-| P12 | [升级、基准与客户端发布](./12_upgrade_bench_release/README.md) | 4 | 4 | 0 | 0 | 0 |
+| P12 | [升级、基准与客户端发布](./12_upgrade_bench_release/README.md) | 4 | 3 | 1 | 0 | 0 |
 | P13 | [窗口服务、托盘与跨平台形态](./13_window_tray_host/README.md) | 7 | 0 | 0 | 7 | 0 |
-| P14 | [应用脚手架、SVG 图标裁剪与跨 5 端 CLI](./14_app_scaffold_cli/README.md) | 8 | 5 | 0 | 3 | 0 |
-| P15 | [参考应用、离屏渲染与 AI 自动化](./15_demo_offscreen_automation/README.md) | 7 | 4 | 0 | 3 | 0 |
+| P14 | [应用脚手架、SVG 图标裁剪与跨 5 端 CLI](./14_app_scaffold_cli/README.md) | 8 | 4 | 1 | 3 | 0 |
+| P15 | [参考应用、离屏渲染与 AI 自动化](./15_demo_offscreen_automation/README.md) | 7 | 3 | 1 | 3 | 0 |
 | P16 | [主脚本、内置模块与能力模型](./16_main_script_capability/README.md) | 10 | 0 | 0 | 10 | 0 |
 <!-- plan:phase end -->
 

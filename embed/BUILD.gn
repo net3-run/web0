@@ -305,6 +305,17 @@ source_set("plugin_context") {
 }
 
 # The engine behind the layer: what the C++ of the layer includes and links.
+# No //chrome/ target is in its dependency closure; the public headers of
+# //content are the way in. The closure is not small: //content/browser and
+# the components and services it pulls in come along (232 targets of
+# //content/browser in the default build), UMA and UKM through the public
+# headers of Blink and media/mojo/services, sync, signin and google_apis
+# through content/browser, policy through the enterprise platform auth of the
+# network service, language detection through Blink platform. None of them has
+# a build argument, their removal is the work of 0610, 0611 and 0606.
+# `gn check` checks includes rather than the closure, so the closure stays a
+# command on the card: `gn desc <out> //web0:web0_core deps --all` filtered by
+# `^//chrome/` is empty.
 source_set("web0_core") {
   public_deps = [
     "//content/public/app",
