@@ -3,6 +3,7 @@
 
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/memory/raw_ptr.h"
@@ -23,10 +24,11 @@ class Runtime;
 // is the debugger's in V8 and gin; the runtime keeps 2.
 inline constexpr int kLoaderSlot = 1;
 
-// The ES modules of the startup script: the files of `app://localhost/`
-// and the modules the client brings (`web0:window`, `web0:app`). A module is
-// compiled once and kept; a specifier resolves against the URL of the module
-// that imports it. Nothing else outside the site is readable (1601).
+// The ES modules of the startup script: the files of `app://localhost/`,
+// the modules the client brings (`web0:window`, `web0:app`), and the plugins
+// the script loaded with `loadPlugin` (1609). A module is compiled once and
+// kept; a specifier resolves against the URL of the module that imports it.
+// Nothing else outside the site is readable (1601).
 class ModuleLoader {
  public:
   ModuleLoader(v8::Isolate* isolate,
@@ -39,7 +41,8 @@ class ModuleLoader {
 
   // The module at `url`, compiled and kept. An empty result has a pending
   // exception that says what is wrong. `web0:window` and `web0:app` are the
-  // modules the client itself brings.
+  // modules the client itself brings, and `web0:<name>` is a plugin the script
+  // loaded.
   v8::MaybeLocal<v8::Module> Load(const GURL& url);
 
   // Evaluates `module` once: the result settles with its namespace, or with
@@ -68,9 +71,17 @@ class ModuleLoader {
 
   // The module at `url`, with a rejected promise where it does not load.
   v8::MaybeLocal<v8::Promise> ImportAt(const GURL& url);
-  // The module of `web0:<name>`, made by the client: no file is read.
+  // The module of `web0:<name>`: a module of the client, or a plugin the
+  // startup script loaded (1609). No file is read.
   v8::MaybeLocal<v8::Module> LoadBuiltin(const GURL& url);
+  // The module of the plugin `name`: the exports are the functions of the
+  // plugin an ES module may name (1609). The plugin context of the runtime is
+  // made here, on the first one.
+  v8::MaybeLocal<v8::Module> LoadPluginModule(std::string_view name);
   static v8::MaybeLocal<v8::Promise> EvaluateBuiltin(
+      v8::Local<v8::Context> context,
+      v8::Local<v8::Module> module);
+  static v8::MaybeLocal<v8::Promise> EvaluatePlugin(
       v8::Local<v8::Context> context,
       v8::Local<v8::Module> module);
   // The URL a specifier names, from the URL of the module that imports it.

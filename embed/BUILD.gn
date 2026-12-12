@@ -41,6 +41,8 @@ rust_static_library("policy") {
     ":web0_client",
     # The client unit test builds the config, which compiles a policy.
     ":web0_client_test",
+    # The host test runs the config and the policy of the client (1609).
+    ":web0_host_test",
   ]
 }
 
@@ -64,6 +66,8 @@ rust_static_library("cap") {
     # The host test checks the bits the builtin table names against the
     # vocabulary itself (1603).
     ":web0_plugin_host_test",
+    # The host test binds a plugin of the capability vocabulary (1609).
+    ":web0_host_test",
   ]
 }
 
@@ -87,6 +91,8 @@ rust_static_library("site") {
     ":web0_client",
     # The client unit test builds the config, which opens a site.
     ":web0_client_test",
+    # The host test runs the startup script of a site (1609).
+    ":web0_host_test",
   ]
 }
 
@@ -194,6 +200,49 @@ if (is_mac) {
       "//testing/gtest",
       # The headers of the config name the options of a window, which name
       # the geometry and the types of the native UI.
+      "//ui/gfx:native_ui_types",
+      "//ui/gfx/geometry:geometry",
+      "//url",
+      "//v8",
+    ]
+  }
+
+  # The plugin modules of the startup script (1609): the real runtime, config
+  # and site of the host, the plugin context that binds a plugin function to
+  # the context of the script, and the whitelist `loadPlugin` keeps. The
+  # policy of a page is the one of the test: the startup script imports its
+  # plugins through `loadPlugin` alone, and never through a rule of `allow`.
+  test("web0_host_test") {
+    sources = [
+      "client/cap.cc",
+      "client/config.cc",
+      "client/host/module_loader.cc",
+      "client/host/runtime.cc",
+      "client/host/runtime_test.cc",
+      "client/lifecycle.cc",
+      "client/policy.cc",
+      "client/site.cc",
+    ]
+    # The snapshot V8 starts from is the file beside the binary, as in the
+    # client: the test loads it the way the process does.
+    configs += [ "//v8:external_startup_data" ]
+    # The headers of the client name the answers this target links in itself,
+    # which `gn check` cannot see: the check of includes is off, as on the
+    # targets above.
+    check_includes = false
+    deps = [
+      ":cap",
+      ":plugin_context",
+      ":plugin_host",
+      ":policy",
+      ":site",
+      ":web0_plugin_example",
+      "//base",
+      "//base/test:run_all_unittests",
+      "//base/test:test_support",
+      "//gin",
+      "//testing/gtest",
+      "//third_party/blink/public/common",
       "//ui/gfx:native_ui_types",
       "//ui/gfx/geometry:geometry",
       "//url",

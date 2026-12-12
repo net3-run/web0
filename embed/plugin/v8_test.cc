@@ -78,7 +78,7 @@ struct Bench {
   scoped_refptr<base::TestSimpleTaskRunner> runner;
   std::unique_ptr<PluginContext> plugin;
 
-  explicit Bench(v8::Isolate* in_isolate)
+  explicit Bench(v8::Isolate* in_isolate, CallerKind kind = CallerKind::kPage)
       : isolate(in_isolate),
         isolate_scope(in_isolate),
         handle_scope(in_isolate),
@@ -90,7 +90,7 @@ struct Bench {
     HostService::Get().SetUi(nullptr);
     plugin = std::make_unique<PluginContext>(
         isolate, context, url::Origin::Create(GURL("app://localhost/")),
-        runner, CallerKind::kPage, 0, 0);
+        runner, kind, 0, 0);
     CHECK(plugin->Install()) << "no __web0Bind on the context of the test";
     // A page reads the plugin from the module `web0:demo`, whose source the
     // loader writes around `__web0Bind`. The tests bind here once and read
@@ -363,6 +363,34 @@ TEST_F(Web0PluginV8Test, ResourceShapes) {
                           " let text = '';"
                           " try { demo.count(c); } catch (e) { text = e.message; }"
                           " text"));
+}
+
+TEST_F(Web0PluginV8Test, HostContextBindsTheModuleOfAPlugin) {
+  const int contexts_before = PluginHost::ContextCount();
+  int64_t drops_before = 0;
+  {
+    // The context of the startup script (1609): its caller kind is the host,
+    // and the plugin module binds to it as it does to a page.
+    Bench bench(test_isolate(), CallerKind::kHost);
+    EXPECT_EQ(contexts_before + 1, PluginHost::ContextCount());
+    EXPECT_TRUE(bench.RunIsTrue(
+        "typeof demo.add === 'function' && typeof demo.make === 'function'"
+        " && typeof demo.ping === 'function' && demo.__web0_m === undefined"));
+    EXPECT_EQ(5, bench.RunInt("demo.add(2, 3)"));
+    drops_before = bench.RunInt("demo.counter_drops()");
+    // A resource the script keeps goes with the context, as a page's does.
+    EXPECT_TRUE(bench.RunIsTrue("globalThis.held = demo.make(); true"));
+    // The release of the context is what the stop of the runtime does: the
+    // caller of the service goes, and the resource drops once.
+    bench.plugin->Release();
+    EXPECT_EQ(0u, bench.plugin->host_id());
+    EXPECT_EQ(contexts_before, PluginHost::ContextCount());
+  }
+  EXPECT_EQ(contexts_before, PluginHost::ContextCount());
+  {
+    Bench bench(test_isolate());
+    EXPECT_EQ(drops_before + 1, bench.RunInt("demo.counter_drops()"));
+  }
 }
 
 TEST_F(Web0PluginV8Test, BorrowReentry) {

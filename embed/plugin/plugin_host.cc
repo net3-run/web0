@@ -50,7 +50,40 @@ bool ValueTagOkay(web0_pl_tag_t tag) {
          tag == WEB0_PL_TAG_VALUE || tag == WEB0_PL_TAG_FN;
 }
 
+// The words a module may not name a binding. Sorted, for the search by half.
+constexpr std::string_view kReservedLi[] = {
+    "await",     "break",    "case",       "catch",  "class",   "const",
+    "continue",  "debugger", "default",    "delete", "do",      "else",
+    "enum",      "export",   "extends",    "false",  "finally", "for",
+    "function",  "if",       "implements", "import", "in",      "instanceof",
+    "interface", "let",      "new",        "null",   "package", "private",
+    "protected", "public",   "return",     "static", "super",   "switch",
+    "this",      "throw",    "true",       "try",    "typeof",  "var",
+    "void",      "while",    "with",       "yield",
+};
+
+bool IsReserved(std::string_view name) {
+  return std::binary_search(std::begin(kReservedLi), std::end(kReservedLi),
+                            name);
+}
+
 }  // namespace
+
+bool IsFunctionExport(std::string_view name) {
+  if (name.empty()) {
+    return false;
+  }
+  const auto is_start = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+           c == '$';
+  };
+  const auto is_rest = [&](char c) {
+    return is_start(c) || (c >= '0' && c <= '9');
+  };
+  return is_start(name.front()) &&
+         std::all_of(name.begin() + 1, name.end(), is_rest) &&
+         !IsReserved(name) && name != "__web0_m";
+}
 
 // The descriptor of a function, or of a method whose arg 0 is the receiver,
 // read into `fn`: the checks both registration calls make.

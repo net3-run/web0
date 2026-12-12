@@ -140,6 +140,12 @@ class PluginHost {
 // `RegisterMethod`.
 bool ReadFunction(const web0_pl_fn_desc_t* desc, bool method, PluginFunction* fn);
 
+// Whether the name of a plugin function is one an ES module may export: an
+// identifier that is no word of the language, and not the binding a module
+// source keeps its object in. The loader of a page and the loader of the
+// startup script write one export per such name (1609).
+bool IsFunctionExport(std::string_view name);
+
 }  // namespace web0
 
 #endif  // WEB0_PLUGIN_PLUGIN_HOST_H_

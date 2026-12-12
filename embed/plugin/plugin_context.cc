@@ -1102,9 +1102,7 @@ void PluginContext::DeliverEvent(void* dispatch,
     return;
   }
   v8::Isolate* isolate = self->isolate_;
-  if (!isolate->IsCurrent()) {
-    return;
-  }
+  v8::Isolate::Scope isolate_scope(isolate);
   v8::HandleScope handle_scope(isolate);
   v8::Local<v8::Context> context = self->context_.Get(isolate);
   if (context.IsEmpty()) {
@@ -1220,7 +1218,10 @@ v8::MaybeLocal<v8::Object> PluginContext::Bind(std::string_view name) {
     Throw("no plugin is loaded as " + key);
     return v8::MaybeLocal<v8::Object>();
   }
-  if (!IsModuleAllowed(origin_, name)) {
+  // The policy of the pages has no say over the startup script: which plugins
+  // its modules import is the `loadPlugin` of the script itself (1609), and
+  // the loader of its modules checks that before it binds.
+  if (kind_ != CallerKind::kHost && !IsModuleAllowed(origin_, name)) {
     Throw("NotAllowed: " + origin_.Serialize() + " may not import " + key);
     return v8::MaybeLocal<v8::Object>();
   }
@@ -1454,6 +1455,7 @@ void PluginContext::DrainBuiltinCalls() {
   if (closed_ || host_id_ == 0 || context_.IsEmpty()) {
     return;
   }
+  v8::Isolate::Scope isolate_scope(isolate_);
   v8::HandleScope handle_scope(isolate_);
   v8::Local<v8::Context> context = context_.Get(isolate_);
   if (context.IsEmpty()) {
@@ -2164,10 +2166,11 @@ void PluginContext::RunEntry(
 }
 
 void PluginContext::RunChannel(ChannelEntry& entry, ChannelTask& task) {
-  if (closed_ || !isolate_->IsCurrent()) {
+  if (closed_) {
     task.Cancel();
     return;
   }
+  v8::Isolate::Scope isolate_scope(isolate_);
   v8::HandleScope handle_scope(isolate_);
   v8::Local<v8::Context> context = context_.Get(isolate_);
   if (context.IsEmpty()) {
@@ -2283,7 +2286,10 @@ void PluginContext::PollFuture(FutureEntry& entry) {
     return;
   }
   v8::Isolate* isolate = isolate_;
-  DCHECK(isolate->IsCurrent());
+  // The task runs on the sequence of the context, which is the host thread
+  // for the startup script: the isolate is current there only while a scope
+  // of it is up (1609).
+  v8::Isolate::Scope isolate_scope(isolate);
   v8::HandleScope handle_scope(isolate);
   v8::Local<v8::Context> context = context_.Get(isolate);
   if (context.IsEmpty()) {

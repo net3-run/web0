@@ -43,40 +43,6 @@ namespace web0 {
 
 namespace {
 
-// The words a module may not name a binding. Sorted, for the search by half.
-const std::string_view kReserved[] = {
-    "await",     "break",    "case",       "catch",  "class",   "const",
-    "continue",  "debugger", "default",    "delete", "do",      "else",
-    "enum",      "export",   "extends",    "false",  "finally", "for",
-    "function",  "if",       "implements", "import", "in",      "instanceof",
-    "interface", "let",      "new",        "null",   "package", "private",
-    "protected", "public",   "return",     "static", "super",   "switch",
-    "this",      "throw",    "true",       "try",    "typeof",  "var",
-    "void",      "while",    "with",       "yield",
-};
-
-bool IsReserved(std::string_view name) {
-  return std::binary_search(std::begin(kReserved), std::end(kReserved), name);
-}
-
-// The name of a function of a plugin, where it can be an export of an ES
-// module.
-bool IsIdentifier(std::string_view name) {
-  if (name.empty()) {
-    return false;
-  }
-  const auto is_start = [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
-           c == '$';
-  };
-  const auto is_rest = [&](char c) {
-    return is_start(c) || (c >= '0' && c <= '9');
-  };
-  return is_start(name.front()) &&
-         std::all_of(name.begin() + 1, name.end(), is_rest) &&
-         !IsReserved(name) && name != "__web0_m";
-}
-
 // The module name a `web0:` URL names: `web0:example`, `web0:example/` and
 // `web0://example/` all name `example`. Both loaders parse it with one rule
 // (builtin.cc).
@@ -273,7 +239,7 @@ void PluginLoader::Start(const network::ResourceRequest& request) {
   const std::string name = plugin->name;
   std::string source = "const __web0_m = __web0Bind(\"" + name + "\");\n";
   for (const PluginFunction& fn : plugin->fn_li) {
-    if (!IsIdentifier(fn.name)) {
+    if (!IsFunctionExport(fn.name)) {
       LOG(WARNING) << "web0: the plugin " << module << " has a function that "
                    << "is not an identifier: " << fn.name;
       continue;

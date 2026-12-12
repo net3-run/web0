@@ -14,8 +14,11 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/bind_post_task.h"
 #include "base/task/single_thread_task_runner.h"
+#include "gin/public/v8_platform.h"
+#include "url/origin.h"
 #include "v8/include/v8-container.h"
 #include "v8/include/v8-context.h"
+#include "v8/include/v8-cppgc.h"
 #include "v8/include/v8-exception.h"
 #include "v8/include/v8-external.h"
 #include "v8/include/v8-function.h"
@@ -888,11 +891,22 @@ void Runtime::Start() {
     return;
   }
   started_ = true;
+  // The plugins of the script make resources, and a wrapper of a resource is
+  // an object of the cpp heap of its isolate (0304): the isolate of the script
+  // carries one, as the isolate of a page does. The process initialized cppgc
+  // with V8, before the renderer of the host came up.
+  std::unique_ptr<v8::CppHeap> cpp_heap =
+      v8::CppHeap::Create(gin::V8Platform::Get(), v8::CppHeapCreateParams({}));
   holder_ = std::make_unique<gin::IsolateHolder>(
       base::SingleThreadTaskRunner::GetCurrentDefault(),
       gin::IsolateHolder::AccessMode::kSingleThread,
       gin::IsolateHolder::AllowAtomicsWaitMode::kDisallowAtomicsWait,
-      gin::IsolateHolder::IsolateType::kUtility);
+      gin::IsolateHolder::IsolateType::kUtility,
+      gin::IsolateHolder::IsolateCreationMode::kNormal,
+      /*create_histogram_callback=*/nullptr,
+      /*add_histogram_sample_callback=*/nullptr,
+      /*user_visible_task_runner=*/nullptr,
+      /*best_effort_task_runner=*/nullptr, std::move(cpp_heap));
   isolate_ = holder_->isolate();
   isolate_atomic_.store(isolate_);
   v8::Isolate::Scope isolate_scope(isolate_);
@@ -1003,6 +1017,12 @@ void Runtime::Stop() {
       win.mapped()->msg_sub_li.clear();
       win.mapped()->js_context.Reset();
     }
+    // The plugin side of the context goes before the modules: the plugins
+    // hear the end of the context, and the service forgets its caller, on
+    // this thread (1609).
+    plugin_context_.reset();
+    plugin_allow_li_.clear();
+    plugin_wait_li_.clear();
     if (loader_) {
       loader_->Reset();
       loader_.reset();
@@ -1974,6 +1994,29 @@ v8::MaybeLocal<v8::Value> Runtime::MakeBuiltinExport(
   return v8::MaybeLocal<v8::Value>();
 }
 
+Runtime::PluginState Runtime::PluginStateOf(std::string_view name) const {
+  // A load on its way makes every plugin module wait: the table it appends to
+  // is the one a bind would read (1609).
+  if (!plugin_wait_li_.empty()) {
+    return PluginState::kLoading;
+  }
+  return plugin_allow_li_.contains(name) ? PluginState::kLoaded
+                                         : PluginState::kNone;
+}
+
+PluginContext* Runtime::plugin_context() {
+  // The context comes with the first plugin module, not with the runtime: the
+  // table of the plugins only freezes once a function of it is bound, and
+  // `loadPlugin` appends to it until then (1609).
+  if (!plugin_context_) {
+    plugin_context_ = std::make_unique<PluginContext>(
+        isolate_, context_.Get(isolate_), url::Origin::Create(GURL(kAppUrl)),
+        base::SingleThreadTaskRunner::GetCurrentDefault(),
+        web0::CallerKind::kHost, 0, 0);
+  }
+  return plugin_context_.get();
+}
+
 // static
 void Runtime::AppName(const v8::FunctionCallbackInfo<v8::Value>& info) {
   Runtime* self = Self(info);
@@ -2012,6 +2055,14 @@ void Runtime::AppLoadPlugin(const v8::FunctionCallbackInfo<v8::Value>& info) {
     ThrowStateError(isolate, context);
     return;
   }
+  // The table of the plugins does not move once a module bound a function of
+  // it (1609): a load now would leave the functions that are there naming a
+  // table that moved.
+  if (self->plugin_context_) {
+    ThrowNamed(isolate, context, "StateError",
+               "a plugin module is imported already");
+    return;
+  }
   v8::Local<v8::Array> ask = info[0].As<v8::Array>();
   std::vector<std::string> name_li;
   name_li.reserve(ask->Length());
@@ -2032,12 +2083,18 @@ void Runtime::AppLoadPlugin(const v8::FunctionCallbackInfo<v8::Value>& info) {
   const int load_id = self->next_plugin_load_++;
   self->plugin_li_.emplace(load_id,
                            v8::Global<v8::Object>(isolate, resolver));
+  // No module of these names is importable until the load came back: a table
+  // that is still growing is no table to bind (1609).
+  for (const std::string& name : name_li) {
+    ++self->plugin_wait_li_[name];
+  }
+  std::vector<std::string> wait_li = name_li;
   self->services_.load_plugin.Run(
       name_li,
       base::BindPostTask(
           base::SingleThreadTaskRunner::GetCurrentDefault(),
           base::BindOnce(&Runtime::PluginsLoaded, base::Unretained(self),
-                         load_id)));
+                         load_id, std::move(wait_li))));
   info.GetReturnValue().Set(promise);
 }
 
@@ -2254,7 +2311,23 @@ void Runtime::AppPreventQuit(const v8::FunctionCallbackInfo<v8::Value>& info) {
   }
 }
 
-void Runtime::PluginsLoaded(int load_id, PluginLoadResult result) {
+void Runtime::PluginsLoaded(int load_id,
+                            const std::vector<std::string>& name_li,
+                            PluginLoadResult result) {
+  // The names are on their way no more: the modules of the ones that loaded
+  // are importable from here (1609).
+  for (const std::string& name : name_li) {
+    const auto at = plugin_wait_li_.find(name);
+    if (at == plugin_wait_li_.end()) {
+      continue;
+    }
+    if (--at->second == 0) {
+      plugin_wait_li_.erase(at);
+    }
+    if (result.error.empty()) {
+      plugin_allow_li_.insert(name);
+    }
+  }
   SettlePromise(plugin_li_, load_id, result.error,
                 [](v8::Isolate* isolate, v8::Local<v8::Context>) {
                   return v8::Undefined(isolate);

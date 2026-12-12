@@ -10,6 +10,7 @@
 #include "v8/include/v8-exception.h"
 #include "v8/include/v8-external.h"
 #include "v8/include/v8-function.h"
+#include "v8/include/v8-object.h"
 #include "v8/include/v8-primitive.h"
 #include "v8/include/v8-promise.h"
 #include "v8/include/v8-script.h"
@@ -18,6 +19,8 @@
 #include "web0/client/site.h"
 #include "web0/include/web0_site.h"
 #include "web0/plugin/builtin.h"
+#include "web0/plugin/plugin_context.h"
+#include "web0/plugin/plugin_host.h"
 #include "web0/plugin/v8_util.h"
 
 namespace web0::host {
@@ -159,11 +162,14 @@ v8::MaybeLocal<v8::Module> ModuleLoader::LoadBuiltin(const GURL& url) {
   // `web0:window`, `web0:window/` and `web0://window/` are one module: both
   // loaders parse the name with the same rule, and one cache key names it.
   const std::string name = BuiltinNameOfUrl(url.spec());
+  if (name.empty()) {
+    Throw(isolate_, "no module of the client named " + name);
+    return v8::MaybeLocal<v8::Module>();
+  }
   const BuiltinModule* builtin =
       FindBuiltin(name, BuiltinPlatformOfBuild());
   if (!builtin) {
-    Throw(isolate_, "no module of the client named " + name);
-    return v8::MaybeLocal<v8::Module>();
+    return LoadPluginModule(name);
   }
   // `web0://window/` and `web0:window` are the same module: one cache key.
   const std::string key = std::string(kBuiltinPrefix) + name;
@@ -214,6 +220,94 @@ v8::MaybeLocal<v8::Promise> ModuleLoader::EvaluateBuiltin(
     v8::Local<v8::Value> value;
     if (!self->runtime_->MakeBuiltinExport(name, entry->name, context)
              .ToLocal(&value)) {
+      return v8::MaybeLocal<v8::Promise>();
+    }
+    module->SetSyntheticModuleExport(isolate, key_text, value).Check();
+  }
+  v8::Local<v8::Promise::Resolver> resolver;
+  if (!v8::Promise::Resolver::New(context).ToLocal(&resolver)) {
+    return v8::MaybeLocal<v8::Promise>();
+  }
+  resolver->Resolve(context, v8::Undefined(isolate)).Check();
+  return resolver->GetPromise();
+}
+
+v8::MaybeLocal<v8::Module> ModuleLoader::LoadPluginModule(
+    std::string_view name) {
+  // The startup script imports a plugin only after `loadPlugin` named it and
+  // its load came back (1609): a name no call named, and one whose load is
+  // still running, is no module of the client.
+  switch (runtime_->PluginStateOf(name)) {
+    case Runtime::PluginState::kLoading:
+      Throw(isolate_, "the plugins are loading still: " + std::string(name));
+      return v8::MaybeLocal<v8::Module>();
+    case Runtime::PluginState::kNone:
+      Throw(isolate_, "the startup script did not load the plugin " +
+                          std::string(name));
+      return v8::MaybeLocal<v8::Module>();
+    case Runtime::PluginState::kLoaded:
+      break;
+  }
+  const Plugin* plugin = PluginHost::Get().Find(name);
+  if (!plugin) {
+    Throw(isolate_, "no plugin is loaded as " + std::string(name));
+    return v8::MaybeLocal<v8::Module>();
+  }
+  const std::string key = std::string(kBuiltinPrefix) + std::string(name);
+  const auto at = cache_.find(key);
+  if (at != cache_.end()) {
+    return at->second.Get(isolate_);
+  }
+  // The context of the plugin side of the script comes with its first module,
+  // after the last load: from here on the table of the plugins does not move
+  // (1609).
+  runtime_->plugin_context();
+  std::vector<v8::Local<v8::String>> export_name_li;
+  for (const PluginFunction& fn : plugin->fn_li) {
+    if (IsFunctionExport(fn.name)) {
+      export_name_li.push_back(StringOf(isolate_, fn.name));
+    }
+  }
+  v8::Local<v8::Module> module = v8::Module::CreateSyntheticModule(
+      isolate_, StringOf(isolate_, key), export_name_li,
+      &ModuleLoader::EvaluatePlugin);
+  cache_.emplace(key, v8::Global<v8::Module>(isolate_, module));
+  return module;
+}
+
+v8::MaybeLocal<v8::Promise> ModuleLoader::EvaluatePlugin(
+    v8::Local<v8::Context> context,
+    v8::Local<v8::Module> module) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  ModuleLoader* self = LoaderOf(context);
+  if (!self || !self->runtime_) {
+    Throw(isolate, "the module loader is gone");
+    return v8::MaybeLocal<v8::Promise>();
+  }
+  const std::string key = TextOf(isolate, module->GetResourceName());
+  if (!key.starts_with(kBuiltinPrefix)) {
+    Throw(isolate, "not a module of the client: " + key);
+    return v8::MaybeLocal<v8::Promise>();
+  }
+  const std::string name = key.substr(kBuiltinPrefix.size());
+  const Plugin* plugin = PluginHost::Get().Find(name);
+  if (!plugin) {
+    Throw(isolate, "no plugin is loaded as " + name);
+    return v8::MaybeLocal<v8::Promise>();
+  }
+  // The object `__web0Bind` answers with: the same functions the page module
+  // exports, bound to the context of the script (1609).
+  v8::Local<v8::Object> object;
+  if (!self->runtime_->plugin_context()->Bind(name).ToLocal(&object)) {
+    return v8::MaybeLocal<v8::Promise>();
+  }
+  for (const PluginFunction& fn : plugin->fn_li) {
+    if (!IsFunctionExport(fn.name)) {
+      continue;
+    }
+    v8::Local<v8::String> key_text = StringOf(isolate, fn.name);
+    v8::Local<v8::Value> value;
+    if (!object->Get(context, key_text).ToLocal(&value)) {
       return v8::MaybeLocal<v8::Promise>();
     }
     module->SetSyntheticModuleExport(isolate, key_text, value).Check();

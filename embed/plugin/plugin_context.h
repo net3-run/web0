@@ -158,6 +158,12 @@ class PluginContext {
   // False where the policy lets it import none: no global is added then.
   bool Install();
 
+  // The object of `web0:<name>` for this context: the functions of the
+  // plugin, or the exports of the module of the client, made on the first
+  // bind and kept. The loaders fill the module they import from it (1603,
+  // 1609).
+  v8::MaybeLocal<v8::Object> Bind(std::string_view name);
+
   // Lets the modules, the functions and the env go, and tells the plugin modules.
   void Release();
 
@@ -225,8 +231,6 @@ class PluginContext {
     BuiltinResult result = BuiltinResult::kVoid;
   };
 
-  // The object of `web0:<name>` for this context, made on first bind.
-  v8::MaybeLocal<v8::Object> Bind(std::string_view name);
   bool AnyAllowed() const;
   // Whether a module of the client is available to this context at all: one
   // of the caller kind of the platform, whether the grant crops it or not.
