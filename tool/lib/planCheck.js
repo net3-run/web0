@@ -33,7 +33,7 @@ export const ERR_CARD_ID = 2, // file name, phase or title disagrees with the id
         err_li.push([ERR_CARD_ID, name, 'file name must be PPMM_topic.md'])
         continue
       }
-      if (card.dir_name.slice(0, 2) !== id.slice(0, 2))
+      if (card.dir_name && card.dir_name.slice(0, 2) !== id.slice(0, 2))
         err_li.push([ERR_CARD_ID, name, 'id ' + id + ' is not in its phase'])
       if (!card.title.startsWith(id + ' '))
         err_li.push([
@@ -127,25 +127,37 @@ export const ERR_CARD_ID = 2, // file name, phase or title disagrees with the id
     }
     const readme = readme_li[0],
       text = await read(readme),
-      row_li = mdMarkRowLi(text, PHASE_MARK_LI, PHASE_HEAD)
+      row_li = mdMarkRowLi(text, PHASE_MARK_LI, PHASE_HEAD),
+      phase_code_li = [
+        ...new Set([
+          ...dir_li.map((dir_name) => dir_name.slice(0, 2)),
+          ...card_li
+            .filter((card) => card.id)
+            .map((card) => card.id.slice(0, 2))
+        ])
+      ].sort()
     for (const mark of PHASE_MARK_LI)
       if (!text.includes(mark))
         err_li.push([ERR_README_COUNT, readme, 'missing ' + mark])
-    for (const dir_name of dir_li) {
-      const id = 'P' + dir_name.slice(0, 2),
+    for (const pp of phase_code_li) {
+      const id = 'P' + pp,
         row = row_li.find((item) => item[0] === id)
       if (!row) {
         err_li.push([ERR_README_COUNT, readme, id + ' has no row'])
         continue
       }
-      const own_li = card_li.filter((card) => card.dir_name === dir_name),
+      const own_li = card_li.filter((card) => card.id.slice(0, 2) === pp),
         count_li = [
           own_li.length,
           ...ISSUE_STATE_LI.map(
             (state) => own_li.filter((card) => card.state === state).length
           )
-        ]
-      if (!existsSync(resolve(dirname(readme), row[1])))
+        ],
+        is_path =
+          row[1].startsWith('./') ||
+          row[1].startsWith('../') ||
+          row[1].endsWith('.md')
+      if (is_path && !existsSync(resolve(dirname(readme), row[1])))
         err_li.push([ERR_README_COUNT, readme, id + ' link is broken'])
       if (row.slice(2).join() !== count_li.join())
         err_li.push([
@@ -159,7 +171,7 @@ export const ERR_CARD_ID = 2, // file name, phase or title disagrees with the id
         ])
     }
     for (const [id] of row_li)
-      if (!dir_li.some((dir_name) => 'P' + dir_name.slice(0, 2) === id))
+      if (!phase_code_li.some((pp) => 'P' + pp === id))
         err_li.push([
           ERR_README_COUNT,
           readme,

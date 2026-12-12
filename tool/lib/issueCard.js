@@ -59,6 +59,19 @@ export const // The five sections of a card, in order, and the three header fiel
       if (!existsSync(state_dir)) continue
       const entry_li = await readdir(state_dir, { withFileTypes: true })
       for (const entry of entry_li) {
+        if (entry.isFile()) {
+          if (!entry.name.endsWith(MD_EXT) || entry.name === README) continue
+          const path = join(state_dir, entry.name)
+          card_li.push({
+            ...cardMeta(await read(path)),
+            path,
+            state,
+            dir_name: '',
+            name: entry.name,
+            id: idOf(entry.name)
+          })
+          continue
+        }
         if (!entry.isDirectory() || !entry.name.match(PHASE_DIR_RE)) continue
         const dir = join(state_dir, entry.name)
         for (const name of (await readdir(dir)).sort()) {
