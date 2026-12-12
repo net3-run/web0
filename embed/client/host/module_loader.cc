@@ -21,6 +21,7 @@
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"
 #include "web0/plugin/v8_util.h"
+#include "web0/plugin/web0_url.h"
 
 namespace web0::host {
 
@@ -160,7 +161,7 @@ v8::MaybeLocal<v8::Module> ModuleLoader::Load(const GURL& url) {
 v8::MaybeLocal<v8::Module> ModuleLoader::LoadBuiltin(const GURL& url) {
   // `web0:window`, `web0:window/` and `web0://window/` are one module: both
   // loaders parse the name with the same rule, and one cache key names it.
-  const std::string name = BuiltinNameOfUrl(url.spec());
+  const std::string name = ModuleOfUrl(url.spec());
   if (name.empty()) {
     Throw(isolate_, "no module of the client named " + name);
     return v8::MaybeLocal<v8::Module>();

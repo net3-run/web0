@@ -46,6 +46,7 @@
 #include "web0/client/policy.h"
 #include "web0/client/security.h"
 #include "web0/client/window_mgr.h"
+#include "web0/plugin/host_channel.h"
 #include "web0/platform/native_window.h"
 #include "web0/web0_buildflags.h"
 
@@ -162,6 +163,31 @@ void Window::LoadUrl(const GURL& url) {
   content::NavigationController::LoadURLParams load(url);
   load.transition_type = ui::PAGE_TRANSITION_TYPED;
   contents_->GetController().LoadURLWithParams(load);
+}
+
+void Window::SendHostMessage(const std::string& channel,
+                             const std::vector<uint8_t>& bytes) {
+  // A window without `msg:host` has no `__web0Msg` to run.
+  static const std::optional<CapSet> msg_host = CapOfName("msg:host");
+  if (!msg_host || !HasCap(cap_, *msg_host)) {
+    LOG(WARNING) << "web0: the window " << id_
+                 << " has no msg:host for a message of the startup script";
+    return;
+  }
+  content::RenderFrameHost* frame = contents_->GetPrimaryMainFrame();
+  if (!frame->IsRenderFrameLive() ||
+      !frame->IsInLifecycleState(
+          content::RenderFrameHost::LifecycleState::kActive)) {
+    // A frame that has not committed has no `__web0Msg` yet: the message has
+    // nowhere to land (1303).
+    LOG(WARNING) << "web0: the page of window " << id_
+                 << " has no frame for a message";
+    return;
+  }
+  // The receiver answers nothing, so the call carries no callback.
+  frame->ExecuteJavaScript(
+      base::UTF8ToUTF16(ScriptOfHostMessage(channel, bytes)),
+      content::RenderFrameHost::JavaScriptResultCallback());
 }
 
 // static

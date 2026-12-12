@@ -705,9 +705,9 @@ bool HostService::PostHostMessage(uint64_t context,
                                   std::vector<uint8_t> bytes) {
   // A channel of absurd length is as much a burden as a body of one: the cap
   // of a message covers both.
-  if (channel.size() > kHostMessageByteMax ||
-      bytes.size() > kHostMessageByteMax) {
-    LOG(WARNING) << "web0: a message of the host channel is over its cap";
+  std::string error;
+  if (!CheckHostMessage(channel, bytes.size(), &error)) {
+    LOG(WARNING) << "web0: " << error;
     return false;
   }
   const uint64_t message = NextProcessId();
@@ -854,9 +854,9 @@ bool HostService::SendToPage(uint64_t context,
                              int64_t window_id,
                              std::string channel,
                              std::vector<uint8_t> bytes) {
-  if (channel.size() > kHostMessageByteMax ||
-      bytes.size() > kHostMessageByteMax) {
-    LOG(WARNING) << "web0: a message of the startup script is over its cap";
+  std::string error;
+  if (!CheckHostMessage(channel, bytes.size(), &error)) {
+    LOG(WARNING) << "web0: " << error;
     return false;
   }
   {

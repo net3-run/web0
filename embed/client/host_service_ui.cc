@@ -1,12 +1,9 @@
 #include "web0/client/host_service_ui.h"
 
-#include <optional>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
-#include "base/base64.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
@@ -15,7 +12,6 @@
 #include "base/task/single_thread_task_runner.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/render_frame_host.h"
-#include "content/public/browser/web_contents.h"
 #include "web0/client/window.h"
 #include "web0/client/window_create.h"
 #include "web0/plugin/cap.h"
@@ -44,52 +40,6 @@ HostResult ErrorOf(web0_pl_status_t status, std::string message = {}) {
   result.status = status;
   result.message = std::move(message);
   return result;
-}
-
-// The text as one string of JSON: the channel of a message rides in the
-// script the client runs in the page (1303). The quotes and the characters
-// of control go as their escapes; the rest stays as it is, where UTF-8 is
-// JSON as it is.
-std::string JsonStringOf(std::string_view text) {
-  std::string out;
-  out.reserve(text.size() + 2);
-  out.push_back('"');
-  for (const char c : text) {
-    switch (c) {
-      case '"':
-        out.append("\\\"");
-        break;
-      case '\\':
-        out.append("\\\\");
-        break;
-      case '\b':
-        out.append("\\b");
-        break;
-      case '\f':
-        out.append("\\f");
-        break;
-      case '\n':
-        out.append("\\n");
-        break;
-      case '\r':
-        out.append("\\r");
-        break;
-      case '\t':
-        out.append("\\t");
-        break;
-      default:
-        if (static_cast<unsigned char>(c) < 0x20) {
-          constexpr std::string_view digits = "0123456789abcdef";
-          out.append("\\u00");
-          out.push_back(digits[(static_cast<unsigned char>(c) >> 4) & 0xf]);
-          out.push_back(digits[static_cast<unsigned char>(c) & 0xf]);
-        } else {
-          out.push_back(c);
-        }
-    }
-  }
-  out.push_back('"');
-  return out;
 }
 
 }  // namespace
@@ -214,40 +164,7 @@ void HostServiceUi::SendMessage(int64_t window_id,
                  << window_id;
     return;
   }
-  content::WebContents* contents = window->web_contents();
-  content::RenderFrameHost* frame =
-      contents ? contents->GetPrimaryMainFrame() : nullptr;
-  if (!frame || !frame->IsRenderFrameLive() ||
-      !frame->IsInLifecycleState(
-          content::RenderFrameHost::LifecycleState::kActive)) {
-    // A frame that has not committed has no `__web0Msg` yet: the message has
-    // nowhere to land (1303).
-    LOG(WARNING) << "web0: the page of window " << window_id
-                 << " has no frame for a message";
-    return;
-  }
-  // The bytes ride as a text of base64 and the channel as one string of
-  // JSON: a script of JavaScript is the only way into a page from the UI
-  // thread. The receiver answers nothing, so the call carries no callback.
-  // A window without `msg:host` has no `__web0Msg` to run.
-  static const std::optional<CapSet> msg_host = CapOfName("msg:host");
-  if (!msg_host || !HasCap(window->cap(), *msg_host)) {
-    LOG(WARNING) << "web0: the window " << window_id
-                 << " has no msg:host for a message of the startup script";
-    return;
-  }
-  std::string script;
-  // The head, the channel in JSON, the base64 of the bytes and the tail:
-  // one allocation for the whole call.
-  const size_t base64_len = 4 * ((bytes.size() + 2) / 3);
-  script.reserve(12 + channel.size() + base64_len);
-  script += "__web0Msg(";
-  script += JsonStringOf(channel);
-  script += ",\"";
-  script += base::Base64Encode(bytes);
-  script += "\")";
-  frame->ExecuteJavaScript(base::UTF8ToUTF16(script),
-                           content::RenderFrameHost::JavaScriptResultCallback());
+  window->SendHostMessage(channel, bytes);
 }
 
 HostResult HostServiceUi::Create(const WindowOp& op) const {

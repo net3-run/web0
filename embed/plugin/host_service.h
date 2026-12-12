@@ -18,6 +18,7 @@
 #include "web0/include/web0_plugin.h"
 #include "web0/plugin/cap.h"
 #include "web0/plugin/event_kind.h"
+#include "web0/plugin/host_channel.h"
 #include "web0/plugin/window_op.h"
 #include "web0/plugin/window_shape.h"
 
@@ -97,14 +98,6 @@ struct HostEventCallback {
 using EventDeliverFn = void (*)(void* dispatch,
                                 const HostEventCallback& cb,
                                 const HostEvent& event);
-
-// The most bytes one message of the host channel carries (1303): the page
-// refuses a larger ask before it leaves the renderer, and the service
-// refuses one the startup script made.
-inline constexpr size_t kHostMessageByteMax = 1024 * 1024;
-// The most messages of the host channel that wait at once (1303): a channel
-// that is full drops the newest ask, never an older one.
-inline constexpr size_t kHostMessageInFlightMax = 1024;
 
 // The most mergeable event deliveries one runtime may have queued at once
 // (1605), across windows and channels. A slot the cap dropped still holds a

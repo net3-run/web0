@@ -38,6 +38,7 @@
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"
 #include "web0/plugin/window_shape.h"
+#include "web0/plugin/web0_url.h"
 #include "web0/platform/native_window.h"
 
 namespace web0 {
@@ -2336,16 +2337,16 @@ TEST(PluginBuiltin, EveryExportHasABinding) {
 
 TEST(PluginBuiltin, OneUrlRuleForBothLoaders) {
   // The four spellings of one module, and the ones that name no module.
-  EXPECT_EQ(BuiltinNameOfUrl("web0:app"), "app");
-  EXPECT_EQ(BuiltinNameOfUrl("web0:app/"), "app");
-  EXPECT_EQ(BuiltinNameOfUrl("web0://app"), "app");
-  EXPECT_EQ(BuiltinNameOfUrl("web0://app/"), "app");
-  EXPECT_EQ(BuiltinNameOfUrl("web0:myapp"), "myapp");
-  EXPECT_EQ(BuiltinNameOfUrl("web0:app/foo"), "");
-  EXPECT_EQ(BuiltinNameOfUrl("web0://app/foo"), "");
-  EXPECT_EQ(BuiltinNameOfUrl("web0:app//"), "");
-  EXPECT_EQ(BuiltinNameOfUrl("web0:"), "");
-  EXPECT_EQ(BuiltinNameOfUrl("https://app/"), "");
+  EXPECT_EQ(ModuleOfUrl("web0:app"), "app");
+  EXPECT_EQ(ModuleOfUrl("web0:app/"), "app");
+  EXPECT_EQ(ModuleOfUrl("web0://app"), "app");
+  EXPECT_EQ(ModuleOfUrl("web0://app/"), "app");
+  EXPECT_EQ(ModuleOfUrl("web0:myapp"), "myapp");
+  EXPECT_EQ(ModuleOfUrl("web0:app/foo"), "");
+  EXPECT_EQ(ModuleOfUrl("web0://app/foo"), "");
+  EXPECT_EQ(ModuleOfUrl("web0:app//"), "");
+  EXPECT_EQ(ModuleOfUrl("web0:"), "");
+  EXPECT_EQ(ModuleOfUrl("https://app/"), "");
 }
 
 TEST(PluginBuiltin, TheGrantCropsTheExports) {

@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "base/base64.h"
 #include "base/compiler_specific.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
@@ -32,6 +31,7 @@
 #include "web0/plugin/cap.h"
 #include "web0/plugin/event_kind.h"
 #include "web0/plugin/grant_table.h"
+#include "web0/plugin/host_channel.h"
 #include "web0/plugin/plugin_env.h"
 #include "web0/plugin/plugin_host.h"
 #include "web0/plugin/status.h"
@@ -1324,14 +1324,15 @@ void PluginContext::MsgCallback(
   // The bytes rode as a text of base64, since a script of JavaScript is the
   // only way into a page from the UI thread. An empty text is no bytes: the
   // call of `postHost` named no value at all.
-  std::string bytes_text(*body, body.length());
-  std::string decoded;
-  if (!bytes_text.empty() && !base::Base64Decode(bytes_text, &decoded)) {
+  HostMessage message;
+  std::vector<uint8_t> bytes;
+  if (!DecodeHostMessage(std::string_view(*channel, channel.length()),
+                         std::string_view(*body, body.length()),
+                         &message.channel, &bytes)) {
     LOG(WARNING) << "web0: a message for a page carries bytes that are not "
                  << "base64";
     return;
   }
-  const std::vector<uint8_t> bytes(decoded.begin(), decoded.end());
   v8::Local<v8::Value> data;
   if (bytes.empty()) {
     data = v8::Undefined(isolate);
@@ -1339,8 +1340,6 @@ void PluginContext::MsgCallback(
     LOG(WARNING) << "web0: a message for a page carries bytes it cannot read";
     return;
   }
-  HostMessage message;
-  message.channel.assign(*channel, channel.length());
   self->DeliverBuiltinMsg(isolate, context, message, data);
 }
 
@@ -1719,10 +1718,11 @@ void PluginContext::BuiltinCall(
       self->Refuse("send takes a shorter channel");
       return;
     }
-    if (static_cast<size_t>(channel.length()) > kHostMessageByteMax) {
-      self->ThrowNamed("RangeError",
-                       "send takes a channel of at most " +
-                           std::to_string(kHostMessageByteMax) + " bytes");
+    const std::string channel_text(*channel,
+                                   static_cast<size_t>(channel.length()));
+    std::string error;
+    if (!CheckHostMessage(channel_text, 0, &error)) {
+      self->ThrowNamed("RangeError", error);
       return;
     }
     const int64_t window_id = BuiltinWindowIdArg(context, info, 0);
@@ -1742,18 +1742,16 @@ void PluginContext::BuiltinCall(
         return;
       }
     }
-    if (bytes.size() > kHostMessageByteMax) {
-      self->ThrowNamed("RangeError",
-                       "send takes a value of at most " +
-                           std::to_string(kHostMessageByteMax) + " bytes");
+    if (!CheckHostMessage(channel_text, bytes.size(), &error)) {
+      self->ThrowNamed("RangeError", error);
       return;
     }
     // A window that is gone drops the message on the UI thread: a send is
     // fire and forget, as the `postHost` of a page is (1303). A message the
     // service does not take is the one failure the script hears.
-    if (!HostService::Get().SendToPage(
-            self->host_id_, window_id,
-            std::string(*channel, channel.length()), std::move(bytes))) {
+    if (!HostService::Get().SendToPage(self->host_id_, window_id,
+                                       std::move(channel_text),
+                                       std::move(bytes))) {
       self->ThrowNamed("StateError",
                        "the message to the page was not taken");
       return;
@@ -1796,10 +1794,11 @@ void PluginContext::BuiltinCall(
       self->Refuse("postHost takes a shorter channel");
       return;
     }
-    if (static_cast<size_t>(channel.length()) > kHostMessageByteMax) {
-      self->ThrowNamed("RangeError",
-                       "postHost takes a channel of at most " +
-                           std::to_string(kHostMessageByteMax) + " bytes");
+    const std::string channel_text(*channel,
+                                   static_cast<size_t>(channel.length()));
+    std::string error;
+    if (!CheckHostMessage(channel_text, 0, &error)) {
+      self->ThrowNamed("RangeError", error);
       return;
     }
     std::vector<uint8_t> bytes;
@@ -1809,14 +1808,12 @@ void PluginContext::BuiltinCall(
         return;
       }
     }
-    if (bytes.size() > kHostMessageByteMax) {
-      self->ThrowNamed("RangeError",
-                       "postHost takes a value of at most " +
-                           std::to_string(kHostMessageByteMax) + " bytes");
+    if (!CheckHostMessage(channel_text, bytes.size(), &error)) {
+      self->ThrowNamed("RangeError", error);
       return;
     }
     HostService::Get().PostHostMessage(self->host_id_,
-                                       std::string(*channel, channel.length()),
+                                       std::move(channel_text),
                                        std::move(bytes));
     return;
   } else {

@@ -1,8 +1,10 @@
 #ifndef WEB0_CLIENT_WINDOW_H_
 #define WEB0_CLIENT_WINDOW_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
@@ -109,6 +111,12 @@ class Window : public content::WebContentsDelegate,
 
   // Loads `url` in the page of the window.
   void LoadUrl(const GURL& url);
+
+  // Runs one message of the startup script in the page (1303): the call of
+  // `__web0Msg` the client installed, where the window holds `msg:host` and
+  // its frame is live.
+  void SendHostMessage(const std::string& channel,
+                       const std::vector<uint8_t>& bytes);
 
   // Closes the window; the manager hears of it after. A write of the content
   // area that is queued behind the close answers no window (1302).

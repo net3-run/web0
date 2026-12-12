@@ -66,7 +66,7 @@ BytesSource::ReadResult BytesSource::Read(uint64_t offset,
   const size_t copy =
       std::min(buffer.size(), len_ - static_cast<size_t>(offset));
   base::as_writable_bytes(buffer).copy_prefix_from(
-      base::span(data_).subspan(offset_ + static_cast<size_t>(offset), copy));
+      data_.subspan(offset_ + static_cast<size_t>(offset), copy));
   result.bytes_read = copy;
   return result;
 }

@@ -75,11 +75,11 @@ class MemoryLoader : public network::mojom::URLLoader {
   }
   void SetPriority(net::RequestPriority /* priority */,
                    int32_t /* intra_priority_value */) override {}
+  ~MemoryLoader() override;
 
  protected:
   explicit MemoryLoader(
       mojo::PendingRemote<network::mojom::URLLoaderClient> client);
-  ~MemoryLoader() override;
 
   // Sends a response of `status` and `mime`, and `len` bytes of `bytes` from
   // `offset` on, plus `extra_headers`; a `head` answer sends the headers and
@@ -94,10 +94,17 @@ class MemoryLoader : public network::mojom::URLLoader {
                  bool head);
   void SendBytes(int status,
                  std::string_view mime,
+                 std::string_view extra_headers,
                  scoped_refptr<base::RefCountedMemory> bytes,
                  bool head) {
     const size_t size = bytes->size();
-    SendBytes(status, mime, {}, std::move(bytes), 0, size, head);
+    SendBytes(status, mime, extra_headers, std::move(bytes), 0, size, head);
+  }
+  void SendBytes(int status,
+                 std::string_view mime,
+                 scoped_refptr<base::RefCountedMemory> bytes,
+                 bool head) {
+    SendBytes(status, mime, {}, std::move(bytes), head);
   }
   // Ends the request with `error`, and nothing of the scheme.
   void Fail(int error);
