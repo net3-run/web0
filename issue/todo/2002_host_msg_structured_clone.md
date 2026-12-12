@@ -1,38 +1,50 @@
-# 2002 msg:host 升级为 V8 Structured Clone 与零拷贝 BackingStore 传输
+# 2002 msg:host 去 Base64 + 脚本投递，补 ArrayBuffer BackingStore 转移
 
-目标包: `embed/plugin`, `embed/client/host`, `embed/rust/core`
-目标文件: `embed/plugin/host_channel.h`, `embed/plugin/host_channel.cc`, `embed/plugin/plugin_context.cc`, `embed/client/host/runtime.cc`
-前置依赖: 1705, 1806, 1903
+目标包: `embed/plugin`, `embed/client`, `embed/rust/core`
+目标文件: `embed/plugin/host_channel.h`, `embed/plugin/host_channel.cc`（1901 后为 `embed/rust/core/src/host_channel.rs`）, `embed/client/window.cc`, `embed/client/host_service_ui.cc`, `embed/plugin/plugin_context.cc`, `embed/plugin/host_service.cc`
+前置依赖: 1705, 1901, 1903
 
 ## 一、闭环目标
 
-当前主脚本与页面之间的 `msg:host` 通信通过 `host_channel.cc` 将载荷做 JSON + Base64 编码后拼成 `__web0Msg(channel, "base64...")` 字符串并执行 JS eval。在单进程多线程架构下，主脚本与页面处于同一地址空间，该方案带来 33% 带宽膨胀、多次内存拷贝与 JS 解析器开销，且无法原生传递二进制缓冲。本卡将其全面升级为 V8 原生 Structured Clone（`ValueSerializer` / `ValueDeserializer`）+ 零拷贝 `v8::BackingStore` 转移。
+1705 已把 `msg:host` 的载荷换成 V8 Structured Clone 字节：`SerializeMsgValue` / `DeserializeMsgValue` 负责值的序列化，page→host 已由 `HostService::PostHostMessage` 直接投递字节。剩下两处浪费：host→page 仍由 `Window::SendHostMessage` 调 `ScriptOfHostMessage` 拼出 `__web0Msg("<channel>","<base64>")` 再 `RenderFrameHost::ExecuteJavaScript`，多一次 Base64 膨胀与脚本编译；两个方向都还不能转移 `ArrayBuffer`。本卡清掉最后一跳 Base64/脚本，并补 `v8::BackingStore` 零拷贝转移。
 
 ## 二、核心设计与规范要求
 
-1. **废弃 Base64 + JS eval 通道，切换为 V8 Structured Clone**
-   - 发送侧在源 isolate（主脚本或页面）中直接调用 `v8::ValueSerializer` 将任意 JS 值（`Object`、`Array`、`Map`、`Set`、`Date`、`TypedArray`、`ArrayBuffer` 等）序列化为紧凑二进制块，不再走 JSON 字符串化、Base64 编码与 `ExecuteJavaScript`。
-   - 接收侧在目标 isolate 中通过 `v8::ValueDeserializer` 反序列化后直接调用已注册的 V8 回调函数，零脚本编译与全局 `__web0Msg` 注入。
-2. **零拷贝 `ArrayBuffer` 转移（Transfer List）**
-   - `send(channel, data, transfer?)` 支持可选 `transfer` 数组（类似 `postMessage(msg, [buf])`）：对转移列表中的 `v8::ArrayBuffer`，通过 `GetBackingStore()` + `Detach()` 直接把 `std::shared_ptr<v8::BackingStore>` 跨线程移交给目标 isolate，大块二进制数据（截图、音视频帧、文件块）传输实现真正零拷贝。
-3. **保留背压与字节预算**
-   - 序列化后的缓冲字节数与转移的 `BackingStore` 大小继续计入 1903 `host_service` 的在途消息预算，超出上限直接拒绝，不保留旧 Base64 兼容回退路径。
+1. **host→page 直接投递字节，删除 Base64 + 脚本**
+   - `Window::SendHostMessage` 不再调用 `ScriptOfHostMessage` 与 `ExecuteJavaScript`：把 `(channel, bytes)` 投递到页面所在渲染线程，进入页面 isolate 后调用 `PluginContext` 安装的接收函数，值由 `DeserializeMsgValue` 就地还原。`__web0Msg` 这个全局名可以保留为接收函数本身，但不再由客户端拼接脚本来调用。
+   - 删除 `host_channel.h`/`host_channel.cc` 中的 `ScriptOfHostMessage`、`DecodeHostMessage`、`kCallHead`/`kCallMid`/`kCallTail` 与 `base/base64.h` 依赖；`CheckHostMessage` 与 `kHostMessageByteMax`/`kHostMessageInFlightMax` 留在同一处。1901 已把该文件迁到 Rust 时，删除对应 `host_channel.rs` 的编码函数。
+2. **零拷贝 `ArrayBuffer` 转移**
+   - `send(win, channel, data, transfer_li?)` 与 `postHost(channel, data, transfer_li?)` 增加可选转移列表：对列表中的 `v8::ArrayBuffer`，`GetBackingStore()` 后 `Detach()`，把 `std::shared_ptr<v8::BackingStore>` 随消息跨线程移交给目标 isolate，接收侧用 `v8::ArrayBuffer::New(isolate, store)` 重建。
+   - 转移列表里的对象必须是 `ArrayBuffer`；其余类型在调用点抛 `TypeError`，不做静默忽略。
+3. **背压与字节预算不变**
+   - 序列化后的缓冲字节数与转移的 `BackingStore` 大小都计入 `HostService` 的在途消息预算；超过 `kHostMessageByteMax` 或 `kHostMessageInFlightMax` 直接拒绝，不保留 Base64 兼容路径。
 
 ## 三、测试
 
-- 单元测试与集成测试覆盖复杂 JS 对象（`Map`/`Set`/`Uint8Array`/嵌套对象）、大 `ArrayBuffer` 零拷贝转移（验证发送方 `byteLength === 0` 且接收方指针地址一致）、以及超预算拒绝路径。
-- 对比 1MB/10MB 二进制消息在主脚本与页面间往返的耗时与峰值内存。
+- `embed/plugin/plugin_host_test.cc` 覆盖 `Map`/`Set`/`Uint8Array`/嵌套对象、`ArrayBuffer` 转移（发送方 `byteLength == 0`，接收方数据一致）、非 `ArrayBuffer` 转移列表报错，以及超预算拒绝。
+- 对比 1MB/10MB 二进制消息在主脚本与页面间往返的耗时与峰值内存；确认无 `__web0Msg("...","...")` 脚本生成。
 
 ## 四、相对参考路径
 
 - `embed/plugin/host_channel.h`
 - `embed/plugin/host_channel.cc`
+- `embed/client/window.cc`
+- `embed/client/host_service_ui.cc`
 - `embed/plugin/plugin_context.cc`
-- `embed/client/host/runtime.cc`
-- `embed/plugin/buffer.cc`
+- `embed/plugin/host_service.cc`
 
 ## 五、验收标准与执行命令
 
-- 代码库中零 `__web0Msg` 字符串拼接与 Base64 通道代码。
-- `msg:host` 原生支持 Structured Clone 与 `ArrayBuffer` 零拷贝转移。
-- 执行 `./test.sh` 与跨线程消息集成测试全绿。
+- 全仓无 `ScriptOfHostMessage`、`DecodeHostMessage`、`base::Base64Encode`/`Base64Decode` 参与 `msg:host` 投递，`Window::SendHostMessage` 不再调 `ExecuteJavaScript`。
+- `send` 与 `postHost` 的转移列表生效，接收方拿到同一 `BackingStore`；非 `ArrayBuffer` 元素抛 `TypeError`。
+- 执行 `./test.sh` 与 `embed/plugin/plugin_host_test.cc`，两者 0 失败。
+
+### 甄别记录（2026-12-13）
+
+分类 B（剩余目标成立，但前提、目标文件与排序都变了，需按本记录改写后再认领）。
+
+- 前提核对：1705 已把值改成 V8 Structured Clone，`plugin_context.cc` 的 `SerializeMsgValue`/`DeserializeMsgValue` 在用；page→host 的 `postHost` 已在 `HostService::PostHostMessage` 直接投递 `std::vector<uint8_t>`，不再 Base64。**原卡“JSON + Base64”只对 host→page 成立**：`Window::SendHostMessage`（`embed/client/window.cc`）仍调 `ScriptOfHostMessage` 拼 `__web0Msg("<channel>","<base64>")` 后 `ExecuteJavaScript`。
+- 已修：删掉“废弃 JSON 字符串化”的旧结论；目标文件从 `embed/client/host/runtime.cc` 改为 `embed/client/window.cc`、`embed/client/host_service_ui.cc`、`embed/plugin/host_service.cc`；验收从“零 `__web0Msg`”改为“零 `ScriptOfHostMessage`/Base64/`ExecuteJavaScript` 投递”，因为接收函数本身仍可叫 `__web0Msg`。
+- 排序：1901 先把 `host_channel.cc` 迁到 `embed/rust/core/src/host_channel.rs`，本卡再删其编码函数；若本卡先做，1901 的范围要同步缩小。1901 未归档，故列 B。
+- 与 P18/P19 重叠：1901（host_channel 迁移）、1903（`host_service.cc` 状态机迁移）都与本卡改同一批函数；1903 先做可让本卡只改投递层。
+- 结论：保留但改写，B 类。依赖 1901、1903 归档后再认领。

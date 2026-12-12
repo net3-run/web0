@@ -15,7 +15,7 @@
    - 删除 `embed/client/host/prewarm.cc` 中的 5ms 定时轮询循环，改为直接订阅初始化完成信号，渲染线程初始化 V8 后 0ms 延迟唤醒 `Web0Host` 线程。
 2. **主脚本 `Web0Host` V8 Startup Snapshot**
    - 对标 `deno_core` 的 `JsRuntimeForSnapshot`，在构建期生成一个专用于 `Web0Host`（`kUtility` isolate）的精简 V8 启动快照，预烘焙内置模块加载器、全局辅助函数与 `web0:app`/`web0:window` 骨架模板。
-   - 运行期创建 `Web0Host` isolate 时直接传入该快照（无 JIT 平台如 iOS 自动跳过或使用对应无 JIT 快照），避免每次冷启动重复编译宿主内置 JS 引导代码。
+   - 运行期创建 `Web0Host` isolate 时通过 `v8::Isolate::CreateParams::snapshot_blob` 直接传入该快照；快照与 JIT 无关，iOS 的无 JIT 构建反序列化同一份，不另做跳过分支，避免每次冷启动重复编译宿主内置 JS 引导代码。
 3. **并行重叠 IO**
    - 在等待渲染器预热期间，UI/后台线程并行预读 `main.js` 源码字节与 `app://localhost/` 根目录元信息，待 V8 就绪直接送入 `v8::Module` 编译，消除串行文件 IO。
 
@@ -33,6 +33,17 @@
 
 ## 五、验收标准与执行命令
 
-- `prewarm.cc` 中零 `5ms` 定时器轮询逻辑，改为事件唤醒。
-- `Web0Host` isolate 使用预构建 V8 Snapshot 启动，主脚本冷启动延迟显著下降并记入基准。
-- 执行 `./test.sh` 与 `bun patch.js --check` 全绿。
+- `embed/client/host/prewarm.cc` 的 `Prewarm::WaitForV8` 不再有 `PostDelayedTask(..., kWaitStep)` 分支，`kWaitStep` 与 `kWaitCount` 删除；`gin::IsolateHolder::Initialize` 完成后由 `patch/rule/v8InitHook.js` 的一次调用直接唤醒 `Web0Host` 线程。
+- `Runtime::Start` 建 isolate 时使用带 `snapshot_blob` 的 `v8::Isolate::CreateParams`，`IsolateCreationMode` 不再固定为 `kNormal`。
+- 冷启动 P50/P99 数字记入 `issue/baseline_mac.md` 的运行期性能段。
+- 执行 `./test.sh` 与 `bun patch.js --check`，两者均 0 失败。
+
+### 甄别记录（2026-12-13）
+
+分类 A（本机可做：客户端 C++ 加一个最小补丁，`./test.sh` 与 `bun patch.js --check` 可验，冷启动数字进 1202 基线）。
+
+- 前提核对：`embed/client/host/prewarm.cc` 仍在 `Prewarm::WaitForV8` 里用 `base::SingleThreadTaskRunner::PostDelayedTask(..., kWaitStep)` 轮询 `gin::IsolateHolder::Initialized()`，`kWaitStep = 5ms`、`kWaitCount = 1000`；`Runtime::Start` 用 `gin::IsolateHolder::IsolateCreationMode::kNormal` 建 isolate，全仓无 `v8::StartupData`/`snapshot_blob`；`patch/rule/v8InitHook.js` 不存在。
+- 已修：删去“iOS 自动跳过快照或使用无 JIT 快照”的兜底，改为同一份快照经 `CreateParams::snapshot_blob` 反序列化；验收从行号改到 `Prewarm::WaitForV8` 与 `Runtime::Start` 两个符号。
+- 未覆盖项：`patch/rule/v8InitHook.js` 要改 `engine/src/gin/isolate_holder.cc` 的 `IsolateHolder::Initialize`（`g_array_buffer_allocator` 赋值处），补丁必须登记 `patch/lib/ruleRegistry.js`。
+- 依赖：1808 未归档；1808 只拆 `runtime.cc`，不改变 `Runtime::Start` 与预热链，本卡可先做。
+- 结论：保留，A 类。
