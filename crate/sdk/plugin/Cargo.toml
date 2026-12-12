@@ -20,3 +20,6 @@ web0_plugin_sys = { path = "../plugin_sys" }
 
 [dev-dependencies]
 web0_plugin_test_host = { path = "../plugin_test_host" }
+
+[lints]
+workspace = true

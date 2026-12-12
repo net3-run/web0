@@ -1821,10 +1821,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "web0_cap"
-version = "0.1.0"
-
-[[package]]
 name = "web0_cdp"
 version = "0.1.0"
 dependencies = [
@@ -1852,6 +1848,10 @@ dependencies = [
  "strum",
  "thiserror",
 ]
+
+[[package]]
+name = "web0_core"
+version = "0.1.0"
 
 [[package]]
 name = "web0_engine"
@@ -1930,15 +1930,8 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "web0_plugin",
+ "web0_plugin_test_host",
 ]
-
-[[package]]
-name = "web0_policy"
-version = "0.1.0"
-
-[[package]]
-name = "web0_site"
-version = "0.1.0"
 
 [[package]]
 name = "webpki-roots"

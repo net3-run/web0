@@ -11,23 +11,18 @@
 //! JavaScript side, so they do not change.
 //!
 //! ```
-//! use web0_cap::{Cap, CapSet};
+//! use web0_core::{Cap, CapSet};
 //!
 //! let set = CapSet::parse(&["win:read", "win:write"])?;
 //! assert!(set.has(Cap::WinRead));
 //! assert_eq!(set, CapSet::app_page());
 //! assert!(CapSet::app_page().subset_of(CapSet::ALL));
-//! # Ok::<(), web0_cap::UnknownName<'_>>(())
+//! # Ok::<(), web0_core::UnknownName<'_>>(())
 //! ```
-
-#![deny(unsafe_code)]
 
 use std::fmt;
 
-mod error;
-pub mod ffi;
-
-pub use error::UnknownName;
+use crate::error::UnknownName;
 
 // The bits of a set travel through an `i32` at the C interface, where -1 is
 // "no such name": the vocabulary keeps a bit clear of the sign.
@@ -110,7 +105,7 @@ impl Cap {
 
 /// A set of capabilities.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CapSet(u32);
+pub struct CapSet(pub(crate) u32);
 
 impl CapSet {
   /// No capability at all.

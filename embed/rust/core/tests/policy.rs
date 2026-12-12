@@ -10,11 +10,11 @@ use std::{
   ptr::{null, null_mut},
 };
 
-use web0_policy::{Ask, Error, Policy, Rule, Site, Why};
+use web0_core::{Ask, Origin, Policy, PolicyError, Rule, Why};
 
 /// A page by the parts of its origin.
-fn site<'a>(scheme: &'a str, host: &'a str, port: Option<u16>) -> Site<'a> {
-  Site {
+fn site<'a>(scheme: &'a str, host: &'a str, port: Option<u16>) -> Origin<'a> {
+  Origin {
     scheme,
     host,
     port,
@@ -33,12 +33,12 @@ fn policy(rule_li: &[(&str, &[&str])]) -> Policy {
 }
 
 /// Whether `origin` lets `site` have `ask` where it allows `allow_li`.
-fn allows(origin: &str, allow_li: &[&str], site: Site<'_>, ask: Ask<'_>) -> bool {
+fn allows(origin: &str, allow_li: &[&str], site: Origin<'_>, ask: Ask<'_>) -> bool {
   policy(&[(origin, allow_li)]).allows(site, ask)
 }
 
 /// The error of a rule of one pattern and one name, or the lack of one.
-fn error_of(origin: &str, allow_li: &[&str]) -> Error {
+fn error_of(origin: &str, allow_li: &[&str]) -> PolicyError {
   Policy::new(&[Rule { origin, allow_li }]).expect_err("the rule of a test is written wrong")
 }
 
@@ -221,6 +221,93 @@ fn a_domain_takes_what_is_under_it_and_not_itself() {
 }
 
 #[test]
+fn a_domain_matches_the_case_of_the_host() {
+  // The pattern stores the domain in the lower case, and the host of a URL
+  // may not be: the tail compares without case.
+  let mixed = site("https", "Sub.Example.COM", None);
+  let ask = Ask::Perm("camera");
+  assert!(allows("*://*.example.com:*", &["camera"], mixed, ask));
+  assert!(policy(&[("*://*.example.com:*", &["camera"])]).trusted(mixed));
+  // A host that only ends the same is another host.
+  assert!(!allows(
+    "*://*.example.com:*",
+    &["camera"],
+    site("https", "EvilExample.COM", None),
+    ask
+  ));
+}
+
+#[test]
+fn a_permission_is_one_bit_of_its_rule() {
+  let origin = site("https", "example.com", None);
+  // The first and the last name of the vocabulary, and a pair in between.
+  for name in ["ar", "camera", "window-management"] {
+    assert!(
+      allows("https://example.com", &[name], origin, Ask::Perm(name)),
+      "{name}"
+    );
+  }
+  // A name is its own bit alone.
+  assert!(!allows(
+    "https://example.com",
+    &["ar"],
+    origin,
+    Ask::Perm("window-management")
+  ));
+  assert!(!allows(
+    "https://example.com",
+    &["window-management"],
+    origin,
+    Ask::Perm("ar")
+  ));
+  // The bits of a rule join over its names, as over the rules.
+  let both = policy(&[("https://example.com", &["ar", "window-management"])]);
+  assert!(both.allows(origin, Ask::Perm("ar")));
+  assert!(both.allows(origin, Ask::Perm("window-management")));
+  assert!(!both.allows(origin, Ask::Perm("camera")));
+}
+
+#[test]
+fn star_every_module_and_one_module_are_three_branches() {
+  let origin = site("app", "sysinfo", None);
+  // `*` grants every permission and every module.
+  assert!(allows("app://*", &["*"], origin, Ask::Module("tray")));
+  assert!(allows("app://*", &["*"], origin, Ask::Perm("camera")));
+  // `plugin:*` grants every module and no permission.
+  assert!(allows(
+    "app://*",
+    &["plugin:*"],
+    origin,
+    Ask::Module("tray")
+  ));
+  assert!(!allows(
+    "app://*",
+    &["plugin:*"],
+    origin,
+    Ask::Perm("camera")
+  ));
+  // `plugin:sysinfo` grants that module alone.
+  assert!(allows(
+    "app://*",
+    &["plugin:sysinfo"],
+    origin,
+    Ask::Module("sysinfo")
+  ));
+  assert!(!allows(
+    "app://*",
+    &["plugin:sysinfo"],
+    origin,
+    Ask::Module("tray")
+  ));
+  assert!(!allows(
+    "app://*",
+    &["plugin:sysinfo"],
+    origin,
+    Ask::Perm("camera")
+  ));
+}
+
+#[test]
 fn a_host_can_be_empty_or_in_brackets() {
   let (allow_li, ask) = (&["*"][..], Ask::Perm("camera"));
   assert!(allows("file://", allow_li, site("file", "", None), ask));
@@ -256,21 +343,21 @@ fn an_opaque_or_fenced_site_gets_nothing() {
   let open = site("https", "example.com", None);
   assert!(policy.allows(open, Ask::Perm("camera")));
   assert!(!policy.allows(
-    Site {
+    Origin {
       opaque: true,
       ..open
     },
     Ask::Perm("camera")
   ));
   assert!(!policy.allows(
-    Site {
+    Origin {
       fenced: true,
       ..open
     },
     Ask::Perm("camera")
   ));
   assert!(!policy.allows(
-    Site {
+    Origin {
       opaque: true,
       ..open
     },
@@ -463,7 +550,7 @@ fn the_first_wrong_rule_is_the_error() {
   ];
   assert_eq!(
     Policy::new(&rule_li).expect_err("the third rule is wrong"),
-    Error {
+    PolicyError {
       rule: 3,
       why: Why::Origin {
         text: "no scheme".to_owned(),
@@ -499,7 +586,7 @@ fn a_rule_marks_its_origins_trusted_and_grants_only_what_it_names() {
   assert!(!table.allows(page, Ask::Perm("camera")));
   assert!(!table.trusted(site("https", "other.example.com", None)));
   // An opaque origin is nobody's, a rule about `*` included.
-  let opaque = Site {
+  let opaque = Origin {
     opaque: true,
     ..page
   };

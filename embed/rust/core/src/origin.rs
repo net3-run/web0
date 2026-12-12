@@ -4,7 +4,7 @@ use crate::error::Why;
 
 /// Where a request comes from, as the engine of URLs has the origin.
 #[derive(Clone, Copy, Debug)]
-pub struct Site<'a> {
+pub struct Origin<'a> {
   /// The scheme, in the lower case.
   pub scheme: &'a str,
   /// The host. IPv6 keeps its brackets, as the engine of URLs writes it.
@@ -54,9 +54,13 @@ impl Host {
     match self {
       Self::Any => true,
       Self::Only(one) => one.as_ref().eq_ignore_ascii_case(host),
+      // The stored domain carries its leading dot, so a match on the tail
+      // already names a label under it. The bytes compare without case, as
+      // the host of a URL is the lower case.
       Self::Under(domain) => host
-        .strip_suffix(domain.as_ref())
-        .is_some_and(|head| !head.is_empty()),
+        .len()
+        .checked_sub(domain.len())
+        .is_some_and(|at| host.as_bytes()[at..].eq_ignore_ascii_case(domain.as_bytes())),
     }
   }
 }
@@ -184,26 +188,26 @@ impl Pattern {
   }
 
   /// Whether the request comes from a page the pattern is about.
-  pub(crate) fn matches(&self, site: Site<'_>) -> bool {
-    !site.opaque
-      && !site.fenced
+  pub(crate) fn matches(&self, origin: Origin<'_>) -> bool {
+    !origin.opaque
+      && !origin.fenced
       && self
         .scheme
-        .matches_with(|one| one.as_ref().eq_ignore_ascii_case(site.scheme))
-      && self.host.matches(site.host)
-      && self.port_matches(site)
+        .matches_with(|one| one.as_ref().eq_ignore_ascii_case(origin.scheme))
+      && self.host.matches(origin.host)
+      && self.port_matches(origin)
   }
 
   /// Whether the port of the request is the one the pattern names. An origin
   /// without a port has the one its scheme leaves out, where the scheme has
   /// one.
-  fn port_matches(&self, site: Site<'_>) -> bool {
+  fn port_matches(&self, origin: Origin<'_>) -> bool {
     match &self.port {
       Part::Any => true,
-      Part::Only(None) => port_of(site.scheme, site.port).is_none(),
-      Part::Only(Some(port)) => match site.port {
+      Part::Only(None) => port_of(origin.scheme, origin.port).is_none(),
+      Part::Only(Some(port)) => match origin.port {
         Some(one) => one == *port,
-        None => default_port(site.scheme) == Some(*port),
+        None => default_port(origin.scheme) == Some(*port),
       },
     }
   }

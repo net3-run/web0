@@ -3,7 +3,7 @@
 
 use std::{ffi::c_char, slice::from_raw_parts};
 
-use web0_cap::{
+use web0_core::{
   Cap, CapSet, UnknownName,
   ffi::{Text, web0_cap_all, web0_cap_app_page, web0_cap_name, web0_cap_of_name, web0_cap_subset},
 };

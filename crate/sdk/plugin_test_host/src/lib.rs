@@ -2532,6 +2532,19 @@ pub fn value_slot(word: raw::Value) -> Slot {
 
 /// What the fake host makes of a value for a slot of `tag`.
 fn to_slot(value: &Value, tag: Tag, out: &mut Slot) {
+  // A container, a resource, a function or a buffer asked for as a value
+  // crosses as the word of a value of the table: the plugin reads it back
+  // with the same word.
+  if tag == raw::TAG_VALUE
+    && matches!(
+      value,
+      Value::Arr(_) | Value::Obj(_) | Value::Res(_) | Value::Fn(_) | Value::Buf(_)
+    )
+  {
+    out.tag = raw::TAG_VALUE;
+    out.u.val = push(value.clone());
+    return;
+  }
   match (value, tag) {
     (Value::Bool(value), raw::TAG_BOOL) => {
       out.tag = raw::TAG_BOOL;

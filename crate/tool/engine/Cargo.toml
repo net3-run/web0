@@ -8,11 +8,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-serde = { version = "1.0.230", features = ["derive"] }
-serde_nt = "0.2.2"
-sha2 = { version = "0.11.3", default-features = false }
+serde = { workspace = true }
+serde_nt = { workspace = true }
+sha2 = { workspace = true }
 tar = "0.4.46"
-thiserror = "2.0.21"
+thiserror = { workspace = true }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 web0_cfg = { version = "0.1.0", path = "../cfg" }
 zstd = { version = "0.14.5", default-features = false }
+
+[lints]
+workspace = true

@@ -13,7 +13,7 @@ use std::{
 #[cfg(unix)]
 use std::{os::unix::fs::symlink, path::Path};
 
-use web0_site::{Answer, Error, Site};
+use web0_core::{Answer, Site, SiteError};
 
 /// A number of its own for each site of a test: the tests run side by side.
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -28,7 +28,7 @@ impl TempSite {
   /// A site of the files named, each with what it holds.
   fn new(file_li: &[(&str, &str)]) -> Self {
     let root = temp_dir().join(format!(
-      "web0_site_test_{}_{}",
+      "web0_core_test_{}_{}",
       id(),
       NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -206,7 +206,7 @@ fn a_path_that_is_not_there_is_not_there() {
 #[test]
 fn a_link_inside_the_site_is_followed_and_one_out_of_it_is_not() {
   let site = TempSite::new(&[("index.html", "root"), ("sub/inner.txt", "inner")]);
-  let outside = temp_dir().join(format!("web0_site_outside_{}", id()));
+  let outside = temp_dir().join(format!("web0_core_outside_{}", id()));
   fs::create_dir_all(&outside).expect("a directory");
   fs::write(outside.join("secret.txt"), "secret").expect("a file");
 
@@ -228,13 +228,13 @@ fn a_link_inside_the_site_is_followed_and_one_out_of_it_is_not() {
 
 #[test]
 fn a_directory_that_is_not_one_is_no_site() {
-  let root = temp_dir().join(format!("web0_site_file_{}", id()));
+  let root = temp_dir().join(format!("web0_core_file_{}", id()));
   fs::write(&root, "not a directory").expect("a file");
-  assert_eq!(Site::new(&root).err(), Some(Error::NotDir));
+  assert_eq!(Site::new(&root).err(), Some(SiteError::NotDir));
   let _ = fs::remove_file(&root);
 
   let missing = root.join("nothing");
-  assert_eq!(Site::new(&missing).err(), Some(Error::Missing));
+  assert_eq!(Site::new(&missing).err(), Some(SiteError::Missing));
 }
 
 #[test]
@@ -246,6 +246,9 @@ fn the_type_of_a_file_is_the_one_of_its_extension() {
     ("core.wasm", ""),
     ("app.webmanifest", "{}"),
     ("page.PNG", ""),
+    ("page.HTML", ""),
+    ("core.WASM", ""),
+    ("long.abcdefghijkl", ""),
     ("text.txt", ""),
     ("data.bin", ""),
     ("none", ""),
@@ -264,9 +267,16 @@ fn the_type_of_a_file_is_the_one_of_its_extension() {
   );
   // The extension of a name knows nothing of its case.
   assert_eq!(mime("/page.PNG"), ("image/png", None));
+  assert_eq!(mime("/page.HTML"), ("text/html", Some("utf-8")));
+  assert_eq!(mime("/core.WASM"), ("application/wasm", None));
   assert_eq!(mime("/text.txt"), ("text/plain", Some("utf-8")));
   assert_eq!(mime("/data.bin"), ("application/octet-stream", None));
+  // No extension, and one past the width of the table: neither is a type.
   assert_eq!(mime("/none"), ("application/octet-stream", None));
+  assert_eq!(
+    mime("/long.abcdefghijkl"),
+    ("application/octet-stream", None)
+  );
 }
 
 /// The C interface, as the client declares it: the layout is the contract.

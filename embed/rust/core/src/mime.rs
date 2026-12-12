@@ -1,6 +1,6 @@
 //! The type of a file by the extension of its name.
 
-use std::{path::Path, str};
+use std::path::Path;
 
 /// What a file of a type the table does not have is.
 const OCTET: &str = "application/octet-stream";
@@ -60,15 +60,13 @@ pub fn of(path: &Path) -> (&'static str, Option<&'static str>) {
   if ext.len() > MAX_EXT {
     return (OCTET, None);
   }
-  // The extensions of the table are in the lower case: `PNG` is `png`.
+  // The extensions of the table are in the lower case: `PNG` is `png`. The
+  // extension is text already, and ASCII letters stay text when lowered.
   let mut lower = [0; MAX_EXT];
   for (at, byte) in ext.bytes().enumerate() {
     lower[at] = byte.to_ascii_lowercase();
   }
-  let Ok(key) = str::from_utf8(&lower[..ext.len()]) else {
-    return (OCTET, None);
-  };
-  match EXT_LI.binary_search_by(|(one, ..)| one.cmp(&key)) {
+  match EXT_LI.binary_search_by(|(one, ..)| one.as_bytes().cmp(&lower[..ext.len()])) {
     Ok(at) => {
       let (_, mime, charset) = EXT_LI[at];
       (mime, Some(charset).filter(|charset| !charset.is_empty()))

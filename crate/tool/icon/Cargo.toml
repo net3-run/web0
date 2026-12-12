@@ -9,8 +9,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { workspace = true }
 resvg = "0.46.0"
-sha2 = { version = "0.11.3", default-features = false }
-sonic-rs = "0.5.12"
-thiserror = "2.0.21"
+sha2 = { workspace = true }
+sonic-rs = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

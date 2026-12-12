@@ -7,34 +7,29 @@
 //! is kept from one request to the next.
 //!
 //! ```
-//! use web0_policy::{Ask, Policy, Rule, Site};
+//! use web0_core::{Ask, Origin, Policy, Rule};
 //!
 //! let rule_li = [Rule {
 //!   origin: "https://*.example.com",
 //!   allow_li: &["camera", "plugin:sysinfo"],
 //! }];
 //! let policy = Policy::new(&rule_li)?;
-//! let site = Site {
+//! let origin = Origin {
 //!   scheme: "https",
 //!   host: "app.example.com",
 //!   port: None,
 //!   opaque: false,
 //!   fenced: false,
 //! };
-//! assert!(policy.allows(site, Ask::Module("sysinfo")));
-//! assert!(!policy.allows(site, Ask::Perm("geolocation")));
-//! # Ok::<(), web0_policy::Error>(())
+//! assert!(policy.allows(origin, Ask::Module("sysinfo")));
+//! assert!(!policy.allows(origin, Ask::Perm("geolocation")));
+//! # Ok::<(), web0_core::PolicyError>(())
 //! ```
 
-#![deny(unsafe_code)]
-
-mod error;
-mod ffi;
-mod origin;
-
-pub use error::{Error, Why};
-use origin::Pattern;
-pub use origin::Site;
+use crate::{
+  error::{PolicyError, Why},
+  origin::{Origin, Pattern},
+};
 
 /// A permission of a page, as the config names it: the name of the
 /// Permissions API where there is one, else the value of the engine's
@@ -127,99 +122,99 @@ pub struct Policy {
 
 impl Policy {
   /// Compiles the rules. The first rule that is wrong is the error.
-  pub fn new(rule_li: &[Rule<'_>]) -> Result<Self, Error> {
+  pub fn new(rule_li: &[Rule<'_>]) -> Result<Self, PolicyError> {
     // One pass over the rules, stopped by the first one that is wrong.
     let rule_li = rule_li
       .iter()
       .enumerate()
-      .map(|(at, rule)| Compiled::new(rule).map_err(|why| Error { rule: at + 1, why }))
+      .map(|(at, rule)| Compiled::new(rule).map_err(|why| PolicyError { rule: at + 1, why }))
       .collect::<Result<_, _>>()?;
     Ok(Self { rule_li })
   }
 
-  /// Whether a rule is about the page at `site`: a page of that origin may
+  /// Whether a rule is about the page at `origin`: a page of that origin may
   /// enter an application window. The names of the rule say what the page
   /// may do there; a rule with no name is a page with a window and nothing
   /// more.
-  pub fn trusted(&self, site: Site<'_>) -> bool {
-    self.rule_li.iter().any(|rule| rule.origin.matches(site))
+  pub fn trusted(&self, origin: Origin<'_>) -> bool {
+    self.rule_li.iter().any(|rule| rule.origin.matches(origin))
   }
 
-  /// Whether the page at `site` gets what it asks for: some rule is about
+  /// Whether the page at `origin` gets what it asks for: some rule is about
   /// that origin and has the name. Walks the rules once, and stops at the
   /// first yes. A name that is nothing is allowed by nobody, `*` included.
-  pub fn allows(&self, site: Site<'_>, ask: Ask<'_>) -> bool {
-    let named = match ask {
-      Ask::Perm(name) | Ask::Module(name) => !name.is_empty(),
-    };
-    named
-      && self.rule_li.iter().any(|rule| {
-        rule.origin.matches(site) && rule.allow_li.iter().any(|allow| allow.covers(ask))
-      })
+  pub fn allows(&self, origin: Origin<'_>, ask: Ask<'_>) -> bool {
+    match ask {
+      // A permission is one bit of the mask of its rule. `*` fills every bit,
+      // so a name the vocabulary does not have is allowed by `*` alone.
+      Ask::Perm(name) if !name.is_empty() => match PERM_LI.binary_search(&name) {
+        Ok(at) => {
+          let bit = 1u64 << at;
+          self
+            .rule_li
+            .iter()
+            .any(|rule| rule.origin.matches(origin) && rule.perm_mask & bit != 0)
+        }
+        Err(_) => self
+          .rule_li
+          .iter()
+          .any(|rule| rule.origin.matches(origin) && rule.perm_mask == u64::MAX),
+      },
+      // A module is the whole set of modules, or one of the names the rule
+      // writes. The set is a handful of names at most.
+      Ask::Module(name) if !name.is_empty() => self.rule_li.iter().any(|rule| {
+        rule.origin.matches(origin)
+          && (rule.module_all || rule.module_li.iter().any(|one| one.as_ref() == name))
+      }),
+      _ => false,
+    }
   }
 }
 
-/// A rule as the engine keeps it.
+/// A rule as the engine keeps it. The permissions the rule allows are a bit
+/// per name of the vocabulary; the modules are the whole set or the names it
+/// writes, which no mask can hold.
 #[derive(Debug)]
 struct Compiled {
   origin: Pattern,
-  allow_li: Vec<Allow>,
+  perm_mask: u64,
+  module_all: bool,
+  module_li: Vec<Box<str>>,
 }
 
 impl Compiled {
   fn new(rule: &Rule<'_>) -> Result<Self, Why> {
+    let origin = Pattern::new(rule.origin)?;
+    let mut perm_mask = 0u64;
+    let mut module_all = false;
+    let mut module_li = Vec::new();
+    // One pass over the names: a `*` fills both sides of the rule, and every
+    // other name is checked as it lands in the mask or the list.
+    for &name in rule.allow_li {
+      if name == ANY {
+        perm_mask = u64::MAX;
+        module_all = true;
+      } else if let Some(module) = name.strip_prefix(MODULE) {
+        if module == ANY {
+          module_all = true;
+        } else if is_module(module) {
+          module_li.push(module.into());
+        } else {
+          return Err(Why::Name(name.to_owned()));
+        }
+      } else {
+        let at = PERM_LI
+          .binary_search(&name)
+          .map_err(|_| Why::Name(name.to_owned()))?;
+        perm_mask |= 1u64 << at;
+      }
+    }
     Ok(Self {
-      origin: Pattern::new(rule.origin)?,
-      allow_li: rule
-        .allow_li
-        .iter()
-        .map(|name| Allow::new(name))
-        .collect::<Result<_, _>>()?,
+      origin,
+      perm_mask,
+      module_all,
+      module_li,
     })
-  }
-}
-
-/// What a rule lets a page do.
-#[derive(Debug)]
-enum Allow {
-  /// Every permission and every module.
-  All,
-  /// One permission of the vocabulary.
-  Perm(&'static str),
-  /// One module by name, or every loaded module where there is none.
-  Module(Option<Box<str>>),
-}
-
-impl Allow {
-  /// What a name of a rule allows. A name that is neither in the
-  /// vocabulary nor a module is the error.
-  fn new(name: &str) -> Result<Self, Why> {
-    if name == ANY {
-      return Ok(Self::All);
-    }
-    if let Some(module) = name.strip_prefix(MODULE) {
-      let known = match module {
-        ANY => Self::Module(None),
-        name if is_module(name) => Self::Module(Some(name.into())),
-        _ => return Err(Why::Name(name.to_owned())),
-      };
-      return Ok(known);
-    }
-    PERM_LI
-      .binary_search(&name)
-      .map(|at| Self::Perm(PERM_LI[at]))
-      .map_err(|_| Why::Name(name.to_owned()))
-  }
-
-  /// Whether this covers what the page asks for.
-  fn covers(&self, ask: Ask<'_>) -> bool {
-    match (self, ask) {
-      (Self::All, _) => true,
-      (Self::Perm(one), Ask::Perm(ask)) => *one == ask,
-      (Self::Module(None), Ask::Module(_)) => true,
-      (Self::Module(Some(one)), Ask::Module(ask)) => one.as_ref() == ask,
-      _ => false,
-    }
   }
 }
 
@@ -233,7 +228,7 @@ fn is_module(name: &str) -> bool {
     && byte_li.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-// The table is what `Allow::new` searches by half: the order and the names
+// The table is what `Compiled::new` searches by half: the order and the names
 // are an invariant no caller can see.
 #[cfg(test)]
 mod tests {

@@ -20,3 +20,6 @@ syn = { version = "3.0.10", features = ["full"] }
 [dev-dependencies]
 trybuild = "1.0.127"
 web0_plugin = { path = "../plugin" }
+
+[lints]
+workspace = true

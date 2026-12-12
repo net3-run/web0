@@ -12,6 +12,33 @@ edition = "2024"
 license = "MulanPSL-2.0"
 repository = "https://atomgit.com/net3/web0"
 
+# The dependencies two or more members use. One version, one feature set, so
+# that a member cannot drift from the rest of the tree. A dependency of one
+# member stays in its own Cargo.toml.
+[workspace.dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+parking_lot = "0.13.0"
+serde = { version = "1.0.230", default-features = false, features = [
+  "derive",
+  "std"
+] }
+serde_nt = "0.2.2"
+sha2 = { version = "0.11.3", default-features = false }
+sonic-rs = "0.5.12"
+thiserror = "2.0.21"
+
+# One lint set for every member. `unsafe_code` stays allowed: the crates that
+# cross the C ABI and the platform bindings write `unsafe` on purpose, and
+# Cargo does not let a member relax an inherited lint.
+[workspace.lints.rust]
+unsafe_code = "allow"
+unused_lifetimes = "deny"
+
+[workspace.lints.clippy]
+all = "deny"
+dbg_macro = "deny"
+todo = "deny"
+
 # Maximum speed, minimum size. std/core are rebuilt from source with these
 # settings (see `[unstable] build-std` in .cargo/config.toml), so LTO reaches
 # into std instead of linking the shipped, unwind-enabled copy.

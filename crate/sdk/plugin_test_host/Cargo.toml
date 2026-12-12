@@ -12,3 +12,6 @@ repository.workspace = true
 
 [dependencies]
 web0_plugin = { path = "../plugin" }
+
+[lints]
+workspace = true

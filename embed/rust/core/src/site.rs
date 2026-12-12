@@ -9,7 +9,7 @@
 //! written.
 //!
 //! ```
-//! use web0_site::{Answer, Site};
+//! use web0_core::{Answer, Site};
 //!
 //! let root = std::env::temp_dir().join("web0_site_doc");
 //! std::fs::create_dir_all(root.join("sub")).expect("a directory");
@@ -21,22 +21,17 @@
 //! assert!(matches!(site.read("/sub"), Answer::Dir));
 //! assert!(matches!(site.read("/../secret"), Answer::Missing { denied: true, .. }));
 //! # std::fs::remove_dir_all(&root).expect("the end of the example");
-//! # Ok::<(), web0_site::Error>(())
+//! # Ok::<(), web0_core::SiteError>(())
 //! ```
-
-#![deny(unsafe_code)]
-
-mod error;
-mod ffi;
-mod mime;
 
 use std::{
   borrow::Cow,
-  fs, io,
+  fs::{self, File},
+  io::{self, Read},
   path::{Path, PathBuf},
 };
 
-pub use error::Error;
+use crate::{error::SiteError, mime};
 
 /// What a directory answers with when the path ends with a slash.
 const INDEX: &str = "index.html";
@@ -66,19 +61,20 @@ pub enum Answer {
   Missing { why: &'static str, denied: bool },
 }
 
-/// What a path of the site names.
+/// What a path of the site names, with the open file where it is one: the
+/// file system resolved the path once, and the handle is read from there.
 enum Target {
-  File(PathBuf),
+  File { at: PathBuf, file: File, len: u64 },
   Dir,
 }
 
 impl Site {
   /// The site of `root`. The file system resolves the root once, here: every
   /// path under it is checked against what this gives.
-  pub fn new(root: impl AsRef<Path>) -> Result<Self, Error> {
-    let root = fs::canonicalize(root.as_ref()).map_err(|_| Error::Missing)?;
+  pub fn new(root: impl AsRef<Path>) -> Result<Self, SiteError> {
+    let root = fs::canonicalize(root.as_ref()).map_err(|_| SiteError::Missing)?;
     if !root.is_dir() {
-      return Err(Error::NotDir);
+      return Err(SiteError::NotDir);
     }
     Ok(Self { root })
   }
@@ -91,7 +87,20 @@ impl Site {
   /// What `path` names, `path` being the encoded path of a URL of the site.
   pub fn read(&self, path: &str) -> Answer {
     match self.target(path) {
-      Ok(Target::File(at)) => file(&at),
+      Ok(Target::File { at, mut file, len }) => {
+        let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+        match file.read_to_end(&mut bytes) {
+          Ok(_) => {
+            let (mime, charset) = mime::of(&at);
+            Answer::File {
+              mime,
+              charset,
+              bytes,
+            }
+          }
+          Err(error) => missing(error),
+        }
+      }
       Ok(Target::Dir) => Answer::Dir,
       Err(answer) => answer,
     }
@@ -104,33 +113,42 @@ impl Site {
     for segment in path.split('/').filter(|segment| !segment.is_empty()) {
       at.push(name_of(segment)?.as_ref());
     }
-    let at = self.within(&at)?;
-    let is_dir = fs::metadata(&at).map_err(missing)?.is_dir();
-    if !is_dir {
+    let (at, file, meta) = self.open(&at)?;
+    if !meta.is_dir() {
       if path.ends_with('/') {
         return Err(not_there("it is not a directory"));
       }
-      return Ok(Target::File(at));
+      return Ok(Target::File {
+        at,
+        file,
+        len: meta.len(),
+      });
     }
+    drop(file);
     if !path.ends_with('/') {
       return Ok(Target::Dir);
     }
-    let index = self.within(&at.join(INDEX))?;
-    if !fs::metadata(&index).map_err(missing)?.is_file() {
+    let (index, file, meta) = self.open(&at.join(INDEX))?;
+    if !meta.is_file() {
       return Err(not_there("it is not a file"));
     }
-    Ok(Target::File(index))
+    Ok(Target::File {
+      at: index,
+      file,
+      len: meta.len(),
+    })
   }
 
-  /// What the file system resolves `at` to, which must be inside the root. A
-  /// symbolic link is followed: one that leads out of the site is refused.
-  fn within(&self, at: &Path) -> Result<PathBuf, Answer> {
+  /// The file `at` names, resolved once, and what the file system says of it.
+  /// A symbolic link is followed: one that leads out of the site is refused.
+  fn open(&self, at: &Path) -> Result<(PathBuf, File, fs::Metadata), Answer> {
     let at = fs::canonicalize(at).map_err(missing)?;
-    if at.starts_with(&self.root) {
-      Ok(at)
-    } else {
-      Err(refused("it is outside the site"))
+    if !at.starts_with(&self.root) {
+      return Err(refused("it is outside the site"));
     }
+    let file = File::open(&at).map_err(missing)?;
+    let meta = file.metadata().map_err(missing)?;
+    Ok((at, file, meta))
   }
 }
 
@@ -192,21 +210,6 @@ fn hex(digit: Option<&u8>) -> Option<u8> {
     digit @ b'a'..=b'f' => Some(digit - b'a' + 10),
     digit @ b'A'..=b'F' => Some(digit - b'A' + 10),
     _ => None,
-  }
-}
-
-/// The answer for the file at `at`, read whole.
-fn file(at: &Path) -> Answer {
-  match fs::read(at) {
-    Ok(bytes) => {
-      let (mime, charset) = mime::of(at);
-      Answer::File {
-        mime,
-        charset,
-        bytes,
-      }
-    }
-    Err(error) => missing(error),
   }
 }
 

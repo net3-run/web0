@@ -21,83 +21,40 @@ buildflag_header("web0_buildflags") {
   flags = web0_flag_li
 }
 
-# The policy engine, in Rust (0206): which page may use a permission or
-# import a module. The same sources are a crate of the cargo workspace, where
-# the tests of the engine run. The crate name is made up by GN: a target
-# outside third_party names none of its own.
-rust_static_library("policy") {
-  crate_root = "rust/policy/src/lib.rs"
+# The embedding engines, in Rust (0205, 0206, 1602): the capability
+# vocabulary, the policy engine and the site engine. The same sources are a
+# crate of the cargo workspace, where the tests of the engines run. The crate
+# name is made up by GN: a target outside third_party names none of its own.
+rust_static_library("embed_core") {
+  crate_root = "rust/core/src/lib.rs"
   sources = [
-    "rust/policy/src/error.rs",
-    "rust/policy/src/ffi.rs",
-    "rust/policy/src/lib.rs",
-    "rust/policy/src/origin.rs",
+    "rust/core/src/cap.rs",
+    "rust/core/src/error.rs",
+    "rust/core/src/ffi.rs",
+    "rust/core/src/lib.rs",
+    "rust/core/src/mime.rs",
+    "rust/core/src/origin.rs",
+    "rust/core/src/policy.rs",
+    "rust/core/src/site.rs",
   ]
   edition = "2024"
 
-  # The C interface of the engine takes the pointers of the caller.
+  # The C interface of the engines takes the pointers of the caller.
   allow_unsafe = true
   visibility = [
     ":client_core",
     ":web0_client",
-    # The client unit test builds the config, which compiles a policy.
+    # The client unit test builds the config, which compiles a policy and
+    # opens a site.
     ":web0_client_test",
-    # The host test runs the config and the policy of the client (1609).
+    # The host test runs the config, the policy and the startup script of a
+    # site (1609), checks the bits the builtin table names (1603), and binds
+    # a plugin of the capability vocabulary.
     ":web0_host_test",
-  ]
-}
-
-# The capability vocabulary, in Rust (1602): the closed set of names a
-# caller or a window may hold, and the check that a grant is a subset of the
-# caller's own. The same sources are a crate of the cargo workspace, where
-# the tests of the engine run.
-rust_static_library("cap") {
-  crate_root = "rust/cap/src/lib.rs"
-  sources = [
-    "rust/cap/src/error.rs",
-    "rust/cap/src/ffi.rs",
-    "rust/cap/src/lib.rs",
-  ]
-  edition = "2024"
-
-  # The C interface of the vocabulary takes the pointers of the caller.
-  allow_unsafe = true
-  visibility = [
-    ":web0_client",
-    # The host test checks the bits the builtin table names against the
-    # vocabulary itself (1603).
     ":web0_plugin_host_test",
     # The V8 host test links the table of `cap.h`, whose names the Rust
     # vocabulary resolves.
     ":web0_plugin_v8_test",
-    # The host test binds a plugin of the capability vocabulary (1609).
-    ":web0_host_test",
-  ]
-}
-
-# The site engine, in Rust (0205): which file of the application directory a
-# path names, whether the file system keeps it inside, and the type of a file
-# by its extension. The same sources are a crate of the cargo workspace, where
-# the tests of the engine run.
-rust_static_library("site") {
-  crate_root = "rust/site/src/lib.rs"
-  sources = [
-    "rust/site/src/error.rs",
-    "rust/site/src/ffi.rs",
-    "rust/site/src/lib.rs",
-    "rust/site/src/mime.rs",
-  ]
-  edition = "2024"
-
-  # The C interface of the engine takes the pointers of the caller.
-  allow_unsafe = true
-  visibility = [
-    ":client_core",
-    ":web0_client",
-    # The client unit test builds the config, which opens a site.
-    ":web0_client_test",
-    # The host test runs the startup script of a site (1609).
-    ":web0_host_test",
   ]
 }
 
@@ -132,9 +89,8 @@ source_set("client_core") {
     "client/site.h",
   ]
   public_deps = [
+    ":embed_core",
     ":plugin_host",
-    ":policy",
-    ":site",
     "//base",
     "//third_party/blink/public/common",
     "//ui/gfx:native_ui_types",
@@ -237,7 +193,7 @@ if (is_mac) {
     # for that one header.
     check_includes = false
     deps = [
-      ":cap",
+      ":embed_core",
       ":client_core",
       ":plugin_host",
       ":plugin_test_support",
@@ -265,7 +221,7 @@ if (is_mac) {
     ]
     check_includes = false
     deps = [
-      ":cap",
+      ":embed_core",
       ":plugin_context",
       ":plugin_host",
       ":v8_env",
@@ -297,7 +253,7 @@ if (is_mac) {
     # targets above.
     check_includes = false
     deps = [
-      ":cap",
+      ":embed_core",
       ":client_core",
       ":host_runtime",
       ":plugin_context",
@@ -535,7 +491,7 @@ source_set("web0_client") {
   ]
 
   deps = [
-    ":cap",
+    ":embed_core",
     ":host_runtime",
     ":loader_support",
     ":web0_buildflags",
