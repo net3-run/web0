@@ -9,6 +9,7 @@
 #include "base/test/test_simple_task_runner.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "web0/client/lifecycle.h"
+#include "web0/plugin/host_service.h"
 
 namespace web0 {
 namespace {
@@ -184,6 +185,53 @@ TEST(Lifecycle, HubIdsNeverRepeat) {
   // A closed ask may give its place away, but no word alive names two asks.
   EXPECT_NE(reused, subscription);
   events.Reset();
+}
+
+TEST(Lifecycle, TheIdSpacesDoNotMeet) {
+  AppEvents& events = AppEvents::Get();
+  events.Reset();
+  events.SetSink(TestSink());
+  int drops = 0;
+  AppEventCallback callback;
+  callback.data = &drops;
+  callback.call = [](void* /* data */, const AppEventPayload&) {};
+  callback.drop = [](void* data) { ++*static_cast<int*>(data); };
+  const uint64_t subscription = events.Subscribe(kAppEventAll, callback);
+  const uint64_t ask = events.OpenAsk();
+  // The hub holds the high bit: the calls, the subscriptions and the message
+  // subscriptions of HostService stay below it (lifecycle.h).
+  EXPECT_GE(subscription, kAppIdBase);
+  EXPECT_GE(ask, kAppIdBase);
+  const uint64_t host_id = HostService::AllocId();
+  EXPECT_LT(host_id, kAppIdBase);
+  // A word of the other space names nothing here: the `off` of a window
+  // cannot end an app subscription. The other direction is a no-op too: a
+  // window `off` with an app id names no call, no subscription and no message.
+  events.Unsubscribe(host_id);
+  HostService::Get().Unsubscribe(0, subscription);
+  EXPECT_TRUE(events.HasSubscriber(AppEventKind::kBeforeQuit));
+  events.Unsubscribe(subscription);
+  EXPECT_EQ(drops, 1);
+  events.Reset();
+}
+
+TEST(Lifecycle, ResetDropsEverySubscription) {
+  AppEvents& events = AppEvents::Get();
+  events.Reset();
+  events.SetSink(TestSink());
+  int drops = 0;
+  AppEventCallback callback;
+  callback.data = &drops;
+  callback.call = [](void* /* data */, const AppEventPayload&) {};
+  callback.drop = [](void* data) { ++*static_cast<int*>(data); };
+  ASSERT_NE(events.Subscribe(AppEventBit(AppEventKind::kBeforeQuit), callback),
+            0u);
+  ASSERT_NE(events.Subscribe(AppEventBit(AppEventKind::kError), callback), 0u);
+  // The reset drops what it forgets, once each, as ClearSink does.
+  events.Reset();
+  EXPECT_EQ(drops, 2);
+  EXPECT_FALSE(events.HasSubscriber(AppEventKind::kBeforeQuit));
+  EXPECT_FALSE(events.HasSubscriber(AppEventKind::kError));
 }
 
 }  // namespace

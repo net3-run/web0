@@ -113,6 +113,16 @@ class BrowserMainParts : public content::BrowserMainParts,
   void ContinueExit();
   // The last window is gone, and the script has heard of it (1604).
   void AfterAllWindowsClosed();
+  // `RequestQuit`, once the script heard of the windows.
+  void RequestQuitOnUi();
+  // The app has no window and no source keeps it alive: the exit flow starts.
+  // Shared by the close of the last window, the release of the last
+  // keep-alive source and the end of the startup script (1604).
+  void MaybeExitOnIdle();
+  // Delivers `window_all_closed` to the subscribers, or runs `done` at once
+  // where there is none. `done` runs on the UI thread, after every callback
+  // of the delivery (1604).
+  void DeliverAllWindowsClosed(base::OnceClosure done);
   // The `before_quit` ask: every callback of the script ran, or the
   // deadline of two seconds came, whichever was first.
   void QuitAskDoneOnUi();

@@ -38,6 +38,10 @@ namespace web0::host {
 
 namespace {
 
+// The words the call sites of the runtime share.
+constexpr char kScriptGone[] = "the startup script is gone";
+constexpr char kNoSuchExport[] = "the module of the client has no such export";
+
 // The text of a V8 value, empty where it is not a string.
 std::string TextOf(v8::Isolate* isolate, v8::Local<v8::Value> value) {
   v8::String::Utf8Value text(isolate, value);
@@ -57,15 +61,38 @@ std::string TextOf(const v8::FunctionCallbackInfo<v8::Value>& info) {
   return text;
 }
 
+// The data of the answer and the prevent of an ask: the id rides as the
+// offset above kAppIdBase, for the external pointer of V8 holds a canonical
+// address and an id of 2^52 is no address.
+void* AskData(uint64_t request) {
+  return reinterpret_cast<void*>(static_cast<uintptr_t>(request - kAppIdBase));
+}
+
+uint64_t AskOf(v8::Local<v8::Data> data) {
+  return reinterpret_cast<uintptr_t>(
+             data.As<v8::External>()->Value(
+                 v8::kExternalPointerTypeTagDefault)) +
+         kAppIdBase;
+}
+
+// Throws an Error of `text` under the name `name`, the shape a page reads of
+// a StateError and a NoWindow.
+void ThrowNamed(v8::Isolate* isolate,
+                v8::Local<v8::Context> context,
+                std::string_view name,
+                std::string_view text) {
+  v8::Local<v8::Value> error =
+      v8::Exception::Error(StringOf(isolate, text));
+  error.As<v8::Object>()
+      ->Set(context, StringOf(isolate, "name"), StringOf(isolate, name))
+      .Check();
+  isolate->ThrowException(error);
+}
+
 // Throws the error of a call of `web0:app` that came after the first window:
 // the name, the plugins and the rules of the app are before it.
 void ThrowStateError(v8::Isolate* isolate, v8::Local<v8::Context> context) {
-  v8::Local<v8::Value> error =
-      v8::Exception::Error(StringOf(isolate, "the first window is there"));
-  error.As<v8::Object>()
-      ->Set(context, StringOf(isolate, "name"), StringOf(isolate, "StateError"))
-      .Check();
-  isolate->ThrowException(error);
+  ThrowNamed(isolate, context, "StateError", "the first window is there");
 }
 
 // The text of an error, with the file and the line where it was made.
@@ -104,7 +131,7 @@ std::string Describe(v8::Isolate* isolate,
 // state lives here, next to the runtime, which the host thread owns alone.
 struct HostWindowCall {
   v8::Global<v8::Promise::Resolver> resolver;
-  enum class Kind { kHandle, kBounds, kTitle, kVoid };
+  enum class Kind { kBounds, kTitle, kVoid };
   Kind kind = Kind::kVoid;
 };
 
@@ -137,6 +164,7 @@ struct HostWindowEvent {
 // the deliverers name them before their definitions.
 std::map<Runtime*, std::shared_ptr<HostWindow>>& HostWindowLi();
 Runtime* HostRuntimeOf();
+void AfterTask(v8::Isolate* isolate);
 
 // The marker of a subscription of the startup script, never an entry: the
 // events go through DeliverHostWindowEvent, where the scopes of the runtime
@@ -189,12 +217,7 @@ void DeliverHostWindowEvent(void* dispatch,
   }
   // The promises the callback queued settle here, as the promises of the
   // window calls do.
-  if (!win->isolate->IsExecutionTerminating()) {
-    win->isolate->PerformMicrotaskCheckpoint();
-  }
-  if (Runtime* self = HostRuntimeOf()) {
-    self->FlushUnhandled();
-  }
+  AfterTask(win->isolate);
 }
 
 // The drop of a subscription of the startup script. The service calls it on
@@ -269,12 +292,7 @@ void DeliverHostMessage(void* dispatch, const HostMessage& message) {
       try_catch.Reset();
     }
   }
-  if (!isolate->IsExecutionTerminating()) {
-    isolate->PerformMicrotaskCheckpoint();
-  }
-  if (Runtime* self = HostRuntimeOf()) {
-    self->FlushUnhandled();
-  }
+  AfterTask(isolate);
 }
 
 // One subscription of the startup script to an app event (1604). The hub of
@@ -311,6 +329,18 @@ Runtime* HostRuntimeOf() {
     }
   }
   return nullptr;
+}
+
+// The end of one task of the runtime: the microtasks it queued settle, and
+// the rejections no handler took go out (1604). A terminated isolate runs
+// neither.
+void AfterTask(v8::Isolate* isolate) {
+  if (!isolate->IsExecutionTerminating()) {
+    isolate->PerformMicrotaskCheckpoint();
+  }
+  if (Runtime* self = HostRuntimeOf()) {
+    self->FlushUnhandled();
+  }
 }
 
 // The waker and the drainer of the calls of the startup script, defined
@@ -353,13 +383,13 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
   const std::string_view name = entry->name;
   if (HostWindowLi().empty()) {
     isolate->ThrowException(v8::Exception::Error(
-        StringOf(isolate, "the startup script is gone")));
+        StringOf(isolate, kScriptGone)));
     return;
   }
   std::shared_ptr<HostWindow> win = HostWindowLi().begin()->second;
   if (!win->alive->load(std::memory_order_acquire)) {
     isolate->ThrowException(v8::Exception::Error(
-        StringOf(isolate, "the startup script is gone")));
+        StringOf(isolate, kScriptGone)));
     return;
   }
   web0::WindowOp op;
@@ -533,6 +563,13 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     if (isolate->HasPendingException()) {
       return;
     }
+    // The startup script has no window of its own: an `on` that names none
+    // watches a window id that never comes, so it is refused here (1303).
+    if (window_id == 0) {
+      isolate->ThrowException(v8::Exception::TypeError(
+          StringOf(isolate, "on takes the window it watches")));
+      return;
+    }
     auto* event = new HostWindowEvent();
     event->fn.Reset(isolate, info[1].As<v8::Function>());
     HostEventCallback callback;
@@ -556,13 +593,10 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     // One `off` answers both kinds of subscription (1303): the ids of the
     // messages and the ids of the events draw from one space, so the id
     // names one of them and the other call is a no-op.
-    double subscription = 0;
-    if (!web0::BuiltinNumberArg(context, info, 0, &subscription)) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "off takes the id of a subscription")));
+    uint64_t id = 0;
+    if (info.Length() < 1 || !web0::SafeSubscriptionId(isolate, info[0], &id)) {
       return;
     }
-    const uint64_t id = static_cast<uint64_t>(subscription);
     const auto at = win->msg_sub_li.find(id);
     if (at != win->msg_sub_li.end()) {
       at->second.fn.Reset();
@@ -588,14 +622,21 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
           StringOf(isolate, "send takes a shorter channel")));
       return;
     }
+    if (static_cast<size_t>(channel.length()) > web0::kHostMessageByteMax) {
+      isolate->ThrowException(v8::Exception::RangeError(StringOf(
+          isolate, "send takes a channel of at most " +
+                       std::to_string(web0::kHostMessageByteMax) + " bytes")));
+      return;
+    }
     const int64_t window_id = web0::BuiltinWindowIdOf(context, info[0]);
+    // A getter of an argument threw: the script sees its own exception, and
+    // nothing is sent.
+    if (isolate->HasPendingException()) {
+      return;
+    }
     if (window_id == 0) {
-      v8::Local<v8::Value> error = v8::Exception::Error(
-          StringOf(isolate, "send wants the handle of a window"));
-      error.As<v8::Object>()
-          ->Set(context, StringOf(isolate, "name"), StringOf(isolate, "NoWindow"))
-          .Check();
-      isolate->ThrowException(error);
+      ThrowNamed(isolate, context, "NoWindow",
+                 "send wants the handle of a window");
       return;
     }
     std::vector<uint8_t> bytes;
@@ -607,14 +648,20 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     }
     if (bytes.size() > web0::kHostMessageByteMax) {
       isolate->ThrowException(v8::Exception::RangeError(StringOf(
-          isolate, "send takes a value of at most 1048576 bytes")));
+          isolate, "send takes a value of at most " +
+                       std::to_string(web0::kHostMessageByteMax) + " bytes")));
       return;
     }
     // A window that is gone drops the message on the UI thread: a send is
-    // fire and forget, as the `postHost` of a page is (1303).
-    web0::HostService::Get().SendToPage(
-        win->context, window_id, std::string(*channel, channel.length()),
-        std::move(bytes));
+    // fire and forget, as the `postHost` of a page is (1303). A message the
+    // service does not take is the one failure the script hears.
+    if (!web0::HostService::Get().SendToPage(
+            win->context, window_id,
+            std::string(*channel, channel.length()), std::move(bytes))) {
+      ThrowNamed(isolate, context, "StateError",
+                 "the message to the page was not taken");
+      return;
+    }
     info.GetReturnValue().Set(v8::Undefined(isolate));
     return;
   } else if (name == "onHostMsg") {
@@ -623,8 +670,16 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     // value (1303). The id comes from the space of subscription ids of the
     // service, so one `off` answers this and a window subscription alike.
     std::vector<std::string> channel_li;
-    if (info.Length() < 2 || !info[1]->IsFunction() ||
-        !web0::ChannelNamesOf(isolate, context, info[0], &channel_li)) {
+    if (info.Length() < 2 || !info[1]->IsFunction()) {
+      isolate->ThrowException(v8::Exception::TypeError(StringOf(
+          isolate, "onHostMsg takes the names of the channels and a function")));
+      return;
+    }
+    if (!web0::ChannelNamesOf(isolate, context, info[0], &channel_li)) {
+      // A getter of an element threw: the script sees its own exception.
+      if (isolate->HasPendingException()) {
+        return;
+      }
       isolate->ThrowException(v8::Exception::TypeError(StringOf(
           isolate, "onHostMsg takes the names of the channels and a function")));
       return;
@@ -752,10 +807,6 @@ void DrainHostWindow(std::shared_ptr<HostWindow> win) {
         case HostWindowCall::Kind::kVoid:
           outcome = v8::Undefined(win->isolate);
           break;
-        case HostWindowCall::Kind::kHandle:
-          outcome = BuiltinWindowHandle(win->isolate, context,
-                                        result.window_id, result.generation);
-          break;
       }
       resolved = true;
     } else {
@@ -792,12 +843,7 @@ void DrainHostWindow(std::shared_ptr<HostWindow> win) {
       try_catch.Reset();
     }
   }
-  if (!win->isolate->IsExecutionTerminating()) {
-    win->isolate->PerformMicrotaskCheckpoint();
-  }
-  if (Runtime* self = HostRuntimeOf()) {
-    self->FlushUnhandled();
-  }
+  AfterTask(win->isolate);
 }
 
 }  // namespace
@@ -851,11 +897,6 @@ void Runtime::Start() {
     Done(false, "no context for the startup script");
     return;
   }
-  // Slot 0 belongs to the debugger in V8 and gin; slot 1 is the module
-  // loader's.
-  constexpr int kRuntimeSlot = 2;
-  context->SetAlignedPointerInEmbedderDataV2(kRuntimeSlot, this,
-                                             v8::kEmbedderDataTypeTagDefault);
   context_.Reset(isolate_, context);
   loader_ = std::make_unique<ModuleLoader>(isolate_, context, site_, this);
   {
@@ -952,10 +993,10 @@ void Runtime::Stop() {
     }
     context_.Reset();
   }
-  // The isolate goes after the scopes that enter it, and no thread may
-  // terminate it from here on. The holder itself goes with this Runtime, on
-  // the host thread after its loop has ended, so no V8 foreground task is
-  // left running against a disposed isolate.
+  // The isolate itself stays with holder_, which the destructor of this
+  // Runtime lets go on the host thread after its loop ended. Stop only clears
+  // the references and the pointers that name it: Terminate is forbidden once
+  // this returned.
   isolate_atomic_.store(nullptr);
   isolate_ = nullptr;
   started_ = false;
@@ -969,38 +1010,36 @@ void Runtime::Terminate() {
   }
 }
 
+v8::Local<v8::Function> Runtime::MakeFunction(
+    v8::Local<v8::Context> context,
+    v8::FunctionCallback callback) {
+  return v8::Function::New(
+             context, callback,
+             v8::External::New(isolate_, this,
+                               v8::kExternalPointerTypeTagDefault))
+      .ToLocalChecked();
+}
+
 void Runtime::Install(v8::Local<v8::Context> context) {
   v8::Local<v8::Object> global = context->Global();
-  const auto set = [&](const char* name, v8::FunctionCallback callback) {
-    v8::Local<v8::Function> fn =
-        v8::Function::New(context, callback,
-                          v8::External::New(isolate_, this,
-                                            v8::kExternalPointerTypeTagDefault))
-            .ToLocalChecked();
-    global->Set(context, StringOf(isolate_, name), fn).Check();
+  const auto set = [&](v8::Local<v8::Object> object, const char* name,
+                       v8::FunctionCallback callback) {
+    object->Set(context, StringOf(isolate_, name),
+                MakeFunction(context, callback))
+        .Check();
   };
-  set("setTimeout", &Runtime::SetTimeout);
-  set("setInterval", &Runtime::SetInterval);
-  set("clearTimeout", &Runtime::ClearTimeout);
-  set("clearInterval", &Runtime::ClearInterval);
-  set("queueMicrotask", &Runtime::QueueMicrotask);
+  set(global, "setTimeout", &Runtime::SetTimeout);
+  set(global, "setInterval", &Runtime::SetInterval);
+  set(global, "clearTimeout", &Runtime::ClearTimeout);
+  set(global, "clearInterval", &Runtime::ClearInterval);
+  set(global, "queueMicrotask", &Runtime::QueueMicrotask);
 
   v8::Local<v8::Object> console = v8::Object::New(isolate_);
-  const auto set_console = [&](const char* name,
-                               v8::FunctionCallback callback) {
-    v8::Local<v8::Function> fn =
-        v8::Function::New(context, callback,
-                          v8::External::New(isolate_, this,
-                                            v8::kExternalPointerTypeTagDefault))
-            .ToLocalChecked();
-    console->Set(context, StringOf(isolate_, name), fn).Check();
-  };
-  set_console("log", &Runtime::ConsoleInfo);
-  set_console("info", &Runtime::ConsoleInfo);
-  set_console("warn", &Runtime::ConsoleWarn);
-  set_console("error", &Runtime::ConsoleError);
+  set(console, "log", &Runtime::ConsoleInfo);
+  set(console, "info", &Runtime::ConsoleInfo);
+  set(console, "warn", &Runtime::ConsoleWarn);
+  set(console, "error", &Runtime::ConsoleError);
   global->Set(context, StringOf(isolate_, "console"), console).Check();
-
 }
 
 void Runtime::RunEntry() {
@@ -1126,9 +1165,7 @@ void Runtime::DeliverAppEvent(void* dispatch,
       v8::Local<v8::Function> prevent;
       if (v8::Function::New(
               context, &Runtime::AppPreventQuit,
-              v8::External::New(isolate,
-                                reinterpret_cast<void*>(
-                                    static_cast<uintptr_t>(payload.request)),
+              v8::External::New(isolate, AskData(payload.request),
                                 v8::kExternalPointerTypeTagDefault))
               .ToLocal(&prevent)) {
         arg_li[1] = prevent;
@@ -1179,9 +1216,7 @@ void Runtime::DeliverAppEvent(void* dispatch,
       v8::Local<v8::Function> answer;
       if (v8::Function::New(
               context, &Runtime::AppNewWindowAnswer,
-              v8::External::New(isolate,
-                                reinterpret_cast<void*>(
-                                    static_cast<uintptr_t>(payload.request)),
+              v8::External::New(isolate, AskData(payload.request),
                                 v8::kExternalPointerTypeTagDefault))
               .ToLocal(&answer)) {
         arg_li[1] = answer;
@@ -1242,12 +1277,7 @@ void Runtime::DeliverAppEvent(void* dispatch,
     }
     try_catch.Reset();
   }
-  if (!isolate->IsExecutionTerminating()) {
-    isolate->PerformMicrotaskCheckpoint();
-  }
-  if (Runtime* self = HostRuntimeOf()) {
-    self->FlushUnhandled();
-  }
+  AfterTask(isolate);
 }
 
 // static
@@ -1517,14 +1547,6 @@ void Runtime::QueueMicrotask(const v8::FunctionCallbackInfo<v8::Value>& info) {
   }
   self->isolate_->GetCurrentContext()->GetMicrotaskQueue()->EnqueueMicrotask(
       self->isolate_, info[0].As<v8::Function>());
-}
-
-v8::Local<v8::Function> Runtime::MakeWindowOpen(
-    v8::Local<v8::Context> context) {
-  return v8::Function::New(
-             context, &Runtime::WindowOpen,
-             v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
-      .ToLocalChecked();
 }
 
 void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
@@ -1828,62 +1850,6 @@ bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
   return true;
 }
 
-v8::Local<v8::Function> Runtime::MakeAppName(
-    v8::Local<v8::Context> context) {
-  return v8::Function::New(
-             context, &Runtime::AppName,
-             v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
-      .ToLocalChecked();
-}
-
-v8::Local<v8::Function> Runtime::MakeAppLoadPlugin(
-    v8::Local<v8::Context> context) {
-  return v8::Function::New(
-             context, &Runtime::AppLoadPlugin,
-             v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
-      .ToLocalChecked();
-}
-
-v8::Local<v8::Function> Runtime::MakeAppAllow(
-    v8::Local<v8::Context> context) {
-  return v8::Function::New(
-             context, &Runtime::AppAllow,
-             v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
-      .ToLocalChecked();
-}
-
-v8::Local<v8::Function> Runtime::MakeAppKeepAlive(
-    v8::Local<v8::Context> context) {
-  return v8::Function::New(
-             context, &Runtime::AppKeepAlive,
-             v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
-      .ToLocalChecked();
-}
-
-v8::Local<v8::Function> Runtime::MakeAppExit(
-    v8::Local<v8::Context> context) {
-  return v8::Function::New(
-             context, &Runtime::AppExit,
-             v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
-      .ToLocalChecked();
-}
-
-v8::Local<v8::Function> Runtime::MakeAppOn(
-    v8::Local<v8::Context> context) {
-  return v8::Function::New(
-             context, &Runtime::AppOn,
-             v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
-      .ToLocalChecked();
-}
-
-v8::Local<v8::Function> Runtime::MakeAppOff(
-    v8::Local<v8::Context> context) {
-  return v8::Function::New(
-             context, &Runtime::AppOff,
-             v8::External::New(isolate_, this, v8::kExternalPointerTypeTagDefault))
-      .ToLocalChecked();
-}
-
 v8::Local<v8::Array> Runtime::MakeArgLi(v8::Local<v8::Context> context) {
   v8::Local<v8::Array> array = v8::Array::New(isolate_, arg_li_.size());
   for (size_t at = 0; at < arg_li_.size(); ++at) {
@@ -1906,7 +1872,7 @@ v8::MaybeLocal<v8::Value> Runtime::MakeBuiltinExport(
     v8::Local<v8::Context> context) {
   if (module == "window") {
     if (name == "open") {
-      return MakeWindowOpen(context);
+      return MakeFunction(context, &Runtime::WindowOpen);
     }
     // The constants of the module (1303): the same numbers the ABI carries.
     if (const BuiltinConstant* constant = FindWindowConstant(name)) {
@@ -1936,32 +1902,32 @@ v8::MaybeLocal<v8::Value> Runtime::MakeBuiltinExport(
       }
     }
     isolate_->ThrowException(v8::Exception::Error(
-        StringOf(isolate_, "the module of the client has no such export")));
+        StringOf(isolate_, kNoSuchExport)));
     return v8::MaybeLocal<v8::Value>();
   }
   if (module == "app") {
     if (name == "name") {
-      return MakeAppName(context);
+      return MakeFunction(context, &Runtime::AppName);
     }
     if (name == "loadPlugin") {
-      return MakeAppLoadPlugin(context);
+      return MakeFunction(context, &Runtime::AppLoadPlugin);
     }
     if (name == "allow") {
-      return MakeAppAllow(context);
+      return MakeFunction(context, &Runtime::AppAllow);
     }
     // The lifecycle of the application (1604): keep-alive, exit and the app
     // events, the main script alone.
     if (name == "keepAlive") {
-      return MakeAppKeepAlive(context);
+      return MakeFunction(context, &Runtime::AppKeepAlive);
     }
     if (name == "exit") {
-      return MakeAppExit(context);
+      return MakeFunction(context, &Runtime::AppExit);
     }
     if (name == "on") {
-      return MakeAppOn(context);
+      return MakeFunction(context, &Runtime::AppOn);
     }
     if (name == "off") {
-      return MakeAppOff(context);
+      return MakeFunction(context, &Runtime::AppOff);
     }
     if (name == "arg_li") {
       return MakeArgLi(context);
@@ -1976,7 +1942,7 @@ v8::MaybeLocal<v8::Value> Runtime::MakeBuiltinExport(
       text = ClientVersion();
     } else {
       isolate_->ThrowException(v8::Exception::Error(
-          StringOf(isolate_, "the module of the client has no such export")));
+          StringOf(isolate_, kNoSuchExport)));
       return v8::MaybeLocal<v8::Value>();
     }
     v8::Local<v8::String> value;
@@ -1988,7 +1954,7 @@ v8::MaybeLocal<v8::Value> Runtime::MakeBuiltinExport(
     return value;
   }
   isolate_->ThrowException(v8::Exception::Error(
-      StringOf(isolate_, "the module of the client has no such export")));
+      StringOf(isolate_, kNoSuchExport)));
   return v8::MaybeLocal<v8::Value>();
 }
 
@@ -2187,6 +2153,13 @@ void Runtime::AppOn(const v8::FunctionCallbackInfo<v8::Value>& info) {
         isolate, "on takes the names of the app events and a function")));
     return;
   }
+  // An empty list names no event: the subscription would watch nothing, and
+  // the script would hear of it as a hub that is gone (1604).
+  if (mask == 0) {
+    isolate->ThrowException(v8::Exception::TypeError(
+        StringOf(isolate, "on takes at least one app event")));
+    return;
+  }
   auto* event = new HostAppEvent();
   event->fn.Reset(isolate, info[1].As<v8::Function>());
   AppEventCallback callback;
@@ -2198,7 +2171,7 @@ void Runtime::AppOn(const v8::FunctionCallbackInfo<v8::Value>& info) {
     event->fn.Reset();
     delete event;
     isolate->ThrowException(v8::Exception::Error(
-        StringOf(isolate, "the startup script is gone")));
+        StringOf(isolate, kScriptGone)));
     return;
   }
   info.GetReturnValue().Set(
@@ -2212,22 +2185,19 @@ void Runtime::AppOff(const v8::FunctionCallbackInfo<v8::Value>& info) {
     return;
   }
   v8::Isolate* isolate = info.GetIsolate();
-  v8::Local<v8::Context> context = isolate->GetCurrentContext();
-  int32_t subscription = 0;
-  if (info.Length() < 1 || !info[0]->Int32Value(context).To(&subscription)) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "off takes the id of a subscription")));
+  uint64_t subscription = 0;
+  if (info.Length() < 1 ||
+      !web0::SafeSubscriptionId(isolate, info[0], &subscription)) {
     return;
   }
-  AppEvents::Get().Unsubscribe(static_cast<uint64_t>(subscription));
+  AppEvents::Get().Unsubscribe(subscription);
   info.GetReturnValue().Set(v8::Undefined(isolate));
 }
 
 // static
 void Runtime::AppNewWindowAnswer(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
-  const uint64_t request = reinterpret_cast<uint64_t>(
-      info.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+  const uint64_t request = AskOf(info.Data());
   Runtime* self = HostRuntimeOf();
   if (!self || request == 0) {
     return;
@@ -2253,15 +2223,16 @@ void Runtime::AppNewWindowAnswer(
   if (self->terminate_requested_.load() || !self->services_.new_window_answer) {
     return;
   }
-  // The first answer wins: a second one, and one after the deadline, name a
-  // settled ask and change nothing.
+  // The verdict lands on the ask before the UI thread hears of it: an
+  // accepted ask is the one that makes a window, a refused one is a no, and
+  // the first verdict wins over the deadline (1604).
+  AppEvents::Get().AnswerAsk(request, open);
   self->services_.new_window_answer.Run(request, open, ask);
 }
 
 // static
 void Runtime::AppPreventQuit(const v8::FunctionCallbackInfo<v8::Value>& info) {
-  const uint64_t request = reinterpret_cast<uint64_t>(
-      info.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+  const uint64_t request = AskOf(info.Data());
   if (request != 0) {
     AppEvents::Get().AnswerAsk(request, false);
   }

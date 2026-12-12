@@ -1,5 +1,7 @@
 #include "web0/client/lifecycle.h"
 
+#include "base/no_destructor.h"
+
 namespace web0 {
 
 namespace {
@@ -29,6 +31,8 @@ void KeepAlive::Release(KeepAliveSource source) {
 }
 
 KeepAlive& ProcessKeepAlive() {
+  // A function-local static of a trivially destructible type is exactly what
+  // base::NoDestructor refuses to hold, and it needs no destructor of its own.
   static KeepAlive keep_alive;
   return keep_alive;
 }
@@ -242,10 +246,25 @@ void AppEvents::CloseAsk(uint64_t request) {
 }
 
 void AppEvents::Reset() {
-  base::AutoLock lock(lock_);
-  sink_ = AppEventSink();
-  subscription_li_.clear();
-  ask_li_.clear();
+  std::vector<AppEventCallback> drop_li;
+  {
+    base::AutoLock lock(lock_);
+    sink_ = AppEventSink();
+    drop_li.reserve(subscription_li_.size());
+    for (auto& [id, entry] : subscription_li_) {
+      if (!entry.dropped) {
+        entry.dropped = true;
+        drop_li.push_back(entry.cb);
+      }
+    }
+    subscription_li_.clear();
+    ask_li_.clear();
+  }
+  // As ClearSink: the data of a subscription goes once, on the thread that
+  // calls this, before its isolate does.
+  for (const AppEventCallback& cb : drop_li) {
+    cb.drop(cb.data);
+  }
 }
 
 }  // namespace web0

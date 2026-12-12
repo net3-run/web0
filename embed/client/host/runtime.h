@@ -57,19 +57,7 @@ class Runtime {
   // termination from another thread (1601).
   void Terminate();
 
-  // The function `web0:window` exports as `open`: the client brings the
-  // module, the runtime brings the function (1607).
-  v8::Local<v8::Function> MakeWindowOpen(v8::Local<v8::Context> context);
-  // The functions and the arrays `web0:app` exports.
-  v8::Local<v8::Function> MakeAppName(v8::Local<v8::Context> context);
-  v8::Local<v8::Function> MakeAppLoadPlugin(v8::Local<v8::Context> context);
-  v8::Local<v8::Function> MakeAppAllow(v8::Local<v8::Context> context);
-  // The lifecycle calls of `web0:app` (1604): keep-alive, exit and the app
-  // events. The main script alone sees them.
-  v8::Local<v8::Function> MakeAppKeepAlive(v8::Local<v8::Context> context);
-  v8::Local<v8::Function> MakeAppExit(v8::Local<v8::Context> context);
-  v8::Local<v8::Function> MakeAppOn(v8::Local<v8::Context> context);
-  v8::Local<v8::Function> MakeAppOff(v8::Local<v8::Context> context);
+  // The array `web0:app` exports as `arg_li`.
   v8::Local<v8::Array> MakeArgLi(v8::Local<v8::Context> context);
   // One export of a module of the client the startup script imports (1603):
   // the builtin table says which names belong to the main script.
@@ -109,6 +97,10 @@ class Runtime {
 
   // The globals: console, the timers, queueMicrotask.
   void Install(v8::Local<v8::Context> context);
+  // One function of the runtime: its data is the runtime itself, and the
+  // callback finds it through Self.
+  v8::Local<v8::Function> MakeFunction(v8::Local<v8::Context> context,
+                                      v8::FunctionCallback callback);
   void RunEntry();
   void CallWith(const Call& call);
   void FireTimeout(int id);

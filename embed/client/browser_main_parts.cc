@@ -78,12 +78,19 @@ WindowManager* BrowserMainParts::WindowTable() {
 
 // static
 void BrowserMainParts::RequestQuit() {
-  if (!Parts()) {
+  BrowserMainParts* parts = Parts();
+  if (!parts || parts->quitting_) {
     return;
   }
   // The quit of the application runs the full exit flow, `before_quit`
-  // included, however it was asked for (1604).
-  Parts()->BeginExit(std::nullopt, /*ask=*/true);
+  // included, however it was asked for (1604). The script hears of the
+  // windows first, as it does when the last one closed.
+  parts->DeliverAllWindowsClosed(base::BindPostTaskToCurrentDefault(
+      base::BindOnce(&BrowserMainParts::RequestQuitOnUi, parts->weak_self_)));
+}
+
+void BrowserMainParts::RequestQuitOnUi() {
+  BeginExit(std::nullopt, /*ask=*/true);
 }
 
 void BrowserMainParts::PreCreateMainMessageLoop() {
@@ -162,17 +169,26 @@ void BrowserMainParts::AllWindowsClosed() {
   // 1604: the script hears of the last window first, and the keep-alive
   // decides with it. While the exit flow of the application is under way the
   // windows close for it, and nothing starts a second flow.
-  if (!quitting_ &&
-      AppEvents::Get().HasSubscriber(AppEventKind::kWindowAllClosed)) {
-    AppEventPayload payload;
-    payload.kind = AppEventKind::kWindowAllClosed;
-    AppEvents::Get().Deliver(
-        payload, base::BindPostTaskToCurrentDefault(
-                     base::BindOnce(&BrowserMainParts::AfterAllWindowsClosed,
-                                    weak_self_)));
+  if (!quitting_) {
+    DeliverAllWindowsClosed(base::BindPostTaskToCurrentDefault(
+        base::BindOnce(&BrowserMainParts::AfterAllWindowsClosed,
+                       weak_self_)));
     return;
   }
   AfterAllWindowsClosed();
+}
+
+void BrowserMainParts::DeliverAllWindowsClosed(base::OnceClosure done) {
+  if (AppEvents::Get().HasSubscriber(AppEventKind::kWindowAllClosed)) {
+    AppEventPayload payload;
+    payload.kind = AppEventKind::kWindowAllClosed;
+    // The callbacks run on the host thread; the closure comes home to the UI
+    // thread once the last of them returned.
+    AppEvents::Get().Deliver(
+        payload, base::BindPostTaskToCurrentDefault(std::move(done)));
+    return;
+  }
+  std::move(done).Run();
 }
 
 void BrowserMainParts::AfterAllWindowsClosed() {
@@ -181,8 +197,19 @@ void BrowserMainParts::AfterAllWindowsClosed() {
     Quit();
     return;
   }
+  MaybeExitOnIdle();
+}
+
+void BrowserMainParts::MaybeExitOnIdle() {
   // A tray icon, or the script itself, keeps the application alive: nothing
-  // quits until its sources are gone (1604).
+  // quits until its sources are gone (1604). A window that is there keeps it
+  // too, and the exit flow that is under way finishes on its own.
+  if (quitting_) {
+    return;
+  }
+  if (window_mgr_ && !window_mgr_->empty()) {
+    return;
+  }
   if (ProcessKeepAlive().Any()) {
     LOG(INFO) << "web0: the app stays without a window: a keep-alive source "
                  "is there";
@@ -348,25 +375,16 @@ void BrowserMainParts::StartHost() {
 void BrowserMainParts::HostDoneOnUi(bool ok, std::string error) {
   if (!ok) {
     // The entry failed: the process says so, as 1601 has it. No
-    // `before_quit` goes out for a script that never ran.
-    exit_code_ = 1;
+    // `before_quit` goes out for a script that never ran, and the windows it
+    // opened before it failed close with the exit (1604).
     LOG(ERROR) << "web0: the startup script failed: " << error;
-    if (window_mgr_ && window_mgr_->empty()) {
-      Quit();
-    }
+    BeginExit(1, /*ask=*/false);
     return;
   }
-  // Nothing opened a window. A script that keeps the application alive has
-  // it stay; otherwise it has nothing left to show, and the exit flow of
-  // 1604 runs, `before_quit` included.
-  if (window_mgr_ && window_mgr_->empty()) {
-    if (ProcessKeepAlive().Any()) {
-      LOG(INFO) << "web0: the app stays without a window: a keep-alive "
-                   "source is there";
-      return;
-    }
-    BeginExit(std::nullopt, /*ask=*/true);
-  }
+  // A script that opened no window leaves the app nothing to show; a
+  // keep-alive source or a window that is there keeps it, as after any last
+  // window (1604).
+  MaybeExitOnIdle();
 }
 
 void BrowserMainParts::Quit() {
@@ -463,13 +481,15 @@ void BrowserMainParts::UpdateNameOnUi(const std::string& name) {
 }
 
 void BrowserMainParts::BeginExit(std::optional<int> code, bool ask) {
+  // The code the script names lands even while an exit flow is under way: a
+  // second `exit(3)` during `before_quit` must not go out as the old code.
+  if (code) {
+    exit_code_ = *code;
+  }
   // One flow at a time: a second ask of the exit, while the windows of the
   // first are closing, is nothing (1604).
   if (quitting_) {
     return;
-  }
-  if (code) {
-    exit_code_ = *code;
   }
   quitting_ = true;
   // `exit(code)` is the word of the script itself: the windows close at
@@ -654,6 +674,9 @@ void BrowserMainParts::KeepAliveOnUi(bool on) {
   } else {
     ProcessKeepAlive().Release(KeepAliveSource::kScript);
   }
+  // The last source gone with no window left ends the app here: the close of
+  // the last window happened while a source held it (1604).
+  MaybeExitOnIdle();
 }
 
 void BrowserMainParts::ExitOnUi(int code) {

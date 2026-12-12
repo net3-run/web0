@@ -87,6 +87,9 @@ ModuleLoader::ModuleLoader(v8::Isolate* isolate,
 ModuleLoader::~ModuleLoader() = default;
 
 void ModuleLoader::Reset() {
+  // Only from Runtime::Stop, after the entry and every import finished: no
+  // microtask runs past this call, so the closures of the pending imports
+  // never read a state freed here.
   for (ImportState* state : pending_) {
     state->resolver.Reset();
     state->module.Reset();

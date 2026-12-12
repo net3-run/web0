@@ -2,7 +2,9 @@
 #define WEB0_PLUGIN_V8_UTIL_H_
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -49,6 +51,26 @@ inline bool ThrowType(v8::Isolate* isolate, std::string_view text) {
 inline bool ThrowRange(v8::Isolate* isolate, std::string_view text) {
   isolate->ThrowException(v8::Exception::RangeError(StringOf(isolate, text)));
   return false;
+}
+
+// The id of a subscription an `off` names: a number, finite, integral, in the
+// range of the safe integers of JavaScript. A negative one, a NaN and one
+// past the range are a TypeError, never a wrapped word of a table.
+inline bool SafeSubscriptionId(v8::Isolate* isolate,
+                               v8::Local<v8::Value> value,
+                               uint64_t* out) {
+  constexpr double kMaxId =
+      static_cast<double>((uint64_t{1} << 53) - 1);
+  if (!value->IsNumber()) {
+    return ThrowType(isolate, "off takes the id of a subscription");
+  }
+  const double number = value.As<v8::Number>()->Value();
+  if (!std::isfinite(number) || number < 0 || number > kMaxId ||
+      std::trunc(number) != number) {
+    return ThrowType(isolate, "off takes the id of a subscription");
+  }
+  *out = static_cast<uint64_t>(number);
+  return true;
 }
 
 // The exception a status of an entry means, thrown on the isolate of its

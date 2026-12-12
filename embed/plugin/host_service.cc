@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -24,13 +25,17 @@ namespace web0 {
 
 namespace {
 
-// The ids of the process, from 1: 0 is no id. An id is never given twice, so a
-// token or a subscription never names another call or another window.
+// The ids of the process, from 1: 0 is no id. The space stops below 2^52: the
+// app events and the asks of the startup script hold that bit (kAppIdBase of
+// lifecycle.h), so one `off` never names an entry of the other space. A token
+// or a subscription names one call or one window.
+constexpr uint64_t kIdMask = (uint64_t{1} << 52) - 1;
+
 uint64_t NextId() {
-  static std::atomic<uint64_t> next{1};
-  uint64_t id = next.fetch_add(1, std::memory_order_relaxed);
+  static std::atomic<uint64_t> next{0};
+  uint64_t id = (next.fetch_add(1, std::memory_order_relaxed) & kIdMask);
   while (id == 0) {
-    id = next.fetch_add(1, std::memory_order_relaxed);
+    id = (next.fetch_add(1, std::memory_order_relaxed) & kIdMask);
   }
   return id;
 }
@@ -52,15 +57,15 @@ web0_pl_waker_t WakerOf(const web0_pl_call_t* call) {
 
 // The kinds of the events of this ABI: moved, resized, focused, blurred,
 // closed, shown, hidden, and the ready, close, title and unresponsive ones
-// of 1303.
-constexpr int kEventKindCount = 11;
+// of 1303. The count follows the bits of the ABI, never a number of its own.
+constexpr int kEventKindCount =
+    std::bit_width(static_cast<uint32_t>(WEB0_PL_EVENT_ALL));
 
 // The event of a window for a kind of the ABI, 0 where the kind is unknown.
 uint32_t KindBit(int32_t kind) {
-  if (kind < 0 || kind >= kEventKindCount) {
-    return 0;
-  }
-  return 1u << kind;
+  return kind >= 0 && kind < kEventKindCount
+             ? (1u << kind) & WEB0_PL_EVENT_ALL
+             : 0;
 }
 
 // The mergeable channel of one kind of event (1605): the events of a channel
@@ -260,8 +265,39 @@ HostService::HostService() = default;
 
 HostService::~HostService() = default;
 
+// static
+void HostService::CancelUiCall(const std::shared_ptr<UiCall>& ui) {
+  int expected = UiCall::kQueued;
+  if (ui->state.compare_exchange_strong(expected, UiCall::kCancelled)) {
+    DropCancelledUiCall(ui);
+  }
+}
+
+// static
+void HostService::DropCancelledUiCall(const std::shared_ptr<UiCall>& ui) {
+  if (ui->drop) {
+    ui->drop(ui->data);
+  }
+  ui->data = nullptr;
+  ui->drop = nullptr;
+}
+
+// static
+void HostService::DropOnRunner(scoped_refptr<base::SequencedTaskRunner> runner,
+                               const HostEventCallback& cb) {
+  if (runner) {
+    runner->PostTask(FROM_HERE, base::BindOnce(&DropCallback, cb));
+  } else {
+    DropCallback(cb);
+  }
+}
+
 void HostService::SetUi(HostUi* ui) {
-  std::vector<std::shared_ptr<UiCall>> ui_li;
+  struct UiCancel {
+    scoped_refptr<base::SequencedTaskRunner> runner;
+    std::shared_ptr<UiCall> ui;
+  };
+  std::vector<UiCancel> ui_cancel_li;
   std::vector<web0_pl_waker_t> wake_li;
   std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>,
                         HostEventCallback>>
@@ -275,11 +311,23 @@ void HostService::SetUi(HostUi* ui) {
     }
     // The client is closing: nothing waits for a UI thread that is gone. A
     // call that waits hears ERR_STATE, once the wake runs outside the lock;
-    // the blocks that never ran free themselves here, on the thread that
-    // named them.
+    // the blocks that never ran go back to their context, or free themselves
+    // here where the context has no sequence any more.
     for (auto& [token, call] : call_li_) {
       if (call.ui) {
-        ui_li.push_back(call.ui);
+        // The task never runs now: the state goes to cancelled here, on the
+        // UI thread, and only its data waits for the sequence of its context,
+        // where the plugin keeps it.
+        int ui_expected = UiCall::kQueued;
+        if (call.ui->state.compare_exchange_strong(ui_expected,
+                                                   UiCall::kCancelled)) {
+          scoped_refptr<base::SequencedTaskRunner> runner;
+          const auto context = context_li_.find(call.context);
+          if (context != context_li_.end()) {
+            runner = context->second->info.runner;
+          }
+          ui_cancel_li.push_back({std::move(runner), call.ui});
+        }
       }
       int expected = Call::kPending;
       if (!call.state.compare_exchange_strong(expected, Call::kDone)) {
@@ -332,25 +380,20 @@ void HostService::SetUi(HostUi* ui) {
     waker.wake(waker.ctx);
   }
   for (auto& [runner, cb] : drop_li) {
-    if (runner) {
-      runner->PostTask(FROM_HERE, base::BindOnce(&DropCallback, cb));
-    } else {
-      DropCallback(cb);
-    }
+    DropOnRunner(std::move(runner), cb);
   }
   // SetUi(nullptr) runs on the UI thread: the answer of a close ask is at
   // home here.
   for (auto& [id, done] : decided) {
     std::move(done).Run(false);
   }
-  for (const std::shared_ptr<UiCall>& ui_call : ui_li) {
-    int expected = UiCall::kQueued;
-    if (ui_call->state.compare_exchange_strong(expected, UiCall::kCancelled)) {
-      if (ui_call->drop) {
-        ui_call->drop(ui_call->data);
-      }
-      ui_call->data = nullptr;
-      ui_call->drop = nullptr;
+  for (UiCancel& cancel : ui_cancel_li) {
+    if (cancel.runner) {
+      cancel.runner->PostTask(
+          FROM_HERE,
+          base::BindOnce(&HostService::DropCancelledUiCall, cancel.ui));
+    } else {
+      DropCancelledUiCall(cancel.ui);
     }
   }
 }
@@ -420,14 +463,7 @@ void HostService::UnregisterContext(uint64_t id) {
     DropCallback(cb);
   }
   for (const std::shared_ptr<UiCall>& ui_call : ui_li) {
-    int expected = UiCall::kQueued;
-    if (ui_call->state.compare_exchange_strong(expected, UiCall::kCancelled)) {
-      if (ui_call->drop) {
-        ui_call->drop(ui_call->data);
-      }
-      ui_call->data = nullptr;
-      ui_call->drop = nullptr;
-    }
+    CancelUiCall(ui_call);
   }
 }
 
@@ -580,16 +616,9 @@ void HostService::CancelCall(uint64_t context, uint64_t token) {
   if (!ui) {
     return;
   }
-  // The task never ran: its block goes on this thread, once. A task that is
-  // running keeps it, and frees it on the UI thread.
-  int expected = UiCall::kQueued;
-  if (ui->state.compare_exchange_strong(expected, UiCall::kCancelled)) {
-    if (ui->drop) {
-      ui->drop(ui->data);
-    }
-    ui->data = nullptr;
-    ui->drop = nullptr;
-  }
+  // The task never ran: its block goes on the thread of its context, once. A
+  // task that is running keeps it, and frees it on the UI thread.
+  CancelUiCall(ui);
 }
 
 web0_pl_status_t HostService::PostUiTask(uint64_t context,
@@ -748,7 +777,7 @@ web0_pl_status_t HostService::Subscribe(uint64_t context,
     // out.
     if (!PostToUiLocked(
             ui_, base::BindOnce(&HostService::CheckSubscription, subscription,
-                                ui_, std::move(caller), window_id))) {
+                                std::move(caller), window_id))) {
       // The UI is gone: the subscription never was, and its data stays with
       // the plugin, which frees it.
       subscription_li_.erase(subscription);
@@ -761,9 +790,11 @@ web0_pl_status_t HostService::Subscribe(uint64_t context,
 
 // static
 void HostService::CheckSubscription(uint64_t subscription,
-                                    HostUi* ui,
                                     HostCaller caller,
                                     int64_t window_id) {
+  // On the UI thread: the UI side of the moment answers, and a client that
+  // went since the post refuses the subscription.
+  HostUi* ui = Get().CurrentUi();
   const bool allowed = ui && ui->CheckWindow(caller, window_id);
   Get().SubscriptionChecked(subscription, allowed);
 }
@@ -798,12 +829,7 @@ void HostService::SubscriptionChecked(uint64_t subscription, bool allowed) {
   }
   // The refusal drops the data on the thread of the context, where a value of
   // the plugin lives.
-  if (runner) {
-    runner->PostTask(FROM_HERE,
-                     base::BindOnce(&DropCallback, std::move(cb)));
-  } else {
-    DropCallback(cb);
-  }
+  DropOnRunner(std::move(runner), cb);
 }
 
 void HostService::Unsubscribe(uint64_t context, uint64_t subscription) {
@@ -826,11 +852,7 @@ void HostService::Unsubscribe(uint64_t context, uint64_t subscription) {
   // The drop goes on the runner of the context, after the callback that may
   // be running: a callback that stops its own subscription does not free its
   // data under itself.
-  if (runner) {
-    runner->PostTask(FROM_HERE, base::BindOnce(&DropCallback, cb));
-  } else {
-    DropCallback(cb);
-  }
+  DropOnRunner(std::move(runner), cb);
 }
 
 size_t HostService::SubscriptionCount() const {
@@ -952,8 +974,16 @@ void HostService::RouteHostMessage(uint64_t message) {
     }
     runner = context->second->info.runner;
   }
-  runner->PostTask(FROM_HERE,
-                   base::BindOnce(&HostService::DeliverHostMessage, message));
+  if (!runner->PostTask(
+          FROM_HERE,
+          base::BindOnce(&HostService::DeliverHostMessage, message))) {
+    // The receiver's sequence refused the task: no delivery waits for the
+    // entry any more, so it goes here (1303).
+    LOG(WARNING) << "web0: the sequence of the startup script refused a "
+                    "message";
+    base::AutoLock lock(service.lock_);
+    service.msg_li_.erase(message);
+  }
 }
 
 // static
@@ -1010,11 +1040,22 @@ bool HostService::SendToPage(uint64_t context,
       LOG(WARNING) << "web0: only the startup script sends to a page";
       return false;
     }
+    if (send_in_flight_ >= kHostMessageInFlightMax) {
+      // The UI thread is behind: a script in a loop does not pile a megabyte
+      // per message on it (1303).
+      LOG(WARNING) << "web0: the messages to the pages are full, one was "
+                      "dropped";
+      return false;
+    }
     // The entry of the ask and its post are one critical section with the
-    // shutdown, as the entry of a call is (1302).
+    // shutdown, as the entry of a call is (1302). The count of the messages
+    // on their way rides with it, and a task that finds the UI gone still
+    // counts itself out.
+    ++send_in_flight_;
     if (!PostToUiLocked(ui_,
                         base::BindOnce(&HostService::RunSendOnUi, window_id,
                                        std::move(channel), std::move(bytes)))) {
+      --send_in_flight_;
       return false;
     }
   }
@@ -1025,7 +1066,14 @@ bool HostService::SendToPage(uint64_t context,
 void HostService::RunSendOnUi(int64_t window_id,
                               std::string channel,
                               std::vector<uint8_t> bytes) {
-  HostUi* ui = Get().CurrentUi();
+  HostService& service = Get();
+  {
+    base::AutoLock lock(service.lock_);
+    if (service.send_in_flight_ > 0) {
+      --service.send_in_flight_;
+    }
+  }
+  HostUi* ui = service.CurrentUi();
   if (ui) {
     ui->SendMessage(window_id, channel, bytes);
   }
@@ -1053,7 +1101,7 @@ void HostService::WindowEvent(int64_t window_id,
   event.title = std::move(title);
   const int channel = ChannelOfKind(kind);
   std::vector<std::tuple<scoped_refptr<base::SequencedTaskRunner>, uint64_t,
-                         uint64_t, int>>
+                         uint64_t, int, uint64_t>>
       channel_post_li;
   std::vector<std::tuple<scoped_refptr<base::SequencedTaskRunner>, uint64_t,
                          uint64_t, HostEvent>>
@@ -1085,50 +1133,98 @@ void HostService::WindowEvent(int64_t window_id,
       }
       subscription.latest[channel] = event;
       subscription.latest_have[channel] = true;
+      // The order is the one of the last update, not of the first post: the
+      // cap drops the slot that holds the oldest state (1605).
+      subscription.posted_seq[channel] = NextEventSeq();
       if (subscription.posted[channel]) {
-        // The task in flight takes the newest value; a slot the cap marked
-        // is live again with this event, and the task delivers it.
-        subscription.cap_dropped[channel] = false;
+        if (subscription.cap_dropped[channel]) {
+          // The task in flight was marked dropped: this event makes it live
+          // again, and it delivers what the slot holds.
+          subscription.cap_dropped[channel] = false;
+          if (context->second->dropped > 0) {
+            --context->second->dropped;
+          }
+        }
         continue;
       }
-      if (context->second->in_flight >= kEventInFlightMax) {
+      if (context->second->in_flight - context->second->dropped >=
+          kEventDeliverMax) {
         // The runtime is at its cap: the oldest mergeable event goes, and
         // the log has it (1605). The new event still goes: a newer state of
         // a channel is the one that matters.
         DropOldestEventLocked(context_id);
       }
       subscription.posted[channel] = true;
-      subscription.posted_seq[channel] = NextEventSeq();
       ++context->second->in_flight;
-      channel_post_li.emplace_back(std::move(runner), context_id, id, channel);
+      channel_post_li.emplace_back(std::move(runner), context_id, id, channel,
+                                    subscription.posted_seq[channel]);
     }
   }
-  for (auto& [runner, context_id, id, channel_of_task] : channel_post_li) {
-    runner->PostTask(
-        FROM_HERE,
-        base::BindOnce(&HostService::DeliverEvent, context_id, id,
-                       channel_of_task));
+  for (auto& [runner, context_id, id, channel_of_task, seq] : channel_post_li) {
+    if (runner->PostTask(
+            FROM_HERE,
+            base::BindOnce(&HostService::DeliverEvent, context_id, id,
+                           channel_of_task))) {
+      continue;
+    }
+    // The sequence refused the task: no delivery waits for the slot any more,
+    // so it goes, and the counts of the runtime with it.
+    LOG(WARNING) << "web0: the sequence of context " << context_id
+                 << " refused an event";
+    base::AutoLock lock(lock_);
+    const auto context = context_li_.find(context_id);
+    if (context != context_li_.end() && context->second->in_flight > 0) {
+      --context->second->in_flight;
+    }
+    const auto at = subscription_li_.find(id);
+    if (at == subscription_li_.end()) {
+      continue;
+    }
+    Subscription& entry = at->second;
+    if (!entry.posted[channel_of_task] ||
+        entry.posted_seq[channel_of_task] != seq) {
+      continue;
+    }
+    entry.posted[channel_of_task] = false;
+    entry.latest_have[channel_of_task] = false;
+    if (entry.cap_dropped[channel_of_task]) {
+      entry.cap_dropped[channel_of_task] = false;
+      if (context != context_li_.end() && context->second->dropped > 0) {
+        --context->second->dropped;
+      }
+    }
   }
   for (auto& [runner, context_id, id, event_of_task] : sequential_post_li) {
-    runner->PostTask(
-        FROM_HERE,
-        base::BindOnce(&HostService::DeliverSequential, context_id, id,
-                       std::move(event_of_task)));
+    if (runner->PostTask(
+            FROM_HERE,
+            base::BindOnce(&HostService::DeliverSequential, context_id, id,
+                           std::move(event_of_task)))) {
+      continue;
+    }
+    LOG(WARNING) << "web0: the sequence of context " << context_id
+                 << " refused an event";
+    base::AutoLock lock(lock_);
+    const auto context = context_li_.find(context_id);
+    if (context != context_li_.end() && context->second->in_flight > 0) {
+      --context->second->in_flight;
+    }
   }
 }
 
-void HostService::DropOldestEventLocked(uint64_t context) {
+bool HostService::DropOldestEventLocked(uint64_t context) {
   // `lock_` is held: the oldest mergeable event of the context, in the order
-  // the service posted its task, is the one the cap drops (1605). A slot
-  // already dropped is no candidate, and neither is a sequential event: the
-  // events of that kind never drop.
+  // of its last update, is the one the cap drops (1605). A slot already
+  // dropped is no candidate, and neither is a sequential event: the events of
+  // that kind never drop.
   Subscription* oldest = nullptr;
   int oldest_channel = -1;
   uint64_t oldest_seq = 0;
+  size_t subscriptions = 0;
   for (auto& [id, subscription] : subscription_li_) {
     if (subscription.context != context) {
       continue;
     }
+    ++subscriptions;
     for (int channel = 0; channel < kEventChannelCount; ++channel) {
       if (!subscription.posted[channel] || subscription.cap_dropped[channel]) {
         continue;
@@ -1141,14 +1237,30 @@ void HostService::DropOldestEventLocked(uint64_t context) {
       oldest_seq = subscription.posted_seq[channel];
     }
   }
+  const auto context_at = context_li_.find(context);
   if (!oldest) {
-    // Only sequential events wait: the cap has nothing mergeable to drop,
-    // and the new event goes all the same.
-    return;
+    // Only sequential events wait: the cap has nothing mergeable to drop, and
+    // the new event goes all the same. One line every few seconds, for a
+    // runtime that posts only sequential events.
+    const base::TimeTicks now = base::TimeTicks::Now();
+    if (last_spill_log_.is_null() ||
+        now - last_spill_log_ >= base::Seconds(10)) {
+      last_spill_log_ = now;
+      LOG(WARNING) << "web0: the events of context " << context
+                   << " are over their cap and the " << subscriptions
+                   << " subscription(s) of it hold no mergeable event; the "
+                      "new one goes";
+    }
+    return false;
   }
   oldest->cap_dropped[oldest_channel] = true;
-  LOG(WARNING) << "web0: the events of a runtime are over their cap; the "
-                  "oldest went";
+  if (context_at != context_li_.end()) {
+    ++context_at->second->dropped;
+  }
+  LOG(WARNING) << "web0: the events of context " << context
+               << " are over their cap; the oldest of " << subscriptions
+               << " subscription(s) went";
+  return true;
 }
 
 // static
@@ -1165,20 +1277,34 @@ void HostService::DeliverEvent(uint64_t context_id,
     const auto context = service.context_li_.find(context_id);
     if (context != service.context_li_.end() && context->second->in_flight > 0) {
       // Every posted task counts out here, the one the cap dropped included:
-      // its run delivers nothing and the slot stops waiting.
+      // its run delivers nothing and the slot stops waiting. A subscription
+      // that went took its dropped count with it, so the count stays inside
+      // the tasks that are left.
       --context->second->in_flight;
+      context->second->dropped =
+          std::min(context->second->dropped, context->second->in_flight);
     }
     const auto at = service.subscription_li_.find(subscription);
     if (at == service.subscription_li_.end()) {
       return;
     }
     Subscription& entry = at->second;
-    if (!entry.active || !entry.posted[channel] ||
-        entry.cap_dropped[channel] || !entry.latest_have[channel]) {
+    if (entry.cap_dropped[channel]) {
+      // The slot the cap marked dropped and no event revived since: this task
+      // delivers nothing, and the slot stops waiting.
+      entry.cap_dropped[channel] = false;
+      entry.posted[channel] = false;
+      entry.latest_have[channel] = false;
+      if (context != service.context_li_.end() &&
+          context->second->dropped > 0) {
+        --context->second->dropped;
+      }
+      return;
+    }
+    if (!entry.active || !entry.posted[channel] || !entry.latest_have[channel]) {
       if (entry.posted[channel]) {
         entry.posted[channel] = false;
         entry.latest_have[channel] = false;
-        entry.cap_dropped[channel] = false;
       }
       return;
     }
@@ -1210,6 +1336,8 @@ void HostService::DeliverSequential(uint64_t context_id,
     const auto context = service.context_li_.find(context_id);
     if (context != service.context_li_.end() && context->second->in_flight > 0) {
       --context->second->in_flight;
+      context->second->dropped =
+          std::min(context->second->dropped, context->second->in_flight);
     }
     const auto at = service.subscription_li_.find(subscription);
     if (at == service.subscription_li_.end() || !at->second.active) {
@@ -1295,6 +1423,7 @@ void HostService::RequestClose(int64_t window_id,
   std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>, uint64_t>>
       post_li;
   const uint64_t request = NextId();
+  CloseDecided immediate;
   {
     base::AutoLock lock(lock_);
     CloseRequest ask;
@@ -1322,12 +1451,16 @@ void HostService::RequestClose(int64_t window_id,
       post_li.emplace_back(context->second->info.runner, id);
     }
     if (ask.pending == 0) {
-      // Nobody can prevent this close: the window closes now, under the call.
-      auto answer = std::move(ask.done);
-      std::move(answer).Run(true);
-      return;
+      immediate = std::move(ask.done);
+    } else {
+      close_li_.emplace(request, std::move(ask));
     }
-    close_li_.emplace(request, std::move(ask));
+  }
+  if (immediate) {
+    // Nobody can prevent this close: the window closes now. The callback of
+    // the caller runs outside the lock, for it may call back into the service.
+    std::move(immediate).Run(true);
+    return;
   }
   HostUi* ui = CurrentUi();
   if (!ui) {
@@ -1341,9 +1474,13 @@ void HostService::RequestClose(int64_t window_id,
   // The deadline: a subscriber that never answers keeps the window no longer
   // than this. The decision reads the flag the subscribers set, so a prevent
   // that lands before the decision still holds the window.
-  ui->PostDelayedToUi(
-      base::BindOnce(&HostService::DecideClose, request),
-      base::Seconds(2));
+  if (!ui->PostDelayedToUi(
+          base::BindOnce(&HostService::DecideClose, request),
+          base::Seconds(2))) {
+    // The UI refused the deadline: the ask decides now, with the flags the
+    // subscribers set so far, as if the deadline came first.
+    DecideClose(request);
+  }
 }
 
 // static
@@ -1386,11 +1523,11 @@ void HostService::DeliverCloseEvent(uint64_t subscription, uint64_t request) {
     deliver(dispatch, cb, event);
   }
   // The callback ran, on the thread of its context: the ask may be decided
-  // once the last of them reports back.
-  HostUi* ui = service.CurrentUi();
-  if (ui) {
-    ui->PostToUi(base::BindOnce(&HostService::CloseCallbackDone, request));
-  }
+  // once the last of them reports back. The post and the shutdown are one
+  // critical section, so a UI side that went takes no task of a dead pointer.
+  base::AutoLock lock(service.lock_);
+  service.PostToUiLocked(
+      service.ui_, base::BindOnce(&HostService::CloseCallbackDone, request));
 }
 
 // static

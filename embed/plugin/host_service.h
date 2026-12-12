@@ -240,10 +240,12 @@ inline constexpr size_t kHostMessageByteMax = 1024 * 1024;
 // that is full drops the newest ask, never an older one.
 inline constexpr size_t kHostMessageInFlightMax = 1024;
 
-// The most event tasks one runtime may have in flight at once (1605), across
-// windows and channels. A mergeable event that finds the runtime at the cap
-// drops the oldest mergeable event of it; a sequential event never drops.
-inline constexpr size_t kEventInFlightMax = 4096;
+// The most mergeable event deliveries one runtime may have queued at once
+// (1605), across windows and channels. A slot the cap dropped still holds a
+// task that runs and delivers nothing, so it does not count here. A mergeable
+// event that finds the runtime at the cap drops the oldest mergeable event of
+// it; a sequential event never drops.
+inline constexpr size_t kEventDeliverMax = 4096;
 
 // One message between a page and the startup script (1303): who sent it, and
 // what it says. The bytes are a value the sender serialized with the
@@ -389,8 +391,8 @@ class HostService {
   size_t SubscriptionCount() const;
 
   // The events of the windows, from the UI thread: each goes to the
-  // subscriptions of the window, at most one task of a kind in flight, and the
-  // closed one removes them after it went out.
+  // subscriptions of the window, at most one task of a channel in flight, and
+  // the closed one removes them after it went out.
   void WindowEvent(int64_t window_id,
                    uint32_t generation,
                    int32_t kind,
@@ -425,7 +427,8 @@ class HostService {
                        std::vector<uint8_t> bytes);
   // One message of the host channel, from the startup script to the page of
   // `window_id` (1303). Only the context of the startup script may send;
-  // false where the ask was refused, or the client could not take it.
+  // false where the ask was refused, the client could not take it, or the
+  // messages on their way already fill the channel.
   bool SendToPage(uint64_t context,
                   int64_t window_id,
                   std::string channel,
@@ -445,9 +448,6 @@ class HostService {
   ~HostService();
 
  private:
-  // The events of this ABI: moved, resized, focused, blurred, closed, shown,
-  // hidden, and the ready, close, title and unresponsive ones of 1303.
-  static constexpr int kEventKindCount = 11;
   // The mergeable channels of the events (1605): the kinds of one channel
   // replace each other while one task is in flight, so a callback hears the
   // latest state and no stale one. `focused` and `blurred` are one channel,
@@ -505,8 +505,12 @@ class HostService {
     HostContext info;
     std::shared_ptr<std::atomic<bool>> alive;
     // The event tasks of the context that did not run yet (1605): the
-    // mergeable ones and the sequential ones together.
+    // mergeable ones and the sequential ones together, the tombstones of the
+    // cap included.
     size_t in_flight = 0;
+    // Of those, the slots the cap marked dropped: their task runs and
+    // delivers nothing, so the cap sees in_flight - dropped deliveries.
+    size_t dropped = 0;
   };
 
   // One ask of a close the subscribers may prevent (1303). The ask lives
@@ -549,9 +553,19 @@ class HostService {
   // that runs between them cannot cancel, drop and then have the post go out.
   // The post never runs the task on the calling thread.
   bool PostToUiLocked(HostUi* ui, base::OnceClosure task);
+  // Takes the block of a `ui_post` that never ran: its drop runs here, once,
+  // and the block forgets its data.
+  static void CancelUiCall(const std::shared_ptr<UiCall>& ui);
+  // Drops the block of a `ui_post` that SetUi already marked cancelled: the
+  // task is gone for good, and only its data waits for the runner of its
+  // context.
+  static void DropCancelledUiCall(const std::shared_ptr<UiCall>& ui);
+  // Drops the data of a subscription on `runner`, or here where the context
+  // has no sequence any more.
+  static void DropOnRunner(scoped_refptr<base::SequencedTaskRunner> runner,
+                           const HostEventCallback& cb);
   // The check of a new subscription, on the UI thread.
   static void CheckSubscription(uint64_t subscription,
-                                HostUi* ui,
                                 HostCaller caller,
                                 int64_t window_id);
   // The verdict of the UI thread: activates the subscription, or removes it
@@ -569,8 +583,10 @@ class HostService {
                                 HostEvent event);
   // Drops the oldest mergeable event of `context`, with `lock_` held: the
   // runtime is at its cap, and the event the oldest task would have delivered
-  // is the one that goes (1605). A log line says it did.
-  void DropOldestEventLocked(uint64_t context);
+  // is the one that goes (1605). False where every slot is sequential: the
+  // new event goes all the same, and the log says the cap has nothing to drop,
+  // at most once every few seconds.
+  bool DropOldestEventLocked(uint64_t context);
   // Delivers one ask of a close to the subscription, on its runner: the event
   // carries the id of the ask, whose prevent() a subscriber calls. The
   // callback having run is posted back to the UI thread, on the runner of the
@@ -616,6 +632,12 @@ class HostService {
   // resolving its window on the UI thread, and from one whose delivery is on
   // its way to the runner of the startup script (1303).
   std::map<uint64_t, PendingHostMessage> msg_li_;
+  // The messages of the startup script that wait for the UI thread (1303):
+  // their number is the one the cap of the channel keeps.
+  size_t send_in_flight_ = 0;
+  // The last line about a cap with nothing mergeable to drop, so a page that
+  // posts only sequential events does not flood the log.
+  base::TimeTicks last_spill_log_;
 };
 
 }  // namespace web0

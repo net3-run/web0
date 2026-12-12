@@ -655,6 +655,29 @@ class RefusingTaskRunner : public base::TestSimpleTaskRunner {
   ~RefusingTaskRunner() override = default;
 };
 
+// A sequence that refuses the next task once, then takes them: a post that
+// failed once must leave no slot behind.
+class OnceRefusingTaskRunner : public base::TestSimpleTaskRunner {
+ public:
+  OnceRefusingTaskRunner() = default;
+
+  bool PostDelayedTask(const base::Location& from_here,
+                       base::OnceClosure task,
+                       base::TimeDelta delay) override {
+    if (refuse) {
+      refuse = false;
+      return false;
+    }
+    return base::TestSimpleTaskRunner::PostDelayedTask(from_here,
+                                                       std::move(task), delay);
+  }
+
+  bool refuse = false;
+
+ protected:
+  ~OnceRefusingTaskRunner() override = default;
+};
+
 // A sequence that runs its close under a post and then refuses it: the close
 // takes the call between the queue of it and the post of it.
 class ClosingTaskRunner : public base::TestSimpleTaskRunner {
@@ -780,8 +803,19 @@ class FakeHostUi : public HostUi {
       return false;
     }
     ++posted;
-    runner_->PostDelayedTask(FROM_HERE, std::move(task), delay);
+    // The delay lives with the test: a case that judges a callback and one
+    // that judges the deadline of the same ask run apart (1303).
+    delayed_li.push_back(std::move(task));
     return true;
+  }
+
+  // Runs the tasks whose delay the test holds, in the order they came.
+  void RunDelayedTasks() {
+    std::vector<base::OnceClosure> run_li = std::move(delayed_li);
+    delayed_li.clear();
+    for (base::OnceClosure& task : run_li) {
+      std::move(task).Run();
+    }
   }
 
   void RunWindowOp(const WindowOp& op, Done done) override {
@@ -818,6 +852,8 @@ class FakeHostUi : public HostUi {
   }
 
   scoped_refptr<base::TestSimpleTaskRunner> runner_;
+  // The tasks with a delay, which RunPendingTasks does not take.
+  std::vector<base::OnceClosure> delayed_li;
   bool refuse_post = false;
   bool check = true;
   int posted = 0;
@@ -969,6 +1005,64 @@ void DeliverToCallback(void* /* dispatch */,
   raw.state.focused = event.state.focused;
   cb.call(nullptr, cb.data, &raw);
 }
+
+// One event the deliver of the cap tests recorded: the data of its
+// subscription, the kind, and the x of the bounds it carried.
+struct DeliveredRecord {
+  uint64_t subscription = 0;
+  int32_t kind = -1;
+  int32_t x = 0;
+};
+
+std::vector<DeliveredRecord>& DeliveredRecords() {
+  static base::NoDestructor<std::vector<DeliveredRecord>> li;
+  return *li;
+}
+
+void RecordDeliver(void* /* dispatch */,
+                   const HostEventCallback& cb,
+                   const HostEvent& event) {
+  DeliveredRecords().push_back({reinterpret_cast<uintptr_t>(cb.data),
+                                event.kind, event.state.bounds.x});
+}
+
+// The context of the cap tests: the deliver records every event with the data
+// of its subscription, and the runner of the context holds the tasks.
+struct CapFixture {
+  FakeHostUi ui;
+  scoped_refptr<base::TestSimpleTaskRunner> runner =
+      base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  uint64_t id = 0;
+
+  CapFixture() {
+    HostService::Get().SetUi(&ui);
+    HostContext info;
+    info.kind = CallerKind::kPage;
+    info.origin = "https://test";
+    info.runner = runner;
+    info.deliver = &RecordDeliver;
+    id = HostService::Get().RegisterContext(std::move(info));
+    DeliveredRecords().clear();
+    g_sub_drops = 0;
+  }
+
+  ~CapFixture() {
+    HostService::Get().UnregisterContext(id);
+    HostService::Get().SetUi(nullptr);
+  }
+
+  // One subscription whose data is `at`, as the record of a delivery names it.
+  uint64_t SubscribeAt(uint32_t mask, uint64_t at) {
+    HostEventCallback cb;
+    cb.data = reinterpret_cast<void*>(at);
+    cb.call = &CountEvent;
+    cb.drop = &CountSubDrop;
+    uint64_t subscription = 0;
+    EXPECT_EQ(HostService::Get().Subscribe(id, 5, mask, cb, &subscription),
+              WEB0_PL_OK);
+    return subscription;
+  }
+};
 
 // The context of a test, with the runner that stands for its sequence.
 struct ContextFixture {
@@ -1237,22 +1331,115 @@ TEST(HostService, AShutdownWhileAPostIsUnderWayDropsOnceAndAnswersState) {
   EXPECT_EQ(HostService::Get().PostUiTask(id, task, &call.call, &token),
             WEB0_PL_OK);
   shutdown.join();
-  // The block of the task went once, on this thread; the slot waits for the
-  // take with ERR_STATE.
+  // The task is cancelled for good; its data waits for the sequence of its
+  // context, and the slot waits for the take with ERR_STATE.
   EXPECT_EQ(g_ui_runs, 0);
-  EXPECT_EQ(g_ui_drops, 1);
+  EXPECT_EQ(g_ui_drops, 0);
+  EXPECT_EQ(runner->NumPendingTasks(), 1u);
   EXPECT_EQ(g_call_wakes, 1);
   HostResult result;
   EXPECT_EQ(HostService::Get().TakeCall(id, token, &result), WEB0_PL_OK);
   EXPECT_EQ(result.status, WEB0_PL_ERR_STATE);
   EXPECT_EQ(HostService::Get().CallCount(), 0u);
-  // The queued task sees the task cancelled: it runs nothing and drops nothing
-  // again.
+  // The queued task sees the task cancelled: it runs nothing and drops
+  // nothing. The data goes back on the sequence of the context, once.
   ui.runner_->RunPendingTasks();
   EXPECT_EQ(g_ui_runs, 0);
+  EXPECT_EQ(g_ui_drops, 0);
+  runner->RunPendingTasks();
   EXPECT_EQ(g_ui_drops, 1);
   HostService::Get().UnregisterContext(id);
   HostService::Get().SetUi(nullptr);
+}
+
+TEST(HostService, AShutdownSendsAQueuedUiTaskBackToItsContext) {
+  ContextFixture fixture;
+  g_ui_runs = 0;
+  g_ui_drops = 0;
+  CallFixture call;
+  const web0_pl_ui_task_t task = UiTaskOf();
+  uint64_t token = 0;
+  ASSERT_EQ(HostService::Get().PostUiTask(fixture.id, task, &call.call, &token),
+            WEB0_PL_OK);
+  // The UI thread never ran the task; the shutdown sends the block back to
+  // the sequence of its context, where the data of the plugin lives (1302).
+  HostService::Get().SetUi(nullptr);
+  EXPECT_EQ(g_ui_runs, 0);
+  EXPECT_EQ(g_ui_drops, 0);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_ui_runs, 0);
+  EXPECT_EQ(g_ui_drops, 1);
+  // The slot waits for the take, with the state of the shutdown.
+  HostResult result;
+  ASSERT_EQ(HostService::Get().TakeCall(fixture.id, token, &result),
+            WEB0_PL_OK);
+  EXPECT_EQ(result.status, WEB0_PL_ERR_STATE);
+  EXPECT_EQ(g_call_wakes, 1);
+}
+
+TEST(HostService, ASubscriptionCheckAfterTheUiWentDropsOnce) {
+  ContextFixture fixture;
+  g_sub_drops = 0;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(fixture.id, 5, WEB0_PL_EVENT_ALL, cb,
+                                        &subscription),
+            WEB0_PL_OK);
+  // The check of the subscription is queued on the UI thread; the UI goes
+  // before it runs. The check re-reads the UI side and refuses, and the data
+  // of the subscription goes once.
+  HostService::Get().SetUi(nullptr);
+  EXPECT_EQ(g_sub_drops, 0);
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(HostService::Get().SubscriptionCount(), 0u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_sub_drops, 1);
+  HostWindowState state;
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 0u);
+}
+
+TEST(HostService, ACloseEventAfterTheUiWentPostsNothing) {
+  ContextFixture fixture;
+  g_close_prevent = false;
+  g_delivered = 0;
+  g_sub_drops = 0;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(
+                fixture.id, 5, 1u << WEB0_PL_EVENT_CLOSE, cb, &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  bool decided = false;
+  bool allowed = true;
+  HostWindowState state;
+  HostService::Get().RequestClose(
+      5, 3, state, base::BindOnce(
+                        [](bool* decided, bool* allowed, bool ok) {
+                          *decided = true;
+                          *allowed = ok;
+                        },
+                        &decided, &allowed));
+  // The delivery waits on the runner of the context; the UI goes before it
+  // runs, and the shutdown decides the ask.
+  ASSERT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  HostService::Get().SetUi(nullptr);
+  EXPECT_TRUE(decided);
+  EXPECT_FALSE(allowed);
+  EXPECT_EQ(fixture.ui.runner_->NumPendingTasks(), 0u);
+  fixture.runner->RunPendingTasks();
+  // The delivery found no ask: no callback, and no report back to a UI that
+  // is gone.
+  EXPECT_EQ(g_delivered, 0);
+  EXPECT_EQ(g_sub_drops, 1);
+  EXPECT_EQ(fixture.ui.runner_->NumPendingTasks(), 0u);
 }
 
 TEST(HostService, AForeignContextCannotTakeACall) {
@@ -1387,6 +1574,28 @@ TEST(HostService, APageCannotSendToAPage) {
   EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 0u);
 }
 
+TEST(HostService, TheMessagesToThePagesHaveACapInFlight) {
+  MsgFixture fx;
+  for (size_t at = 0; at < kHostMessageInFlightMax; ++at) {
+    ASSERT_TRUE(HostService::Get().SendToPage(fx.host, 5, "chan",
+                                              std::vector<uint8_t>{1}));
+  }
+  // The UI thread holds the cap of the channel: a script in a loop is
+  // refused here instead of piling a message per turn (1303).
+  EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), kHostMessageInFlightMax);
+  EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, "chan",
+                                             std::vector<uint8_t>{2}));
+  EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), kHostMessageInFlightMax);
+  // Every task that ran counts itself out: the next message is taken again.
+  fx.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(fx.ui.sent, static_cast<int>(kHostMessageInFlightMax));
+  EXPECT_TRUE(HostService::Get().SendToPage(fx.host, 5, "chan",
+                                            std::vector<uint8_t>{3}));
+  EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 1u);
+  fx.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(fx.ui.sent, static_cast<int>(kHostMessageInFlightMax) + 1);
+}
+
 TEST(HostService, TheCloseOfTheHostTakesItsMessagesWithIt) {
   MsgFixture fx;
   ASSERT_TRUE(HostService::Get().PostHostMessage(
@@ -1431,6 +1640,81 @@ TEST(HostService, AShutdownLeavesNoMessageBehind) {
   fx.host_runner->RunPendingTasks();
   EXPECT_EQ(g_msg_delivered, 0);
   EXPECT_EQ(fx.ui.sent, 0);
+}
+
+TEST(HostService, AnEventTheSequenceRefusesLeavesNoSlotWaiting) {
+  FakeHostUi ui;
+  auto runner = base::MakeRefCounted<OnceRefusingTaskRunner>();
+  HostService::Get().SetUi(&ui);
+  HostContext info;
+  info.kind = CallerKind::kPage;
+  info.origin = "https://test";
+  info.runner = runner;
+  info.deliver = &DeliverToCallback;
+  const uint64_t id = HostService::Get().RegisterContext(std::move(info));
+  g_delivered = 0;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(
+                id, 5, 1u << WEB0_PL_EVENT_MOVED, cb, &subscription),
+            WEB0_PL_OK);
+  ui.runner_->RunPendingTasks();
+  // The sequence of the context refuses the task of the event.
+  runner->refuse = true;
+  HostWindowState state;
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  EXPECT_EQ(runner->NumPendingTasks(), 0u);
+  // The refused post left the slot free: the next event posts and lands.
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  EXPECT_EQ(runner->NumPendingTasks(), 1u);
+  runner->RunPendingTasks();
+  EXPECT_EQ(g_delivered, 1);
+  HostService::Get().UnregisterContext(id);
+  HostService::Get().SetUi(nullptr);
+  runner->RunPendingTasks();
+}
+
+TEST(HostService, AMessageTheScriptRefusesLeavesNoEntry) {
+  FakeHostUi ui;
+  auto page_runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  auto host_runner = base::MakeRefCounted<OnceRefusingTaskRunner>();
+  HostService::Get().SetUi(&ui);
+  HostContext page_info;
+  page_info.kind = CallerKind::kPage;
+  page_info.origin = "https://test";
+  page_info.runner = page_runner;
+  const uint64_t page = HostService::Get().RegisterContext(std::move(page_info));
+  HostContext host_info;
+  host_info.kind = CallerKind::kHost;
+  host_info.runner = host_runner;
+  host_info.msg_deliver = &DeliverHostMessageProbe;
+  const uint64_t host = HostService::Get().RegisterContext(std::move(host_info));
+  g_msg_delivered = 0;
+  MsgBytes().clear();
+  ASSERT_TRUE(HostService::Get().PostHostMessage(page, "chan",
+                                                 std::vector<uint8_t>{1}));
+  // The resolve takes the message out of the table and posts the delivery;
+  // the sequence of the script refuses that post.
+  host_runner->refuse = true;
+  ui.runner_->RunPendingTasks();
+  EXPECT_EQ(HostService::Get().MessageCount(), 0u);
+  EXPECT_EQ(host_runner->NumPendingTasks(), 0u);
+  EXPECT_EQ(g_msg_delivered, 0);
+  // The next message goes all the way.
+  ASSERT_TRUE(HostService::Get().PostHostMessage(page, "chan",
+                                                 std::vector<uint8_t>{2}));
+  ui.runner_->RunPendingTasks();
+  EXPECT_EQ(host_runner->NumPendingTasks(), 1u);
+  host_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 1);
+  EXPECT_EQ(MsgBytes(), std::vector<uint8_t>({2}));
+  HostService::Get().UnregisterContext(page);
+  HostService::Get().UnregisterContext(host);
+  HostService::Get().SetUi(nullptr);
+  host_runner->RunPendingTasks();
 }
 
 TEST(HostService, AShortUiTaskIsRefusedBeforeItsFields) {
@@ -2301,45 +2585,98 @@ TEST(HostService, FocusAndBlurAreOneChannelOfState) {
   fixture.runner->RunPendingTasks();
 }
 
-// 1605: the runtime has a cap of event tasks in flight; a mergeable event
-// that finds it full drops the oldest mergeable one, and its task delivers
+// 1605: the runtime has a cap of mergeable event deliveries; an event that
+// finds it full drops the oldest mergeable slot, whose task runs and delivers
 // nothing.
 TEST(HostService, TheCapDropsTheOldestMergeableEvent) {
-  ContextFixture fixture;
-  g_delivered = 0;
-  HostEventCallback cb;
-  cb.data = reinterpret_cast<void*>(1);
-  cb.call = &CountEvent;
-  cb.drop = &CountSubDrop;
+  CapFixture fixture;
   const uint32_t mask =
       1u << WEB0_PL_EVENT_MOVED | 1u << WEB0_PL_EVENT_RESIZED |
       1u << WEB0_PL_EVENT_FOCUSED | 1u << WEB0_PL_EVENT_SHOWN |
       1u << WEB0_PL_EVENT_TITLE;
   // 820 subscriptions of five channels are 4100 slots, over the cap of 4096.
-  constexpr int kSubCount = 820;
-  constexpr int kChannelCount = 5;
-  for (int at = 0; at < kSubCount; ++at) {
-    uint64_t subscription = 0;
-    ASSERT_EQ(
-        HostService::Get().Subscribe(fixture.id, 5, mask, cb, &subscription),
-        WEB0_PL_OK);
+  constexpr uint64_t kSubCount = 820;
+  constexpr uint64_t kChannelCount = 5;
+  for (uint64_t at = 1; at <= kSubCount; ++at) {
+    ASSERT_NE(fixture.SubscribeAt(mask, at), 0u);
   }
   fixture.ui.runner_->RunPendingTasks();
   HostWindowState state;
+  state.bounds = HostRect{111, 0, 0, 0};
   // One event of each kind: every subscription posts one task per channel,
   // and the last four of the title channel find the cap full, so the oldest
-  // four events (the moved channel of the first subscriptions) go.
+  // four slots (the moved channel of the first subscriptions) go.
   HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
   HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_RESIZED, state);
   HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_FOCUSED, state);
   HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_SHOWN, state);
   HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_TITLE, state, "t");
-  // Every slot posted once; the events past the cap dropped the oldest four,
-  // so 4096 of the 4100 tasks deliver.
-  EXPECT_EQ(fixture.runner->NumPendingTasks(),
-            static_cast<size_t>(kSubCount * kChannelCount));
+  // Every slot posted a task, the four tombstones included: the cap counts
+  // the deliveries that wait, not the tasks.
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), kSubCount * kChannelCount);
   fixture.runner->RunPendingTasks();
-  EXPECT_EQ(g_delivered, static_cast<int>(kEventInFlightMax));
+  EXPECT_EQ(DeliveredRecords().size(), kEventDeliverMax);
+  // The four that delivered nothing are the moved slots of the first four
+  // subscriptions: the oldest posts of the run.
+  ASSERT_GE(DeliveredRecords().size(), kSubCount - 4);
+  EXPECT_EQ(DeliveredRecords()[0].subscription, 5u);
+  EXPECT_EQ(DeliveredRecords()[0].kind, WEB0_PL_EVENT_MOVED);
+  EXPECT_EQ(DeliveredRecords()[0].x, 111);
+  int moved = 0;
+  for (const DeliveredRecord& record : DeliveredRecords()) {
+    if (record.kind == WEB0_PL_EVENT_MOVED) {
+      ++moved;
+      EXPECT_GT(record.subscription, 4u);
+    }
+  }
+  EXPECT_EQ(moved, static_cast<int>(kSubCount - 4));
+}
+
+// 1605: a slot the cap marked dropped is live again when its channel gets a
+// new event, and the task that was queued delivers the new state.
+TEST(HostService, ARevivedSlotDeliversTheNewState) {
+  CapFixture fixture;
+  const uint32_t mask =
+      1u << WEB0_PL_EVENT_MOVED | 1u << WEB0_PL_EVENT_RESIZED |
+      1u << WEB0_PL_EVENT_FOCUSED | 1u << WEB0_PL_EVENT_SHOWN |
+      1u << WEB0_PL_EVENT_TITLE;
+  constexpr uint64_t kSubCount = 820;
+  for (uint64_t at = 1; at <= kSubCount; ++at) {
+    ASSERT_NE(fixture.SubscribeAt(mask, at), 0u);
+  }
+  fixture.ui.runner_->RunPendingTasks();
+  HostWindowState state;
+  state.bounds = HostRect{111, 0, 0, 0};
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_RESIZED, state);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_FOCUSED, state);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_SHOWN, state);
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_TITLE, state, "t");
+  const size_t tasks = fixture.runner->NumPendingTasks();
+  ASSERT_EQ(tasks, kSubCount * 5);
+  // A new state of the channel the cap dropped: the slot waits already, so
+  // no task is added, and the task delivers the new state.
+  state.bounds = HostRect{1234, 0, 0, 0};
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), tasks);
+  DeliveredRecords().clear();
+  fixture.runner->RunPendingTasks();
+  ASSERT_EQ(DeliveredRecords().size(), kSubCount * 5);
+  // The four tasks that were tombstones deliver now, with the state that
+  // revived them, and they are the first of the queue.
+  for (uint64_t at = 0; at < 4; ++at) {
+    EXPECT_EQ(DeliveredRecords()[at].subscription, at + 1);
+    EXPECT_EQ(DeliveredRecords()[at].kind, WEB0_PL_EVENT_MOVED);
+    EXPECT_EQ(DeliveredRecords()[at].x, 1234);
+  }
+  int moved = 0;
+  for (const DeliveredRecord& record : DeliveredRecords()) {
+    if (record.kind == WEB0_PL_EVENT_MOVED) {
+      ++moved;
+      EXPECT_EQ(record.x, 1234);
+    }
+  }
+  EXPECT_EQ(moved, static_cast<int>(kSubCount));
 }
 
 // 1605: the events of a sequential kind keep one task each: ready never
@@ -2370,6 +2707,37 @@ TEST(HostService, ASequentialEventNeverMergesOrDrops) {
   fixture.runner->RunPendingTasks();
 }
 
+// 1605: a runtime whose deliveries are all sequential has nothing mergeable
+// for the cap to drop: a mergeable event that arrives still goes.
+TEST(HostService, AMergeableEventGoesPastACapOfSequentialOnes) {
+  ContextFixture fixture;
+  g_delivered = 0;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(
+                fixture.id, 5,
+                1u << WEB0_PL_EVENT_READY | 1u << WEB0_PL_EVENT_MOVED, cb,
+                &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  HostWindowState state;
+  constexpr int kCount = 4200;
+  for (int at = 0; at < kCount; ++at) {
+    HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_READY, state);
+  }
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), static_cast<size_t>(kCount));
+  HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(),
+            static_cast<size_t>(kCount) + 1);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_delivered, kCount + 1);
+  HostService::Get().Unsubscribe(fixture.id, subscription);
+  fixture.runner->RunPendingTasks();
+}
+
 // The close ask of 1303: a window with no close subscriber closes at once,
 // under the call.
 TEST(HostService, ACloseAskWithoutSubscribersClosesAtOnce) {
@@ -2388,6 +2756,26 @@ TEST(HostService, ACloseAskWithoutSubscribersClosesAtOnce) {
   EXPECT_TRUE(allowed);
   EXPECT_EQ(fixture.ui.runner_->NumPendingTasks(), 0u);
   EXPECT_EQ(fixture.runner->NumPendingTasks(), 0u);
+}
+
+// The done of an ask that nobody can prevent is the caller's: it runs outside
+// the lock of the service, where a callback that calls back into it cannot
+// deadlock (1303).
+TEST(HostService, ACloseAskWithoutSubscribersRunsItsDoneOutsideTheLock) {
+  ContextFixture fixture;
+  size_t calls = 0;
+  bool ran = false;
+  HostWindowState state;
+  HostService::Get().RequestClose(
+      5, 3, state,
+      base::BindOnce(
+          [](size_t* calls, bool* ran, bool ok) {
+            *calls = HostService::Get().CallCount();
+            *ran = ok;
+          },
+          &calls, &ran));
+  EXPECT_TRUE(ran);
+  EXPECT_EQ(calls, 0u);
 }
 
 // A close subscriber holds the window: the ask waits for its callback, and
@@ -2418,16 +2806,20 @@ TEST(HostService, ACloseSubscriberThatPreventsKeepsTheWindow) {
                         &decided, &allowed));
   // Nothing decided the ask yet: the callback of the subscriber has not run.
   EXPECT_FALSE(decided);
+  // The deadline waits apart from the callback (1303).
+  EXPECT_EQ(fixture.ui.delayed_li.size(), 1u);
   // The callback runs on the runner of the context, and it prevents the
   // close: the deliver of the test marks the ask prevented.
   fixture.runner->RunPendingTasks();
   EXPECT_EQ(g_delivered, 1);
   EXPECT_NE(g_last_request, 0u);
   EXPECT_EQ(g_last_kind, WEB0_PL_EVENT_CLOSE);
-  // The last callback having run is reported to the UI thread, which decides.
+  // The last callback having run is reported to the UI thread, which decides
+  // before the deadline.
   fixture.ui.runner_->RunPendingTasks();
   EXPECT_TRUE(decided);
   EXPECT_FALSE(allowed);
+  EXPECT_EQ(fixture.ui.delayed_li.size(), 1u);
   EXPECT_EQ(g_sub_drops, 0);
   g_close_prevent = false;
   HostService::Get().Unsubscribe(fixture.id, subscription);
@@ -2462,6 +2854,8 @@ TEST(HostService, ACloseSubscriberWithoutAPreventLetsTheWindowGo) {
   fixture.ui.runner_->RunPendingTasks();
   EXPECT_TRUE(decided);
   EXPECT_TRUE(allowed);
+  // The callback decided the ask; the deadline never ran.
+  EXPECT_EQ(fixture.ui.delayed_li.size(), 1u);
   HostService::Get().Unsubscribe(fixture.id, subscription);
   fixture.runner->RunPendingTasks();
 }
@@ -2490,11 +2884,50 @@ TEST(HostService, ACloseAskTimesOutAndCloses) {
                           *allowed = ok;
                         },
                         &decided, &allowed));
-  // The callback of the subscriber never runs: the deadline decides, for the
-  // close, since nobody prevented anything.
-  fixture.ui.runner_->RunPendingTasks();
+  // The callback of the subscriber never runs: only the deadline decides, for
+  // the close, since nobody prevented anything (1303).
+  fixture.ui.RunDelayedTasks();
   EXPECT_TRUE(decided);
   EXPECT_TRUE(allowed);
+  EXPECT_TRUE(fixture.ui.delayed_li.empty());
+  HostService::Get().Unsubscribe(fixture.id, subscription);
+  fixture.runner->RunPendingTasks();
+}
+
+// A UI that refuses the deadline of a close ask decides it at once, as if the
+// deadline came first: no subscriber that answered so far prevented it
+// (1303).
+TEST(HostService, ACloseAskTheUiRefusesDecidesAtOnce) {
+  ContextFixture fixture;
+  g_close_prevent = false;
+  g_delivered = 0;
+  HostEventCallback cb;
+  cb.data = reinterpret_cast<void*>(1);
+  cb.call = &CountEvent;
+  cb.drop = &CountSubDrop;
+  uint64_t subscription = 0;
+  ASSERT_EQ(HostService::Get().Subscribe(
+                fixture.id, 5, 1u << WEB0_PL_EVENT_CLOSE, cb, &subscription),
+            WEB0_PL_OK);
+  fixture.ui.runner_->RunPendingTasks();
+  fixture.ui.refuse_post = true;
+  bool decided = false;
+  bool allowed = false;
+  HostWindowState state;
+  HostService::Get().RequestClose(
+      5, 3, state, base::BindOnce(
+                        [](bool* decided, bool* allowed, bool ok) {
+                          *decided = true;
+                          *allowed = ok;
+                        },
+                        &decided, &allowed));
+  EXPECT_TRUE(decided);
+  EXPECT_TRUE(allowed);
+  // The delivery was posted before the refusal; it finds the ask decided.
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(g_delivered, 0);
+  fixture.ui.refuse_post = false;
   HostService::Get().Unsubscribe(fixture.id, subscription);
   fixture.runner->RunPendingTasks();
 }
@@ -2534,6 +2967,7 @@ TEST(HostService, ACloseAskCarriesItsRequest) {
   fixture.ui.runner_->RunPendingTasks();
   EXPECT_TRUE(decided);
   EXPECT_FALSE(allowed);
+  EXPECT_EQ(fixture.ui.delayed_li.size(), 1u);
   HostService::Get().UnregisterContext(id);
   fixture.runner->RunPendingTasks();
 }

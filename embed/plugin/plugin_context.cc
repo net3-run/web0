@@ -33,6 +33,7 @@
 #include "web0/client/security.h"
 #include "web0/plugin/plugin_env.h"
 #include "web0/plugin/plugin_host.h"
+#include "web0/plugin/v8_util.h"
 
 namespace web0 {
 
@@ -70,12 +71,6 @@ struct BuiltinWake {
 };
 
 namespace {
-
-v8::Local<v8::String> StringOf(v8::Isolate* isolate, std::string_view text) {
-  return v8::String::NewFromUtf8(isolate, text.data(),
-                                 v8::NewStringType::kNormal, text.size())
-      .ToLocalChecked();
-}
 
 // Gives the exception a catch of a builtin call holds back to the page when
 // the call is over: alone, the catch would drop it. It is made after the
@@ -1615,6 +1610,11 @@ void PluginContext::MsgCallback(
   if (!*channel) {
     return;
   }
+  if (!*body) {
+    LOG(WARNING) << "web0: a message for a page carries a body that is not "
+                    "UTF-8";
+    return;
+  }
   // The bytes rode as a text of base64, since a script of JavaScript is the
   // only way into a page from the UI thread. An empty text is no bytes: the
   // call of `postHost` named no value at all.
@@ -1899,12 +1899,10 @@ void PluginContext::BuiltinCall(
     // One `off` answers both kinds of subscription (1303): the ids of the
     // messages and the ids of the events draw from one space, so the id
     // names one of them and the other call is a no-op.
-    double subscription = 0;
-    if (!BuiltinNumberArg(context, info, 0, &subscription)) {
-      self->Refuse("off takes the id of a subscription");
+    uint64_t id = 0;
+    if (info.Length() < 1 || !SafeSubscriptionId(isolate, info[0], &id)) {
       return;
     }
-    const uint64_t id = static_cast<uint64_t>(subscription);
     for (BuiltinMsg* sub : self->msg_sub_li_) {
       if (sub->id == id) {
         self->ForgetBuiltinMsg(sub);
@@ -1950,6 +1948,12 @@ void PluginContext::BuiltinCall(
       self->Refuse("postHost takes a shorter channel");
       return;
     }
+    if (static_cast<size_t>(channel.length()) > kHostMessageByteMax) {
+      self->ThrowNamed("RangeError",
+                       "postHost takes a channel of at most " +
+                           std::to_string(kHostMessageByteMax) + " bytes");
+      return;
+    }
     std::vector<uint8_t> bytes;
     if (info.Length() > 1 && !info[1]->IsUndefined() && !info[1]->IsNull()) {
       if (!SerializeMsgValue(isolate, context, info[1], &bytes)) {
@@ -1959,7 +1963,8 @@ void PluginContext::BuiltinCall(
     }
     if (bytes.size() > kHostMessageByteMax) {
       self->ThrowNamed("RangeError",
-                       "postHost takes a value of at most 1048576 bytes");
+                       "postHost takes a value of at most " +
+                           std::to_string(kHostMessageByteMax) + " bytes");
       return;
     }
     HostService::Get().PostHostMessage(self->host_id_,
