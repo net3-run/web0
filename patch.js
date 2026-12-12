@@ -13,7 +13,8 @@ import {
   ERR_IO,
   patchApply,
   patchCheck,
-  patchRevert
+  patchRevert,
+  upstreamDiff
 } from './patch/lib/patchPlan.js'
 import { ST_DRIFT, ST_NONE } from './patch/lib/ruleApply.js'
 import { reportLi, ruleIdLi } from './patch/lib/patchReport.js'
@@ -22,6 +23,7 @@ import { ERR_RULE, moduleLi, ruleLi } from './patch/lib/ruleRegistry.js'
 const USAGE =
     'usage: ./patch.js [--check | --apply | --revert] [--root <dir>] [--embed <dir>]\n' +
     '                  [--state <file>] [--tag <ver>] [--module <file>...]\n' +
+    '                  [--upstream-diff <tag> [--full]]\n' +
     'an option takes the next argument as its value, or --name=<value>; a value\n' +
     'starting with - is taken only when it is a negative number.',
   // What to do with the tree.
@@ -35,6 +37,8 @@ const USAGE =
   OPT_STATE_PATH = 4,
   OPT_TAG = 5,
   OPT_MODULE = 6, // given more than once
+  OPT_UPSTREAM_DIFF = 7, // the old tag the upstream changes are read from
+  OPT_IS_FULL = 8, // the whole diff, not only its stat
   SPEC = {
     '--check': [CMD, CMD_CHECK],
     '--apply': [CMD, CMD_APPLY],
@@ -43,7 +47,9 @@ const USAGE =
     '--embed': [OPT_TEMPLATE_DIR],
     '--state': [OPT_STATE_PATH],
     '--tag': [OPT_TAG],
-    '--module': [OPT_MODULE]
+    '--module': [OPT_MODULE],
+    '--upstream-diff': [OPT_UPSTREAM_DIFF],
+    '--full': [OPT_IS_FULL, true]
   }
 
 if (import.meta.main) {
@@ -63,6 +69,18 @@ if (import.meta.main) {
     }
     const [rule_li, err_li] = await ruleLi(moduleLi(module_li))
     if (errLiShow(err_li)) process.exit(ERR_RULE)
+    const upstream_tag = optOf(opt_li, OPT_UPSTREAM_DIFF)
+    if (upstream_tag !== undefined) {
+      const [code, line_li] = await upstreamDiff(
+        rule_li,
+        root_dir,
+        state_path,
+        upstream_tag,
+        optOf(opt_li, OPT_IS_FULL, false)
+      )
+      line_li.forEach((line) => console.log(line))
+      process.exit(code)
+    }
     if (optOf(opt_li, CMD, CMD_CHECK) === CMD_CHECK) {
       const [code, line_li] = await patchCheck(
         rule_li,

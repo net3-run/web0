@@ -319,6 +319,9 @@ test('a missing anchor or a wrong hit count drifts and prints the context', asyn
     '✗ [3] x_missing x.cc',
     '  anchor "int gone() {}\\n"',
     '  anchor not found',
+    '  ~ 0.20 line 4 | int legacy() { return 1; }',
+    '  ~ 0.20 line 5 | int keep() { return 2; }',
+    '  ~ 0.00 line 1 | #include "a.h"',
     '✗ [3] x_twice x.cc',
     '  anchor /^int /gm',
     '  expect 1, hit 2',
@@ -332,7 +335,10 @@ test('a missing anchor or a wrong hit count drifts and prints the context', asyn
     '    3 | ',
     '    4 | int legacy() { return 1; }',
     '  > 5 | int keep() { return 2; }',
-    '    6 | '
+    '    6 | ',
+    '  ~ 0.25 line 4 | int legacy() { return 1; }',
+    '  ~ 0.25 line 5 | int keep() { return 2; }',
+    '  ~ 0.00 line 1 | #include "a.h"'
   ])
   const [apply_code] = await patchApply(
     rule_li,

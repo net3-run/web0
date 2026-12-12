@@ -1,7 +1,7 @@
 import { ERR_DRIFT, ST_DRIFT } from './ruleApply.js'
 
 // The report of a plan: the rules that drifted, with the lines around what
-// their anchor matched.
+// their anchor matched and the lines the anchor may have moved to.
 
 const PAD = 3, // context lines before and after a hit
   // The line a character index of a text sits on.
@@ -27,7 +27,11 @@ const PAD = 3, // context lines before and after a hit
         line
       )
     })
-  }
+  },
+  // A candidate line of a drift: where the anchor may be now, and how much
+  // it has in common with it.
+  candShow = ([line, score, text]) =>
+    '  ~ ' + score.toFixed(2) + ' line ' + line + ' | ' + text
 
 export const // Why a rule with an anchor drifted.
   driftReason = (rule, hit_li) =>
@@ -37,10 +41,11 @@ export const // Why a rule with an anchor drifted.
         ? 'expect ' + (rule.expect ?? 1) + ', hit ' + hit_li.length
         : 'patched at some hits only',
   // Lines of the rules of a plan that drifted, empty when none did.
-  //   item_li: one { rule, state, text, hit_li, reason } per rule in rule
-  //            order; `text` is what the rule was judged on.
+  //   item_li: one { rule, state, text, hit_li, reason, cand_li } per rule in
+  //            rule order; `text` is what the rule was judged on, `cand_li`
+  //            the lines its anchor may have moved to.
   reportLi = (item_li) =>
-    item_li.flatMap(({ rule, state, text, hit_li, reason }) => {
+    item_li.flatMap(({ rule, state, text, hit_li, reason, cand_li = [] }) => {
       if (state !== ST_DRIFT) return []
       return [
         '✗ [' + ERR_DRIFT + '] ' + rule.id + ' ' + rule.file,
@@ -51,9 +56,23 @@ export const // Why a rule with an anchor drifted.
             : String(rule.anchor)),
         '  ' + reason
       ].concat(
-        hit_li.flatMap((hit) => ctxLi(text, hit).map((line) => '  ' + line))
+        hit_li.flatMap((hit) => ctxLi(text, hit).map((line) => '  ' + line)),
+        cand_li.map(candShow)
       )
     }),
   // Rule ids of a plan in a state.
   ruleIdLi = (item_li, state) =>
-    item_li.filter((item) => item.state === state).map((item) => item.rule.id)
+    item_li.filter((item) => item.state === state).map((item) => item.rule.id),
+  // What upstream changed in the files the patches cover between `tag` and
+  // HEAD, from the output of `git diff`.
+  upstreamReportLi = (tag, file_li, text, is_full) => {
+    const body = text.trim()
+    return [
+      'upstream ' +
+        tag +
+        '..HEAD, patched files ' +
+        file_li.length +
+        (is_full ? ', full diff' : ''),
+      ...(body ? body.split('\n') : ['no change in the patched files'])
+    ]
+  }

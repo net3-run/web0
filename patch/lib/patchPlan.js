@@ -14,7 +14,13 @@ import {
   ST_NONE,
   ruleState
 } from './ruleApply.js'
-import { driftReason, reportLi, ruleIdLi } from './patchReport.js'
+import { candLi } from './drift.js'
+import {
+  driftReason,
+  reportLi,
+  ruleIdLi,
+  upstreamReportLi
+} from './patchReport.js'
 
 // Every rule runs against the tree in memory, the result is written as a
 // whole or not at all.
@@ -155,7 +161,10 @@ export const ERR_MIXED = 4, // part of the tree is patched
         state: state_code,
         text: entry.text,
         hit_li,
-        reason: state_code === ST_DRIFT ? driftReason(rule, hit_li) : ''
+        reason: state_code === ST_DRIFT ? driftReason(rule, hit_li) : '',
+        // Where the anchor may have moved to: a drift only points, no rule
+        // is rewritten.
+        cand_li: state_code === ST_DRIFT ? candLi(entry.text, rule.anchor) : []
       })
     }
     // An added file that differs from its template is ours when a later rule
@@ -274,4 +283,45 @@ export const ERR_MIXED = 4, // part of the tree is patched
     if (err_li.length) return [ERR_IO, err_li]
     await rm(state_path)
     return [0, done_li]
+  },
+  ERR_UPSTREAM = 6, // a git fetch or diff failed
+  // Every file a patch covers: the rules of the table and the ones the state
+  // file remembers, each once and sorted, so two runs print the same list.
+  patchFileLi = (rule_li, state) => [
+    ...new Set([
+      ...rule_li.map((rule) => rule.file),
+      ...Object.values(state.rule_map).map((record) => record.file)
+    ])
+  ].sort(),
+  // What upstream changed in the files the patches cover, between `tag` and
+  // HEAD. The tags are fetched first: a shallow checkout carries only the
+  // one it was synced to. Returns [0, report lines] or [ERR_UPSTREAM, line].
+  upstreamDiff = async (rule_li, src_dir, state_path, tag, is_full) => {
+    const file_li = patchFileLi(rule_li, await stateLoad(state_path))
+    if (file_li.length === 0)
+      return [0, upstreamReportLi(tag, file_li, '', is_full)]
+    const [fetch_code, fetch_out] = await cmdRun(
+      ['git', 'fetch', '--tags'],
+      src_dir
+    )
+    if (fetch_code !== 0)
+      return [
+        ERR_UPSTREAM,
+        ['✗ [' + ERR_UPSTREAM + '] git fetch --tags: ' + fetch_out.trim()]
+      ]
+    const [code, out] = await cmdRun(
+      [
+        'git',
+        'diff',
+        ...(is_full ? [] : ['--stat']),
+        tag + '..HEAD',
+        '--',
+        ...file_li
+      ],
+      src_dir
+    )
+    // A tag the tree does not have is the report, not a diff.
+    return code === 0
+      ? [0, upstreamReportLi(tag, file_li, out, is_full)]
+      : [ERR_UPSTREAM, ['✗ [' + ERR_UPSTREAM + '] ' + out.trim()]]
   }

@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import read from '@1-/read'
 import reach from '../../lib/graph.js'
 import { backtickLi, mdMarkRowLi, sameLi } from '../../lib/md.js'
@@ -183,3 +184,68 @@ export const ERR_TABLE_FEATURE = 2, // the feature table and the matrix disagree
         })
       )
     ).flat()
+
+// The upstream GN arguments of the table, checked against the source tree: a
+// name no `BUILD.gn` or `.gni` reads is a setting that changes nothing. The
+// `web0_*` arguments stay out of it: `embed/BUILD.gn` reads those, not
+// upstream, and the table keeps them out of `arg_li`.
+
+const FILE_GLOB = '**/{BUILD.gn,*.gni}',
+  READ_CHUNK = 256, // files read at once
+  // The features with arguments, one entry each: an implication may name a
+  // feature the table has already listed.
+  argEntryLi = (feature_li, link_li) => {
+    const entry_map = new Map()
+    for (const entry of [...feature_li, ...link_li])
+      if (entry.arg_li && !entry_map.has(entry.feature))
+        entry_map.set(entry.feature, entry)
+    return [...entry_map.values()]
+  }
+
+export const ERR_ARG_UNREAD = 5, // an argument no upstream build file reads
+  // The names of the upstream arguments the table writes.
+  argNameLi = (feature_li, link_li) => [
+    ...new Set(
+      argEntryLi(feature_li, link_li).flatMap((entry) =>
+        entry.arg_li.map((arg) => arg.name)
+      )
+    )
+  ],
+  // Which of `name_li` a `BUILD.gn` or a `.gni` of `src_dir` reads, as whole
+  // words: every file is read once and the names go in one regex.
+  argReadSet = async (src_dir, name_li) => {
+    const read_set = new Set()
+    if (name_li.length === 0) return read_set
+    const name_re = new RegExp('\\b(?:' + name_li.join('|') + ')\\b', 'g'),
+      glob = new Bun.Glob(FILE_GLOB),
+      path_li = []
+    for await (const rel of glob.scan({ cwd: src_dir, onlyFiles: true }))
+      path_li.push(rel)
+    for (let idx = 0; idx < path_li.length; idx += READ_CHUNK) {
+      const text_li = await Promise.all(
+        path_li
+          .slice(idx, idx + READ_CHUNK)
+          .map((rel) => Bun.file(join(src_dir, rel)).text())
+      )
+      for (const text of text_li)
+        for (const hit of text.matchAll(name_re)) read_set.add(hit[0])
+    }
+    return read_set
+  },
+  // The features with an argument `read_set` does not cover, each with the
+  // names nothing reads.
+  argUnreadLi = (feature_li, link_li, read_set) =>
+    argEntryLi(feature_li, link_li)
+      .map((entry) => [
+        entry.feature,
+        entry.arg_li
+          .map((arg) => arg.name)
+          .filter((name) => !read_set.has(name))
+      ])
+      .filter(([, name_li]) => name_li.length > 0),
+  // The warning lines of an unread result.
+  argWarnLi = (unread_li) =>
+    unread_li.map(
+      ([feature, name_li]) =>
+        '! arg never read upstream: ' + feature + ': ' + name_li.join(', ')
+    )
