@@ -1817,6 +1817,7 @@ dependencies = [
  "sysinfo",
  "thiserror",
  "web0_plugin",
+ "web0_plugin_test_host",
 ]
 
 [[package]]
@@ -1883,6 +1884,7 @@ version = "0.1.0"
 dependencies = [
  "web0_plugin_derive",
  "web0_plugin_sys",
+ "web0_plugin_test_host",
 ]
 
 [[package]]
@@ -1909,6 +1911,13 @@ version = "0.1.0"
 dependencies = [
  "bindgen",
  "libloading 0.9.1",
+]
+
+[[package]]
+name = "web0_plugin_test_host"
+version = "0.1.0"
+dependencies = [
+ "web0_plugin",
 ]
 
 [[package]]

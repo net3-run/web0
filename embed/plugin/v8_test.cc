@@ -21,13 +21,11 @@
 #include "url/gurl.h"
 #include "url/origin.h"
 #include "url/url_util.h"
-#include "v8/include/libplatform/libplatform.h"
 #include "v8/include/v8-container.h"
 #include "v8/include/v8-context.h"
 #include "v8/include/v8-cppgc.h"
 #include "v8/include/v8-exception.h"
 #include "v8/include/v8-function.h"
-#include "v8/include/v8-initialization.h"
 #include "v8/include/v8-isolate.h"
 #include "v8/include/v8-microtask-queue.h"
 #include "v8/include/v8-object.h"
@@ -36,6 +34,7 @@
 #include "v8/include/v8-promise.h"
 #include "v8/include/v8-script.h"
 #include "web0/client/plugin_platform.h"
+#include "web0/client/test/v8_env.h"
 #include "web0/plugin/cap.h"
 #include "web0/plugin/grant_table.h"
 #include "web0/plugin/plugin_context.h"
@@ -206,7 +205,7 @@ struct Bench {
 class Web0PluginV8Test : public testing::Test {
  public:
   static void SetUpTestSuite() {
-    if (platform_) {
+    if (env_) {
       return;
     }
     // The plugin layer reads the client through `Platform()`: the test puts
@@ -224,28 +223,14 @@ class Web0PluginV8Test : public testing::Test {
       base::ThreadPoolInstance::Create("web0_plugin_v8_test");
       base::ThreadPoolInstance::Get()->Start({3});
     }
-    // The finalizer tests force a collection, which asks for --expose-gc.
-    v8::V8::SetFlagsFromString("--expose-gc");
-    platform_ = v8::platform::NewDefaultPlatform().release();
-    v8::V8::InitializePlatform(platform_);
-    // The snapshot sits beside the executable. The entry of a directory takes
-    // what it is given for the path of an executable and cuts the last name
-    // off it, so the file is named in full.
-    base::FilePath snapshot;
-    EXPECT_TRUE(base::PathService::Get(base::DIR_EXE, &snapshot));
-    snapshot = snapshot.Append(FILE_PATH_LITERAL("snapshot_blob.bin"));
-    v8::V8::InitializeExternalStartupDataFromFile(snapshot.value().c_str());
-    CHECK(v8::V8::Initialize());
-    v8::Isolate::CreateParams params;
-    params.array_buffer_allocator =
-        v8::ArrayBuffer::Allocator::NewDefaultAllocator();
-    // The handles of the plugin make objects of V8, which takes a heap of
-    // cppgc (0304): no cpp heap, no resource wrapper (0310 二.3).
-    std::unique_ptr<v8::CppHeap> cpp_heap =
-        v8::CppHeap::Create(platform_, v8::CppHeapCreateParams({}));
-    params.cpp_heap = cpp_heap.get();
-    isolate_ = v8::Isolate::New(params);
-    static_cast<void>(cpp_heap.release());  // The isolate owns the heap now.
+    // The finalizer tests force a collection, which asks for --expose-gc,
+    // and the handles of the plugin make objects of V8, whose heap cppgc
+    // provides (0304, 1709).
+    V8Env::Options options;
+    options.expose_gc = true;
+    options.create_isolate = true;
+    env_ = new V8Env(options);
+    isolate_ = env_->isolate();
     // The demo plugin loads before any PluginContext exists (0302).
     const base::FilePath path = DemoPath();
     have_demo_ = !path.empty() && base::PathExists(path);
@@ -256,15 +241,9 @@ class Web0PluginV8Test : public testing::Test {
   }
 
   static void TearDownTestSuite() {
-    if (!platform_) {
-      return;
-    }
-    isolate_->Dispose();
+    delete env_;
+    env_ = nullptr;
     isolate_ = nullptr;
-    v8::V8::Dispose();
-    v8::V8::DisposePlatform();
-    delete platform_;
-    platform_ = nullptr;
   }
 
   static v8::Isolate* test_isolate() { return isolate_; }
@@ -281,12 +260,12 @@ class Web0PluginV8Test : public testing::Test {
     }
   }
 
-  static v8::Platform* platform_;
+  static V8Env* env_;
   static v8::Isolate* isolate_;
   static bool have_demo_;
 };
 
-v8::Platform* Web0PluginV8Test::platform_ = nullptr;
+V8Env* Web0PluginV8Test::env_ = nullptr;
 v8::Isolate* Web0PluginV8Test::isolate_ = nullptr;
 bool Web0PluginV8Test::have_demo_ = false;
 

@@ -38,6 +38,7 @@ rust_static_library("policy") {
   # The C interface of the engine takes the pointers of the caller.
   allow_unsafe = true
   visibility = [
+    ":client_core",
     ":web0_client",
     # The client unit test builds the config, which compiles a policy.
     ":web0_client_test",
@@ -91,6 +92,7 @@ rust_static_library("site") {
   # The C interface of the engine takes the pointers of the caller.
   allow_unsafe = true
   visibility = [
+    ":client_core",
     ":web0_client",
     # The client unit test builds the config, which opens a site.
     ":web0_client_test",
@@ -115,39 +117,107 @@ loadable_module("web0_plugin_reserved") {
   deps = []
 }
 
+# The decisions of the client that need no //content (1709): the config, the
+# policy, the site and the lifecycle. The client compiles them once, and its
+# tests link the same set instead of building their own copy.
+source_set("client_core") {
+  sources = [
+    "client/config.cc",
+    "client/config.h",
+    "client/lifecycle.cc",
+    "client/lifecycle.h",
+    "client/policy.cc",
+    "client/policy.h",
+    "client/site.cc",
+    "client/site.h",
+  ]
+  public_deps = [
+    ":plugin_host",
+    ":policy",
+    ":site",
+    "//base",
+    "//third_party/blink/public/common",
+    "//ui/gfx:native_ui_types",
+    "//ui/gfx/geometry:geometry",
+    "//url",
+  ]
+}
+
+# The startup script of the client (1601, 1609): the isolate, its module
+# loader and the thread it runs on. The client and the host test link the same
+# set. Prewarm stays with the client: it names //content/browser.
+source_set("host_runtime") {
+  sources = [
+    "client/host/host_thread.cc",
+    "client/host/host_thread.h",
+    "client/host/module_loader.cc",
+    "client/host/module_loader.h",
+    "client/host/runtime.cc",
+    "client/host/runtime.h",
+  ]
+  public_deps = [
+    ":client_core",
+    ":plugin_context",
+    ":plugin_host",
+    "//base",
+    "//gin",
+    "//url",
+    "//v8",
+  ]
+}
+
+# The support the tests of the plugin layer share (1709).
+source_set("plugin_test_support") {
+  testonly = true
+  sources = [
+    "plugin/test_support.cc",
+    "plugin/test_support.h",
+  ]
+  public_deps = [
+    ":client_core",
+    ":plugin_host",
+    "//base",
+    "//base/test:test_support",
+    "//testing/gtest",
+    "//ui/gfx/geometry:geometry",
+  ]
+}
+
+# The V8 of a test binary (1709).
+source_set("v8_env") {
+  testonly = true
+  configs += [ "//v8:external_startup_data" ]
+  sources = [
+    "client/test/v8_env.cc",
+    "client/test/v8_env.h",
+  ]
+  public_deps = [
+    "//base",
+    "//gin",
+    "//v8",
+  ]
+}
+
 if (is_mac) {
   # The client without a browser (0209): the command line it reads. The
   # window and the policy of the config are types of the client, and the site
   # and the policy engine are the real answers, so the test links both.
   test("web0_client_test") {
-    sources = [
-      "client/config.cc",
-      "client/config_test.cc",
-      "client/policy.cc",
-      "client/site.cc",
-    ]
+    sources = [ "client/config_test.cc" ]
     # The headers of the client name the options of a window and the
     # vocabulary of the permissions, whose definitions the test does not
     # link: what it includes stands for types only.
     check_includes = false
     deps = [
-      ":policy",
-      ":site",
+      ":client_core",
       "//base",
       "//base/test:run_all_unittests",
       "//testing/gtest",
-      "//third_party/blink/public/common",
-      "//ui/gfx:native_ui_types",
-      "//ui/gfx/geometry:geometry",
-      "//url",
     ]
   }
 
   test("web0_plugin_host_test") {
     sources = [
-      # The decisions of the lifecycle are plain: the service test covers
-      # them without //content (1604).
-      "client/lifecycle.cc",
       "plugin/handle_test.cc",
       "plugin/lifecycle_test.cc",
       "plugin/plugin_host_test.cc",
@@ -168,7 +238,9 @@ if (is_mac) {
     check_includes = false
     deps = [
       ":cap",
+      ":client_core",
       ":plugin_host",
+      ":plugin_test_support",
       ":web0_plugin_example",
       ":web0_plugin_reserved",
       "//base/test:run_all_unittests",
@@ -196,6 +268,7 @@ if (is_mac) {
       ":cap",
       ":plugin_context",
       ":plugin_host",
+      ":v8_env",
       "//base",
       "//base/test:run_all_unittests",
       "//base/test:test_support",
@@ -215,15 +288,7 @@ if (is_mac) {
   # policy of a page is the one of the test: the startup script imports its
   # plugins through `loadPlugin` alone, and never through a rule of `allow`.
   test("web0_host_test") {
-    sources = [
-      "client/config.cc",
-      "client/host/module_loader.cc",
-      "client/host/runtime.cc",
-      "client/host/runtime_test.cc",
-      "client/lifecycle.cc",
-      "client/policy.cc",
-      "client/site.cc",
-    ]
+    sources = [ "client/host/runtime_test.cc" ]
     # The snapshot V8 starts from is the file beside the binary, as in the
     # client: the test loads it the way the process does.
     configs += [ "//v8:external_startup_data" ]
@@ -233,10 +298,11 @@ if (is_mac) {
     check_includes = false
     deps = [
       ":cap",
+      ":client_core",
+      ":host_runtime",
       ":plugin_context",
       ":plugin_host",
-      ":policy",
-      ":site",
+      ":v8_env",
       ":web0_plugin_example",
       "//base",
       "//base/test:run_all_unittests",
@@ -403,32 +469,20 @@ source_set("web0_client") {
     "client/browser_main_parts.h",
     "client/clipboard.cc",
     "client/clipboard.h",
-    "client/config.cc",
-    "client/config.h",
     "client/content_client.cc",
     "client/content_client.h",
     "client/content_main_delegate.cc",
     "client/content_main_delegate.h",
     "client/file_dialog.cc",
     "client/file_dialog.h",
-    "client/host/host_thread.cc",
-    "client/host/host_thread.h",
-    "client/host/module_loader.cc",
-    "client/host/module_loader.h",
     "client/host/prewarm.cc",
     "client/host/prewarm.h",
-    "client/host/runtime.cc",
-    "client/host/runtime.h",
     "client/host_service_ui.cc",
     "client/host_service_ui.h",
-    "client/lifecycle.cc",
-    "client/lifecycle.h",
     "client/permission.cc",
     "client/permission.h",
     "client/plugin_platform.cc",
     "client/plugin_platform.h",
-    "client/policy.cc",
-    "client/policy.h",
     "client/profile.cc",
     "client/profile.h",
     "client/renderer/plugin_frame_observer.cc",
@@ -437,8 +491,6 @@ source_set("web0_client") {
     "client/renderer_client.h",
     "client/security.cc",
     "client/security.h",
-    "client/site.cc",
-    "client/site.h",
     "client/site_loader.cc",
     "client/site_loader.h",
     "client/window.cc",
@@ -456,6 +508,7 @@ source_set("web0_client") {
   # public because `plugin_context.h` includes the one, and the client's own
   # sources include the other.
   public_deps = [
+    ":client_core",
     ":plugin_context",
     ":plugin_host",
     ":web0_core",
@@ -483,9 +536,8 @@ source_set("web0_client") {
 
   deps = [
     ":cap",
+    ":host_runtime",
     ":loader_support",
-    ":policy",
-    ":site",
     ":web0_buildflags",
     "//base:compiler_specific",
     "//content/browser",

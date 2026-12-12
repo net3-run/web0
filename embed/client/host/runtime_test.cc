@@ -20,18 +20,15 @@
 #include "base/path_service.h"
 #include "base/run_loop.h"
 #include "base/test/task_environment.h"
-#include "gin/array_buffer.h"
-#include "gin/public/isolate_holder.h"
-#include "gin/v8_initializer.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/url_util.h"
-#include "v8/include/v8-initialization.h"
 #include "web0/client/app_url.h"
 #include "web0/client/config.h"
 #include "web0/client/host/host_services.h"
 #include "web0/client/host/runtime.h"
 #include "web0/client/plugin_platform.h"
 #include "web0/client/site.h"
+#include "web0/client/test/v8_env.h"
 #include "web0/plugin/cap.h"
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_host.h"
@@ -88,11 +85,18 @@ class RuntimeTest : public testing::Test {
     url::AddStandardScheme(
         "app", url::SCHEME_WITH_HOST_PORT_AND_USER_INFORMATION);
     // The test binary has no browser to initialize V8: the fixture does it
-    // once, as the renderer of the client does before the host starts.
-    v8::V8::SetFlagsFromString("--no-freeze-flags-after-init");
-    gin::V8Initializer::LoadV8Snapshot();
-    gin::IsolateHolder::Initialize(gin::IsolateHolder::kNonStrictMode,
-                                   gin::ArrayBufferAllocator::SharedInstance());
+    // once, as the renderer of the client does before the host starts. The
+    // runtime makes the isolate of the script itself, so the fixture only
+    // starts the platform of gin and leaves the flags open (1709).
+    V8Env::Options options;
+    options.freeze_flags = false;
+    options.gin = true;
+    v8_env_ = new V8Env(options);
+  }
+
+  static void TearDownTestSuite() {
+    delete v8_env_;
+    v8_env_ = nullptr;
   }
 
  protected:
@@ -195,7 +199,10 @@ class RuntimeTest : public testing::Test {
   base::test::TaskEnvironment env_{
       base::test::TaskEnvironment::MainThreadType::IO};
   base::ScopedTempDir dir_;
+  static V8Env* v8_env_;
 };
+
+V8Env* RuntimeTest::v8_env_ = nullptr;
 
 TEST_F(RuntimeTest, PluginModuleBindsTheFunctionsOfThePlugin) {
   const int contexts_before = PluginHost::ContextCount();

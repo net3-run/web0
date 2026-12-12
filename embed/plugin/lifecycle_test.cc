@@ -6,23 +6,14 @@
 #include <utility>
 #include <vector>
 
-#include "base/test/test_simple_task_runner.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "web0/client/lifecycle.h"
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/id.h"
+#include "web0/plugin/test_support.h"
 
 namespace web0 {
 namespace {
-
-// A sink for the tests: the runner only holds the deliveries that the tests
-// do not make; the asks and the subscriptions answer without a delivery.
-AppEventSink TestSink() {
-  AppEventSink sink;
-  sink.runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
-  sink.alive = std::make_shared<std::atomic<bool>>(true);
-  return sink;
-}
 
 TEST(Id, TheKindOfAWordNamesItsTable) {
   const IdKind kind_li[] = {IdKind::kCall,   IdKind::kSubscription,
