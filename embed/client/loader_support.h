@@ -83,8 +83,9 @@ class MemoryLoader : public network::mojom::URLLoader {
 
   // Sends a response of `status` and `mime`, and `len` bytes of `bytes` from
   // `offset` on, plus `extra_headers`; a `head` answer sends the headers and
-  // the length of the body alone. The completion follows the response: the
-  // producer writes into the pipe as the client reads it.
+  // the length of the body alone, behind a pipe that is empty and closed. A
+  // small body is in the pipe before the call returns; a larger one is
+  // written as the client reads it.
   void SendBytes(int status,
                  std::string_view mime,
                  std::string_view extra_headers,

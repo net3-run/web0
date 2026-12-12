@@ -51,6 +51,10 @@ std::string HeadersOf(int status, std::string_view mime, size_t len) {
 
 namespace {
 
+// A body of at most this many bytes goes into the pipe in one write before the
+// answer returns: the pipe takes it whole, and no producer outlives the call.
+constexpr uint32_t kSmallBodyMax = 64 * 1024;
+
 // The response whose headers are `headers`, with `len` the body a GET brings.
 network::mojom::URLResponseHeadPtr ResponseOf(
     scoped_refptr<net::HttpResponseHeaders> headers,
@@ -142,30 +146,44 @@ void MemoryLoader::SendBytes(int status,
     Fail(net::ERR_FAILED);
     return;
   }
+  // The body of a HEAD is nothing, and one of at most kSmallBodyMax bytes fits
+  // the pipe whole: neither needs a producer, and what there is is in the pipe
+  // before the answer returns. A larger body is written as the client reads
+  // it.
+  const size_t body = head ? 0 : len;
+  const bool small = body <= kSmallBodyMax;
   mojo::ScopedDataPipeProducerHandle producer;
   mojo::ScopedDataPipeConsumerHandle consumer;
-  if (mojo::CreateDataPipe(/*capacity_num_bytes=*/0u, producer, consumer) !=
-      MOJO_RESULT_OK) {
+  if (mojo::CreateDataPipe(small ? static_cast<uint32_t>(body) : 0u, producer,
+                           consumer) != MOJO_RESULT_OK) {
     Fail(net::ERR_INSUFFICIENT_RESOURCES);
     return;
   }
-  if (head) {
-    // The answer of a HEAD is its headers, and the length of the body a GET
-    // would bring: the pipe is not written at all.
+  network::mojom::URLResponseHeadPtr response =
+      ResponseOf(std::move(headers), mime, len);
+  if (small) {
+    // The client gets the consumer first, then the body is in the pipe
+    // behind it, and the pipe is closed before this call returns. The client
+    // reads the end of the pipe as the end of the body: a HEAD, whose pipe is
+    // empty, has one to read like any other answer.
+    client_->OnReceiveResponse(std::move(response), std::move(consumer),
+                               std::nullopt);
+    if (!head) {
+      producer->WriteAllData(
+          static_cast<base::span<const uint8_t>>(*bytes).subspan(offset, len));
+    }
     producer.reset();
-  } else {
-    // The pipe is written as the client reads it: the thread that serves a
-    // page does not wait for it.
-    auto writer = std::make_unique<mojo::DataPipeProducer>(std::move(producer));
-    writer->Write(std::make_unique<BytesSource>(std::move(bytes), offset, len),
-                  base::DoNothingWithBoundArgs(std::move(writer)));
+    CompleteBytes(body);
+    return;
   }
-
-  client_->OnReceiveResponse(ResponseOf(std::move(headers), mime, len),
-                             std::move(consumer), std::nullopt);
-
-  // A HEAD brought nothing: the body it did not bring is counted as nothing.
-  CompleteBytes(head ? 0 : len);
+  // The pipe is written as the client reads it: the thread that serves a page
+  // does not wait for it.
+  auto writer = std::make_unique<mojo::DataPipeProducer>(std::move(producer));
+  writer->Write(std::make_unique<BytesSource>(std::move(bytes), offset, len),
+                base::DoNothingWithBoundArgs(std::move(writer)));
+  client_->OnReceiveResponse(std::move(response), std::move(consumer),
+                             std::nullopt);
+  CompleteBytes(len);
 }
 
 void MemoryLoader::SendFile(int status,
