@@ -2044,13 +2044,22 @@ TEST(PluginBuiltin, TheTableNamesTheModulesAndTheirExports) {
   EXPECT_EQ(on_host_msg->caller, kCallerMain);
   // The life cycle of 1604 lives in the module of the app, and `ready` of a
   // later round, is not an export of the window module: the startup script
-  // talks over the module of the host (1303).
+  // talks over the module of the host (1303). The `load` of a mobile build
+  // (1001) is no call of a window either.
   for (const char* name : {"ready", "keepAlive", "exit", "load"}) {
     EXPECT_EQ(ExportOf(*window, name), nullptr) << name;
   }
-  for (const char* name : {"ready", "load", "send", "onHostMsg"}) {
+  for (const char* name : {"ready", "send", "onHostMsg"}) {
     EXPECT_EQ(ExportOf(*app, name), nullptr) << name;
   }
+  // The `load` of a mobile build (1001): the startup script names the page of
+  // the one view, needs no capability of a window, and a desktop build has
+  // windows instead.
+  const BuiltinExport* load = ExportOf(*app, "load");
+  ASSERT_NE(load, nullptr);
+  EXPECT_EQ(load->cap, 0u);
+  EXPECT_EQ(load->caller, kCallerMain);
+  EXPECT_EQ(load->platform, static_cast<uint32_t>(BuiltinPlatform::kMobile));
   // The primitives of 1303 are here, with the capabilities they ask for.
   EXPECT_EQ(ExportOf(*window, "title")->cap, kCapWinRead);
   EXPECT_EQ(ExportOf(*window, "set")->cap, kCapWinWrite);
@@ -2325,6 +2334,48 @@ TEST(PluginBuiltin, AMobileBuildHasNoWindow) {
   ASSERT_NE(app, nullptr);
   EXPECT_FALSE(BuiltinSource(*app, kCallerPage, 0, BuiltinPlatform::kMobile)
                    .empty());
+}
+
+TEST(PluginBuiltin, ALoadIsTheMobileStartupScriptsAlone) {
+  // One table serves both platforms; the platform of an export, never a
+  // separate table, is what keeps `load` out of the desktop build (1001).
+  const BuiltinModule* app = FindBuiltin("app", BuiltinPlatform::kMobile);
+  ASSERT_NE(app, nullptr);
+  EXPECT_EQ(FindBuiltin("app", BuiltinPlatform::kDesktop), app);
+
+  // The startup script of a mobile build sees `load`: the one view has no
+  // `open` of a window to name its page.
+  const std::vector<const BuiltinExport*> mobile_main =
+      CropBuiltin(*app, kCallerMain, 0, BuiltinPlatform::kMobile);
+  EXPECT_TRUE(HasExport(mobile_main, "load"));
+  const std::string mobile_source =
+      BuiltinSource(*app, kCallerMain, 0, BuiltinPlatform::kMobile);
+  EXPECT_NE(mobile_source.find("export const load = __web0_m.load;"),
+            std::string::npos);
+  // A page and a worker never see the name, and neither does their source.
+  EXPECT_FALSE(HasExport(
+      CropBuiltin(*app, kCallerPage, 0, BuiltinPlatform::kMobile), "load"));
+  EXPECT_FALSE(HasExport(
+      CropBuiltin(*app, kCallerWorker, 0, BuiltinPlatform::kMobile), "load"));
+  EXPECT_EQ(BuiltinSource(*app, kCallerPage, 0, BuiltinPlatform::kMobile)
+                .find("export const load ="),
+            std::string::npos);
+  EXPECT_EQ(BuiltinSource(*app, kCallerWorker, 0, BuiltinPlatform::kMobile)
+                .find("export const load ="),
+            std::string::npos);
+
+  // A desktop build has windows and no `load`, whatever the grant: the name
+  // is not in the crop of the startup script, and no source exports it.
+  const BuiltinModule* desktop = FindBuiltin("app", BuiltinPlatform::kDesktop);
+  ASSERT_NE(desktop, nullptr);
+  EXPECT_FALSE(HasExport(
+      CropBuiltin(*desktop, kCallerMain, kCapWinRead | kCapWinWrite,
+                  BuiltinPlatform::kDesktop),
+      "load"));
+  EXPECT_EQ(BuiltinSource(*desktop, kCallerMain, kCapWinRead,
+                          BuiltinPlatform::kDesktop)
+                .find("export const load ="),
+            std::string::npos);
 }
 
 TEST(PluginBuiltin, AGrantIsMissingUntilTheUiPublishesIt) {

@@ -33,12 +33,17 @@ inline constexpr uint32_t kCallerMain = 1u << 0;
 inline constexpr uint32_t kCallerPage = 1u << 1;
 inline constexpr uint32_t kCallerWorker = 1u << 2;
 
-// The platforms a module is served on. `window` is a desktop module: a mobile
-// build has no windows of the client.
+// The platforms a module or an export is served on. `window` is a desktop
+// module: a mobile build has no windows of the client.
 enum class BuiltinPlatform : uint32_t {
   kDesktop = 1u << 0,
   kMobile = 1u << 1,
 };
+
+// Both platforms: the bits of a table entry served everywhere its module is.
+inline constexpr uint32_t kBuiltinPlatformAll =
+    static_cast<uint32_t>(BuiltinPlatform::kDesktop) |
+    static_cast<uint32_t>(BuiltinPlatform::kMobile);
 
 // The platform of this build.
 BuiltinPlatform BuiltinPlatformOfBuild();
@@ -63,11 +68,15 @@ enum class BuiltinModuleId : uint32_t {
 };
 
 // One export of a builtin module: the name a page imports, the capability it
-// needs (0 for a constant that needs none), and the contexts that see it.
+// needs (0 for a constant that needs none), the contexts that see it, and the
+// platforms it is served on, within the ones of its module. A module of both
+// platforms keeps a name of one of them, as `load` of `web0:app` is kept to
+// the mobile build (1001).
 struct BuiltinExport {
   std::string_view name;
   uint32_t cap = 0;
   uint32_t caller = kCallerMain;
+  uint32_t platform = kBuiltinPlatformAll;
 };
 
 // A constant of `web0:window` (1303): the name a caller imports, and the
@@ -109,8 +118,9 @@ std::string BuiltinNameOfUrl(std::string_view url);
 bool IsBuiltinAvailable(const BuiltinModule& module, BuiltinPlatform platform);
 
 // The exports of `module` a caller of `caller` sees with `grant`, in the order
-// of the table. A capability the grant does not hold hides the name; a name of
-// no capability is always there.
+// of the table. A capability the grant does not hold hides the name, and an
+// export kept to another platform is hidden the same way; a name of no
+// capability is always there.
 std::vector<const BuiltinExport*> CropBuiltin(const BuiltinModule& module,
                                               uint32_t caller,
                                               uint32_t grant,

@@ -127,15 +127,16 @@ constexpr BuiltinExport kAppExportLi[] = {
     // the policy.
     {"loadPlugin", 0, kCallerMain},
     {"allow", 0, kCallerMain},
+    // The one view of a mobile build (1001): the startup script names the page
+    // it loads, since a mobile build has no `web0:window` to open one. A
+    // desktop build has windows and never serves the name.
+    {"load", 0, kCallerMain, static_cast<uint32_t>(BuiltinPlatform::kMobile)},
 };
 
 constexpr BuiltinModule kBuiltinModuleLi[] = {
     {"window", BuiltinModuleId::kWindow,
      static_cast<uint32_t>(BuiltinPlatform::kDesktop), kWindowExportLi},
-    {"app", BuiltinModuleId::kApp,
-     static_cast<uint32_t>(BuiltinPlatform::kDesktop) |
-         static_cast<uint32_t>(BuiltinPlatform::kMobile),
-     kAppExportLi},
+    {"app", BuiltinModuleId::kApp, kBuiltinPlatformAll, kAppExportLi},
 };
 
 // One grant, as the UI thread published it.
@@ -170,6 +171,11 @@ bool IsExportName(std::string_view name) {
          std::all_of(name.begin() + 1, name.end(), [&](char c) {
            return start(c) || (c >= '0' && c <= '9');
          });
+}
+
+// Whether the platform bits of a table entry include `platform`.
+bool ServesPlatform(uint32_t bits, BuiltinPlatform platform) {
+  return (bits & static_cast<uint32_t>(platform)) != 0;
 }
 
 }  // namespace
@@ -235,7 +241,7 @@ std::string BuiltinNameOfUrl(std::string_view url) {
 
 bool IsBuiltinAvailable(const BuiltinModule& module,
                         BuiltinPlatform platform) {
-  return (module.platform & static_cast<uint32_t>(platform)) != 0;
+  return ServesPlatform(module.platform, platform);
 }
 
 const BuiltinConstant* FindWindowConstant(std::string_view name) {
@@ -257,6 +263,9 @@ std::vector<const BuiltinExport*> CropBuiltin(const BuiltinModule& module,
   }
   export_li.reserve(module.export_li.size());
   for (const BuiltinExport& entry : module.export_li) {
+    if (!ServesPlatform(entry.platform, platform)) {
+      continue;
+    }
     if ((entry.caller & caller) == 0) {
       continue;
     }
