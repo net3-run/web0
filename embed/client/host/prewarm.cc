@@ -3,7 +3,9 @@
 #include <optional>
 #include <utility>
 
+#include "base/functional/bind.h"
 #include "base/logging.h"
+#include "base/task/bind_post_task.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "content/browser/site_instance_impl.h"
@@ -19,12 +21,8 @@ namespace web0::host {
 
 namespace {
 
-// The most the client waits for the renderer of the host to come up.
+// The most the client waits for the renderer of the host and its V8.
 constexpr base::TimeDelta kReadyTimeout = base::Seconds(10);
-// The pause between two looks for V8 in the renderer, and how many looks
-// there are.
-constexpr base::TimeDelta kWaitStep = base::Milliseconds(5);
-constexpr int kWaitCount = 1000;
 
 }  // namespace
 
@@ -35,6 +33,13 @@ Prewarm::Prewarm(content::BrowserContext* context, ReadyCallback on_ready)
   deadline_.Start(
       FROM_HERE, kReadyTimeout,
       base::BindOnce(&Prewarm::OnDeadline, weak_factory_.GetWeakPtr()));
+  // V8 is initialized once in the process, on the renderer thread, and no
+  // isolate exists before that: `Initialize` tells this object there, and
+  // the answer comes home to this thread at once (2001). Set before the
+  // renderer that initializes V8 starts.
+  gin::IsolateHolder::SetInitializedCallback(base::BindPostTask(
+      base::SingleThreadTaskRunner::GetCurrentDefault(),
+      base::BindOnce(&Prewarm::OnV8Initialized, weak_factory_.GetWeakPtr())));
   // A URL of the site is all the process needs: the site itself is opened by
   // the config, and the host reads its files on its own thread.
   site_ = content::SiteInstance::CreateForURL(context, GURL(kAppUrl));
@@ -77,35 +82,11 @@ Prewarm::~Prewarm() {
 }
 
 void Prewarm::RenderProcessReady(content::RenderProcessHost* host) {
-  if (ready_ || waiting_for_v8_) {
-    return;
-  }
-  waiting_for_v8_ = true;
   LOG(INFO) << "web0: the render process of the host is ready";
-  WaitForV8();
 }
 
-void Prewarm::WaitForV8() {
-  if (!host_) {
-    return;
-  }
-  if (!gin::IsolateHolder::Initialized()) {
-    // V8 is initialized by the renderer thread within its first moments; a
-    // wait longer than this means it is not coming, and the owner has to
-    // know rather than keep a scriptless client alive.
-    if (++v8_wait_count_ > kWaitCount) {
-      failed_ = true;
-      deadline_.Stop();
-      LOG(ERROR) << "web0: V8 did not initialize in the renderer";
-      Notify();
-      return;
-    }
-    base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
-        FROM_HERE, base::BindOnce(&Prewarm::WaitForV8, weak_factory_.GetWeakPtr()),
-        kWaitStep);
-    return;
-  }
-  if (ready_) {
+void Prewarm::OnV8Initialized() {
+  if (ready_ || failed_) {
     return;
   }
   ready_ = true;

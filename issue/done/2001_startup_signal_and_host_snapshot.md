@@ -47,3 +47,17 @@
 - 未覆盖项：`patch/rule/v8InitHook.js` 要改 `engine/src/gin/isolate_holder.cc` 的 `IsolateHolder::Initialize`（`g_array_buffer_allocator` 赋值处），补丁必须登记 `patch/lib/ruleRegistry.js`。
 - 依赖：1808 未归档；1808 只拆 `runtime.cc`，不改变 `Runtime::Start` 与预热链，本卡可先做。
 - 结论：保留，A 类。
+
+### 实现记录（2026-12-13）
+
+第 1 项已落地，第 2 项判定不可行，第 3 项未动。
+
+- 唤醒：新增 `patch/rule/v8InitHook.js`，在 `gin::IsolateHolder::Initialize` 所有全局赋值之后跑一次性 `base::OnceClosure`；`Prewarm` 在渲染器进程启动前注册，闭包由 `base::BindPostTask` 回 UI 线程，0 ms 唤醒。`Prewarm::WaitForV8`、`PostDelayedTask(..., kWaitStep)`、`kWaitStep`、`kWaitCount` 与 `v8_wait_count_` 全部删除，10 s `deadline_` 留作唯一失败路径。补丁规则共 26 条，`bun patch.js --check` 全 applied。
+- 快照不可行的五条依据：
+  - `Runtime::Install` 里的 `v8::External::New(isolate_, this, ...)` 是每个 runtime 的地址；V8 序列化外部指针走 `Serializer::OutputExternalReference` / `EncodeExternalReference`，表里没有就 `OS::Abort("Unknown external reference")`，生成阶段即中止。
+  - 原生回调按索引进 `CreateParams::external_references`；gin 的这张表全进程一张，值来自 Blink 生成的 `V8ContextSnapshot::GetReferenceTable()`，web0 回调不在其中，`IsolateHolder` 也不能按 isolate 换表。
+  - 空上下文快照无收益：快照 isolate 上的 `v8::Context::New` 本就是 `Genesis` → `Snapshot::NewContextFromSnapshot(index 0)`，默认上下文已经从进程快照反序列化。
+  - `web0:app` / `web0:window` 由 `PluginContext::BindBuiltin` 按调用方授权与 `v8::External` 现建，不是可入快照的骨架模板。
+  - 净收益 ≤0：warm 下“V8 已初始化 → `host:` 首行”只有 1.2–1.3 ms，自带 blob 还要多做一次整份反序列化。
+- 实测（spawn → 首行 `host:`，100 次，`--test` 一个只打一行的入口）：改前 P50 87.39 / P95 90.50 / P99 91.39 / max 91.62 ms，改后 88.47 / 90.57 / 91.22 / 94.78 ms；“V8 初始化 → 首行”P50 1.26 → 1.29 ms。warm 无提升：200 次启动里 `render process ready` 与 `V8 initialized` 每对相差 ≤0.01 ms，5 ms 轮询本来就没生效；改动消除的是冷启动尾部 0–10 ms（冷启动样本 ready 168.6 → V8 179.3 → host 190.3 ms）。
+- 剩余：主脚本快照按上述依据不做；要压 host 冷启动，现实候选是模块 code cache（可离线生成，不动 External 与引用表）。第 3 项（预热期并行预读 `main.js` 与站点元信息）未做。
