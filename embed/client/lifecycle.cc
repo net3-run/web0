@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "base/no_destructor.h"
+#include "web0/plugin/id.h"
 
 namespace web0 {
 
@@ -59,12 +60,16 @@ uint64_t AppEvents::Subscribe(uint32_t kind_mask, const AppEventCallback& cb) {
       kind_mask == 0 || (kind_mask & ~kAppEventAll) != 0) {
     return 0;
   }
-  const uint64_t id = next_id_++;
+  const uint64_t id = AllocId(IdKind::kAppEvent);
   hub_.Add(id, Subscription{kind_mask, cb});
   return id;
 }
 
 void AppEvents::Unsubscribe(uint64_t subscription) {
+  // An id of another table names no subscription of this hub (1707).
+  if (IdKindOf(subscription) != IdKind::kAppEvent) {
+    return;
+  }
   AppEventCallback cb;
   {
     base::AutoLock lock(lock_);
@@ -157,7 +162,7 @@ void AppEvents::DeliverTask(uint64_t subscription,
 
 uint64_t AppEvents::OpenAsk() {
   base::AutoLock lock(lock_);
-  const uint64_t id = next_id_++;
+  const uint64_t id = AllocId(IdKind::kAsk);
   ask_.Open(id);
   return id;
 }

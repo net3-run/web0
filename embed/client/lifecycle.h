@@ -111,14 +111,10 @@ using AppEventSink = EventSink<AppEventCallback, AppEventPayload>;
 // the asks and holds the only sink. One lock guards the tables, as the
 // window events of 1302 have theirs.
 //
-// Two id spaces keep `off` unambiguous: this hub gives every subscription and
-// every ask an id at or above kAppIdBase, and HostService gives its calls, its
-// subscriptions and its message subscriptions ids below it. A word of the one
-// space never names a live entry of the other, so `app.off(id)` of
-// `web0:app` is a no-op on a window subscription and `off` of `web0:window` is
-// a no-op on an app subscription.
-inline constexpr uint64_t kAppIdBase = uint64_t{1} << 52;
-
+// The ids of this hub and of HostService come from the one allocator of the
+// process (id.h, 1707): the kind of an id says which table it names, so
+// `app.off(id)` of `web0:app` is a no-op on a window subscription and `off` of
+// `web0:window` is a no-op on an app subscription.
 class AppEvents {
  public:
   static AppEvents& Get();
@@ -190,10 +186,6 @@ class AppEvents {
   AppEventSink sink_;
   EventHub<AppEventPayload, Subscription> hub_;
   AskTable ask_;
-  // One counter of the id space that starts at kAppIdBase: a word a script
-  // holds names one thing of this hub for as long as the process lives, and
-  // no word of HostService.
-  uint64_t next_id_ = kAppIdBase;
 };
 
 }  // namespace web0

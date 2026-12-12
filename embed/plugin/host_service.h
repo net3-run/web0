@@ -232,12 +232,6 @@ class HostService {
   // tests: zero once the client is gone.
   size_t SendCount() const;
 
-  // One id of the process, from the same space the calls and the
-  // subscriptions draw theirs from. The ids of a message subscription of a
-  // page share it, so one `off` answers a window subscription and a message
-  // subscription alike (1303).
-  static uint64_t AllocId();
-
   // The one service of the process. Public only so that the holder of the
   // singleton may make it.
   HostService();

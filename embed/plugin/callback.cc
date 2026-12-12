@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <map>
 #include <utility>
 
 #include "base/check.h"
@@ -10,23 +9,12 @@
 #include "base/location.h"
 #include "base/no_destructor.h"
 #include "v8/include/v8-isolate.h"
-#include "web0/plugin/process_id.h"
+#include "web0/plugin/id.h"
+#include "web0/plugin/wake_table.h"
 
 namespace web0 {
 
 namespace {
-
-// The channels of the process, by id: a call names one entry from any thread,
-// so the lookup is a call under one lock.
-struct ChannelRegistry {
-  base::Lock lock;
-  std::map<uint64_t, ChannelEntryRef> entry_li;
-};
-
-ChannelRegistry& Channels() {
-  static base::NoDestructor<ChannelRegistry> registry;
-  return *registry;
-}
 
 // The channels the close of a context resets, by the flag of that context: a
 // channel that let its function go keeps it until the close, the one thread
@@ -40,19 +28,6 @@ struct RetiredChannelLi {
 RetiredChannelLi& RetiredChannels() {
   static base::NoDestructor<RetiredChannelLi> retired;
   return *retired;
-}
-
-// Takes the entry of `id` out of the registry.
-ChannelEntryRef TakeChannel(uint64_t id) {
-  ChannelRegistry& registry = Channels();
-  base::AutoLock lock(registry.lock);
-  const auto at = registry.entry_li.find(id);
-  if (at == registry.entry_li.end()) {
-    return ChannelEntryRef();
-  }
-  ChannelEntryRef entry = std::move(at->second);
-  registry.entry_li.erase(at);
-  return entry;
 }
 
 // Cancels the calls of a channel that wait for their runner, each with exactly
@@ -205,18 +180,14 @@ uint64_t ChannelTable::Add(v8::Global<v8::Function> fn,
     return 0;
   }
   ChannelEntryRef entry = base::MakeRefCounted<ChannelEntry>();
-  entry->id = NextProcessId();
+  entry->id = AllocId(IdKind::kChannel);
   entry->runner = std::move(runner);
   entry->alive = alive_;
   entry->fn = std::move(fn);
   entry->run = run_;
   const uint64_t id = entry->id;
-  {
-    ChannelRegistry& registry = Channels();
-    base::AutoLock lock(registry.lock);
-    // The ids only grow and are never reused, so the entry takes.
-    registry.entry_li.emplace(id, entry);
-  }
+  // The ids only grow and are never reused, so the entry takes.
+  WakeTable<ChannelEntryRef>::Get().Register(id, entry);
   id_li_.push_back(id);
   return id;
 }
@@ -226,8 +197,8 @@ void ChannelTable::Close(v8::Isolate* isolate) {
   std::vector<uint64_t> id_li;
   id_li.swap(id_li_);
   for (const uint64_t id : id_li) {
-    ChannelEntryRef entry = TakeChannel(id);
-    if (!entry) {
+    ChannelEntryRef entry;
+    if (!WakeTable<ChannelEntryRef>::Get().Take(id, &entry)) {
       continue;
     }
     {
@@ -263,14 +234,8 @@ web0_pl_status_t PostChannel(uint64_t id,
                              const web0_pl_channel_desc_t& desc,
                              const web0_pl_waker_t& waker) {
   ChannelEntryRef entry;
-  {
-    ChannelRegistry& registry = Channels();
-    base::AutoLock lock(registry.lock);
-    const auto at = registry.entry_li.find(id);
-    if (at == registry.entry_li.end()) {
-      return WEB0_PL_ERR_CLOSED;
-    }
-    entry = at->second;
+  if (!WakeTable<ChannelEntryRef>::Get().Find(id, &entry)) {
+    return WEB0_PL_ERR_CLOSED;
   }
   const std::shared_ptr<std::atomic<bool>> alive = entry->alive;
   if (!alive || !alive->load(std::memory_order_acquire)) {
@@ -306,8 +271,8 @@ web0_pl_status_t PostChannel(uint64_t id,
 }
 
 bool DropChannel(uint64_t id) {
-  ChannelEntryRef entry = TakeChannel(id);
-  if (!entry) {
+  ChannelEntryRef entry;
+  if (!WakeTable<ChannelEntryRef>::Get().Take(id, &entry)) {
     return false;
   }
   {

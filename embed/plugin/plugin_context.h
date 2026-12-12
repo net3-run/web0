@@ -1,6 +1,7 @@
 #ifndef WEB0_PLUGIN_PLUGIN_CONTEXT_H_
 #define WEB0_PLUGIN_PLUGIN_CONTEXT_H_
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <set>
@@ -25,6 +26,7 @@
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/buffer.h"
 #include "web0/plugin/handle.h"
+#include "web0/plugin/wake_table.h"
 
 // The env a plugin gets on the thread of one JS context. 0303 adds the host
 // calls to it; here it is the identity of the context.
@@ -39,7 +41,18 @@ struct PluginFunction;
 class PluginContext;
 struct BuiltinEvent;
 struct BuiltinMsg;
-struct BuiltinWake;
+
+// The wake of the builtin calls of a context (1603): where a wake posts the
+// drain, and the flag that says the context is still there. It is one entry of
+// the process-wide wake table, by the id of the context.
+struct ContextWake {
+  PluginContext* context = nullptr;
+  std::weak_ptr<std::atomic<bool>> alive;
+  scoped_refptr<base::SequencedTaskRunner> runner;
+  std::atomic<bool> posted{false};
+};
+
+using ContextWakeRef = std::shared_ptr<ContextWake>;
 
 // The embedder data slot and tag of the plugin side of a JS context, away from
 // the debugger's 0 and the runtime's 1 and 2 (1601). The tag tells a pointer of
@@ -286,7 +299,7 @@ class PluginContext {
   // The waker of a builtin call: an id of the process, and one drain on the
   // sequence of the context.
   static void WakeBuiltin(uint64_t id);
-  static void DrainBuiltinTask(std::shared_ptr<BuiltinWake> wake);
+  static void DrainBuiltinTask(ContextWakeRef wake);
   static void BuiltinCall(const v8::FunctionCallbackInfo<v8::Value>& info);
   // One event of a builtin subscription: the callback of the page, entered on
   // the thread of its context.

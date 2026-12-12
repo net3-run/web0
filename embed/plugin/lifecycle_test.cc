@@ -10,6 +10,7 @@
 #include "testing/gtest/include/gtest/gtest.h"
 #include "web0/client/lifecycle.h"
 #include "web0/plugin/host_service.h"
+#include "web0/plugin/id.h"
 
 namespace web0 {
 namespace {
@@ -21,6 +22,24 @@ AppEventSink TestSink() {
   sink.runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
   sink.alive = std::make_shared<std::atomic<bool>>(true);
   return sink;
+}
+
+TEST(Id, TheKindOfAWordNamesItsTable) {
+  const IdKind kind_li[] = {IdKind::kCall,   IdKind::kSubscription,
+                            IdKind::kMessage, IdKind::kWaker,
+                            IdKind::kChannel, IdKind::kAppEvent,
+                            IdKind::kAsk};
+  uint64_t last = 0;
+  for (IdKind kind : kind_li) {
+    const uint64_t id = AllocId(kind);
+    // One counter: a word never names two entries, and a script gets the
+    // counter back as it held it (1707).
+    EXPECT_NE(id, 0u);
+    EXPECT_NE(id, last);
+    EXPECT_EQ(IdKindOf(id), kind);
+    EXPECT_EQ(IdOf(kind, IdNumber(id)), id);
+    last = id;
+  }
 }
 
 TEST(Lifecycle, KeepAliveCountsEachSourceOnce) {
@@ -187,7 +206,7 @@ TEST(Lifecycle, HubIdsNeverRepeat) {
   events.Reset();
 }
 
-TEST(Lifecycle, TheIdSpacesDoNotMeet) {
+TEST(Lifecycle, TheKindsOfIdsDoNotMeet) {
   AppEvents& events = AppEvents::Get();
   events.Reset();
   events.SetSink(TestSink());
@@ -198,15 +217,14 @@ TEST(Lifecycle, TheIdSpacesDoNotMeet) {
   callback.drop = [](void* data) { ++*static_cast<int*>(data); };
   const uint64_t subscription = events.Subscribe(kAppEventAll, callback);
   const uint64_t ask = events.OpenAsk();
-  // The hub holds the high bit: the calls, the subscriptions and the message
-  // subscriptions of HostService stay below it (lifecycle.h).
-  EXPECT_GE(subscription, kAppIdBase);
-  EXPECT_GE(ask, kAppIdBase);
-  const uint64_t host_id = HostService::AllocId();
-  EXPECT_LT(host_id, kAppIdBase);
-  // A word of the other space names nothing here: the `off` of a window
-  // cannot end an app subscription. The other direction is a no-op too: a
-  // window `off` with an app id names no call, no subscription and no message.
+  // The kind of the word is the table it names (1707): the subscriptions of the
+  // hub and its asks are two kinds, and the words of HostService another.
+  EXPECT_EQ(IdKindOf(subscription), IdKind::kAppEvent);
+  EXPECT_EQ(IdKindOf(ask), IdKind::kAsk);
+  const uint64_t host_id = AllocId(IdKind::kCall);
+  // A word of another kind names nothing here: the `off` of a window cannot
+  // end an app subscription. The other direction is a no-op too: a window
+  // `off` with an app id names no call, no subscription and no message.
   events.Unsubscribe(host_id);
   HostService::Get().Unsubscribe(0, subscription);
   EXPECT_TRUE(events.HasSubscriber(AppEventKind::kBeforeQuit));

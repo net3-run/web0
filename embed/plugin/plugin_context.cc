@@ -4,7 +4,6 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -15,8 +14,6 @@
 #include "base/location.h"
 #include "base/logging.h"
 #include "base/notreached.h"
-#include "base/no_destructor.h"
-#include "base/synchronization/lock.h"
 #include "base/task/sequenced_task_runner.h"
 #include "v8/include/v8-container.h"
 #include "v8/include/v8-exception.h"
@@ -32,6 +29,7 @@
 #include "web0/plugin/event_kind.h"
 #include "web0/plugin/grant_table.h"
 #include "web0/plugin/host_channel.h"
+#include "web0/plugin/id.h"
 #include "web0/plugin/plugin_env.h"
 #include "web0/plugin/plugin_host.h"
 #include "web0/plugin/status.h"
@@ -82,15 +80,6 @@ struct BuiltinMsg {
   v8::Global<v8::Function> fn;
 };
 
-// The waker of the builtin calls of a context: where a wake posts the drain,
-// and the flag that says the context is still there.
-struct BuiltinWake {
-  PluginContext* context = nullptr;
-  std::weak_ptr<std::atomic<bool>> alive;
-  scoped_refptr<base::SequencedTaskRunner> runner;
-  std::atomic<bool> posted{false};
-};
-
 namespace {
 
 // Gives the exception a catch of a builtin call holds back to the page when
@@ -110,32 +99,22 @@ struct RethrowOnExit {
   v8::TryCatch& try_catch;
 };
 
-base::Lock& WakeLock() {
-  static base::NoDestructor<base::Lock> lock;
-  return *lock;
-}
-
-std::map<uint64_t, std::shared_ptr<BuiltinWake>>& WakeLi() {
-  static base::NoDestructor<std::map<uint64_t, std::shared_ptr<BuiltinWake>>>
-      wake_li;
-  return *wake_li;
-}
-
 void RegisterBuiltinWake(uint64_t id,
                          PluginContext* context,
                          std::shared_ptr<std::atomic<bool>> alive,
                          scoped_refptr<base::SequencedTaskRunner> runner) {
-  auto wake = std::make_shared<BuiltinWake>();
+  auto wake = std::make_shared<ContextWake>();
   wake->context = context;
   wake->alive = std::move(alive);
   wake->runner = std::move(runner);
-  base::AutoLock lock(WakeLock());
-  WakeLi().insert_or_assign(id, std::move(wake));
+  WakeTable<ContextWakeRef>::Get().Register(id, std::move(wake));
 }
 
 void UnregisterBuiltinWake(uint64_t id) {
-  base::AutoLock lock(WakeLock());
-  WakeLi().erase(id);
+  // A drain already posted holds its own reference to the entry, and meets a
+  // context that closed.
+  ContextWakeRef wake;
+  WakeTable<ContextWakeRef>::Get().Take(id, &wake);
 }
 
 // The bits of the caller kinds of the builtin table (1603).
@@ -385,10 +364,10 @@ v8::Local<v8::Object> BuiltinRectValue(v8::Isolate* isolate,
 // its subscription names an ask the service has decided already, which hears
 // nothing. The pages and the startup script share it (1303).
 void BuiltinPreventClose(const v8::FunctionCallbackInfo<v8::Value>& info) {
-  const uint64_t request = reinterpret_cast<uint64_t>(
+  const uint64_t number = reinterpret_cast<uint64_t>(
       info.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
-  if (request != 0) {
-    HostService::Get().PreventClose(request);
+  if (number != 0) {
+    HostService::Get().PreventClose(IdOf(IdKind::kAsk, number));
   }
 }
 
@@ -492,7 +471,7 @@ int BuiltinEventArgs(v8::Isolate* isolate,
   if (!v8::Function::New(
            context, &BuiltinPreventClose,
            v8::External::New(isolate,
-                             reinterpret_cast<void*>(event.request),
+                             reinterpret_cast<void*>(IdNumber(event.request)),
                              v8::kExternalPointerTypeTagDefault))
            .ToLocal(&prevent)) {
     return 1;
@@ -1203,30 +1182,23 @@ void PluginContext::DrainBuiltinCalls() {
 
 // static
 void PluginContext::WakeBuiltin(uint64_t id) {
-  std::shared_ptr<BuiltinWake> wake;
-  {
-    base::AutoLock lock(WakeLock());
-    const auto at = WakeLi().find(id);
-    if (at == WakeLi().end()) {
+  WakeTable<ContextWakeRef>::Get().Wake(id, [](ContextWakeRef& wake) {
+    const std::shared_ptr<std::atomic<bool>> alive = wake->alive.lock();
+    if (!alive || !alive->load(std::memory_order_acquire) || !wake->runner) {
       return;
     }
-    wake = at->second;
-  }
-  const std::shared_ptr<std::atomic<bool>> alive = wake->alive.lock();
-  if (!alive || !alive->load(std::memory_order_acquire) || !wake->runner) {
-    return;
-  }
-  // One drain per wake: a hundred completions of the turn are one task.
-  if (wake->posted.exchange(true, std::memory_order_acq_rel)) {
-    return;
-  }
-  wake->runner->PostTask(FROM_HERE,
-                         base::BindOnce(&PluginContext::DrainBuiltinTask,
-                                        std::move(wake)));
+    // One drain per wake: a hundred completions of the turn are one task.
+    if (wake->posted.exchange(true, std::memory_order_acq_rel)) {
+      return;
+    }
+    wake->runner->PostTask(FROM_HERE,
+                           base::BindOnce(&PluginContext::DrainBuiltinTask,
+                                          wake));
+  });
 }
 
 // static
-void PluginContext::DrainBuiltinTask(std::shared_ptr<BuiltinWake> wake) {
+void PluginContext::DrainBuiltinTask(ContextWakeRef wake) {
   // The flag goes before the drain: a completion that lands under it posts
   // the next task, and the call it completed is not lost.
   wake->posted.store(false, std::memory_order_release);
@@ -1663,24 +1635,27 @@ void PluginContext::BuiltinCall(
     }
     self->builtin_event_li_.insert(event);
     info.GetReturnValue().Set(
-        v8::Number::New(isolate, static_cast<double>(subscription)));
+        v8::Number::New(isolate, static_cast<double>(IdNumber(subscription))));
     return;
   } else if (name == "off") {
-    // One `off` answers both kinds of subscription (1303): the ids of the
-    // messages and the ids of the events draw from one space, so the id
-    // names one of them and the other call is a no-op.
-    uint64_t id = 0;
-    if (info.Length() < 1 || !SafeSubscriptionId(isolate, info[0], &id)) {
+    // One `off` answers both kinds of subscription (1707): the word of a
+    // script carries the counter alone, and the kind of the table it names is
+    // the one this call gives it. A word of the events and one of the messages
+    // never meet, as one table never holds both.
+    uint64_t number = 0;
+    if (info.Length() < 1 || !SafeSubscriptionId(isolate, info[0], &number)) {
       return;
     }
+    const uint64_t message = IdOf(IdKind::kMessage, number);
     for (BuiltinMsg* sub : self->msg_sub_li_) {
-      if (sub->id == id) {
+      if (sub->id == message) {
         self->ForgetBuiltinMsg(sub);
         delete sub;
         return;
       }
     }
-    HostService::Get().Unsubscribe(self->record_->id, id);
+    HostService::Get().Unsubscribe(self->record_->id,
+                                   IdOf(IdKind::kSubscription, number));
     return;
   } else if (name == "onMsg") {
     // The subscription to the messages of the startup script (1303). It
@@ -1696,12 +1671,12 @@ void PluginContext::BuiltinCall(
     auto* sub = new BuiltinMsg();
     sub->self = self;
     sub->alive = self->record_->sink.alive;
-    sub->id = HostService::AllocId();
+    sub->id = AllocId(IdKind::kMessage);
     sub->channel_li = std::move(channel_li);
     sub->fn.Reset(isolate, info[1].As<v8::Function>());
     self->msg_sub_li_.insert(sub);
     info.GetReturnValue().Set(
-        v8::Number::New(isolate, static_cast<double>(sub->id)));
+        v8::Number::New(isolate, static_cast<double>(IdNumber(sub->id))));
     return;
   } else if (name == "send") {
     // `send(win, channel, data)` of the startup script: one message to the
@@ -1771,12 +1746,12 @@ void PluginContext::BuiltinCall(
     auto* sub = new BuiltinMsg();
     sub->self = self;
     sub->alive = self->record_->sink.alive;
-    sub->id = HostService::AllocId();
+    sub->id = AllocId(IdKind::kMessage);
     sub->channel_li = std::move(channel_li);
     sub->fn.Reset(isolate, info[1].As<v8::Function>());
     self->msg_sub_li_.insert(sub);
     info.GetReturnValue().Set(
-        v8::Number::New(isolate, static_cast<double>(sub->id)));
+        v8::Number::New(isolate, static_cast<double>(IdNumber(sub->id))));
     return;
   } else if (name == "postHost") {
     // One message to the startup script (1303). The value goes as the

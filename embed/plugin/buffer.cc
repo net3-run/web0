@@ -4,19 +4,7 @@
 #include <cstdint>
 #include <utility>
 
-#include "base/rand_util.h"
-#include "web0/plugin/handle.h"
-
 namespace web0 {
-
-namespace {
-
-// The generation of a token of a slot that comes back: never the same.
-uint64_t NewGeneration() {
-  return base::RandUint64() & kHandleGenerationMask;
-}
-
-}  // namespace
 
 BufferTable::BufferTable(v8::Isolate* isolate) : isolate_(isolate) {
   live_ = new web0_pl_buf_live;
@@ -26,77 +14,17 @@ BufferTable::~BufferTable() {
   Close();
 }
 
-template <typename T>
-BufferTable::Entry<T>* BufferTable::Find(Table<T>& table, uint64_t token) {
-  const size_t at = HandleSlotOf(token);
-  if (at == kNoHandleSlot || at >= table.entry_li.size()) {
-    return nullptr;
-  }
-  Entry<T>& entry = table.entry_li[at];
-  if (!entry.used || !HandleIs(token, table.entry_li.size(), at,
-                               entry.generation)) {
-    return nullptr;
-  }
-  return &entry;
-}
-
-template <typename T>
-const BufferTable::Entry<T>* BufferTable::Find(const Table<T>& table,
-                                               uint64_t token) {
-  const size_t at = HandleSlotOf(token);
-  if (at == kNoHandleSlot || at >= table.entry_li.size()) {
-    return nullptr;
-  }
-  const Entry<T>& entry = table.entry_li[at];
-  if (!entry.used || !HandleIs(token, table.entry_li.size(), at,
-                               entry.generation)) {
-    return nullptr;
-  }
-  return &entry;
-}
-
-template <typename T>
-size_t BufferTable::Acquire(Table<T>& table) {
-  if (!table.free_li.empty()) {
-    const size_t at = table.free_li.back();
-    table.free_li.pop_back();
-    // The generation of a slot that comes back is one no token names.
-    Entry<T>& entry = table.entry_li[at];
-    entry.generation = NextGeneration(entry.generation);
-    entry.used = true;
-    return at;
-  }
-  if (table.entry_li.size() > kMaxHandleSlot) {
-    return kNoHandleSlot;
-  }
-  table.entry_li.emplace_back();
-  Entry<T>& entry = table.entry_li.back();
-  entry.generation = NewGeneration();
-  entry.used = true;
-  return table.entry_li.size() - 1;
-}
-
-template <typename T>
-void BufferTable::Release(Table<T>& table, size_t at) {
-  Entry<T>& entry = table.entry_li[at];
-  entry.used = false;
-  entry.value = T();
-  entry.generation = NextGeneration(entry.generation);
-  table.free_li.push_back(at);
-}
-
 uint64_t BufferTable::AddPending(std::unique_ptr<v8::BackingStore> store,
                                  size_t len,
                                  uint8_t** data) {
   if (closed_ || !store || (len != 0 && !store->Data())) {
     return 0;
   }
-  const size_t at = Acquire(pending_);
-  if (at == kNoHandleSlot) {
+  const uint64_t token = pending_.Add(std::move(store));
+  if (token == 0) {
     return 0;
   }
-  Entry<std::unique_ptr<v8::BackingStore>>& entry = pending_.entry_li[at];
-  entry.value = std::move(store);
+  const size_t at = pending_.SlotOf(token);
   if (pending_len_li_.size() <= at) {
     pending_len_li_.resize(at + 1, 0);
   }
@@ -104,29 +32,26 @@ uint64_t BufferTable::AddPending(std::unique_ptr<v8::BackingStore> store,
   // The bytes of an empty allocation are null, and no empty slice points
   // anywhere.
   if (data) {
-    *data = len == 0 ? nullptr : static_cast<uint8_t*>(entry.value->Data());
+    *data = len == 0
+                ? nullptr
+                : static_cast<uint8_t*>(pending_.Get(token)->value->Data());
   }
-  return PackHandle(at, entry.generation);
+  return token;
 }
 
 bool BufferTable::PendingLen(uint64_t token, size_t* len) const {
-  const Entry<std::unique_ptr<v8::BackingStore>>* entry = Find(pending_, token);
-  const size_t at = HandleSlotOf(token);
-  if (!entry || !len || at >= pending_len_li_.size()) {
+  if (!pending_.Get(token) || !len) {
     return false;
   }
-  *len = pending_len_li_[at];
+  *len = pending_len_li_[pending_.SlotOf(token)];
   return true;
 }
 
 std::unique_ptr<v8::BackingStore> BufferTable::TakePending(uint64_t token) {
-  Entry<std::unique_ptr<v8::BackingStore>>* entry = Find(pending_, token);
-  if (!entry) {
+  std::unique_ptr<v8::BackingStore> store;
+  if (!pending_.Take(token, &store)) {
     return nullptr;
   }
-  const size_t at = HandleSlotOf(token);
-  std::unique_ptr<v8::BackingStore> store = std::move(entry->value);
-  Release(pending_, at);
   return store;
 }
 
@@ -139,23 +64,22 @@ web0_pl_buf_pin_t BufferTable::Pin(std::shared_ptr<v8::BackingStore> store) {
   if (closed_ || !store || IsExclusive(store.get())) {
     return 0;
   }
-  const size_t at = Acquire(pin_);
-  if (at == kNoHandleSlot) {
+  const void* pinned = store.get();
+  const web0_pl_buf_pin_t pin = pin_.Add(std::move(store));
+  if (pin == 0) {
     return 0;
   }
-  Entry<std::shared_ptr<v8::BackingStore>>& entry = pin_.entry_li[at];
-  entry.value = std::move(store);
-  AddPinStore(entry.value.get());
-  return PackHandle(at, entry.generation);
+  AddPinStore(pinned);
+  return pin;
 }
 
 void BufferTable::Unpin(web0_pl_buf_pin_t pin) {
-  Entry<std::shared_ptr<v8::BackingStore>>* entry = Find(pin_, pin);
+  const auto* entry = pin_.Get(pin);
   if (!entry) {
     return;
   }
   RemovePinStore(entry->value.get());
-  Release(pin_, HandleSlotOf(pin));
+  pin_.Release(pin);
 }
 
 bool BufferTable::Borrow(const void* store, bool exclusive) {
@@ -262,11 +186,9 @@ void BufferTable::Close() {
   }
   // The allocations that were not committed go with their stores; the pins let
   // their stores go, and a GC may free them once V8 has no buffer left.
-  pending_.entry_li.clear();
-  pending_.free_li.clear();
+  pending_.Clear();
   pending_len_li_.clear();
-  pin_.entry_li.clear();
-  pin_.free_li.clear();
+  pin_.Clear();
   borrow_li_.clear();
   pin_count_li_.clear();
 }

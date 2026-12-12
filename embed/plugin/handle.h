@@ -3,7 +3,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <string_view>
 #include <utility>
@@ -14,6 +13,7 @@
 #include "v8/include/v8-object.h"
 #include "v8/include/v8-persistent-handle.h"
 #include "web0/include/web0_plugin.h"
+#include "web0/plugin/slot_table.h"
 
 namespace web0 {
 
@@ -23,47 +23,10 @@ class PluginHandle;
 //
 //   | generation:44 | slot + 1:20 |
 //
-// A generation starts at a random value of the process, so a handle of another
-// context, or one of an entry that was reused, names no value: the chance of it
-// matching one that was issued is 2^-44.
-inline constexpr uint64_t kHandleSlotBits = 20;
-inline constexpr uint64_t kHandleSlotMask = (uint64_t{1} << kHandleSlotBits) - 1;
-inline constexpr uint64_t kHandleGenerationMask =
-    (uint64_t{1} << (64 - kHandleSlotBits)) - 1;
-// The greatest slot of a table, and the null of a slot of none.
-inline constexpr size_t kMaxHandleSlot =
-    static_cast<size_t>(kHandleSlotMask - 1);
-inline constexpr size_t kNoHandleSlot = static_cast<size_t>(-1);
-
-constexpr uint64_t PackHandle(size_t at, uint64_t generation) {
-  return ((generation & kHandleGenerationMask) << kHandleSlotBits) |
-         (static_cast<uint64_t>(at) + 1);
-}
-
-// The slot of a handle, [kNoHandleSlot] for 0.
-constexpr size_t HandleSlotOf(uint64_t handle) {
-  const uint64_t low = handle & kHandleSlotMask;
-  return low == 0 ? kNoHandleSlot : static_cast<size_t>(low - 1);
-}
-
-constexpr uint64_t HandleGeneration(uint64_t handle) {
-  return handle >> kHandleSlotBits;
-}
-
-// The generation of an entry after the one before it: never the same.
-constexpr uint64_t NextGeneration(uint64_t generation) {
-  return (generation + 1) & kHandleGenerationMask;
-}
-
-// Whether `handle` names the entry `at` of the table of `entries` with that
-// generation.
-constexpr bool HandleIs(uint64_t handle,
-                        size_t entries,
-                        size_t at,
-                        uint64_t generation) {
-  return at < entries && at <= kMaxHandleSlot &&
-         HandleSlotOf(handle) == at && HandleGeneration(handle) == generation;
-}
+// The layout is the one of the slot table (slot_table.h). A generation starts
+// at a random value of the process, so a handle of another context, or one of
+// an entry that was reused, names no value: the chance of it matching one that
+// was issued is 2^-44.
 
 // One slot of the table of a context: the value of a resource the plugin gave
 // to JS, or the closure of a JS function it made from one of its own. The
@@ -102,6 +65,20 @@ struct HandleSlot {
   // The wrapper object, weak once the plugin holds none of it.
   v8::Global<v8::Object> wrapper;
 };
+
+// The slots of the resources and the closures, and the words of the handles.
+// The table does not own a slot: a wrapper may outlive the context that made
+// it, and the second pass of its callback is the one that frees the slot.
+using HandleSlotTable = SlotTable<HandleSlot*, kTokenSlotBits>;
+
+constexpr uint64_t PackHandle(size_t at, uint64_t generation) {
+  return HandleSlotTable::Pack(at, generation);
+}
+
+// The generation of an entry after the one before it: never the same.
+constexpr uint64_t NextGeneration(uint64_t generation) {
+  return HandleSlotTable::NextGeneration(generation);
+}
 
 // The handles of one context: the slots of the resources and the closures, the
 // strong and the weak handles of values of JS, and the private slots of
@@ -218,9 +195,7 @@ class PluginHandle {
 
   // One value of JS the plugin keeps.
   struct GlobalSlot {
-    uint64_t generation = 0;
     bool weak = false;
-    bool used = false;
     // The value: the global of a strong handle goes with the context, a weak
     // one goes when V8 collects the value.
     v8::Global<v8::Value> value;
@@ -254,14 +229,13 @@ class PluginHandle {
   v8::ExternalMemoryAccounter memory_;
   // The callback of the methods of a resource type, as the context installs it.
   v8::FunctionCallback method_callback_ = nullptr;
-  // The slots of the context, by address, and the borrows of the call under
-  // way. A slot owns its memory: the callback of its wrapper takes it.
-  std::vector<HandleSlot*> slot_li_;
+  // The slots of the context by address, and the borrows of the call under
+  // way. The table keeps the address of every slot: a wrapper of V8 names one.
+  HandleSlotTable slot_li_;
   std::vector<CallBorrow> borrow_li_;
-  // The values the plugin keeps. The deque keeps the address of an entry, which
-  // a weak global of V8 holds.
-  std::deque<GlobalSlot> global_li_;
-  std::vector<size_t> free_li_;
+  // The values the plugin keeps, by the handle word: the generation of an entry
+  // that comes back is one no handle names.
+  SlotTable<GlobalSlot, kTokenSlotBits> global_li_;
   std::map<uint32_t, v8::Global<v8::Private>> private_li_;
   v8::Global<v8::ObjectTemplate> wrapper_template_;
   // The constructor of each resource type with methods, by the type it makes.

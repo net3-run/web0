@@ -520,12 +520,14 @@ TEST_F(Web0PluginV8Test, BorrowReentry) {
 TEST_F(Web0PluginV8Test, ChannelRoundTrip) {
   Bench bench(test_isolate());
   // The plugin keeps the function of the page over the channel of its
-  // context (0308).
-  ASSERT_GE(bench.RunInt(
-                "globalThis.answer = -1;"
-                " demo.listen((n) => { globalThis.answer = n * 2;"
-                "   demo.mark_thread(); return n + 1; })"),
-            1);
+  // context (0308). The id of the channel carries the kind of the entry in its
+  // high byte (1707), so it crosses to JS as a BigInt past the range of a
+  // double.
+  ASSERT_TRUE(bench.RunIsTrue(
+      "globalThis.answer = -1;"
+      " const sub = demo.listen((n) => { globalThis.answer = n * 2;"
+      "   demo.mark_thread(); return n + 1; });"
+      " typeof sub === 'bigint' && sub > 0"));
   // `call_async` posts the call from the entry to the sequence of the
   // context: the callback runs there, and the poll of the wake settles the
   // promise.

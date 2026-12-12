@@ -16,10 +16,11 @@
 10. **深层零轮询、单趟流式 I/O 与热路径清零（P21）**：彻底删除 macOS 托盘 250ms `NSTimer` 轮询改为 `Tray::drop` + GCD 主队列事件移除并清零 `pet` 心跳轮询；`ModuleLoader` 扁平化为 `absl::flat_hash_map` 并消除 `ResolveUrl` 双重 `GURL ↔ v8::String` 往返与 `Policy`/`PluginLoader` 重复堆字符串分配；`web0-engine` 打包与拉取升级为单趟流式校验与多核 Zstd/SHA-256；移除 `sysinfo` 采样器内部阻塞 `thread::sleep`、进程表改 $O(N)$ Top-K 选优，`icon/product` 改为交集矩形合成与 `std::thread::scope` 并行渲染。
 11. **Fearless SIMD 数据并行加速（P22）**：在工作区统一引入零 `unsafe` 跨架构 `fearless_simd`，向量化 `web0_icon` 全链路像素管线（解预乘、圆角 SDF 抗锯齿、黑底/白底/Porter-Duff 合成、macOS 模板掩码、RGBA/BGRA/RGB 通道重排与 DIB AND 掩码），并加速 `web0_cdp` 4K 截图无分支比对标红与 `web0_plugin` `retain_latin1` ASCII 快路径。
 12. **跨界热路径、窗口原生层与工具链深度清零（P23）**：`MemoryLoader` 小响应同步直写与 `HEAD` 零管道，macOS `WindowMac` 缓存主屏高度并消除 5 个 ObjC 堆 Block；`window_options` 全面驻留键与 `cap_li` 单趟位掩码解析；`web0_plugin` `Live` 原子直读、消除 `ChannelCall` 双重分配与 `Vec<T>` 64 槽位批量跨界；`patchPlan` 目录级并发 Git 调度与 `pluginBuild` 元数据缓存消除 `sourceTouch` 二次重编。
+13. **并发通道去退化、SDK 借用零句柄与构建核验加速（P24）**：消除 `callback.cc` 突发消息 $O(N^2)$ 队列头部擦除与全局 `RetiredChannels` 线性扫描，分片扁平化 `ChannelRegistry`/`WakerRegistry` 与 `delivery.h` 三大投递表；消除 Rust SDK `&T`/`&mut T` 借用与 `Own<T>` 返回时的冗余 `v8::Global` 持久句柄分配（3 次 FFI 降至 1 次）及槽位扩容逐次 CSPRNG 调用；`BrowserClient` 缓存 UA 并按策略按需挂载 `PluginLoaderFactory`，`rebuild` 升级多核并行入库，`featureCheck` GN 参数扫描切原生多核 `rg`。
 
 ## 工期
 
-共 23 个工期、146 张卡。
+共 24 个工期、149 张卡。
 
 <!-- plan:phase start -->
 | 工期 | 名称 | 卡数 | 待开发 | 进行中 | 待审查 | 已归档 |
@@ -40,13 +41,14 @@
 | P14 | 应用脚手架、SVG 图标裁剪与跨 5 端 CLI | 8 | 4 | 0 | 4 | 0 |
 | P15 | 参考应用、离屏渲染与 AI 自动化 | 7 | 3 | 0 | 4 | 0 |
 | P16 | 主脚本、内置模块与能力模型 | 10 | 0 | 0 | 10 | 0 |
-| P17 | 架构收口：单表、单一 DTO 与分层归位 | 9 | 2 | 0 | 7 | 0 |
+| P17 | 架构收口：单表、单一 DTO 与分层归位 | 9 | 1 | 0 | 8 | 0 |
 | P18 | 性能、复杂度与架构深度重构 | 8 | 8 | 0 | 0 | 0 |
 | P19 | C++ 核心状态机与基础设施迁入 Rust | 4 | 4 | 0 | 0 | 0 |
 | P20 | 产品架构演进与极致体验 | 10 | 10 | 0 | 0 | 0 |
 | P21 | 深层零轮询、单趟流式 I/O 与热路径清零 | 4 | 4 | 0 | 0 | 0 |
 | P22 | Fearless SIMD 数据并行加速 | 2 | 2 | 0 | 0 | 0 |
 | P23 | 跨界热路径、窗口原生层与工具链深度清零 | 4 | 4 | 0 | 0 | 0 |
+| P24 | 并发通道去退化、SDK 借用零句柄与构建核验加速 | 3 | 3 | 0 | 0 | 0 |
 <!-- plan:phase end -->
 
 ## 卡片格式与编号

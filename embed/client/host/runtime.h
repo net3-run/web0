@@ -168,14 +168,14 @@ class Runtime {
   // a task of the runtime ends, one whose handler arrived late is forgotten.
   static void OnPromiseReject(v8::PromiseRejectMessage message);
   // Plugins asked for, on their way to the UI thread.
-  void PluginsLoaded(int load_id,
+  void PluginsLoaded(uint64_t load_id,
                      const std::vector<std::string>& name_li,
                      PluginLoadResult result);
   // Settles one promise the UI thread answered, with the error of the call or
   // the value `value_of` gives the success.
   void SettlePromise(
-      std::map<int, v8::Global<v8::Object>>& promise_li,
-      int id,
+      std::map<uint64_t, v8::Global<v8::Object>>& promise_li,
+      uint64_t id,
       std::string_view error,
       base::FunctionRef<v8::Local<v8::Value>(v8::Isolate*,
                                             v8::Local<v8::Context>)> value_of);
@@ -203,7 +203,7 @@ class Runtime {
   std::map<int, Call> interval_li_;
   std::map<int, std::unique_ptr<base::OneShotTimer>> timeout_timer_li_;
   std::map<int, std::unique_ptr<base::RepeatingTimer>> interval_timer_li_;
-  std::map<int, v8::Global<v8::Object>> plugin_li_;
+  std::map<uint64_t, v8::Global<v8::Object>> plugin_li_;
   // The plugins the script named in `loadPlugin`, and the loads still on
   // their way, by name (1609): a module binds a function of the table only
   // once no load is under way, and only for a name the script asked for.
@@ -214,7 +214,6 @@ class Runtime {
   // False once Stop ran: an app event that was already queued finds no sink.
   std::shared_ptr<std::atomic<bool>> alive_ =
       std::make_shared<std::atomic<bool>>(true);
-  int next_plugin_load_ = 1;
   // The rejections no handler has taken (1604), until a task of the runtime
   // ends.
   std::vector<UnhandledReject> reject_li_;

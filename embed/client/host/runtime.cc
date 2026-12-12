@@ -31,6 +31,7 @@
 #include "web0/client/config.h"
 #include "web0/client/host/module_loader.h"
 #include "web0/client/site.h"
+#include "web0/plugin/id.h"
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/v8_util.h"
 #include "web0/plugin/window_options.h"
@@ -43,18 +44,18 @@ namespace {
 constexpr char kScriptGone[] = "the startup script is gone";
 constexpr char kNoSuchExport[] = "the module of the client has no such export";
 
-// The data of the answer and the prevent of an ask: the id rides as the
-// offset above kAppIdBase, for the external pointer of V8 holds a canonical
-// address and an id of 2^52 is no address.
+// The data of the answer and the prevent of an ask: the word a script holds,
+// without the kind, for the external pointer of V8 holds a canonical address
+// and an id of the process is no address (1707).
 void* AskData(uint64_t request) {
-  return reinterpret_cast<void*>(static_cast<uintptr_t>(request - kAppIdBase));
+  return reinterpret_cast<void*>(static_cast<uintptr_t>(IdNumber(request)));
 }
 
 uint64_t AskOf(v8::Local<v8::Data> data) {
-  return reinterpret_cast<uintptr_t>(
-             data.As<v8::External>()->Value(
-                 v8::kExternalPointerTypeTagDefault)) +
-         kAppIdBase;
+  return IdOf(IdKind::kAsk,
+               reinterpret_cast<uintptr_t>(
+                   data.As<v8::External>()->Value(
+                       v8::kExternalPointerTypeTagDefault)));
 }
 
 // The text of an error, with the file and the line where it was made.
@@ -949,7 +950,9 @@ void Runtime::AppLoadPlugin(const v8::FunctionCallbackInfo<v8::Value>& info) {
     return;
   }
   v8::Local<v8::Promise> promise = resolver->GetPromise();
-  const int load_id = self->next_plugin_load_++;
+  // The load is one call of the script, with a word of its own: no table of the
+  // process hands it out.
+  const uint64_t load_id = AllocId(IdKind::kCall);
   self->plugin_li_.emplace(load_id,
                            v8::Global<v8::Object>(isolate, resolver));
   // No module of these names is importable until the load came back: a table
@@ -1110,7 +1113,7 @@ void Runtime::AppOn(const v8::FunctionCallbackInfo<v8::Value>& info) {
     return;
   }
   info.GetReturnValue().Set(
-      v8::Number::New(isolate, static_cast<double>(subscription)));
+      v8::Number::New(isolate, static_cast<double>(IdNumber(subscription))));
 }
 
 // static
@@ -1125,7 +1128,7 @@ void Runtime::AppOff(const v8::FunctionCallbackInfo<v8::Value>& info) {
       !web0::SafeSubscriptionId(isolate, info[0], &subscription)) {
     return;
   }
-  AppEvents::Get().Unsubscribe(subscription);
+  AppEvents::Get().Unsubscribe(IdOf(IdKind::kAppEvent, subscription));
   info.GetReturnValue().Set(v8::Undefined(isolate));
 }
 
@@ -1174,7 +1177,7 @@ void Runtime::AppPreventQuit(const v8::FunctionCallbackInfo<v8::Value>& info) {
   }
 }
 
-void Runtime::PluginsLoaded(int load_id,
+void Runtime::PluginsLoaded(uint64_t load_id,
                             const std::vector<std::string>& name_li,
                             PluginLoadResult result) {
   // The names are on their way no more: the modules of the ones that loaded
@@ -1198,8 +1201,8 @@ void Runtime::PluginsLoaded(int load_id,
 }
 
 void Runtime::SettlePromise(
-    std::map<int, v8::Global<v8::Object>>& promise_li,
-    int id,
+    std::map<uint64_t, v8::Global<v8::Object>>& promise_li,
+    uint64_t id,
     std::string_view error,
     base::FunctionRef<v8::Local<v8::Value>(v8::Isolate*,
                                           v8::Local<v8::Context>)> value_of) {

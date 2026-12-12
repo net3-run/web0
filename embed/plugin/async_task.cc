@@ -1,53 +1,18 @@
 #include "web0/plugin/async_task.h"
 
 #include <atomic>
-#include <map>
 #include <set>
 #include <utility>
 
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
-#include "base/no_destructor.h"
-#include "base/synchronization/lock.h"
-#include "web0/plugin/process_id.h"
+#include "web0/plugin/id.h"
+#include "web0/plugin/wake_table.h"
 
 namespace web0 {
 
 namespace {
-
-// The wakers of the process, by id: a waker names an entry of any context, so
-// the lookup of one is a call from any thread under one lock.
-struct WakerRegistry {
-  base::Lock lock;
-  std::map<uint64_t, FutureEntryRef> entry_li;
-};
-
-WakerRegistry& Wakers() {
-  static base::NoDestructor<WakerRegistry> registry;
-  return *registry;
-}
-
-// The entry of `id`, where it is pending still.
-FutureEntryRef Find(uint64_t id) {
-  WakerRegistry& registry = Wakers();
-  base::AutoLock lock(registry.lock);
-  const auto at = registry.entry_li.find(id);
-  return at == registry.entry_li.end() ? FutureEntryRef() : at->second;
-}
-
-// Takes the entry of `id` out of the wake table.
-FutureEntryRef Take(uint64_t id) {
-  WakerRegistry& registry = Wakers();
-  base::AutoLock lock(registry.lock);
-  const auto at = registry.entry_li.find(id);
-  if (at == registry.entry_li.end()) {
-    return FutureEntryRef();
-  }
-  FutureEntryRef entry = std::move(at->second);
-  registry.entry_li.erase(at);
-  return entry;
-}
 
 // Lets the allocation of an entry go, once: the plugin frees it, on the thread
 // of its context, and no V8 handle and no host call is in reach there.
@@ -83,30 +48,22 @@ uint64_t AsyncTable::Add(const web0_pl_future_t& future) {
     return 0;
   }
   FutureEntryRef entry = base::MakeRefCounted<FutureEntry>();
-  entry->id = NextProcessId();
+  entry->id = AllocId(IdKind::kWaker);
   entry->future = future;
   entry->poll = poll_;
   entry->runner = runner_;
   const uint64_t id = entry->id;
-  bool added = false;
-  {
-    WakerRegistry& registry = Wakers();
-    base::AutoLock lock(registry.lock);
-    // The ids only grow and are never reused, so the entry takes: the context
-    // joins the id of the table only after the wake table names it.
-    added = registry.entry_li.emplace(id, entry).second;
-  }
-  DCHECK(added);
-  if (!added) {
-    return 0;
-  }
+  // The ids only grow and are never reused, so the entry takes: the context
+  // joins the id of the table only after the wake table names it.
+  WakeTable<FutureEntryRef>::Get().Register(id, entry);
   id_li_.insert(id);
   return id;
 }
 
 void AsyncTable::Settle(uint64_t id) {
   DCHECK(!runner_ || runner_->RunsTasksInCurrentSequence());
-  if (FutureEntryRef entry = Take(id)) {
+  FutureEntryRef entry;
+  if (WakeTable<FutureEntryRef>::Get().Take(id, &entry)) {
     DropFuture(*entry);
   }
   id_li_.erase(id);
@@ -121,7 +78,8 @@ void AsyncTable::Close() {
   std::set<uint64_t> id_li;
   id_li.swap(id_li_);
   for (const uint64_t id : id_li) {
-    if (FutureEntryRef entry = Take(id)) {
+    FutureEntryRef entry;
+    if (WakeTable<FutureEntryRef>::Get().Take(id, &entry)) {
       DropFuture(*entry);
     }
   }
@@ -129,24 +87,25 @@ void AsyncTable::Close() {
 
 // static
 void AsyncTable::Wake(uint64_t id) {
-  FutureEntryRef entry = Find(id);
-  if (!entry || entry->closed.load(std::memory_order_acquire)) {
-    return;
-  }
-  // One poll task per entry: a wake during a poll posts the next one, and a
-  // wake that finds a task posted adds nothing.
-  if (entry->posted.exchange(true, std::memory_order_acq_rel)) {
-    return;
-  }
-  base::SequencedTaskRunner* runner = entry->runner.get();
-  if (!runner) {
-    entry->posted.store(false, std::memory_order_release);
-    return;
-  }
-  // The task holds the entry: a close that takes it out of the wake table
-  // leaves the reference alive, and the task meets `closed`.
-  runner->PostTask(FROM_HERE,
-                   base::BindOnce(&AsyncTable::PollPosted, std::move(entry)));
+  WakeTable<FutureEntryRef>::Get().Wake(id, [](FutureEntryRef& entry) {
+    if (entry->closed.load(std::memory_order_acquire)) {
+      return;
+    }
+    // One poll task per entry: a wake during a poll posts the next one, and a
+    // wake that finds a task posted adds nothing.
+    if (entry->posted.exchange(true, std::memory_order_acq_rel)) {
+      return;
+    }
+    base::SequencedTaskRunner* runner = entry->runner.get();
+    if (!runner) {
+      entry->posted.store(false, std::memory_order_release);
+      return;
+    }
+    // The task holds the entry: a close that takes it out of the wake table
+    // leaves the reference alive, and the task meets `closed`.
+    runner->PostTask(FROM_HERE,
+                     base::BindOnce(&AsyncTable::PollPosted, entry));
+  });
 }
 
 // static

@@ -20,7 +20,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "web0/plugin/event_kind.h"
-#include "web0/plugin/process_id.h"
+#include "web0/plugin/id.h"
 
 namespace web0 {
 
@@ -273,7 +273,7 @@ uint32_t HostService::Capabilities() const {
 }
 
 uint64_t HostService::RegisterContext(ContextRecord record) {
-  const uint64_t id = NextProcessId();
+  const uint64_t id = AllocId(IdKind::kCall);
   record.id = id;
   base::AutoLock lock(lock_);
   context_li_.emplace(id, std::make_shared<ContextRecord>(std::move(record)));
@@ -352,7 +352,7 @@ void HostService::RunTaskPlan(TaskPlan plan) {
 uint64_t HostService::AddCallLocked(uint64_t context,
                                     const web0_pl_waker_t& waker) {
   // The caller holds `lock_`, and `BeginLocked` found the context.
-  const uint64_t token = NextProcessId();
+  const uint64_t token = AllocId(IdKind::kCall);
   // A call holds an atomic of its state, so it is built in place.
   Call& call = call_li_[token];
   call.context = context;
@@ -606,7 +606,7 @@ web0_pl_status_t HostService::Subscribe(uint64_t context,
   if (kind_mask == 0 || (kind_mask & ~WEB0_PL_EVENT_ALL) != 0) {
     return WEB0_PL_ERR_ARG;
   }
-  const uint64_t subscription = NextProcessId();
+  const uint64_t subscription = AllocId(IdKind::kSubscription);
   TaskPlan plan;
   {
     base::AutoLock lock(lock_);
@@ -672,6 +672,10 @@ void HostService::SubscriptionChecked(uint64_t subscription, bool allowed) {
 }
 
 void HostService::Unsubscribe(uint64_t context, uint64_t subscription) {
+  // An id of another table names no subscription of a window (1707).
+  if (IdKindOf(subscription) != IdKind::kSubscription) {
+    return;
+  }
   Cancel cancel;
   {
     base::AutoLock lock(lock_);
@@ -698,10 +702,6 @@ size_t HostService::CallCount() const {
 }
 
 // static
-uint64_t HostService::AllocId() {
-  return NextProcessId();
-}
-
 bool HostService::PostHostMessage(uint64_t context,
                                   std::string channel,
                                   std::vector<uint8_t> bytes) {
@@ -712,7 +712,7 @@ bool HostService::PostHostMessage(uint64_t context,
     LOG(WARNING) << "web0: " << error;
     return false;
   }
-  const uint64_t message = NextProcessId();
+  const uint64_t message = AllocId(IdKind::kMessage);
   TaskPlan plan;
   {
     base::AutoLock lock(lock_);
@@ -865,7 +865,7 @@ bool HostService::SendToPage(uint64_t context,
     LOG(WARNING) << "web0: " << error;
     return false;
   }
-  const uint64_t send = NextProcessId();
+  const uint64_t send = AllocId(IdKind::kMessage);
   TaskPlan plan;
   {
     base::AutoLock lock(lock_);
@@ -1217,7 +1217,7 @@ void HostService::RequestClose(int64_t window_id,
   // the answer runs where the caller asked.
   std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>, uint64_t>>
       post_li;
-  const uint64_t request = NextProcessId();
+  const uint64_t request = AllocId(IdKind::kAsk);
   CloseDecided immediate;
   {
     base::AutoLock lock(lock_);

@@ -10,6 +10,7 @@
 #include "v8/include/v8-array-buffer.h"
 #include "v8/include/v8-forward.h"
 #include "web0/include/web0_plugin.h"
+#include "web0/plugin/slot_table.h"
 
 // The life of the bytes of a context (0305). A value the plugin keeps past the
 // call holds a reference: the close of the context marks the block dead before
@@ -87,21 +88,6 @@ class BufferTable {
   void Close();
 
  private:
-  // One allocation or one pin: a generation and a value, addressed by the low
-  // bits of a token.
-  template <typename T>
-  struct Entry {
-    uint64_t generation = 0;
-    bool used = false;
-    T value;
-  };
-
-  template <typename T>
-  struct Table {
-    std::vector<Entry<T>> entry_li;
-    std::vector<size_t> free_li;
-  };
-
   // One borrow event of the call under way; the events of a call are the ones
   // past its mark, and a store borrowed twice has two of them.
   struct BorrowEvent {
@@ -116,15 +102,6 @@ class BufferTable {
     int32_t count;
   };
 
-  template <typename T>
-  static Entry<T>* Find(Table<T>& table, uint64_t token);
-  template <typename T>
-  static const Entry<T>* Find(const Table<T>& table, uint64_t token);
-  template <typename T>
-  static size_t Acquire(Table<T>& table);
-  template <typename T>
-  static void Release(Table<T>& table, size_t at);
-
   // Whether the call under way borrowed `store` exclusively, and how many pins
   // it has.
   bool IsExclusive(const void* store) const;
@@ -133,8 +110,8 @@ class BufferTable {
   void RemovePinStore(const void* store);
 
   v8::Isolate* const isolate_;
-  Table<std::unique_ptr<v8::BackingStore>> pending_;
-  Table<std::shared_ptr<v8::BackingStore>> pin_;
+  SlotTable<std::unique_ptr<v8::BackingStore>, kTokenSlotBits> pending_;
+  SlotTable<std::shared_ptr<v8::BackingStore>, kTokenSlotBits> pin_;
   // The lengths of the pending allocations, by slot: a commit wraps exactly the
   // allocated bytes.
   std::vector<size_t> pending_len_li_;

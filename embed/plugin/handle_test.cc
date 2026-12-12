@@ -9,38 +9,89 @@ namespace web0 {
 namespace {
 
 TEST(Handle, AWordCarriesTheSlotAndTheGeneration) {
-  const uint64_t generation = 0x1234'5678'9abcULL & kHandleGenerationMask;
+  const uint64_t generation =
+      0x1234'5678'9abcULL & HandleSlotTable::kGenerationMask;
   const uint64_t handle = PackHandle(0, generation);
   EXPECT_NE(handle, 0u);
-  EXPECT_EQ(HandleSlotOf(handle), 0u);
-  EXPECT_EQ(HandleGeneration(handle), generation);
+  EXPECT_EQ(HandleSlotTable::SlotOf(handle), 0u);
+  EXPECT_EQ(HandleSlotTable::GenerationOf(handle), generation);
 
   // The greatest slot of a table, and one past it: the word holds the slot and
   // the generation, and a slot past the bits wraps onto no handle.
-  const uint64_t last = PackHandle(kMaxHandleSlot, generation);
-  EXPECT_EQ(HandleSlotOf(last), kMaxHandleSlot);
-  EXPECT_TRUE(HandleIs(last, kMaxHandleSlot + 1, kMaxHandleSlot, generation));
-  EXPECT_EQ(HandleSlotOf(PackHandle(kMaxHandleSlot + 1, generation)),
-            kNoHandleSlot);
+  const uint64_t last = PackHandle(HandleSlotTable::kMaxSlot, generation);
+  EXPECT_EQ(HandleSlotTable::SlotOf(last), HandleSlotTable::kMaxSlot);
+  EXPECT_TRUE(HandleSlotTable::Is(last, HandleSlotTable::kMaxSlot + 1,
+                                  HandleSlotTable::kMaxSlot, generation));
+  EXPECT_EQ(HandleSlotTable::SlotOf(
+                PackHandle(HandleSlotTable::kMaxSlot + 1, generation)),
+            HandleSlotTable::kNoSlot);
 
   // 0 is no handle, and no slot comes of it.
-  EXPECT_EQ(HandleSlotOf(0), kNoHandleSlot);
-  EXPECT_FALSE(HandleIs(0, 1, 0, 0));
+  EXPECT_EQ(HandleSlotTable::SlotOf(0), HandleSlotTable::kNoSlot);
+  EXPECT_FALSE(HandleSlotTable::Is(0, 1, 0, 0));
 
   // The entry of a table answers to the handle of its slot and generation only.
-  EXPECT_TRUE(HandleIs(handle, 1, 0, generation));
-  EXPECT_FALSE(HandleIs(handle, 0, 0, generation));
-  EXPECT_FALSE(HandleIs(handle, 1, 1, generation));
-  EXPECT_FALSE(HandleIs(handle, 1, 0, NextGeneration(generation)));
+  EXPECT_TRUE(HandleSlotTable::Is(handle, 1, 0, generation));
+  EXPECT_FALSE(HandleSlotTable::Is(handle, 0, 0, generation));
+  EXPECT_FALSE(HandleSlotTable::Is(handle, 1, 1, generation));
+  EXPECT_FALSE(HandleSlotTable::Is(handle, 1, 0, NextGeneration(generation)));
 }
 
 TEST(Handle, TheGenerationOfASlotMovesOn) {
-  const uint64_t before = PackHandle(3, kHandleGenerationMask);
-  EXPECT_TRUE(HandleIs(before, 8, 3, kHandleGenerationMask));
+  const uint64_t before = PackHandle(3, HandleSlotTable::kGenerationMask);
+  EXPECT_TRUE(
+      HandleSlotTable::Is(before, 8, 3, HandleSlotTable::kGenerationMask));
   // The generation after the last of the word is 0: no handle of the one before
   // names the entry with it.
-  EXPECT_EQ(NextGeneration(kHandleGenerationMask), 0u);
-  EXPECT_FALSE(HandleIs(before, 8, 3, NextGeneration(kHandleGenerationMask)));
+  EXPECT_EQ(NextGeneration(HandleSlotTable::kGenerationMask), 0u);
+  EXPECT_FALSE(HandleSlotTable::Is(
+      before, 8, 3, NextGeneration(HandleSlotTable::kGenerationMask)));
+}
+
+TEST(SlotTable, ASlotThatComesBackCarriesAnotherGeneration) {
+  using TokenTable = SlotTable<int, 2>;
+  TokenTable table;
+  const uint64_t first = table.Add(1);
+  ASSERT_NE(first, 0u);
+  EXPECT_EQ(table.Get(first)->value, 1);
+  EXPECT_TRUE(table.Release(first));
+  EXPECT_EQ(table.Get(first), nullptr);
+  // The slot comes back with a generation no word of the value before names.
+  const uint64_t second = table.Add(2);
+  ASSERT_NE(second, 0u);
+  EXPECT_NE(TokenTable::GenerationOf(first), TokenTable::GenerationOf(second));
+  EXPECT_EQ(table.Get(second)->value, 2);
+  EXPECT_EQ(table.Get(first), nullptr);
+  // The take moves the value out and lets the slot go.
+  int value = 0;
+  EXPECT_TRUE(table.Take(second, &value));
+  EXPECT_EQ(value, 2);
+  EXPECT_EQ(table.Get(second), nullptr);
+  EXPECT_FALSE(table.Take(first, &value));
+}
+
+TEST(SlotTable, ClearDropsEveryLiveValueOnce) {
+  SlotTable<int, 2> table;
+  ASSERT_NE(table.Add(1), 0u);
+  ASSERT_NE(table.Add(2), 0u);
+  ASSERT_TRUE(table.Release(table.Add(3)));
+  int dropped = 0;
+  table.Clear([&dropped](int&) { ++dropped; });
+  EXPECT_EQ(dropped, 2);
+  EXPECT_EQ(table.size(), 0u);
+}
+
+TEST(SlotTable, AFullTableRefusesTheNextValue) {
+  SlotTable<int, 2> table;
+  // Three slots of two bits (the slot plus its 1), and no fourth.
+  const uint64_t first = table.Add(1);
+  ASSERT_NE(first, 0u);
+  ASSERT_NE(table.Add(2), 0u);
+  ASSERT_NE(table.Add(3), 0u);
+  EXPECT_EQ(table.Add(4), 0u);
+  // A slot that leaves makes room for one more.
+  EXPECT_TRUE(table.Release(first));
+  EXPECT_NE(table.Add(4), 0u);
 }
 
 TEST(Handle, TheBorrowsOfOneCallGoBackWithIt) {
