@@ -1827,6 +1827,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "fastrand",
+ "fearless_simd",
  "image",
  "libc",
  "serde",
@@ -1872,6 +1873,7 @@ dependencies = [
 name = "web0_icon"
 version = "0.1.0"
 dependencies = [
+ "fearless_simd",
  "image",
  "resvg",
  "sha2",

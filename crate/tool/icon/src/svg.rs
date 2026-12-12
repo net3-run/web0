@@ -7,6 +7,7 @@ use std::{
   time::UNIX_EPOCH,
 };
 
+use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16, u16x8};
 use fontdb::{Database, Source};
 use image::{Rgba, RgbaImage};
 use resvg::{
@@ -283,7 +284,7 @@ impl Logo {
     .pre_scale(scale, scale);
     render(&self.tree, transform, &mut pixmap.as_mut());
     let mut img = RgbaImage::from_raw(side, side, pixmap.take()).ok_or(Error::Size(side))?;
-    finish(&mut img, look.radius, opaque);
+    finish(&mut img, look.radius, opaque, Level::new());
     Ok(img)
   }
 }
@@ -297,41 +298,112 @@ fn to_skia(color: Rgba<u8>) -> Color {
 /// the rounded square and, for an opaque icon, lays what is left over black.
 /// `radius` is a share of the half side. The whole work is one pass over the
 /// pixels and no extra buffer.
-fn finish(img: &mut RgbaImage, radius: f32, opaque: bool) {
+fn finish(img: &mut RgbaImage, radius: f32, opaque: bool, level: Level) {
   let side = img.width() as f32;
   let half = side / 2.0;
   let r = radius * half;
   let inner = half - r;
   let round = radius > 0.0;
-  for (x, y, pixel) in img.enumerate_pixels_mut() {
-    // tiny-skia keeps premultiplied pixels, a PNG wants straight ones.
-    let a = pixel.0[3] as u32;
-    if a != 0 && a != 255 {
-      for channel in &mut pixel.0[..3] {
-        *channel = ((*channel as u32 * 255 + a / 2) / a) as u8;
-      }
-    }
-    if round {
-      let dx = ((x as f32 + 0.5) - half).abs();
-      let dy = ((y as f32 + 0.5) - half).abs();
-      if dx > inner && dy > inner {
-        let (ox, oy) = (dx - inner, dy - inner);
-        // One pixel of antialiasing along the arc.
-        let cover = (r + 0.5 - (ox * ox + oy * oy).sqrt()).clamp(0.0, 1.0);
-        if cover < 1.0 {
-          pixel.0[3] = (a as f32 * cover).round() as u8;
-        }
-      }
-    }
+  dispatch!(level, simd => finish_kernel(simd, img, half, r, inner, round, opaque));
+}
+
+/// The alpha of the four pixels of a block, one per channel: byte 3 of each.
+const ALPHA_LANE: [u8; 16] = [3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15];
+
+/// The lanes of the alpha channel in a `u16x8` of two pixels.
+const ALPHA_BIT: u64 = 0b1000_1000;
+
+#[inline(always)]
+fn finish_kernel<S: Simd>(
+  simd: S,
+  img: &mut RgbaImage,
+  half: f32,
+  r: f32,
+  inner: f32,
+  round: bool,
+  opaque: bool,
+) {
+  let row_len = img.width() as usize * 4;
+  for (y, row) in img.as_mut().chunks_exact_mut(row_len).enumerate() {
     if opaque {
-      // Over black, so a partly transparent pixel is not left partly lit.
-      let a = pixel.0[3] as u32;
-      for channel in &mut pixel.0[..3] {
-        *channel = (*channel as u32 * a / 255) as u8;
+      let (block_li, tail) = row.as_chunks_mut::<16>();
+      for (at, block) in block_li.iter_mut().enumerate() {
+        let x = at * 4;
+        for (k, pixel) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+          straight(pixel, x + k, y, half, r, inner, round);
+        }
+        over_black(simd, block);
       }
-      pixel.0[3] = 255;
+      let x = block_li.len() * 4;
+      for (k, pixel) in tail.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        straight(pixel, x + k, y, half, r, inner, round);
+        over_black_pixel(pixel);
+      }
+    } else {
+      for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        straight(pixel, x, y, half, r, inner, round);
+      }
     }
   }
+}
+
+/// The part of `finish` that has no constant divisor: premultiplication undone
+/// by the alpha of the pixel and the rounded corner.
+#[inline(always)]
+fn straight(pixel: &mut [u8], x: usize, y: usize, half: f32, r: f32, inner: f32, round: bool) {
+  // tiny-skia keeps premultiplied pixels, a PNG wants straight ones.
+  let a = pixel[3] as u32;
+  if a != 0 && a != 255 {
+    for channel in &mut pixel[..3] {
+      *channel = ((*channel as u32 * 255 + a / 2) / a) as u8;
+    }
+  }
+  if round {
+    let dx = ((x as f32 + 0.5) - half).abs();
+    let dy = ((y as f32 + 0.5) - half).abs();
+    if dx > inner && dy > inner {
+      let (ox, oy) = (dx - inner, dy - inner);
+      // One pixel of antialiasing along the arc.
+      let cover = (r + 0.5 - (ox * ox + oy * oy).sqrt()).clamp(0.0, 1.0);
+      if cover < 1.0 {
+        pixel[3] = (a as f32 * cover).round() as u8;
+      }
+    }
+  }
+}
+
+/// Lays four pixels over black. A block whose pixels are all opaque is left
+/// as it is: their channels are straight already.
+#[inline(always)]
+fn over_black<S: Simd>(simd: S, block: &mut [u8]) {
+  let byte = u8x16::from_slice(simd, block);
+  let alpha = byte.swizzle_dyn(u8x16::from_slice(simd, &ALPHA_LANE));
+  let full = u8x16::splat(simd, 255);
+  if !simd.any_false_mask8x16(simd.simd_eq_u8x16(alpha, full)) {
+    return;
+  }
+  let (low, high) = byte.widen();
+  let (low_a, high_a) = alpha.widen();
+  let full = u16x8::splat(simd, 255);
+  let alpha_lane = simd.from_bitmask_mask16x8(ALPHA_BIT);
+  let over = |c: u16x8<S>, a: u16x8<S>| {
+    // `channel * a / 255`, rounded down as the scalar `/` does; the `+ 1`
+    // and the shift divide by 255 exactly for `t <= 65025`.
+    let t = c * a;
+    (t + u16x8::splat(simd, 1) + (t >> 8)) >> 8
+  };
+  let low = alpha_lane.select(full, over(low, low_a));
+  let high = alpha_lane.select(full, over(high, high_a));
+  low.narrow(high).store_slice(block);
+}
+
+#[inline(always)]
+fn over_black_pixel(pixel: &mut [u8]) {
+  let a = pixel[3] as u32;
+  for channel in &mut pixel[..3] {
+    *channel = (*channel as u32 * a / 255) as u8;
+  }
+  pixel[3] = 255;
 }
 
 #[cfg(test)]
@@ -443,5 +515,99 @@ mod tests {
     )
     .expect("a blank");
     assert_eq!(blank.auto_trim(), None);
+  }
+
+  /// The scalar `finish` the dispatched one has to match byte for byte.
+  fn finish_scalar(img: &mut RgbaImage, radius: f32, opaque: bool) {
+    let side = img.width() as f32;
+    let half = side / 2.0;
+    let r = radius * half;
+    let inner = half - r;
+    let round = radius > 0.0;
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+      let a = pixel.0[3] as u32;
+      if a != 0 && a != 255 {
+        for channel in &mut pixel.0[..3] {
+          *channel = ((*channel as u32 * 255 + a / 2) / a) as u8;
+        }
+      }
+      if round {
+        let dx = ((x as f32 + 0.5) - half).abs();
+        let dy = ((y as f32 + 0.5) - half).abs();
+        if dx > inner && dy > inner {
+          let (ox, oy) = (dx - inner, dy - inner);
+          let cover = (r + 0.5 - (ox * ox + oy * oy).sqrt()).clamp(0.0, 1.0);
+          if cover < 1.0 {
+            pixel.0[3] = (a as f32 * cover).round() as u8;
+          }
+        }
+      }
+      if opaque {
+        let a = pixel.0[3] as u32;
+        for channel in &mut pixel.0[..3] {
+          *channel = (*channel as u32 * a / 255) as u8;
+        }
+        pixel.0[3] = 255;
+      }
+    }
+  }
+
+  #[test]
+  fn the_dispatched_finish_matches_the_scalar_one() {
+    for side in [1, 3, 7, 15, 17] {
+      let case_li = [
+        // Clear, fully opaque and half transparent.
+        RgbaImage::from_pixel(side, side, Rgba([0, 0, 0, 0])),
+        RgbaImage::from_pixel(side, side, Rgba([10, 20, 30, 255])),
+        RgbaImage::from_pixel(side, side, Rgba([100, 50, 25, 128])),
+        RgbaImage::from_fn(side, side, |x, y| {
+          let n = (x * 37 + y * 53) as u8;
+          Rgba([
+            n,
+            n.wrapping_mul(3),
+            n.wrapping_add(97),
+            (x * 17 + y * 29) as u8,
+          ])
+        }),
+      ];
+      for (radius, opaque) in [(0.0, false), (0.0, true), (0.5, false), (0.5, true)] {
+        for base in &case_li {
+          let mut scalar = base.clone();
+          finish_scalar(&mut scalar, radius, opaque);
+          for level in [Level::fallback(), Level::new()] {
+            let mut dispatched = base.clone();
+            finish(&mut dispatched, radius, opaque, level);
+            assert_eq!(
+              dispatched.as_raw(),
+              scalar.as_raw(),
+              "side {side}, radius {radius}, opaque {opaque}"
+            );
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn a_large_icon_finishes_the_same() {
+    let side = 1024;
+    let base = RgbaImage::from_fn(side, side, |x, y| {
+      let n = (x * 37 + y * 53) as u8;
+      Rgba([
+        n,
+        n.wrapping_mul(3),
+        n.wrapping_add(97),
+        (x * 17 + y * 29) as u8,
+      ])
+    });
+    for (radius, opaque) in [(0.0, true), (0.5, true)] {
+      let mut scalar = base.clone();
+      finish_scalar(&mut scalar, radius, opaque);
+      for level in [Level::fallback(), Level::new()] {
+        let mut dispatched = base.clone();
+        finish(&mut dispatched, radius, opaque, level);
+        assert_eq!(dispatched.as_raw(), scalar.as_raw());
+      }
+    }
   }
 }
