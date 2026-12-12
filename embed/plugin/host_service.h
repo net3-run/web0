@@ -155,6 +155,14 @@ enum class WindowOpKind {
   kSet,
 };
 
+// The edges of a rectangle a `kSet` names (1303): one bit per side, so the
+// sides the call did not write keep what the window has.
+inline constexpr uint32_t kEdgeX = 1u << 0;
+inline constexpr uint32_t kEdgeY = 1u << 1;
+inline constexpr uint32_t kEdgeWidth = 1u << 2;
+inline constexpr uint32_t kEdgeHeight = 1u << 3;
+inline constexpr uint32_t kEdgeAll = kEdgeX | kEdgeY | kEdgeWidth | kEdgeHeight;
+
 // The capability an operation asks for (1602, 1303).
 WindowAction WindowActionOf(WindowOpKind kind);
 // Whether the operation names a shape next to its own capability: a `kSet`
@@ -184,8 +192,11 @@ struct WindowOp {
   // kIgnoreMouse: the mouse goes below, and its moves still come.
   bool ignore_mouse = false;
   bool forward_mouse = false;
-  // kSet: whether the ask names bounds at all, and the title it names.
-  bool bounds_have = false;
+  // kSet: the edges of `bounds` the ask names, and the title it names. An
+  // empty mask leaves the bounds alone; `title_have` says the title was
+  // written, empty string included (1303).
+  uint32_t bounds_have = 0;
+  bool title_have = false;
   std::string title;
   // kCreate (1303): what the options of the ask named. The shape bits carry
   // the switches; the preset rides in `mode`, expanded by the UI thread.
@@ -603,6 +614,16 @@ class HostService {
 
   // Adds a slot of a call and answers its token, with `lock_` held.
   uint64_t AddCallLocked(uint64_t context, const web0_pl_waker_t& waker);
+  // The registration of the context `id`, with `lock_` held, and the identity
+  // of the caller filled from it: null with `status` saying why where the
+  // service cannot take a call of it. `caller` may be null where the entry
+  // names no identity.
+  const HostContext* BeginLocked(uint64_t id,
+                                 HostCaller* caller,
+                                 web0_pl_status_t* status);
+  // Posts `task` for the slot `token` with `lock_` held: the entry and the
+  // post are one critical section, and a refused post erases the slot.
+  bool PostCallLocked(uint64_t token, base::OnceClosure task);
   // The UI host of the moment, for a task that runs on the UI thread.
   HostUi* CurrentUi() const;
   // The tasks of the UI thread: one operation of a window, and one closure of

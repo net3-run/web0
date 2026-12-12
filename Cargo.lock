@@ -1636,9 +1636,11 @@ dependencies = [
 name = "web0_plugin_tray"
 version = "0.1.0"
 dependencies = [
+ "log",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "parking_lot",
  "web0_plugin",
 ]
 

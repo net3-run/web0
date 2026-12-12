@@ -66,45 +66,17 @@ NativeWindowOptions ShapeOf(uint32_t shape,
 
 }  // namespace
 
-GURL AppPageUrl(const std::string& text) {
+GURL WindowUrlOf(const std::string& text, WindowTrust trust) {
+  if (trust != WindowTrust::kWeb) {
+    return AppPageUrl(text);
+  }
+  // A web window loads the absolute URL it names: a relative path would
+  // make it load the site of the app, which is never what it meant (1303).
   const GURL url(text);
-  if (url.is_valid() && url.has_scheme()) {
-    return url;
+  if (!url.is_valid() || !url.has_scheme()) {
+    return GURL();
   }
-  // A relative path may carry a query and a fragment: the site serves files
-  // by path, and the page reads the other two from the URL it was given.
-  std::string path = text;
-  std::string query;
-  std::string ref;
-  const size_t mark = path.find_first_of("?#");
-  if (mark != std::string::npos) {
-    if (path[mark] == '#') {
-      ref = path.substr(mark + 1);
-    } else {
-      const size_t hash = path.find('#', mark);
-      if (hash == std::string::npos) {
-        query = path.substr(mark + 1);
-      } else {
-        query = path.substr(mark + 1, hash - mark - 1);
-        ref = path.substr(hash + 1);
-      }
-    }
-    path.resize(mark);
-  }
-  if (path.empty()) {
-    path = "/";
-  } else if (path.front() != '/') {
-    path.insert(0, "/");
-  }
-  GURL::Replacements replacements;
-  replacements.SetPathStr(std::string_view(path));
-  if (!query.empty()) {
-    replacements.SetQueryStr(std::string_view(query));
-  }
-  if (!ref.empty()) {
-    replacements.SetRefStr(std::string_view(ref));
-  }
-  return GURL(kAppUrl).ReplaceComponents(replacements);
+  return url;
 }
 
 uint32_t CapBitsOf(const WindowCapabilities& cap) {
@@ -165,6 +137,17 @@ Window* CreateWindowChecked(WindowManager* manager,
     *error = "the mode of the window is not one the client names";
     return nullptr;
   }
+  // The decoration has two spellings, and both at once that disagree are no
+  // ask: the caller wrote a shape it did not mean (1303).
+  constexpr uint32_t kDecoration =
+      WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_DECORATED;
+  if ((ask.shape_have & kDecoration) == kDecoration &&
+      ((ask.shape & WEB0_PL_SHAPE_FRAMELESS) != 0) ==
+          ((ask.shape & WEB0_PL_SHAPE_DECORATED) != 0)) {
+    *status = WEB0_PL_ERR_ARG;
+    *error = "frameless and decorated disagree in one ask";
+    return nullptr;
+  }
   const uint32_t shape =
       (preset_shape & ~ask.shape_have) | (ask.shape & ask.shape_have);
   const uint32_t shape_have = preset_have | ask.shape_have;
@@ -220,12 +203,18 @@ Window* CreateWindowChecked(WindowManager* manager,
   if (ask.trust == WindowTrust::kWeb) {
     // A web window is always ordinary. A privileged shape asked for is
     // refused here rather than quietly dropped: the remote content never sits
-    // in a transparent or always-on-top window (1602).
+    // in a transparent or always-on-top window (1602), and it belongs above
+    // no window of the app (1303).
     if (IsPrivileged(opt)) {
       *status = WEB0_PL_ERR_NOT_ALLOWED;
       *error =
           "a web window is ordinary: it is not frameless, transparent, on "
           "top or fullscreen";
+      return nullptr;
+    }
+    if (ask.parent != 0) {
+      *status = WEB0_PL_ERR_NOT_ALLOWED;
+      *error = "a web window belongs to no other window";
       return nullptr;
     }
   } else {

@@ -20,6 +20,26 @@ enum class NavPolicy {
   kAllow,
 };
 
+// What happened to a window, as the listeners of the manager get it. The
+// kinds the native window and the page make alike; the manager turns them
+// into the events of the plugins (1302, 1303). The close of the window is no
+// kind of this list: `WindowClosed` says it, once the window is gone.
+enum class WindowEventKind {
+  kMoved,
+  kResized,
+  kFocused,
+  kBlurred,
+  // The window came back, or went off the screen.
+  kShown,
+  kHidden,
+  // The first document of the window finished loading (1303).
+  kReady,
+  // The text of the title bar changed (1303).
+  kTitle,
+  // The page of the window stopped answering (1303).
+  kUnresponsive,
+};
+
 }  // namespace web0
 
 #endif  // WEB0_CLIENT_WINDOW_KIND_H_

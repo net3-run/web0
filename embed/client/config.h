@@ -86,6 +86,12 @@ bool AddPolicyRule(const std::string& origin,
 std::string ClientName();
 void SetClientName(std::string name);
 
+// The URL of a path of the site of the app: `app://localhost/<path>`, with
+// its query and its fragment, and the root for no path. A URL with a scheme
+// of its own stands as it is. The windows, the startup script and the config
+// all name their pages by it (1303).
+GURL AppPageUrl(const std::string& text);
+
 // The directory of the startup script, as UTF-8: the root of the site and
 // what `app_dir` of `web0:app` answers (1603). Empty where the config loaded
 // no site.

@@ -584,6 +584,8 @@ v8::Local<v8::Value> BuiltinPlatformCap(v8::Isolate* isolate,
 
 // The shape bits `shapeSet` names: every key written is a bit of the shape,
 // and a bit of `shape_have`, so a switch left out stays what it was.
+// `skip_taskbar` is no shape bit of the ABI: it is a switch of `open` alone,
+// and the shape of a window that is already there does not carry it (1303).
 constexpr struct {
   const char* name;
   uint32_t bit;
@@ -625,6 +627,15 @@ bool BuiltinShapeOf(v8::Isolate* isolate,
     if (flag->BooleanValue(isolate)) {
       *shape |= key.bit;
     }
+  }
+  // The decoration has two spellings, and both at once that disagree are no
+  // ask: the caller wrote a shape it did not mean (1303).
+  constexpr uint32_t kDecoration =
+      WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_DECORATED;
+  if ((*shape_have & kDecoration) == kDecoration &&
+      ((*shape & WEB0_PL_SHAPE_FRAMELESS) != 0) ==
+          ((*shape & WEB0_PL_SHAPE_DECORATED) != 0)) {
+    return false;
   }
   return true;
 }
@@ -671,23 +682,6 @@ bool BuiltinIntArg(v8::Local<v8::Context> context,
                    int at,
                    int32_t* out) {
   return at < info.Length() && info[at]->Int32Value(context).To(out);
-}
-
-bool BuiltinNumberArg(v8::Local<v8::Context> context,
-                      const v8::FunctionCallbackInfo<v8::Value>& info,
-                      int at,
-                      double* out) {
-  return at < info.Length() && info[at]->NumberValue(context).To(out);
-}
-
-bool BuiltinBoolArg(const v8::FunctionCallbackInfo<v8::Value>& info,
-                    int at,
-                    bool* out) {
-  if (at >= info.Length() || !info[at]->IsBoolean()) {
-    return false;
-  }
-  *out = info[at]->BooleanValue(info.GetIsolate());
-  return true;
 }
 
 // The kinds of events an `on` names, and their mask of the ABI.
@@ -1530,10 +1524,6 @@ void PluginContext::ForgetBuiltinEvent(BuiltinEvent* event) {
   if (event->fn.IsEmpty()) {
     return;
   }
-  if (!isolate_) {
-    event->fn.Reset();
-    return;
-  }
   // The drop runs on the sequence of the context, where the isolate is alive;
   // the scopes make it current, as a task of the page would.
   v8::Isolate::Scope isolate_scope(isolate_);
@@ -1571,10 +1561,6 @@ void PluginContext::ForgetBuiltinMsg(BuiltinMsg* sub) {
   msg_sub_li_.erase(sub);
   sub->self = nullptr;
   if (sub->fn.IsEmpty()) {
-    return;
-  }
-  if (!isolate_) {
-    sub->fn.Reset();
     return;
   }
   // The drop runs on the thread of the context, where the isolate is alive,
@@ -1756,34 +1742,43 @@ void PluginContext::BuiltinCall(
     }
   } else if (name == "set") {
     // One round trip over the bounds, the title and the shape switches
-    // (1303). A switch of the shape asks for `win:shape` next to the
-    // `win:write` of the call, and a caller that lacks either loses the
+    // (1303). The bounds are the edges the ask writes: a side left out keeps
+    // what the window has. A switch of the shape asks for `win:shape` next to
+    // the `win:write` of the call, and a caller that lacks either loses the
     // whole call.
     if (info.Length() < 2 || !info[1]->IsObject()) {
       self->Refuse("set takes the window and an object of changes");
       return;
     }
     v8::Local<v8::Object> changes = info[1].As<v8::Object>();
-    bool bounds_have = false;
-    const auto side = [&](const char* key, int32_t* out) {
-      v8::Local<v8::Value> number;
-      if (!changes->Get(context, StringOf(isolate, key)).ToLocal(&number) ||
-          number->IsUndefined() || number->IsNull()) {
+    const auto edge = [&](uint32_t bit, const char* key, int32_t* out) {
+      v8::Local<v8::Value> value;
+      if (!changes->Get(context, StringOf(isolate, key)).ToLocal(&value)) {
+        // The getter threw: the page sees its exception, and the call stops.
+        return false;
+      }
+      if (value->IsUndefined() || value->IsNull()) {
         return true;
       }
-      bounds_have = true;
-      return number->Int32Value(context).To(out);
+      if (!NumberField(value, out)) {
+        return false;
+      }
+      op.bounds_have |= bit;
+      return true;
     };
-    if (!side("x", &op.bounds.x) || !side("y", &op.bounds.y) ||
-        !side("width", &op.bounds.width) ||
-        !side("height", &op.bounds.height)) {
+    if (!edge(kEdgeX, "x", &op.bounds.x) ||
+        !edge(kEdgeY, "y", &op.bounds.y) ||
+        !edge(kEdgeWidth, "width", &op.bounds.width) ||
+        !edge(kEdgeHeight, "height", &op.bounds.height)) {
       self->Refuse("the bounds of set are numbers");
       return;
     }
-    op.bounds_have = bounds_have;
     v8::Local<v8::Value> title;
-    if (changes->Get(context, StringOf(isolate, "title")).ToLocal(&title) &&
-        !title->IsUndefined() && !title->IsNull()) {
+    if (!changes->Get(context, StringOf(isolate, "title")).ToLocal(&title)) {
+      // The getter threw, and the call stops with it.
+      return;
+    }
+    if (!title->IsUndefined() && !title->IsNull()) {
       if (!title->IsString()) {
         self->Refuse("the title of set is a string");
         return;
@@ -1793,6 +1788,7 @@ void PluginContext::BuiltinCall(
         return;
       }
       op.title.assign(*text, text.length());
+      op.title_have = true;
     }
     if (!BuiltinShapeOf(isolate, context, changes, &op.shape,
                         &op.shape_have)) {
@@ -1807,13 +1803,6 @@ void PluginContext::BuiltinCall(
     }
     op.kind = WindowOpKind::kSet;
     op.window_id = BuiltinWindowIdArg(context, info, 0);
-  } else if (name == "cap") {
-    // The capabilities of the platform, a synchronous snapshot of them
-    // (1303). No window of the process is touched.
-    info.GetReturnValue().Set(
-        BuiltinPlatformCap(isolate, context,
-                           HostService::Get().Capabilities()));
-    return;
   } else if (name == "move") {
     int32_t x = 0;
     int32_t y = 0;
@@ -1833,8 +1822,14 @@ void PluginContext::BuiltinCall(
     v8::Local<v8::Object> rect = info[0].As<v8::Object>();
     const auto number = [&](const char* key, int32_t* out) {
       v8::Local<v8::Value> value;
-      return rect->Get(context, StringOf(isolate, key)).ToLocal(&value) &&
-             value->Int32Value(context).To(out);
+      if (!rect->Get(context, StringOf(isolate, key)).ToLocal(&value)) {
+        // The getter threw, and the call stops with it.
+        return false;
+      }
+      if (value->IsUndefined() || value->IsNull()) {
+        return false;
+      }
+      return NumberField(value, out);
     };
     if (!number("x", &op.bounds.x) || !number("y", &op.bounds.y) ||
         !number("width", &op.bounds.width) ||
@@ -1842,16 +1837,9 @@ void PluginContext::BuiltinCall(
       self->Refuse("boundsSet wants x, y, width and height");
       return;
     }
+    op.bounds_have = kEdgeAll;
     op.kind = WindowOpKind::kBoundsSet;
     op.window_id = BuiltinWindowIdArg(context, info, 1);
-  } else if (name == "ignoreMouse") {
-    if (!BuiltinBoolArg(info, 0, &op.ignore_mouse) ||
-        !BuiltinBoolArg(info, 1, &op.forward_mouse)) {
-      self->Refuse("ignoreMouse takes two booleans");
-      return;
-    }
-    op.kind = WindowOpKind::kIgnoreMouse;
-    op.window_id = BuiltinWindowIdArg(context, info, 2);
   } else if (name == "shapeSet") {
     if (info.Length() < 1 ||
         !BuiltinShapeOf(isolate, context, info[0], &op.shape, &op.shape_have)) {
@@ -2144,28 +2132,7 @@ void PluginContext::RunEntry(
     ThrowType(type_error);
     return;
   }
-  if (status == WEB0_PL_THROW) {
-    Throw("the plugin threw");
-    return;
-  }
-  if (status == WEB0_PL_ERR_CLOSED) {
-    ThrowType("the resource is closed");
-    return;
-  }
-  if (status == WEB0_PL_ERR_BORROW) {
-    ThrowType("the resource is borrowed");
-    return;
-  }
-  if (status == WEB0_PL_ERR_ABI) {
-    Throw("the plugin and this client do not share an ABI");
-    return;
-  }
-  if (status == WEB0_PL_ERR_ARG) {
-    ThrowType("the plugin was given an argument it does not take");
-    return;
-  }
-  if (status != WEB0_PL_OK) {
-    Throw("the plugin failed: " + std::to_string(status));
+  if (ThrowStatus(isolate, status, "the resource is closed")) {
     return;
   }
   // The async function of the plugin: the promise is made here, and the first

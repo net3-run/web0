@@ -16,9 +16,14 @@ use web0_plugin_tray::{
   desc_of,
   model::{
     MenuOpt, MenuRow, PIXEL_BYTES, TRAY_GONE_TEXT, UNSUPPORTED_TEXT, check_support, menu_id,
-    pixels_of, rows_of,
+    pixel_bytes_of, row_li_of,
   },
 };
+
+/// The descriptor of the function `name` of the plugin, which the tests know.
+fn fn_of(name: &str) -> &'static raw::FnDesc {
+  desc_of(name).expect("a function of the plugin")
+}
 
 /// The flags of one row of a menu, as the probe packs them.
 const CHECKED: u32 = 1;
@@ -44,7 +49,7 @@ fn probe(item_li: Slot) -> Result<Vec<RowTuple>, Option<host::Thrown>> {
       &mut ret,
       "probe",
       |env, arg| {
-        let row_li: Vec<RowTuple> = rows_of(arg.get::<Vec<MenuOpt>>(0, "probe")?)
+        let row_li: Vec<RowTuple> = row_li_of(arg.get::<Vec<MenuOpt>>(0, "probe")?)
           .into_iter()
           .map(|row| {
             let flags = u32::from(row.checked) * CHECKED
@@ -143,7 +148,7 @@ fn the_items_of_a_menu_want_an_array() {
 
 #[test]
 fn rows_of_the_model_match_the_conversion() {
-  let row_li = rows_of(vec![
+  let row_li = row_li_of(vec![
     MenuOpt {
       id: Some("quit".to_owned()),
       ..MenuOpt::default()
@@ -177,7 +182,7 @@ fn rows_of_the_model_match_the_conversion() {
 
 #[test]
 fn the_id_of_a_click_names_its_row() {
-  let row_li = rows_of(vec![
+  let row_li = row_li_of(vec![
     MenuOpt {
       id: Some("one".to_owned()),
       ..MenuOpt::default()
@@ -202,27 +207,27 @@ fn the_id_of_a_click_names_its_row() {
 #[test]
 fn the_pixels_want_their_shape() {
   let rgba = vec![7u8; 16 * 16 * PIXEL_BYTES];
-  let bytes = pixels_of(&rgba, 16, 16).expect("the pixels fit the icon");
+  let bytes = pixel_bytes_of(&rgba, 16, 16).expect("the pixels fit the icon");
   assert_eq!(bytes.len(), rgba.len());
 
   let short = vec![7u8; 3];
-  let error = pixels_of(&short, 1, 1).expect_err("three bytes are no pixel");
+  let error = pixel_bytes_of(&short, 1, 1).expect_err("three bytes are no pixel");
   let message = error.to_string();
   assert!(message.contains("want 4 bytes, got 3"), "{message}");
 
   let empty: Vec<u8> = Vec::new();
-  pixels_of(&empty, 0, 0).expect("an icon of no pixels is one");
-  let error = pixels_of(&empty, 1, 1).expect_err("one pixel wants its bytes");
+  pixel_bytes_of(&empty, 0, 0).expect("an icon of no pixels is one");
+  let error = pixel_bytes_of(&empty, 1, 1).expect_err("one pixel wants its bytes");
   assert!(error.to_string().contains("want 4 bytes, got 0"));
 
-  let error = pixels_of(&rgba, u32::MAX, u32::MAX).expect_err("the shape overflows");
+  let error = pixel_bytes_of(&rgba, u32::MAX, u32::MAX).expect_err("the shape overflows");
   assert!(error.to_string().contains("too large"));
 }
 
 #[test]
 fn a_platform_without_a_tray_is_refused() {
   let error = check_support(false).expect_err("no tray on the platform");
-  assert_eq!(error.to_string(), "tray unsupported on this platform");
+  assert_eq!(error.to_string(), UNSUPPORTED_TEXT);
   check_support(true).expect("a platform with a tray takes the icon");
 }
 
@@ -238,7 +243,7 @@ struct TrayOf {
 /// Makes one tray, through the entry of the ABI and one round of the UI
 /// thread whose closures the test skips.
 fn tray_of() -> TrayOf {
-  let at = call_future(desc_of("create"), &[]);
+  let at = call_future(fn_of("create"), &[]);
   run_ui_tasks();
   assert_eq!(drain_wakes(), 1, "the create wakes once the round is back");
   assert_eq!(take_ops(), vec!["ui_post".to_owned()]);
@@ -272,7 +277,7 @@ fn id_of(wrapper: raw::Value) -> u64 {
 fn icon_set(id: u64, bytes: &[u8]) -> PromiseAt {
   let rgba = buf_slot(bytes);
   let arg_li = [u64_slot(id), rgba, u32_slot(1), u32_slot(1)];
-  call_future(desc_of("iconSet"), &arg_li)
+  call_future(fn_of("iconSet"), &arg_li)
 }
 
 /// The pair of key and value of the options of a `create`.
@@ -298,7 +303,7 @@ fn the_plugin_registers_its_functions() {
 #[test]
 fn create_makes_a_tray_on_one_round_of_the_ui_thread() {
   let _test = host::serial();
-  let at = call_future(desc_of("create"), &[]);
+  let at = call_future(fn_of("create"), &[]);
   // The first poll posts the task of the UI thread and waits.
   assert_eq!(take_ops(), vec!["ui_post".to_owned()]);
   pending_token();
@@ -320,7 +325,7 @@ fn create_makes_a_tray_on_one_round_of_the_ui_thread() {
 fn create_without_options_makes_a_tray_too() {
   let _test = host::serial();
   let arg_li: [Slot; 0] = [];
-  let at = call_future(desc_of("create"), &arg_li);
+  let at = call_future(fn_of("create"), &arg_li);
   run_ui_tasks();
   drain_wakes();
   assert!(
@@ -333,7 +338,7 @@ fn create_without_options_makes_a_tray_too() {
 fn create_with_pairs_makes_a_tray_too() {
   let _test = host::serial();
   let opt_li = arr_of(vec![Some(pair_of(0, "web0")), Some(pair_of(9, "unknown"))]);
-  let at = call_future(desc_of("create"), &[opt_li]);
+  let at = call_future(fn_of("create"), &[opt_li]);
   run_ui_tasks();
   drain_wakes();
   assert!(
@@ -347,7 +352,7 @@ fn rm_removes_the_tray_and_its_entry() {
   let _test = host::serial();
   let tray = tray_of();
   let id = tray.id;
-  let at = call_future(desc_of("rm"), &[res_slot(tray.wrapper)]);
+  let at = call_future(fn_of("rm"), &[res_slot(tray.wrapper)]);
   run_ui_tasks();
   assert_eq!(drain_wakes(), 1);
   assert_eq!(
@@ -378,11 +383,11 @@ fn rm_removes_the_tray_and_its_entry() {
 fn rm_twice_names_the_wrapper_closed() {
   let _test = host::serial();
   let tray = tray_of();
-  let at = call_future(desc_of("rm"), &[res_slot(tray.wrapper)]);
+  let at = call_future(fn_of("rm"), &[res_slot(tray.wrapper)]);
   run_ui_tasks();
   drain_wakes();
   promise_of(at.at);
-  let (status, _) = call(desc_of("rm"), &[res_slot(tray.wrapper)]);
+  let (status, _) = call(fn_of("rm"), &[res_slot(tray.wrapper)]);
   assert_eq!(status, raw::THROW);
   let thrown = host::thrown().expect("the second rm throws");
   assert!(
@@ -453,7 +458,7 @@ fn menu_set_posts_the_rows_of_the_items() {
     Some(obj_of([("separator", ValueOf::Bool(true))])),
     Some(obj_of([("id", ValueOf::Str("about".to_owned()))])),
   ]);
-  let at = call_future(desc_of("menuSet"), &[u64_slot(tray.id), item_li]);
+  let at = call_future(fn_of("menuSet"), &[u64_slot(tray.id), item_li]);
   assert_eq!(take_ops(), vec!["ui_post".to_owned()]);
   run_ui_tasks();
   assert_eq!(drain_wakes(), 1);
@@ -473,7 +478,7 @@ fn menu_set_wants_an_array_of_items() {
   let not_an_array = u32_slot(5);
   // The items cross before the call runs: a list that is no array is the
   // exception of the entry, not of the promise.
-  let (status, _) = call(desc_of("menuSet"), &[u64_slot(tray.id), not_an_array]);
+  let (status, _) = call(fn_of("menuSet"), &[u64_slot(tray.id), not_an_array]);
   assert_eq!(status, raw::THROW);
   let thrown = host::thrown().expect("a number is no array of items");
   assert_eq!(thrown.kind, raw::ERR_KIND_TYPE);
@@ -485,13 +490,13 @@ fn menu_set_wants_an_array_of_items() {
 fn on_click_mounts_the_callback_of_the_tray() {
   let _test = host::serial();
   let tray = tray_of();
-  let (status, _) = call(desc_of("onClick"), &[u64_slot(tray.id), fn_slot()]);
+  let (status, _) = call(fn_of("onClick"), &[u64_slot(tray.id), fn_slot()]);
   assert_eq!(status, raw::OK, "{:?}", host::thrown());
   assert_eq!(host::channel_count(), 1, "the callback rides in a channel");
 
   // A call with a callback takes the one of before away: the host lets the
   // function of the old channel go.
-  let (status, _) = call(desc_of("onClick"), &[u64_slot(tray.id), fn_slot()]);
+  let (status, _) = call(fn_of("onClick"), &[u64_slot(tray.id), fn_slot()]);
   assert_eq!(status, raw::OK);
   assert_eq!(host::channel_count(), 2);
   assert!(
@@ -501,12 +506,12 @@ fn on_click_mounts_the_callback_of_the_tray() {
   assert!(!host::channel_closed_at(1));
 
   // A call with nothing leaves none: the channel of before goes with it.
-  let (status, _) = call(desc_of("onClick"), &[u64_slot(tray.id), host::none_slot()]);
+  let (status, _) = call(fn_of("onClick"), &[u64_slot(tray.id), host::none_slot()]);
   assert_eq!(status, raw::OK);
   assert!(host::channel_closed_at(1), "the last channel closed");
 
   // The callback wants a function of the page.
-  let (status, _) = call(desc_of("onClick"), &[u64_slot(tray.id), u32_slot(5)]);
+  let (status, _) = call(fn_of("onClick"), &[u64_slot(tray.id), u32_slot(5)]);
   assert_eq!(status, raw::THROW);
   let thrown = host::thrown().expect("a number is no callback");
   assert!(thrown.message.contains("function"), "{}", thrown.message);
@@ -515,7 +520,7 @@ fn on_click_mounts_the_callback_of_the_tray() {
 #[test]
 fn on_click_of_an_unknown_tray_is_refused() {
   let _test = host::serial();
-  let (status, _) = call(desc_of("onClick"), &[u64_slot(4242), fn_slot()]);
+  let (status, _) = call(fn_of("onClick"), &[u64_slot(4242), fn_slot()]);
   assert_eq!(status, raw::THROW);
   let thrown = host::thrown().expect("no tray of the id");
   assert!(
@@ -523,13 +528,4 @@ fn on_click_of_an_unknown_tray_is_refused() {
     "{}",
     thrown.message
   );
-}
-
-#[test]
-fn the_error_of_the_platform_is_the_one_the_page_sees() {
-  // The platforms this version does not carry share the text of the refusal
-  // with the check the create runs before it posts anything: on this
-  // platform the check passes, and the text stays the one of a refusal.
-  let error = check_support(false).expect_err("no tray");
-  assert_eq!(error.to_string(), UNSUPPORTED_TEXT);
 }

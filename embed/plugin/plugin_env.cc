@@ -1260,10 +1260,12 @@ web0_pl_status_t WindowSet(web0_pl_env_t env,
   op.shape_have = shape_have;
   if (bounds) {
     op.bounds = HostRect{bounds->x, bounds->y, bounds->width, bounds->height};
-    op.bounds_have = true;
+    // The ABI names the whole rectangle: every edge of it is written.
+    op.bounds_have = kEdgeAll;
   }
   if (title && title->data) {
     op.title = TextOfSpan(*title);
+    op.title_have = true;
   }
   return StartWindowOp(env, caller, std::move(op), call, out_token);
 }

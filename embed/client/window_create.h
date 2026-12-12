@@ -16,9 +16,10 @@ namespace web0 {
 class Window;
 class WindowManager;
 
-// The URL a caller names: a URL as it stands, else a path of the site of the
-// app. The empty string is the root of the site.
-GURL AppPageUrl(const std::string& text);
+// The URL a new window of `trust` loads. An application window takes a path
+// of the site of the app (AppPageUrl); a web window wants the absolute URL
+// it names, and a relative path is no URL at all: the answer is invalid.
+GURL WindowUrlOf(const std::string& text, WindowTrust trust);
 
 // What a caller asks a new window for, the capabilities of the caller
 // included: the host speaks for the application and holds everything, a page
@@ -52,7 +53,8 @@ struct WindowCreateAsk {
   // asks for it.
   bool skip_taskbar = false;
   // The least and the most content size, where the caller named them. A side
-  // of 0 keeps the default of the client.
+  // of 0 keeps the default of the client, and a side of 0 in `max_size` is
+  // the platform's limit (1303).
   gfx::Size min_size;
   gfx::Size max_size;
   // The content origin, where the ask wrote one; a window without one

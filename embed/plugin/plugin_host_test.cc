@@ -2146,7 +2146,6 @@ TEST(PluginBuiltin, TheGrantCropsTheExports) {
   EXPECT_TRUE(HasExport(read_write, "boundsSet"));
   EXPECT_TRUE(HasExport(read_write, "close"));
   EXPECT_FALSE(HasExport(read_write, "open"));
-  EXPECT_FALSE(HasExport(read_write, "ignoreMouse"));
   EXPECT_FALSE(HasExport(read_write, "shapeSet"));
   // The channel of the messages is `msg:host`, and no bit of the window set
   // brings it (1303).
@@ -2156,7 +2155,6 @@ TEST(PluginBuiltin, TheGrantCropsTheExports) {
   const std::vector<const BuiltinExport*> every =
       CropBuiltin(*window, kCallerPage, all, platform);
   EXPECT_TRUE(HasExport(every, "open"));
-  EXPECT_TRUE(HasExport(every, "ignoreMouse"));
   EXPECT_TRUE(HasExport(every, "shapeSet"));
   EXPECT_FALSE(HasExport(every, "onMsg"));
   const std::vector<const BuiltinExport*> with_msg =
@@ -2225,7 +2223,6 @@ TEST(PluginBuiltin, TheSourceNamesOnlyTheCroppedExports) {
   EXPECT_NE(source.find("export const bounds = __web0_m.bounds;"),
             std::string::npos);
   EXPECT_EQ(source.find("open"), std::string::npos);
-  EXPECT_EQ(source.find("ignoreMouse"), std::string::npos);
   // `title` reads with `win:read` (1303), so the read and write set has it.
   EXPECT_NE(source.find("export const title = __web0_m.title;"),
             std::string::npos);
@@ -2242,7 +2239,6 @@ TEST(PluginBuiltin, TheSourceNamesOnlyTheCroppedExports) {
       BuiltinSource(*window, kCallerPage, every_cap, platform);
   EXPECT_NE(full.find("export const open = __web0_m.open;"),
             std::string::npos);
-  EXPECT_NE(full.find("export const ignoreMouse"), std::string::npos);
   // `msg:host` with the window set: the page reads the channel too (1303).
   const std::string with_msg = BuiltinSource(
       *window, kCallerPage, every_cap | kCapMsgHost, platform);
@@ -2263,7 +2259,6 @@ TEST(PluginBuiltin, TheSourceNamesOnlyTheCroppedExports) {
   const std::vector<const BuiltinExport*> read_only =
       CropBuiltin(*window, kCallerPage, kCapWinRead, platform);
   EXPECT_FALSE(HasExport(read_only, "open"));
-  EXPECT_FALSE(HasExport(read_only, "ignoreMouse"));
   // No grant: the bind is there, and the exports are the ones that need no
   // capability.
   const std::string bare = BuiltinSource(*window, kCallerPage, 0, platform);
@@ -2469,8 +2464,9 @@ TEST(HostService, ASetCarriesItsBoundsItsTitleAndItsShape) {
   op.kind = WindowOpKind::kSet;
   op.window_id = 5;
   op.bounds = HostRect{3, 4, 500, 400};
-  op.bounds_have = true;
+  op.bounds_have = kEdgeAll;
   op.title = "pet";
+  op.title_have = true;
   op.shape = WEB0_PL_SHAPE_TRANSPARENT;
   op.shape_have = WEB0_PL_SHAPE_TRANSPARENT;
   CallFixture call;
@@ -2480,8 +2476,9 @@ TEST(HostService, ASetCarriesItsBoundsItsTitleAndItsShape) {
   fixture.ui.runner_->RunPendingTasks();
   EXPECT_EQ(fixture.ui.last_op.bounds.x, 3);
   EXPECT_EQ(fixture.ui.last_op.bounds.height, 400);
-  EXPECT_TRUE(fixture.ui.last_op.bounds_have);
+  EXPECT_EQ(fixture.ui.last_op.bounds_have, kEdgeAll);
   EXPECT_EQ(fixture.ui.last_op.title, "pet");
+  EXPECT_TRUE(fixture.ui.last_op.title_have);
   EXPECT_EQ(fixture.ui.last_op.shape, WEB0_PL_SHAPE_TRANSPARENT);
   web0_pl_status_t status = WEB0_PL_OK;
   fixture.Result(&status);

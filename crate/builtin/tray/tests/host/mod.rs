@@ -12,7 +12,6 @@ use core::{
 use std::{
   cell::RefCell,
   collections::BTreeMap,
-  env::set_var,
   mem::take,
   sync::{
     Mutex, MutexGuard, OnceLock,
@@ -881,9 +880,9 @@ unsafe extern "C" fn call_cancel(_env: *mut Env, token: raw::CallToken) {
 }
 
 /// Runs the tasks the plugin posted for the UI thread, each once: the run,
-/// the drop, then the completion of its call. The closures of the plugin
-/// stand down under the flag of the tests, and the call settles as it would
-/// on a real UI thread.
+/// the drop, then the completion of its call. The UI functions of the plugin
+/// stand down off the main thread of the process, which the threads of the
+/// test are: nothing of AppKit comes up here.
 pub fn run_ui_tasks() {
   let task_li = take(&mut lock_state().ui_li);
   for task in task_li {
@@ -1458,12 +1457,8 @@ pub fn method_entry(name: &str) -> raw::Entry {
   panic!("the method {name} is not one of the plugin");
 }
 
-/// The table of the host of the tests, installed once for the process. The
-/// flag it names tells the AppKit side of the plugin to stand down: a test
-/// makes no icon of its own.
+/// The table of the host of the tests, installed once for the process.
 pub fn install_test() -> &'static Host {
-  // SAFETY: no other thread of the test reads or writes the environment.
-  unsafe { set_var("WEB0_TRAY_TEST_NO_UI", "1") };
   install()
 }
 

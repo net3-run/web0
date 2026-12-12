@@ -48,26 +48,6 @@ namespace web0 {
 
 class WindowManager;
 
-// What happened to a window, as the listeners of the manager get it. The
-// kinds the native window and the page make alike; the manager turns them
-// into the events of the plugins (1302, 1303). The close of the window is no
-// kind of this list: `WindowClosed` says it, once the window is gone.
-enum class WindowEventKind {
-  kMoved,
-  kResized,
-  kFocused,
-  kBlurred,
-  // The window came back, or went off the screen.
-  kShown,
-  kHidden,
-  // The first document of the window finished loading (1303).
-  kReady,
-  // The text of the title bar changed (1303).
-  kTitle,
-  // The page of the window stopped answering (1303).
-  kUnresponsive,
-};
-
 // One page: a WebContents in a native window. The window manager owns it;
 // the page asks for a window and the manager decides what that comes to.
 class Window : public content::WebContentsDelegate,
@@ -107,8 +87,10 @@ class Window : public content::WebContentsDelegate,
   CapSet cap() const { return cap_; }
   // Where a top level navigation that leaves the trusted origins goes.
   NavPolicy nav() const { return nav_; }
-  // The least content size of the window, as the ask or the config named it.
+  // The least and the most content size of the window, as the ask or the
+  // config named them (1303).
   gfx::Size min_size() const { return min_size_; }
+  gfx::Size max_size() const { return max_size_; }
   content::WebContents* web_contents() const { return contents_.get(); }
   // The native window, where another window of the client has to name this
   // one to the platform: the parent of a new window, among others (1303).
@@ -137,8 +119,6 @@ class Window : public content::WebContentsDelegate,
   void SetContentBounds(const gfx::Rect& bounds);
   bool StartDrag();
   void SetIgnoreMouse(bool ignore, bool forward);
-  // The least and the most content size, where a side is not 0 (1303).
-  void SetMinMaxSize(const gfx::Size& min, const gfx::Size& max);
   // The color the window shows under the page, packed 0xRRGGBBAA (1303).
   void SetBackgroundColor(uint32_t background);
 
@@ -165,6 +145,17 @@ class Window : public content::WebContentsDelegate,
 
   // The window covers the screen, or stops to, and the page is told.
   void SetFullscreen(bool fullscreen);
+
+  // Whether the top document of an application window of this client may act
+  // on itself: the frame is the main one, its origin is trusted, and the
+  // window holds `need` (1602). `frame` may be the main frame the caller
+  // fetched, or the frame that asked.
+  bool PageMayAct(content::RenderFrameHost* frame,
+                  const std::optional<CapSet>& need) const;
+
+  // The base the page paints on and the color under it, from the transparent
+  // shape and the background the ask wrote (1303).
+  void ApplyBackground();
 
   // Tells the manager of an event the native window or the page did not
   // make: ready, title, unresponsive (1303).
@@ -306,7 +297,13 @@ class Window : public content::WebContentsDelegate,
   // The page of the last load that did not come, where one is showing.
   GURL error_page_;
   // The page asked for the fullscreen, and has not left it.
-  bool is_fullscreen_ = false;
+  bool is_fullscreen_;
+  // The window shows the desktop through where the page paints nothing.
+  bool transparent_ = false;
+  // The color the ask wrote under the page, where it wrote one, packed
+  // 0xRRGGBBAA (1303).
+  bool background_have_ = false;
+  uint32_t background_ = 0;
   // The request for files the page has up, if any.
   scoped_refptr<FileDialog> file_dialog_;
 };

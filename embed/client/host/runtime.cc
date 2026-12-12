@@ -429,41 +429,61 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
         info.Length() > 0 ? web0::BuiltinWindowIdOf(context, info[0]) : 0;
   } else if (name == "set") {
     // One round trip over the bounds, the title and the shape switches
-    // (1303). The startup script holds every capability, so the shape
-    // switches are always in its range; the UI thread checks again.
+    // (1303). The bounds are the edges the ask writes: a side left out keeps
+    // what the window has. The startup script holds every capability, so the
+    // shape switches are always in its range; the UI thread checks again.
     if (info.Length() < 2 || !info[1]->IsObject()) {
       isolate->ThrowException(v8::Exception::TypeError(
           StringOf(isolate, "set takes the window and an object of changes")));
       return;
     }
     v8::Local<v8::Object> changes = info[1].As<v8::Object>();
-    bool bounds_have = false;
-    const auto side = [&](const char* key, int32_t* out) {
-      v8::Local<v8::Value> number;
-      if (!changes->Get(context, StringOf(isolate, key)).ToLocal(&number) ||
-          number->IsUndefined() || number->IsNull()) {
+    const auto edge = [&](uint32_t bit, const char* key, int32_t* out) {
+      v8::Local<v8::Value> value;
+      if (!changes->Get(context, StringOf(isolate, key)).ToLocal(&value)) {
+        // The getter threw: the script sees its exception, and the call
+        // stops.
+        return false;
+      }
+      if (value->IsUndefined() || value->IsNull()) {
         return true;
       }
-      bounds_have = true;
-      return number->Int32Value(context).To(out);
+      if (!web0::NumberField(value, out)) {
+        return false;
+      }
+      op.bounds_have |= bit;
+      return true;
     };
-    if (!side("x", &op.bounds.x) || !side("y", &op.bounds.y) ||
-        !side("width", &op.bounds.width) ||
-        !side("height", &op.bounds.height)) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "the bounds of set are numbers")));
+    if (!edge(web0::kEdgeX, "x", &op.bounds.x) ||
+        !edge(web0::kEdgeY, "y", &op.bounds.y) ||
+        !edge(web0::kEdgeWidth, "width", &op.bounds.width) ||
+        !edge(web0::kEdgeHeight, "height", &op.bounds.height)) {
+      if (!isolate->HasPendingException()) {
+        isolate->ThrowException(v8::Exception::TypeError(
+            StringOf(isolate, "the bounds of set are numbers")));
+      }
       return;
     }
-    op.bounds_have = bounds_have;
     v8::Local<v8::Value> title;
-    if (changes->Get(context, StringOf(isolate, "title")).ToLocal(&title) &&
-        !title->IsUndefined() && !title->IsNull()) {
+    if (!changes->Get(context, StringOf(isolate, "title")).ToLocal(&title)) {
+      // The getter threw, and the call stops with it.
+      return;
+    }
+    if (!title->IsUndefined() && !title->IsNull()) {
+      if (!title->IsString()) {
+        isolate->ThrowException(v8::Exception::TypeError(
+            StringOf(isolate, "the title of set is a string")));
+        return;
+      }
       op.title = TextOf(isolate, title);
+      op.title_have = true;
     }
     if (!web0::BuiltinShapeOf(isolate, context, changes, &op.shape,
                               &op.shape_have)) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "the switches of set are booleans")));
+      if (!isolate->HasPendingException()) {
+        isolate->ThrowException(v8::Exception::TypeError(
+            StringOf(isolate, "the switches of set are booleans")));
+      }
       return;
     }
     op.kind = web0::WindowOpKind::kSet;
@@ -508,31 +528,27 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     v8::Local<v8::Object> rect = info[0].As<v8::Object>();
     const auto number = [&](const char* key, int32_t* out) {
       v8::Local<v8::Value> value;
-      return rect->Get(context, StringOf(isolate, key)).ToLocal(&value) &&
-             value->Int32Value(context).To(out);
+      if (!rect->Get(context, StringOf(isolate, key)).ToLocal(&value)) {
+        // The getter threw, and the call stops with it.
+        return false;
+      }
+      if (value->IsUndefined() || value->IsNull()) {
+        return false;
+      }
+      return web0::NumberField(value, out);
     };
     if (!number("x", &op.bounds.x) || !number("y", &op.bounds.y) ||
         !number("width", &op.bounds.width) ||
         !number("height", &op.bounds.height)) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "boundsSet wants x, y, width and height")));
+      if (!isolate->HasPendingException()) {
+        isolate->ThrowException(v8::Exception::TypeError(
+            StringOf(isolate, "boundsSet wants x, y, width and height")));
+      }
       return;
     }
+    op.bounds_have = web0::kEdgeAll;
     op.kind = web0::WindowOpKind::kBoundsSet;
     op.window_id = web0::BuiltinWindowIdArg(context, info, 1);
-  } else if (name == "ignoreMouse") {
-    bool ignore = false;
-    bool forward = false;
-    if (!web0::BuiltinBoolArg(info, 0, &ignore) ||
-        !web0::BuiltinBoolArg(info, 1, &forward)) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "ignoreMouse takes two booleans")));
-      return;
-    }
-    op.kind = web0::WindowOpKind::kIgnoreMouse;
-    op.ignore_mouse = ignore;
-    op.forward_mouse = forward;
-    op.window_id = web0::BuiltinWindowIdArg(context, info, 2);
   } else if (name == "shapeSet") {
     // `shapeSet(switches, win)`, the switches first, the window last (1302).
     // The startup script holds every capability, so the switches are always

@@ -26,7 +26,6 @@ constexpr BuiltinExport kWindowExportLi[] = {
     {"drag", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
     {"bounds", kCapWinRead, kCallerMain | kCallerPage | kCallerWorker},
     {"boundsSet", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
-    {"ignoreMouse", kCapWinShape, kCallerMain | kCallerPage | kCallerWorker},
     {"shapeSet", kCapWinShape, kCallerMain | kCallerPage | kCallerWorker},
     {"on", kCapWinRead, kCallerMain | kCallerPage | kCallerWorker},
     {"off", kCapWinRead, kCallerMain | kCallerPage | kCallerWorker},

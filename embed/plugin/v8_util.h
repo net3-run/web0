@@ -73,6 +73,23 @@ inline bool SafeSubscriptionId(v8::Isolate* isolate,
   return true;
 }
 
+// The integer an object field carries: a number, finite, integral, and in
+// the range of int32. A string, a NaN, an infinity and a fraction are no
+// integer, never a quiet zero.
+inline bool NumberField(v8::Local<v8::Value> value, int32_t* out) {
+  if (!value->IsNumber()) {
+    return false;
+  }
+  const double number = value.As<v8::Number>()->Value();
+  if (!std::isfinite(number) || std::trunc(number) != number ||
+      number < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+      number > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+    return false;
+  }
+  *out = static_cast<int32_t>(number);
+  return true;
+}
+
 // The exception a status of an entry means, thrown on the isolate of its
 // call; false for OK, and true where an exception went out. `closed` names
 // what the closed value of the call is: the closure of a function, or the

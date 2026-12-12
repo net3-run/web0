@@ -33,7 +33,7 @@ mod mac;
 use mac as platform;
 #[cfg(not(target_os = "macos"))]
 mod stub;
-use core::ffi::CStr;
+use core::ffi::{CStr, c_char};
 
 #[cfg(not(target_os = "macos"))]
 use stub as platform;
@@ -48,8 +48,8 @@ pub mod api {
 
   use crate::{
     model::{
-      Core, MenuOpt, check_support, core_of, pixels_of, rows_of, state_of, supported, tray_new,
-      tray_rm,
+      Core, MenuOpt, check_support, core_of, pixel_bytes_of, row_li_of, state_of, supported,
+      tray_new, tray_rm,
     },
     platform,
   };
@@ -92,7 +92,7 @@ pub mod api {
 
   /// Folds the optional pairs of the page into the text of the button. The
   /// keys are the constants of the module, and the order does not matter.
-  fn opts_of(pair_li: Vec<(u32, String)>) -> Option<String> {
+  fn title_of(pair_li: Vec<(u32, String)>) -> Option<String> {
     pair_li.into_iter().fold(
       None,
       |title, (key, text)| {
@@ -107,14 +107,14 @@ pub mod api {
   /// and the call runs one round of the UI thread.
   #[export]
   pub async fn create(opt_li: Option<Vec<(u32, String)>>) -> Result<Own<Tray>, JsError> {
-    let title = opts_of(opt_li.unwrap_or_default());
+    let title = title_of(opt_li.unwrap_or_default());
     check_support(supported())?;
     let core = Arc::new(Core::new());
     run_on_ui({
       let core = Arc::clone(&core);
       move || platform::icon_new(core, title)
     })
-    .await?;
+    .await??;
     let id = tray_new(&core);
     Ok(Own::new(Tray { core, id }))
   }
@@ -129,13 +129,14 @@ pub mod api {
   }
 
   /// Sets the image of a tray from RGBA bytes, one pixel 4 bytes, top row
-  /// first, at the width and the height the call names. The bytes of the
-  /// page stay pinned through the round of the UI thread, and are read
-  /// without a copy; the icon gets its own bytes on the way out.
+  /// first, at the width and the height the call names. The bytes of the page
+  /// go into a box on the thread of the page, and that box goes into the
+  /// bitmap of the system on the UI thread: two copies between the page and
+  /// the status bar, and the bitmap keeps its own.
   #[export(js_name = "iconSet")]
   pub async fn icon_set(id: u64, rgba: PinnedBuf, width: u32, height: u32) -> Result<(), JsError> {
     let core = core_of(id)?;
-    let bytes = pixels_of(&rgba, width, height)?;
+    let bytes = pixel_bytes_of(&rgba, width, height)?;
     run_on_ui(move || platform::icon_image_set(&core, bytes, width, height)).await
   }
 
@@ -147,7 +148,7 @@ pub mod api {
   #[export(js_name = "menuSet")]
   pub async fn menu_set(id: u64, item_li: Vec<MenuOpt>) -> Result<(), JsError> {
     let core = core_of(id)?;
-    let row_li = rows_of(item_li);
+    let row_li = row_li_of(item_li);
     run_on_ui(move || platform::icon_menu_set(&core, row_li)).await
   }
 
@@ -173,23 +174,19 @@ pub mod api {
 
 /// The descriptor of the function `name` of the plugin, as the page imports
 /// it. No part of the page module: the fake host of a test drives the
-/// entries of the ABI through it.
-///
-/// # Panics
-///
-/// Never on a name of the module: the list is a static of this plugin.
+/// entries of the ABI through it. `None` for a name the plugin does not
+/// export, which the tests of the crate alone read.
 #[doc(hidden)]
 #[must_use]
-pub fn desc_of(name: &str) -> &'static FnDesc {
+pub fn desc_of(name: &str) -> Option<&'static FnDesc> {
   __WEB0_FN_LI
     .iter()
     .copied()
     .find(|desc| desc_name(desc.name) == name.as_bytes())
-    .expect("a function of this plugin")
 }
 
 /// The bytes of a C name of the registration, without the end.
-fn desc_name(name: *const i8) -> &'static [u8] {
+fn desc_name(name: *const c_char) -> &'static [u8] {
   // SAFETY: the registration carries names of this module, each a C string
   // that lives for the process.
   unsafe { CStr::from_ptr(name) }.to_bytes()

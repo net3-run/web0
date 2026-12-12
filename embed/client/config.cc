@@ -131,10 +131,7 @@ bool IsScriptText(std::string_view name) {
 
 // The URL of a file of the site: `app://localhost/<name>`.
 GURL SiteUrl(const base::FilePath& path) {
-  GURL::Replacements replacements;
-  const std::string text = "/" + path.BaseName().AsUTF8Unsafe();
-  replacements.SetPathStr(std::string_view(text));
-  return GURL(kAppUrl).ReplaceComponents(replacements);
+  return AppPageUrl(path.BaseName().AsUTF8Unsafe());
 }
 
 // The absolute file of an entry that names a path, if it is there.
@@ -320,6 +317,47 @@ bool TakeScript(const base::FilePath& path, Config* config) {
 }
 
 }  // namespace
+
+GURL AppPageUrl(const std::string& text) {
+  const GURL url(text);
+  if (url.is_valid() && url.has_scheme()) {
+    return url;
+  }
+  // A relative path may carry a query and a fragment: the site serves files
+  // by path, and the page reads the other two from the URL it was given.
+  std::string path = text;
+  std::string query;
+  std::string ref;
+  const size_t mark = path.find_first_of("?#");
+  if (mark != std::string::npos) {
+    if (path[mark] == '#') {
+      ref = path.substr(mark + 1);
+    } else {
+      const size_t hash = path.find('#', mark);
+      if (hash == std::string::npos) {
+        query = path.substr(mark + 1);
+      } else {
+        query = path.substr(mark + 1, hash - mark - 1);
+        ref = path.substr(hash + 1);
+      }
+    }
+    path.resize(mark);
+  }
+  if (path.empty()) {
+    path = "/";
+  } else if (path.front() != '/') {
+    path.insert(0, "/");
+  }
+  GURL::Replacements replacements;
+  replacements.SetPathStr(std::string_view(path));
+  if (!query.empty()) {
+    replacements.SetQueryStr(std::string_view(query));
+  }
+  if (!ref.empty()) {
+    replacements.SetRefStr(std::string_view(ref));
+  }
+  return GURL(kAppUrl).ReplaceComponents(replacements);
+}
 
 Config LoadConfig(const base::CommandLine& command_line) {
   Config config;

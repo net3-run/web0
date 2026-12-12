@@ -307,7 +307,9 @@ class WindowMac final : public NativeWindow {
     }
     if (opt.fullscreen) {
       // A window goes to the fullscreen once it is on screen: the toggle is
-      // for the turn of the loop after this one.
+      // for the turn of the loop after this one, and a shape that asks it to
+      // stop before it ran cancels it (1303).
+      fullscreen_pending_ = true;
       [window_ performSelector:@selector(toggleFullScreen:)
                     withObject:nil
                     afterDelay:0];
@@ -318,8 +320,10 @@ class WindowMac final : public NativeWindow {
   WindowMac& operator=(const WindowMac&) = delete;
 
   ~WindowMac() override {
-    // The owner lets the window go: nothing is told.
+    // The owner lets the window go: nothing is told, and no block of the
+    // window names this object again (1303).
     window_.onClose = nil;
+    window_.onCloseAsk = nil;
     window_.onLeaveFullscreen = nil;
     window_.onZoom = nil;
     window_.onEvent = nil;
@@ -341,22 +345,12 @@ class WindowMac final : public NativeWindow {
     [window close];
   }
 
-  void Show() override {
-    [window_ makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
-  }
+  void Show() override { BringToFront(); }
 
   void Hide() override { [window_ orderOut:nil]; }
 
   void SetTitle(const std::u16string& title) override {
     window_.title = base::SysUTF16ToNSString(title);
-  }
-
-  void SetMinMaxSize(const gfx::Size& min, const gfx::Size& max) override {
-    window_.contentMinSize = NSMakeSize(min.width(), min.height());
-    const CGFloat max_w = max.width() > 0 ? max.width() : CGFLOAT_MAX;
-    const CGFloat max_h = max.height() > 0 ? max.height() : CGFLOAT_MAX;
-    window_.contentMaxSize = NSMakeSize(max_w, max_h);
   }
 
   void SetBackgroundColor(uint32_t background) override {
@@ -398,18 +392,25 @@ class WindowMac final : public NativeWindow {
     window_.focusable = focusable ? YES : NO;
   }
 
-  void Focus() override {
-    [window_ makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
-  }
+  void Focus() override { BringToFront(); }
 
-  void Activate() override { Focus(); }
+  void Activate() override { BringToFront(); }
 
   void SetFullscreen(bool fullscreen) override {
     const bool is = (window_.styleMask & NSWindowStyleMaskFullScreen) != 0;
-    if (is != fullscreen) {
-      [window_ toggleFullScreen:nil];
+    if (is == fullscreen) {
+      if (fullscreen_pending_ && !fullscreen) {
+        // The window is on its way to the fullscreen, and the call takes the
+        // ask back before the turn of the loop that ran it (1303).
+        [NSObject cancelPreviousPerformRequestsWithTarget:window_
+                                                 selector:@selector(toggleFullScreen:)
+                                                   object:nil];
+        fullscreen_pending_ = false;
+      }
+      return;
     }
+    fullscreen_pending_ = false;
+    [window_ toggleFullScreen:nil];
   }
 
   gfx::Rect GetWindowBoundsInScreen() const override {
@@ -492,6 +493,13 @@ class WindowMac final : public NativeWindow {
   }
 
  private:
+  // Takes the window in front and makes it the key one, which `show`,
+  // `focus` and `activate` all mean.
+  void BringToFront() {
+    [window_ makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+  }
+
   // The color under the page, from the packed RGBA of the ABI: the alpha
   // below the full one shows the desktop through the window, as the window
   // server makes it.
@@ -517,6 +525,8 @@ class WindowMac final : public NativeWindow {
   raw_ptr<Observer> observer_;
   // This window is one the count of `g_skip_taskbar` carries.
   bool skip_taskbar_ = false;
+  // The first toggle to the fullscreen waits for the next turn of the loop.
+  bool fullscreen_pending_ = false;
 };
 
 // static

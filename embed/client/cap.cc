@@ -19,6 +19,15 @@ std::optional<CapSet> CapOfName(std::string_view name) {
   return static_cast<CapSet>(bit);
 }
 
+const CapTable& CapOfNames() {
+  // The table of the vocabulary is a static of the build: one lookup of each
+  // name, on the first call.
+  static const CapTable table = {
+      CapOfName("win:read"), CapOfName("win:write"), CapOfName("win:shape"),
+      CapOfName("win:create"), CapOfName("win:others")};
+  return table;
+}
+
 bool ParseCapLi(const std::vector<std::string>& name_li,
                 CapSet* cap,
                 std::string* error) {
@@ -41,7 +50,7 @@ bool IsSubsetOf(CapSet sub, CapSet super_set) {
   return web0_cap_subset(sub, super_set);
 }
 
-std::string CapNames(CapSet set) {
+std::string CapNameLi(CapSet set) {
   // A walk over the bits that are there: one pass, and no magic bound. The
   // names still come in the order of the bits, which is the order of the
   // vocabulary.

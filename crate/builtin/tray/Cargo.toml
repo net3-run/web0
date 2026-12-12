@@ -11,6 +11,13 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+parking_lot = "0.13.0"
+web0_plugin = { path = "../../sdk/plugin" }
+
+# The tray of this version is macOS only: a build of another target links none
+# of AppKit.
+[target.'cfg(target_os = "macos")'.dependencies]
+log = "0.4.35"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "std",
@@ -38,4 +45,3 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "NSGeometry",
   "NSDate"
 ] }
-web0_plugin = { path = "../../sdk/plugin" }

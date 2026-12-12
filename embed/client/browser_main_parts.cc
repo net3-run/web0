@@ -26,6 +26,7 @@
 #include "web0/client/host/prewarm.h"
 #include "web0/client/profile.h"
 #include "web0/client/site.h"
+#include "web0/client/window.h"
 #include "web0/client/window_create.h"
 #include "web0/plugin/plugin_host.h"
 
@@ -149,8 +150,8 @@ void BrowserMainParts::WillRunMainMessageLoop(
 }
 
 void BrowserMainParts::WindowClosed(const WindowHandle& window) {
-  // A window that is gone is gone to the subscriptions of the plugins too,
-  // before the manager lets it go (1302).
+  // The manager let the window go before it says so: what the subscriptions
+  // of the plugins hear is a window that is gone (1302).
   if (host_ui_) {
     host_ui_->OnWindowClosed(window);
   }
@@ -406,9 +407,11 @@ void BrowserMainParts::OpenWindowOnUi(const host::OpenWindowOptions& ask,
     std::move(done).Run(std::move(result));
     return;
   }
-  const GURL url = AppPageUrl(ask.url);
+  const GURL url = WindowUrlOf(ask.url, ask.trust);
   if (!url.is_valid()) {
-    result.error = "the url of the window is not valid";
+    result.error = ask.trust == WindowTrust::kWeb
+                       ? "the url of a web window must be absolute"
+                       : "the url of the window is not valid";
     std::move(done).Run(std::move(result));
     return;
   }

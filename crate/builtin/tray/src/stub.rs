@@ -3,10 +3,14 @@
 
 use std::sync::Arc;
 
-use crate::state::{Core, MenuRow};
+use web0_plugin::JsError;
+
+use crate::model::{Core, MenuRow};
 
 /// No icon: the gate of `create` refuses the platform first.
-pub(crate) fn icon_new(_core: Arc<Core>, _title: Option<String>) {}
+pub(crate) fn icon_new(_core: Arc<Core>, _title: Option<String>) -> Result<(), JsError> {
+  Ok(())
+}
 
 /// No icon to set an image on.
 pub(crate) fn icon_image_set(_core: &Arc<Core>, _rgba: Box<[u8]>, _width: u32, _height: u32) {}

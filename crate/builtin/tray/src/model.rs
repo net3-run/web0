@@ -7,10 +7,11 @@
 //! read or a write.
 
 use std::sync::{
-  Arc, Mutex, MutexGuard, Weak,
+  Arc, Weak,
   atomic::{AtomicU64, Ordering},
 };
 
+use parking_lot::{Mutex, MutexGuard};
 use web0_plugin::{FromJs, JsChannel, JsError};
 
 /// The text of the error `create` answers where the platform has no tray.
@@ -78,7 +79,7 @@ pub struct MenuRow {
 /// Folds the items of the page into the rows of the menu. A separator keeps
 /// none of its other fields: its id stays empty and it answers no click.
 #[must_use]
-pub fn rows_of(item_li: Vec<MenuOpt>) -> Vec<MenuRow> {
+pub fn row_li_of(item_li: Vec<MenuOpt>) -> Vec<MenuRow> {
   item_li
     .into_iter()
     .map(|item| {
@@ -113,7 +114,7 @@ pub fn menu_id(row_li: &[MenuRow], tag: isize) -> &str {
 
 /// The RGBA bytes of one icon: the pixels want width * height * 4 bytes,
 /// top row first.
-pub fn pixels_of(rgba: &[u8], width: u32, height: u32) -> Result<Box<[u8]>, JsError> {
+pub fn pixel_bytes_of(rgba: &[u8], width: u32, height: u32) -> Result<Box<[u8]>, JsError> {
   let len = u64::from(width)
     .checked_mul(u64::from(height))
     .and_then(|len| len.checked_mul(PIXEL_BYTES as u64))
@@ -160,13 +161,9 @@ impl Core {
   }
 }
 
-/// The state of a tray. A panic of a holder poisons the lock, and the value
-/// it wrote is still the one the other side reads.
+/// The state of a tray, behind one lock of the process.
 pub fn state_of(core: &Core) -> MutexGuard<'_, CoreState> {
-  core
-    .state
-    .lock()
-    .unwrap_or_else(|poison| poison.into_inner())
+  core.state.lock()
 }
 
 /// The Arc the plugin hands around, spelled out once: `Send + Sync` is what
@@ -180,10 +177,9 @@ static TRAY_LI: Mutex<Vec<(u64, Weak<Core>)>> = Mutex::new(Vec::new());
 /// The id of the next tray, never 0 and never given twice.
 static NEXT_TRAY: AtomicU64 = AtomicU64::new(1);
 
-/// The table of the trays. A panic of a holder poisons the lock, and the
-/// entries it wrote are still the ones the other side reads.
+/// The table of the trays, behind one lock of the process.
 fn tray_li() -> MutexGuard<'static, Vec<(u64, Weak<Core>)>> {
-  TRAY_LI.lock().unwrap_or_else(|poison| poison.into_inner())
+  TRAY_LI.lock()
 }
 
 /// Names a new tray, drops the entries of the trays that went, and keeps the

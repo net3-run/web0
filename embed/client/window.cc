@@ -193,18 +193,19 @@ Window::Window(WindowManager* manager,
       nav_(nav),
       on_top_(opt.on_top),
       min_size_(opt.min_size),
-      max_size_(opt.max_size) {
+      max_size_(opt.max_size),
+      is_fullscreen_(opt.fullscreen),
+      transparent_(opt.transparent),
+      background_have_(opt.background_have),
+      background_(opt.background) {
   contents_->SetDelegate(this);
-  // A transparent window shows the desktop where the page paints nothing.
-  if (opt.transparent) {
-    contents_->SetPageBaseBackgroundColor(SK_ColorTRANSPARENT);
-  }
   // The title the ask wrote, else the name of the client, until the page has
   // one of its own (1303).
   title_ = opt.title_have && !opt.title.empty()
                ? opt.title
                : base::UTF8ToUTF16(ClientName());
   native_ = NativeWindow::Create(contents_->GetNativeView(), opt, title_, this);
+  ApplyBackground();
 }
 
 Window::~Window() {
@@ -217,6 +218,21 @@ Window::~Window() {
   native_.reset();
   contents_->SetDelegate(nullptr);
   contents_.reset();
+}
+
+void Window::ApplyBackground() {
+  // The page paints on the desktop where the window shows through: a
+  // transparent shape, or a color whose alpha is not the full one.
+  const bool show_through =
+      transparent_ || (background_have_ && (background_ & 0xff) != 0xff);
+  contents_->SetPageBaseBackgroundColor(
+      show_through ? std::optional<SkColor>(SK_ColorTRANSPARENT)
+                   : std::nullopt);
+  // The window under the page keeps the color the ask wrote: a shape change
+  // that turns the transparency off must not replace it with the system's.
+  if (!transparent_ && background_have_) {
+    SetBackgroundColor(background_);
+  }
 }
 
 void Window::Close() {
@@ -269,8 +285,9 @@ void Window::SetShape(uint32_t shape, uint32_t shape_have) {
     return (shape_have & bit) != 0;
   };
   const auto set = [shape](uint32_t bit) { return (shape & bit) != 0; };
-  // The decoration has two spellings: frameless, and its opposite. The one
-  // the caller wrote last wins, so decorated is applied after frameless.
+  // The decoration has two spellings: frameless, and its opposite. A caller
+  // that writes both has to agree, which the parse of the ask refused
+  // otherwise (1303).
   if (wrote(WEB0_PL_SHAPE_FRAMELESS)) {
     native_->SetDecorated(!set(WEB0_PL_SHAPE_FRAMELESS));
   }
@@ -280,12 +297,9 @@ void Window::SetShape(uint32_t shape, uint32_t shape_have) {
   if (wrote(WEB0_PL_SHAPE_TRANSPARENT)) {
     // The page paints on what the window shows through: the base background
     // of the page follows the shape, and the renderer lays it out again.
-    const bool transparent = set(WEB0_PL_SHAPE_TRANSPARENT);
-    native_->SetTransparent(transparent);
-    contents_->SetPageBaseBackgroundColor(transparent
-                                              ? std::optional<SkColor>(
-                                                    SK_ColorTRANSPARENT)
-                                              : std::nullopt);
+    transparent_ = set(WEB0_PL_SHAPE_TRANSPARENT);
+    native_->SetTransparent(transparent_);
+    ApplyBackground();
     if (content::RenderFrameHost* frame = contents_->GetPrimaryMainFrame()) {
       if (content::RenderViewHost* view = frame->GetRenderViewHost()) {
         if (content::RenderWidgetHost* widget = view->GetWidget()) {
@@ -313,10 +327,6 @@ void Window::SetShape(uint32_t shape, uint32_t shape_have) {
   if (wrote(WEB0_PL_SHAPE_FULLSCREEN)) {
     SetFullscreen(set(WEB0_PL_SHAPE_FULLSCREEN));
   }
-}
-
-void Window::SetMinMaxSize(const gfx::Size& min, const gfx::Size& max) {
-  native_->SetMinMaxSize(min, max);
 }
 
 void Window::SetBackgroundColor(uint32_t background) {
@@ -375,21 +385,15 @@ void Window::SetContentsBounds(content::WebContents* /* source */,
                                const gfx::Rect& bounds) {
   // The Window Management API and `window.moveTo`/`resizeTo` come here
   // without asking `CanUseWindowingControls`: the capability is checked
-  // again, and the size is kept in the range of a window, so that a page
-  // cannot send its window off the screen or make it unbounded (1602).
-  static const std::optional<CapSet> kWrite = CapOfName("win:write");
-  if (trust_ != WindowTrust::kApp || !kWrite || !HasCap(cap_, *kWrite)) {
-    return;
-  }
-  content::RenderFrameHost* frame = contents_->GetPrimaryMainFrame();
-  if (!frame || !IsTrustedOrigin(frame->GetLastCommittedOrigin())) {
+  // again, and the size is kept in the range of the window, so that a page
+  // cannot make it unbounded (1602). The origin is the page's to name.
+  if (!PageMayAct(contents_->GetPrimaryMainFrame(), CapOfNames().write)) {
     return;
   }
   gfx::Rect clamped = bounds;
-  clamped.set_width(
-      std::clamp(clamped.width(), min_size_.width(), kWindowMaxWidth));
-  clamped.set_height(
-      std::clamp(clamped.height(), min_size_.height(), kWindowMaxHeight));
+  const gfx::Size size =
+      ClampWindowSize(bounds.size(), min_size_, max_size_);
+  clamped.set_size(size);
   // The write lands through the manager, where the writes of the plugin
   // calls and of the page take turns in the order they were made (1302,
   // 1303): one window, one queue.
@@ -423,10 +427,14 @@ bool Window::CanUseWindowingControls(
   // far as `win:write` reaches; the page of a web window has no window
   // capability at all (1602). Only the top document of a trusted origin
   // speaks for the window; a frame inside it does not.
-  static const std::optional<CapSet> kWrite = CapOfName("win:write");
-  return trust_ == WindowTrust::kApp && kWrite && HasCap(cap_, *kWrite) &&
-         requesting_frame && requesting_frame == contents_->GetPrimaryMainFrame() &&
-         IsTrustedOrigin(requesting_frame->GetLastCommittedOrigin());
+  return PageMayAct(requesting_frame, CapOfNames().write);
+}
+
+bool Window::PageMayAct(content::RenderFrameHost* frame,
+                        const std::optional<CapSet>& need) const {
+  return trust_ == WindowTrust::kApp && need && HasCap(cap_, *need) && frame &&
+         frame == contents_->GetPrimaryMainFrame() &&
+         IsTrustedOrigin(frame->GetLastCommittedOrigin());
 }
 
 void Window::MinimizeFromWebAPI() {
@@ -701,11 +709,7 @@ void Window::EnterFullscreenModeForTab(
   // Fullscreen is a shape, and the page asks for it outside the shapes of
   // `open` and `shapeSet`: the same rule holds here. A web window never goes
   // fullscreen, and a frame inside the page cannot ask for it (1602).
-  static const std::optional<CapSet> kShape = CapOfName("win:shape");
-  if (trust_ != WindowTrust::kApp || !kShape || !HasCap(cap_, *kShape) ||
-      !requesting_frame ||
-      requesting_frame != contents_->GetPrimaryMainFrame() ||
-      !IsTrustedOrigin(requesting_frame->GetLastCommittedOrigin())) {
+  if (!PageMayAct(requesting_frame, CapOfNames().shape)) {
     LOG(WARNING) << "web0: the page may not put its window fullscreen";
     return;
   }
@@ -841,8 +845,10 @@ bool Window::CloseAsk() {
 }
 
 void Window::WindowClosed() {
-  // The window server has closed the window, and the manager lets it go on a
-  // later turn of the loop: not under the call that closed it.
+  // The window server has closed the window: it takes no call from here on,
+  // and the manager lets it go on a later turn of the loop, not under the
+  // call that closed it.
+  closing_ = true;
   manager_->OnWindowClosed(this);
 }
 

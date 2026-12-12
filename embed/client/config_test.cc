@@ -99,5 +99,59 @@ TEST_F(ConfigTest, AValueThatReadsLikeAnArgumentTakesItsOwnPlace) {
   EXPECT_EQ(config.arg_li[1], "tail");
 }
 
+// The URL of a page of the app (1307 item 19): the path under the origin of
+// the site, and the query and the fragment the caller wrote with it.
+TEST(AppPageUrl, APathOfTheSiteKeepsItsQueryAndItsFragment) {
+  EXPECT_EQ(AppPageUrl("").spec(), "app://localhost/");
+  EXPECT_EQ(AppPageUrl("?").spec(), "app://localhost/");
+  EXPECT_EQ(AppPageUrl("#").spec(), "app://localhost/");
+  EXPECT_EQ(AppPageUrl("index.html").spec(), "app://localhost/index.html");
+  EXPECT_EQ(AppPageUrl("/a?x=1").spec(), "app://localhost/a?x=1");
+  EXPECT_EQ(AppPageUrl("/a#f").spec(), "app://localhost/a#f");
+  EXPECT_EQ(AppPageUrl("/a?x=1#f").spec(), "app://localhost/a?x=1#f");
+  // A URL with a scheme is what it is.
+  EXPECT_EQ(AppPageUrl("https://example.com/a?x=1").spec(),
+            "https://example.com/a?x=1");
+}
+
+// The content size inside the range of the window (1307 items 15 and 43).
+TEST(WindowSizeTest, TheSizeLandsInsideTheRangeOfTheWindow) {
+  // The test target links no printer of gfx::Size: the sides are compared as
+  // they are.
+  const auto same = [](const gfx::Size& size, int width, int height) {
+    return size.width() == width && size.height() == height;
+  };
+  // A size between the least and the most is kept.
+  EXPECT_TRUE(same(
+      ClampWindowSize(gfx::Size(800, 600), gfx::Size(200, 100),
+                      gfx::Size(1000, 900)),
+      800, 600));
+  // A side below the least, and one above the most, land on the bounds.
+  EXPECT_TRUE(same(
+      ClampWindowSize(gfx::Size(10, 5000), gfx::Size(200, 100),
+                      gfx::Size(1000, 900)),
+      200, 900));
+  // A least above the most keeps the least: a window below its minimum
+  // wrecks the view bindings of its page, so the most gives way.
+  EXPECT_TRUE(same(
+      ClampWindowSize(gfx::Size(900, 900), gfx::Size(1000, 500),
+                      gfx::Size(800, 400)),
+      1000, 500));
+  // A least above the platform's limit is the limit, and a side of 0 in the
+  // most is the limit too.
+  EXPECT_TRUE(same(
+      ClampWindowSize(gfx::Size(9000, 9000), gfx::Size(20000, 20000),
+                      gfx::Size(0, 0)),
+      kWindowMaxWidth, kWindowMaxHeight));
+  // A negative least is no least.
+  EXPECT_TRUE(same(ClampWindowSize(gfx::Size(1, 1), gfx::Size(-5, -5),
+                                   gfx::Size(0, 0)),
+                   1, 1));
+  // A size above the platform's limit lands on it.
+  EXPECT_TRUE(same(ClampWindowSize(gfx::Size(20000, 20000), gfx::Size(1, 1),
+                                   gfx::Size(0, 0)),
+                   kWindowMaxWidth, kWindowMaxHeight));
+}
+
 }  // namespace
 }  // namespace web0

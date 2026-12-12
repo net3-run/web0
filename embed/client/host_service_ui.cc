@@ -22,6 +22,7 @@
 #include "web0/client/config.h"
 #include "web0/client/window.h"
 #include "web0/client/window_create.h"
+#include "web0/plugin/builtin.h"
 
 namespace web0 {
 
@@ -43,7 +44,6 @@ int32_t ShowOf(NativeWindowState state) {
   return WEB0_PL_SHOW_NORMAL;
 }
 
-// The capabilities of the platform, as the bits of WEB0_PL_WINCAP_*.
 // The bits of the ABI state, from a snapshot of the manager.
 HostWindowState ToHostState(const WindowState& state) {
   HostWindowState out;
@@ -294,7 +294,18 @@ void HostServiceUi::SendMessage(int64_t window_id,
   // The bytes ride as a text of base64 and the channel as one string of
   // JSON: a script of JavaScript is the only way into a page from the UI
   // thread. The receiver answers nothing, so the call carries no callback.
-  std::string script = "__web0Msg(";
+  // A window without `msg:host` has no `__web0Msg` to run.
+  if ((window->cap() & kCapMsgHost) == 0) {
+    LOG(WARNING) << "web0: the window " << window_id
+                 << " has no msg:host for a message of the startup script";
+    return;
+  }
+  std::string script;
+  // The head, the channel in JSON, the base64 of the bytes and the tail:
+  // one allocation for the whole call.
+  const size_t base64_len = 4 * ((bytes.size() + 2) / 3);
+  script.reserve(12 + channel.size() + base64_len);
+  script += "__web0Msg(";
   script += JsonStringOf(channel);
   script += ",\"";
   script += base::Base64Encode(bytes);
@@ -329,12 +340,29 @@ HostResult HostServiceUi::Create(const WindowOp& op) const {
        op.nav != WEB0_PL_NAV_ALLOW)) {
     return ErrorOf(WEB0_PL_ERR_ARG);
   }
+  // The parent is the window the caller is the page of, or one it may act on:
+  // a new window above another one follows it on the screen, so it asks for
+  // `win:others` as any other window does (1303).
+  if (op.parent != 0) {
+    if (!who.is_host && op.parent != who.window_id &&
+        !manager_->Allow(who, WindowAction::kOthers, who.window_id)) {
+      return ErrorOf(WEB0_PL_ERR_NOT_ALLOWED);
+    }
+    if (!manager_->Find(op.parent)) {
+      return ErrorOf(WEB0_PL_ERR_NO_WINDOW);
+    }
+  }
   // One ask, one check: the same core the startup script goes through, with
   // the preset and the switches of the ABI options of the ask (1303).
   WindowCreateAsk ask;
-  ask.url = AppPageUrl(op.url);
+  ask.url = WindowUrlOf(op.url, op.trust == WEB0_PL_TRUST_WEB
+                                     ? WindowTrust::kWeb
+                                     : WindowTrust::kApp);
   if (!ask.url.is_valid()) {
-    return ErrorOf(WEB0_PL_ERR_ARG);
+    return ErrorOf(WEB0_PL_ERR_ARG,
+                   op.trust == WEB0_PL_TRUST_WEB
+                       ? "a web window wants an absolute url"
+                       : "the url of the window is not valid");
   }
   ask.trust = op.trust == WEB0_PL_TRUST_WEB ? WindowTrust::kWeb
                                             : WindowTrust::kApp;
@@ -404,7 +432,9 @@ void HostServiceUi::RunWindowOp(const WindowOp& op, Done done) {
     return;
   }
   Window* window = manager_->Find(target);
-  if (!window) {
+  if (!window || window->is_closing()) {
+    // A window on its way out takes no call: its native window may be gone
+    // before the turn of the loop that drops it.
     std::move(done).Run(ErrorOf(WEB0_PL_ERR_NO_WINDOW));
     return;
   }
@@ -413,9 +443,6 @@ void HostServiceUi::RunWindowOp(const WindowOp& op, Done done) {
   result.generation = window->generation();
   result.cap = window->cap();
   switch (op.kind) {
-    case WindowOpKind::kCreate:
-      // Answered above.
-      break;
     case WindowOpKind::kClose:
       // The state is the one of the window before it goes: what the call
       // answers is that the close was taken.
@@ -511,10 +538,26 @@ void HostServiceUi::RunWindowOp(const WindowOp& op, Done done) {
           return;
         }
       }
-      if (!op.title.empty()) {
+      if (op.title_have) {
+        // The ask wrote the title, empty string included: it lands.
         manager_->SetTitle(target, base::UTF8ToUTF16(op.title));
       }
-      if (op.bounds_have) {
+      if (op.bounds_have != 0) {
+        // The sides the ask left out keep what the window has: a `set` of one
+        // side never moves the window to the origin (1303).
+        HostRect rect = ToHostState(manager_->StateOf(target)).bounds;
+        if ((op.bounds_have & kEdgeX) != 0) {
+          rect.x = op.bounds.x;
+        }
+        if ((op.bounds_have & kEdgeY) != 0) {
+          rect.y = op.bounds.y;
+        }
+        if ((op.bounds_have & kEdgeWidth) != 0) {
+          rect.width = op.bounds.width;
+        }
+        if ((op.bounds_have & kEdgeHeight) != 0) {
+          rect.height = op.bounds.height;
+        }
         auto wait = base::BindOnce(
             [](scoped_refptr<HostServiceUi> self, int64_t window_id,
                uint32_t generation, uint32_t cap, Done done, bool ok,
@@ -537,7 +580,7 @@ void HostServiceUi::RunWindowOp(const WindowOp& op, Done done) {
             },
             base::WrapRefCounted(this), target, window->generation(),
             window->cap(), std::move(done));
-        manager_->SetBounds(target, ToRect(op.bounds), std::move(wait));
+        manager_->SetBounds(target, ToRect(rect), std::move(wait));
         return;
       }
       break;
@@ -581,6 +624,10 @@ void HostServiceUi::RunWindowOp(const WindowOp& op, Done done) {
       }
       return;
     }
+    default:
+      // The create answered before the caller was resolved: no other kind is
+      // left.
+      break;
   }
   result.state = ToHostState(manager_->StateOf(target));
   std::move(done).Run(std::move(result));

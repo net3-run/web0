@@ -89,9 +89,9 @@ v8::Local<v8::Object> BuiltinRectValue(v8::Isolate* isolate,
 // nothing live. The pages and the startup script share it (1303).
 void BuiltinPreventClose(const v8::FunctionCallbackInfo<v8::Value>& info);
 // The readers of the arguments of `web0:window`, shared by the page and the
-// startup script (1303): the window id, the number and the boolean at `at`.
-// A reader answers false where the argument is not there or not of the kind;
-// a getter on the way may throw.
+// startup script (1303): the window id and the integer at `at`. A reader
+// answers false where the argument is not there or not of the kind; a getter
+// on the way may throw.
 int64_t BuiltinWindowIdArg(v8::Local<v8::Context> context,
                            const v8::FunctionCallbackInfo<v8::Value>& info,
                            int at);
@@ -99,15 +99,6 @@ bool BuiltinIntArg(v8::Local<v8::Context> context,
                    const v8::FunctionCallbackInfo<v8::Value>& info,
                    int at,
                    int32_t* out);
-// The number at `at`, whole, as a double: the id of a subscription may pass
-// the int32 the older reader takes (1303).
-bool BuiltinNumberArg(v8::Local<v8::Context> context,
-                      const v8::FunctionCallbackInfo<v8::Value>& info,
-                      int at,
-                      double* out);
-bool BuiltinBoolArg(const v8::FunctionCallbackInfo<v8::Value>& info,
-                    int at,
-                    bool* out);
 // The kinds of events an `on` names: the mask of the ABI, or the names of
 // the kinds in an array.
 bool BuiltinEventMaskOf(v8::Isolate* isolate,

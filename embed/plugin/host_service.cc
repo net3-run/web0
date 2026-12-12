@@ -20,25 +20,15 @@
 #include "base/synchronization/lock.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
+#include "web0/plugin/process_id.h"
 
 namespace web0 {
 
 namespace {
 
-// The ids of the process, from 1: 0 is no id. The space stops below 2^52: the
-// app events and the asks of the startup script hold that bit (kAppIdBase of
-// lifecycle.h), so one `off` never names an entry of the other space. A token
-// or a subscription names one call or one window.
-constexpr uint64_t kIdMask = (uint64_t{1} << 52) - 1;
-
-uint64_t NextId() {
-  static std::atomic<uint64_t> next{0};
-  uint64_t id = (next.fetch_add(1, std::memory_order_relaxed) & kIdMask);
-  while (id == 0) {
-    id = (next.fetch_add(1, std::memory_order_relaxed) & kIdMask);
-  }
-  return id;
-}
+// The time a task of a plugin may take on the UI thread before the log names
+// it.
+constexpr base::TimeDelta kUiTaskWarnTime = base::Milliseconds(16);
 
 // Whether a struct of the plugin is one this ABI reads: the same major
 // version, and long enough for the fields the call names.
@@ -248,7 +238,6 @@ WindowAction WindowActionOf(WindowOpKind kind) {
     case WindowOpKind::kSet:
       return WindowAction::kWrite;
   }
-  return WindowAction::kWrite;
 }
 
 bool WindowOpWantsShape(const WindowOp& op) {
@@ -409,7 +398,7 @@ uint32_t HostService::Capabilities() const {
 }
 
 uint64_t HostService::RegisterContext(HostContext info) {
-  const uint64_t id = NextId();
+  const uint64_t id = NextProcessId();
   auto context = std::make_shared<Context>();
   context->id = id;
   context->info = std::move(info);
@@ -508,16 +497,52 @@ bool HostService::PostToUiLocked(HostUi* ui, base::OnceClosure task) {
 
 uint64_t HostService::AddCallLocked(uint64_t context,
                                     const web0_pl_waker_t& waker) {
-  // The caller holds `lock_`.
-  if (!context_li_.contains(context)) {
-    return 0;
-  }
-  const uint64_t token = NextId();
+  // The caller holds `lock_`, and `BeginLocked` found the context.
+  const uint64_t token = NextProcessId();
   // A call holds an atomic of its state, so it is built in place.
   Call& call = call_li_[token];
   call.context = context;
   call.waker = waker;
   return token;
+}
+
+const HostContext* HostService::BeginLocked(uint64_t id,
+                                            HostCaller* caller,
+                                            web0_pl_status_t* status) {
+  // The caller holds `lock_`.
+  const auto at = context_li_.find(id);
+  if (at == context_li_.end() || !ui_) {
+    *status = WEB0_PL_ERR_STATE;
+    return nullptr;
+  }
+  const HostContext& info = at->second->info;
+  if (!info.runner) {
+    // No sequence wakes the plugin: a call that waits would wait for a wake
+    // that never comes, so it is refused here (1302).
+    *status = WEB0_PL_ERR_ARG;
+    return nullptr;
+  }
+  if (caller) {
+    // The identity comes from the registration: the caller struct of the
+    // plugin is a shape, and its window id a hint for the host alone.
+    caller->kind = info.kind;
+    caller->context = id;
+    caller->token_hi = info.token_hi;
+    caller->token_lo = info.token_lo;
+    caller->origin = info.origin;
+  }
+  return &info;
+}
+
+bool HostService::PostCallLocked(uint64_t token, base::OnceClosure task) {
+  // The caller holds `lock_`: the entry and the post are one critical section,
+  // so a shutdown that lands between them cannot cancel the slot and then
+  // have the post go out.
+  if (PostToUiLocked(ui_, std::move(task))) {
+    return true;
+  }
+  call_li_.erase(token);
+  return false;
 }
 
 web0_pl_status_t HostService::StartOp(uint64_t context,
@@ -533,36 +558,17 @@ web0_pl_status_t HostService::StartOp(uint64_t context,
   uint64_t token = 0;
   {
     base::AutoLock lock(lock_);
-    const auto at = context_li_.find(context);
-    if (at == context_li_.end() || !ui_) {
-      return WEB0_PL_ERR_STATE;
+    web0_pl_status_t refusal = WEB0_PL_OK;
+    const HostContext* info = BeginLocked(context, &op.caller, &refusal);
+    if (!info) {
+      return refusal;
     }
-    const HostContext& info = at->second->info;
-    if (!info.runner) {
-      // No sequence wakes the plugin: a call that waits would wait for a wake
-      // that never comes, so it is refused here (1302).
-      return WEB0_PL_ERR_ARG;
-    }
-    // The identity comes from the registration: the caller struct of the
-    // plugin is a shape, and its window id a hint for the host alone.
-    op.caller.kind = info.kind;
-    op.caller.context = context;
-    op.caller.token_hi = info.token_hi;
-    op.caller.token_lo = info.token_lo;
-    op.caller.origin = info.origin;
-    if (info.kind != CallerKind::kHost) {
+    if (info->kind != CallerKind::kHost) {
       op.caller.window_id = 0;
     }
     token = AddCallLocked(context, WakerOf(call));
-    if (token == 0) {
-      return WEB0_PL_ERR_STATE;
-    }
-    // The entry and the post are one critical section: a shutdown that lands
-    // between them cannot cancel the slot and then have the post go out.
-    if (!PostToUiLocked(ui_,
-                        base::BindOnce(&HostService::RunOpOnUi, token,
-                                       std::move(op)))) {
-      call_li_.erase(token);
+    if (!PostCallLocked(token, base::BindOnce(&HostService::RunOpOnUi, token,
+                                              std::move(op)))) {
       return WEB0_PL_ERR_STATE;
     }
   }
@@ -644,26 +650,16 @@ web0_pl_status_t HostService::PostUiTask(uint64_t context,
   uint64_t token = 0;
   {
     base::AutoLock lock(lock_);
-    const auto at = context_li_.find(context);
-    if (at == context_li_.end() || !ui_) {
-      return WEB0_PL_ERR_STATE;
-    }
-    if (!at->second->info.runner) {
-      // Without the sequence of the context, the result of the task wakes no
-      // future: the call is refused before it is made.
-      return WEB0_PL_ERR_ARG;
+    web0_pl_status_t refusal = WEB0_PL_OK;
+    if (!BeginLocked(context, nullptr, &refusal)) {
+      return refusal;
     }
     token = AddCallLocked(context, WakerOf(call));
-    if (token == 0) {
-      return WEB0_PL_ERR_STATE;
-    }
     call_li_[token].ui = ui;
     // The slot and its post are one critical section (1302). On a refusal the
-    // entry is erased here, and the block stays with the plugin, which frees
-    // it once.
-    if (!PostToUiLocked(
-            ui_, base::BindOnce(&HostService::RunUiTask, token, std::move(ui)))) {
-      call_li_.erase(token);
+    // block stays with the plugin, which frees it once.
+    if (!PostCallLocked(
+            token, base::BindOnce(&HostService::RunUiTask, token, std::move(ui)))) {
       return WEB0_PL_ERR_STATE;
     }
   }
@@ -724,7 +720,7 @@ void HostService::RunUiTask(uint64_t token, std::shared_ptr<UiCall> ui) {
   HostResult result;
   result.status = ui->run ? ui->run(ui->data) : WEB0_PL_ERR_ARG;
   const base::TimeDelta took = base::TimeTicks::Now() - start;
-  if (took > base::Milliseconds(16)) {
+  if (took > kUiTaskWarnTime) {
     LOG(WARNING) << "web0: a UI task of a plugin took "
                  << took.InMilliseconds() << "ms";
   }
@@ -749,22 +745,14 @@ web0_pl_status_t HostService::Subscribe(uint64_t context,
   if (kind_mask == 0 || (kind_mask & ~WEB0_PL_EVENT_ALL) != 0) {
     return WEB0_PL_ERR_ARG;
   }
-  const uint64_t subscription = NextId();
+  const uint64_t subscription = NextProcessId();
   HostCaller caller;
   {
     base::AutoLock lock(lock_);
-    const auto at = context_li_.find(context);
-    if (at == context_li_.end() || !ui_) {
-      return WEB0_PL_ERR_STATE;
+    web0_pl_status_t refusal = WEB0_PL_OK;
+    if (!BeginLocked(context, &caller, &refusal)) {
+      return refusal;
     }
-    if (!at->second->info.runner) {
-      return WEB0_PL_ERR_ARG;
-    }
-    caller.kind = at->second->info.kind;
-    caller.context = context;
-    caller.token_hi = at->second->info.token_hi;
-    caller.token_lo = at->second->info.token_lo;
-    caller.origin = at->second->info.origin;
     Subscription entry;
     entry.id = subscription;
     entry.context = context;
@@ -867,7 +855,7 @@ size_t HostService::CallCount() const {
 
 // static
 uint64_t HostService::AllocId() {
-  return NextId();
+  return NextProcessId();
 }
 
 bool HostService::PostHostMessage(uint64_t context,
@@ -880,7 +868,7 @@ bool HostService::PostHostMessage(uint64_t context,
     LOG(WARNING) << "web0: a message of the host channel is over its cap";
     return false;
   }
-  const uint64_t message = NextId();
+  const uint64_t message = NextProcessId();
   {
     base::AutoLock lock(lock_);
     const auto at = context_li_.find(context);
@@ -1422,7 +1410,7 @@ void HostService::RequestClose(int64_t window_id,
   // the answer runs where the caller asked.
   std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>, uint64_t>>
       post_li;
-  const uint64_t request = NextId();
+  const uint64_t request = NextProcessId();
   CloseDecided immediate;
   {
     base::AutoLock lock(lock_);

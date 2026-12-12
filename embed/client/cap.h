@@ -32,6 +32,18 @@ CapSet AppPageCap();
 // them.
 std::optional<CapSet> CapOfName(std::string_view name);
 
+// The capabilities the code of the client names, looked up once for the
+// process. The vocabulary is closed, so a name it dropped answers nothing,
+// and every caller of the table treats that as a refusal.
+struct CapTable {
+  std::optional<CapSet> read;
+  std::optional<CapSet> write;
+  std::optional<CapSet> shape;
+  std::optional<CapSet> create;
+  std::optional<CapSet> others;
+};
+const CapTable& CapOfNames();
+
 // Parses the names of a `cap_li`. False and `error` where a name is not in
 // the vocabulary: a mistyped grant is refused, never taken for a smaller
 // one. An empty list is the empty set, which is a window that may do
@@ -41,7 +53,7 @@ bool ParseCapLi(const std::vector<std::string>& name_li,
                 std::string* error);
 
 // The names of `set`, space separated, for a message about a grant.
-std::string CapNames(CapSet set);
+std::string CapNameLi(CapSet set);
 
 // Whether `set` holds every capability of `need`.
 inline bool HasCap(CapSet set, CapSet need) {

@@ -1,8 +1,10 @@
 #ifndef WEB0_PLATFORM_NATIVE_WINDOW_H_
 #define WEB0_PLATFORM_NATIVE_WINDOW_H_
 
+#include <algorithm>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
@@ -26,6 +28,45 @@ constexpr int kWindowMinHeight = 300;
 // its page would ask for a backing store out of proportion.
 constexpr int kWindowMaxWidth = 16384;
 constexpr int kWindowMaxHeight = 16384;
+
+// The range a content size takes: each side of `min` and `max` inside
+// [0, kWindowMax], a side of 0 in `max` being the platform's limit. A min
+// above the platform's limit is the limit, and a min above the max raises the
+// max to it: a window below its least wrecks the view of its page (1303).
+struct WindowSizeRange {
+  gfx::Size min;
+  gfx::Size max;
+};
+
+inline WindowSizeRange WindowSizeRangeOf(const gfx::Size& min,
+                                         const gfx::Size& max) {
+  const auto side = [](int lo, int hi, int cap) {
+    lo = std::clamp(lo, 0, cap);
+    hi = hi == 0 ? cap : std::clamp(hi, lo, cap);
+    return std::pair<int, int>(lo, hi);
+  };
+  const std::pair<int, int> width =
+      side(min.width(), max.width(), kWindowMaxWidth);
+  const std::pair<int, int> height =
+      side(min.height(), max.height(), kWindowMaxHeight);
+  return WindowSizeRange{gfx::Size(width.first, height.first),
+                         gfx::Size(width.second, height.second)};
+}
+
+// The content size `size` takes inside `range`.
+inline gfx::Size ClampWindowSize(const gfx::Size& size,
+                                 const WindowSizeRange& range) {
+  return gfx::Size(
+      std::clamp(size.width(), range.min.width(), range.max.width()),
+      std::clamp(size.height(), range.min.height(), range.max.height()));
+}
+
+// The content size `size` takes between `min` and `max` (1303).
+inline gfx::Size ClampWindowSize(const gfx::Size& size,
+                                 const gfx::Size& min,
+                                 const gfx::Size& max) {
+  return ClampWindowSize(size, WindowSizeRangeOf(min, max));
+}
 
 // How a window comes up, the same on every platform.
 struct NativeWindowOptions {
@@ -144,9 +185,9 @@ class NativeWindow {
     // own: the system, or the user with its menu.
     virtual void WindowLeftFullscreen() = 0;
 
-    // The user asked for the zoom of the page to move `step` presets, up
-    // where it is positive and down where it is negative, or to be the one
-    // the page was laid out for where it is 0.
+    // The user asked for the zoom of the page one preset up where `step` is
+    // positive, one down where it is negative, or the size the page was laid
+    // out for where it is 0.
     virtual void ZoomAsked(int step) = 0;
 
     // The window moved, was resized, or took the focus, or lost it.
@@ -177,9 +218,6 @@ class NativeWindow {
   virtual void Hide() = 0;
 
   virtual void SetTitle(const std::u16string& title) = 0;
-
-  // The least and the most content size, where a side is not 0 (1303).
-  virtual void SetMinMaxSize(const gfx::Size& min, const gfx::Size& max) = 0;
 
   // The color the window shows under the page, packed 0xRRGGBBAA (1303). A
   // transparent window keeps showing through where the page paints nothing.

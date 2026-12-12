@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "base/functional/callback.h"
@@ -15,7 +17,8 @@
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/size.h"
 #include "url/origin.h"
-#include "web0/client/window.h"
+#include "web0/client/cap.h"
+#include "web0/client/window_kind.h"
 #include "web0/client/window_write.h"
 #include "web0/include/web0_plugin.h"
 #include "web0/platform/native_window.h"
@@ -28,6 +31,7 @@ class WebContents;
 namespace web0 {
 
 class Profile;
+class Window;
 
 // What a source may do with a window is the `WindowAction` of the service
 // of the plugin calls (1302), whose capability model is 1602. The identity
@@ -164,10 +168,6 @@ class WindowManager {
   bool Maximize(int64_t id);
   bool Restore(int64_t id);
   bool SetTitle(int64_t id, const std::u16string& title);
-  // The least and the most content size of a window, where a side is not 0.
-  bool SetMinMaxSize(int64_t id, const gfx::Size& min, const gfx::Size& max);
-  // The color a window shows under its page, packed 0xRRGGBBAA.
-  bool SetBackgroundColor(int64_t id, uint32_t background);
 
   // The close box, the system or the user asked the window to close. True
   // where the window closes at once; false where the ask went out to the
@@ -221,6 +221,18 @@ class WindowManager {
   void OnMainFrameCommitted(Window* window);
 
  private:
+  // The window `id`, where it is still open: a window on its way out takes no
+  // call of the manager (1303).
+  Window* FindLive(int64_t id) const;
+  // The state of `window`, as the UI thread has it now.
+  WindowState StateOfWindow(const Window& window) const;
+  // Publishes the token and the grant of the main document of `window`: the
+  // table of the callers and the grants of the process, in one place (1602,
+  // 1603).
+  void PublishFrame(Window* window,
+                    uint64_t token_hi,
+                    uint64_t token_lo,
+                    const url::Origin& origin);
   // Lets a closed window go, on the turn of the loop after its close.
   void Drop(int64_t id, uint32_t generation);
   // Forgets every frame token and grant of the window, on the UI thread.

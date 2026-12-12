@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
+#include "base/compiler_specific.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/task/single_thread_task_runner.h"
@@ -13,6 +15,7 @@
 #include "web0/client/config.h"
 #include "web0/client/profile.h"
 #include "web0/client/security.h"
+#include "web0/client/window.h"
 #include "web0/plugin/builtin.h"
 
 namespace web0 {
@@ -35,33 +38,22 @@ std::string_view NameOf(WindowAction action) {
   }
 }
 
-// The capability an action asks for. The names are the ones of the
-// vocabulary; the lookup happens once per action for the life of the
-// process.
-CapSet CapOf(WindowAction action) {
+// The capability an action asks for: a table of the vocabulary, and no value
+// for a name the vocabulary dropped, which no caller treats as a grant.
+const std::optional<CapSet>& CapOf(WindowAction action) {
+  const CapTable& table = CapOfNames();
   switch (action) {
-    case WindowAction::kRead: {
-      static const CapSet cap = CapOfName("win:read").value_or(kNoCap);
-      return cap;
-    }
-    case WindowAction::kWrite: {
-      static const CapSet cap = CapOfName("win:write").value_or(kNoCap);
-      return cap;
-    }
-    case WindowAction::kShape: {
-      static const CapSet cap = CapOfName("win:shape").value_or(kNoCap);
-      return cap;
-    }
-    case WindowAction::kCreate: {
-      static const CapSet cap = CapOfName("win:create").value_or(kNoCap);
-      return cap;
-    }
-    case WindowAction::kOthers: {
-      static const CapSet cap = CapOfName("win:others").value_or(kNoCap);
-      return cap;
-    }
+    case WindowAction::kRead:
+      return table.read;
+    case WindowAction::kWrite:
+      return table.write;
+    case WindowAction::kShape:
+      return table.shape;
+    case WindowAction::kCreate:
+      return table.create;
+    case WindowAction::kOthers:
+      return table.others;
   }
-  return kNoCap;
 }
 
 // Whether the platform can make the window `opt` asks for. A shape it cannot
@@ -81,10 +73,10 @@ bool ShapeSupported(const WindowCapabilities& capabilities,
   return supported;
 }
 
-// What a window of `trust` may look like. A web window is always ordinary:
-// nothing it loads may make it transparent, borderless or above the others,
-// and it stays in the task bar with the rest of them (1301, 1304).
-NativeWindowOptions ShapeFor(WindowTrust trust, NativeWindowOptions opt) {
+// What a web window looks like: always ordinary, whatever the config or the
+// page asked for. The window is made so before anything loads, and the
+// content of it never had a shape to lose (1301, 1304).
+NativeWindowOptions OrdinaryShape(WindowTrust trust, NativeWindowOptions opt) {
   if (trust == WindowTrust::kWeb) {
     opt.frameless = false;
     opt.fullscreen = false;
@@ -95,12 +87,25 @@ NativeWindowOptions ShapeFor(WindowTrust trust, NativeWindowOptions opt) {
     opt.forward_mouse = false;
     opt.resizable = true;
   }
-  // The least size of the window, as the config or the ask names it, and the
-  // most of the platform: a window that asked below the default least keeps
-  // the size it asked for (1303).
-  opt.size.SetToMax(opt.min_size);
-  opt.size.SetToMin(gfx::Size(kWindowMaxWidth, kWindowMaxHeight));
+  // The sides of the least and the most size, and the size itself, inside
+  // the range of the platform: a window that asked below the default least
+  // keeps the size it asked for (1303).
+  const WindowSizeRange range = WindowSizeRangeOf(opt.min_size, opt.max_size);
+  opt.min_size = range.min;
+  opt.max_size = range.max;
+  opt.size = ClampWindowSize(opt.size, range.min, range.max);
   return opt;
+}
+
+// The kind of the manager an event of the native window is.
+WindowEventKind KindOf(NativeWindowEvent event) {
+  constexpr WindowEventKind kKindLi[] = {
+      WindowEventKind::kMoved,
+      WindowEventKind::kResized,
+      WindowEventKind::kFocused,
+      WindowEventKind::kBlurred,
+  };
+  return UNSAFE_BUFFERS(kKindLi[static_cast<size_t>(event)]);
 }
 
 }  // namespace
@@ -138,7 +143,7 @@ Window* WindowManager::Create(const GURL& url,
   if (trust == WindowTrust::kWeb) {
     cap = kNoCap;
   }
-  const NativeWindowOptions shaped = ShapeFor(trust, opt);
+  const NativeWindowOptions shaped = OrdinaryShape(trust, opt);
   if (!ShapeSupported(capabilities_, shaped)) {
     return nullptr;
   }
@@ -187,7 +192,7 @@ Window* WindowManager::Adopt(std::unique_ptr<content::WebContents> contents,
   if (trust == WindowTrust::kWeb) {
     cap = kNoCap;
   }
-  const NativeWindowOptions shaped = ShapeFor(trust, opt);
+  const NativeWindowOptions shaped = OrdinaryShape(trust, opt);
   if (!ShapeSupported(capabilities_, shaped)) {
     return nullptr;
   }
@@ -204,6 +209,11 @@ Window* WindowManager::Find(int64_t id) const {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   const auto at = window_li_.find(id);
   return at == window_li_.end() ? nullptr : at->second.get();
+}
+
+Window* WindowManager::FindLive(int64_t id) const {
+  Window* window = Find(id);
+  return window && !window->is_closing() ? window : nullptr;
 }
 
 Window* WindowManager::FindByContents(content::WebContents* contents) const {
@@ -252,8 +262,7 @@ bool WindowManager::MoveTo(int64_t id, const gfx::Point& origin,
     }
     return false;
   }
-  Window* window = Find(id);
-  if (!window || window->is_closing()) {
+  if (!FindLive(id)) {
     if (done) {
       std::move(done).Run(false, gfx::Rect());
     }
@@ -272,8 +281,7 @@ bool WindowManager::MoveTo(int64_t id, const gfx::Point& origin,
 bool WindowManager::SetBounds(int64_t id, const gfx::Rect& bounds,
                               WriteDone done) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  Window* window = Find(id);
-  if (!window || window->is_closing()) {
+  if (!FindLive(id)) {
     if (done) {
       std::move(done).Run(false, gfx::Rect());
     }
@@ -297,15 +305,19 @@ void WindowManager::FlushMove(int64_t id) {
   // The turn goes to its waiters before the apply: a write that comes while
   // this one runs posts the next turn.
   std::vector<WindowWrite<gfx::Point>::Done> waiters = at->second.TakeWaiters();
-  Window* window = Find(id);
-  if (!window || window->is_closing()) {
+  Window* window = FindLive(id);
+  if (!window) {
     move_li_.erase(at);
     WindowWrite<gfx::Point>::Answer(std::move(waiters), false, gfx::Rect());
     return;
   }
   window->MoveTo(origin);
-  WindowWrite<gfx::Point>::Answer(std::move(waiters), true,
-                                  window->content_bounds());
+  // A turn nobody waits for reads no native window back.
+  gfx::Rect landed;
+  if (!waiters.empty()) {
+    landed = window->content_bounds();
+  }
+  WindowWrite<gfx::Point>::Answer(std::move(waiters), true, landed);
 }
 
 void WindowManager::FlushBounds(int64_t id) {
@@ -317,21 +329,27 @@ void WindowManager::FlushBounds(int64_t id) {
   gfx::Rect bounds = at->second.value();
   std::vector<WindowWrite<gfx::Rect>::Done> waiters =
       at->second.TakeWaiters();
-  Window* window = Find(id);
-  if (!window || window->is_closing()) {
+  Window* window = FindLive(id);
+  if (!window) {
     bounds_li_.erase(at);
     WindowWrite<gfx::Rect>::Answer(std::move(waiters), false, gfx::Rect());
     return;
   }
-  // The least size of the window, as the ask or the config named it (1303):
-  // a window made smaller than the default keeps the size it was given.
-  const gfx::Size least = window->min_size();
-  bounds.set_width(std::clamp(bounds.width(), least.width(), kWindowMaxWidth));
-  bounds.set_height(
-      std::clamp(bounds.height(), least.height(), kWindowMaxHeight));
+  // The size stays in the range the ask named, the least and the most
+  // included (1303). A platform that cannot put a window somewhere keeps the
+  // origin it has: the size is the part of the write it takes.
+  bounds.set_size(
+      ClampWindowSize(bounds.size(), window->min_size(), window->max_size()));
+  if (!capabilities_.move) {
+    bounds.set_origin(window->content_bounds().origin());
+  }
   window->SetContentBounds(bounds);
-  WindowWrite<gfx::Rect>::Answer(std::move(waiters), true,
-                                 window->content_bounds());
+  // A turn nobody waits for reads no native window back.
+  gfx::Rect landed;
+  if (!waiters.empty()) {
+    landed = window->content_bounds();
+  }
+  WindowWrite<gfx::Rect>::Answer(std::move(waiters), true, landed);
 }
 
 bool WindowManager::StartDrag(int64_t id) {
@@ -340,7 +358,7 @@ bool WindowManager::StartDrag(int64_t id) {
     LOG(WARNING) << "web0: the platform has no system drag to start";
     return false;
   }
-  Window* window = Find(id);
+  Window* window = FindLive(id);
   return window && window->StartDrag();
 }
 
@@ -351,7 +369,7 @@ bool WindowManager::SetIgnoreMouse(int64_t id, bool ignore, bool forward) {
     LOG(WARNING) << "web0: the platform cannot send the mouse below";
     return false;
   }
-  Window* window = Find(id);
+  Window* window = FindLive(id);
   if (!window) {
     return false;
   }
@@ -364,7 +382,7 @@ bool WindowManager::Show(int64_t id) {
   if (!capabilities_.show_hide) {
     return false;
   }
-  Window* window = Find(id);
+  Window* window = FindLive(id);
   if (!window) {
     return false;
   }
@@ -372,7 +390,7 @@ bool WindowManager::Show(int64_t id) {
   if (observer_) {
     observer_->WindowEvent(WindowEventInfo{
         WindowHandle{window->id(), window->generation()},
-        WindowEventKind::kShown, StateOf(window->id())});
+        WindowEventKind::kShown, StateOfWindow(*window)});
   }
   return true;
 }
@@ -382,7 +400,7 @@ bool WindowManager::Hide(int64_t id) {
   if (!capabilities_.show_hide) {
     return false;
   }
-  Window* window = Find(id);
+  Window* window = FindLive(id);
   if (!window) {
     return false;
   }
@@ -390,14 +408,14 @@ bool WindowManager::Hide(int64_t id) {
   if (observer_) {
     observer_->WindowEvent(WindowEventInfo{
         WindowHandle{window->id(), window->generation()},
-        WindowEventKind::kHidden, StateOf(window->id())});
+        WindowEventKind::kHidden, StateOfWindow(*window)});
   }
   return true;
 }
 
 bool WindowManager::SetShape(int64_t id, uint32_t shape, uint32_t shape_have) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  Window* window = Find(id);
+  Window* window = FindLive(id);
   if (!window) {
     return false;
   }
@@ -417,7 +435,7 @@ bool WindowManager::SetShape(int64_t id, uint32_t shape, uint32_t shape_have) {
 // fire.
 bool WindowManager::Focus(int64_t id) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  Window* window = Find(id);
+  Window* window = FindLive(id);
   if (!window) {
     return false;
   }
@@ -427,7 +445,7 @@ bool WindowManager::Focus(int64_t id) {
 
 bool WindowManager::Minimize(int64_t id) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  Window* window = Find(id);
+  Window* window = FindLive(id);
   if (!window) {
     return false;
   }
@@ -437,7 +455,7 @@ bool WindowManager::Minimize(int64_t id) {
 
 bool WindowManager::Maximize(int64_t id) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  Window* window = Find(id);
+  Window* window = FindLive(id);
   if (!window) {
     return false;
   }
@@ -447,7 +465,7 @@ bool WindowManager::Maximize(int64_t id) {
 
 bool WindowManager::Restore(int64_t id) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  Window* window = Find(id);
+  Window* window = FindLive(id);
   if (!window) {
     return false;
   }
@@ -457,7 +475,7 @@ bool WindowManager::Restore(int64_t id) {
 
 bool WindowManager::SetTitle(int64_t id, const std::u16string& title) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  Window* window = Find(id);
+  Window* window = FindLive(id);
   if (!window) {
     return false;
   }
@@ -465,32 +483,10 @@ bool WindowManager::SetTitle(int64_t id, const std::u16string& title) {
   return true;
 }
 
-bool WindowManager::SetMinMaxSize(int64_t id,
-                                  const gfx::Size& min,
-                                  const gfx::Size& max) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  Window* window = Find(id);
-  if (!window) {
-    return false;
-  }
-  window->SetMinMaxSize(min, max);
-  return true;
-}
-
-bool WindowManager::SetBackgroundColor(int64_t id, uint32_t background) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  Window* window = Find(id);
-  if (!window) {
-    return false;
-  }
-  window->SetBackgroundColor(background);
-  return true;
-}
-
 bool WindowManager::RequestClose(int64_t id) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  Window* window = Find(id);
-  if (!window || window->is_closing()) {
+  Window* window = FindLive(id);
+  if (!window) {
     // The window is gone, or is on its way out: the ask closes nothing, and
     // the close box may go on as if it had.
     return true;
@@ -557,9 +553,7 @@ void WindowManager::OnMainFrameReadyToCommit(Window* window,
   // The token is a caller from here on, and its grant is there before the
   // renderer can run a script of the document. The old document may still be
   // running: its token and grant stay until it is replaced.
-  frame_li_.insert_or_assign({token_hi, token_lo}, window->id());
-  GrantPublish(token_hi, token_lo, window->id(), window->cap(),
-               origin.opaque() ? std::string() : origin.Serialize());
+  PublishFrame(window, token_hi, token_lo, origin);
   pending_frame_li_.insert_or_assign(
       window->id(), PendingFrame{token_hi, token_lo, origin});
 }
@@ -591,11 +585,16 @@ void WindowManager::OnMainFrameCommitted(Window* window) {
   // The old document is gone: every token of the window but the live one is
   // retired, and the live one is published again so no stale entry survives.
   ClearGrantsOf(window->id());
-  frame_li_.insert_or_assign({pending.token_hi, pending.token_lo},
-                             window->id());
-  GrantPublish(pending.token_hi, pending.token_lo, window->id(), window->cap(),
-               pending.origin.opaque() ? std::string()
-                                       : pending.origin.Serialize());
+  PublishFrame(window, pending.token_hi, pending.token_lo, pending.origin);
+}
+
+void WindowManager::PublishFrame(Window* window,
+                                 uint64_t token_hi,
+                                 uint64_t token_lo,
+                                 const url::Origin& origin) {
+  frame_li_.insert_or_assign({token_hi, token_lo}, window->id());
+  GrantPublish(token_hi, token_lo, window->id(), window->cap(),
+               origin.opaque() ? std::string() : origin.Serialize());
 }
 
 bool WindowManager::Allow(const WindowCaller& caller,
@@ -610,8 +609,8 @@ bool WindowManager::Allow(const WindowCaller& caller,
   // A page or a worker acts as the window it belongs to. The identity comes
   // from the host, never from the arguments of the call (1302). The caller
   // is the document that is there now: one that was in the window earlier,
-  // or a document of another origin, is not it.
-  const Window* own = Find(caller.window_id);
+  // a document of another origin, and a window on its way out, is not it.
+  const Window* own = FindLive(caller.window_id);
   if (!own) {
     LOG(WARNING) << "web0: a call from window " << caller.window_id
                  << ", which is not there";
@@ -627,22 +626,30 @@ bool WindowManager::Allow(const WindowCaller& caller,
                  << " does not speak for the window " << caller.window_id;
     return false;
   }
-  const CapSet need = CapOf(action);
+  const std::optional<CapSet>& need = CapOf(action);
+  if (!need) {
+    // The vocabulary is a closed set of the build: a name it dropped is a
+    // missing grant, never a zero a `HasCap` would read as everything.
+    LOG(ERROR) << "web0: the capability vocabulary has no name for the "
+               << NameOf(action) << " of a window";
+    return false;
+  }
   bool allowed = false;
   if (action == WindowAction::kCreate || target == caller.window_id) {
-    allowed = HasCap(own->cap(), need);
+    allowed = HasCap(own->cap(), *need);
   } else {
     // Another window is reachable through `win:others`, and only within what
     // that window itself is granted: a window with no capability is nothing
     // to a caller that is not the host.
-    const Window* other = Find(target);
-    allowed = HasCap(own->cap(), CapOf(WindowAction::kOthers)) && other &&
-              HasCap(other->cap(), need);
+    const std::optional<CapSet>& others = CapOf(WindowAction::kOthers);
+    const Window* other = FindLive(target);
+    allowed = others && HasCap(own->cap(), *others) && other &&
+              HasCap(other->cap(), *need);
   }
   if (!allowed) {
     LOG(WARNING) << "web0: " << caller.origin.Serialize() << " (window "
                  << caller.window_id << ") may not " << NameOf(action)
-                 << " the window " << target << "; " << CapNames(need)
+                 << " the window " << target << "; " << CapNameLi(*need)
                  << " is missing";
   }
   return allowed;
@@ -650,15 +657,16 @@ bool WindowManager::Allow(const WindowCaller& caller,
 
 WindowState WindowManager::StateOf(int64_t id) const {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  WindowState state;
   const Window* window = Find(id);
-  if (!window) {
-    return state;
-  }
-  state.bounds = window->content_bounds();
-  state.show = window->state();
-  state.on_top = window->is_on_top();
-  state.focused = window->is_focused();
+  return window ? StateOfWindow(*window) : WindowState();
+}
+
+WindowState WindowManager::StateOfWindow(const Window& window) const {
+  WindowState state;
+  state.bounds = window.content_bounds();
+  state.show = window.state();
+  state.on_top = window.is_on_top();
+  state.focused = window.is_focused();
   return state;
 }
 
@@ -674,41 +682,26 @@ void WindowManager::OnWindowClosed(Window* window) {
 
 void WindowManager::OnWindowEvent(Window* window, NativeWindowEvent event) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!observer_ || !Find(window->id())) {
+  if (!observer_ || Find(window->id()) != window) {
     // The window is not in the table yet, or is on its way out.
     return;
   }
-  WindowEventKind kind = WindowEventKind::kMoved;
-  switch (event) {
-    case NativeWindowEvent::kMoved:
-      kind = WindowEventKind::kMoved;
-      break;
-    case NativeWindowEvent::kResized:
-      kind = WindowEventKind::kResized;
-      break;
-    case NativeWindowEvent::kFocused:
-      kind = WindowEventKind::kFocused;
-      break;
-    case NativeWindowEvent::kBlurred:
-      kind = WindowEventKind::kBlurred;
-      break;
-  }
   observer_->WindowEvent(
-      WindowEventInfo{WindowHandle{window->id(), window->generation()}, kind,
-                  StateOf(window->id())});
+      WindowEventInfo{WindowHandle{window->id(), window->generation()},
+                      KindOf(event), StateOfWindow(*window)});
 }
 
 void WindowManager::OnWindowKind(Window* window,
                                  WindowEventKind kind,
                                  const std::u16string& title) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!observer_ || !Find(window->id())) {
+  if (!observer_ || Find(window->id()) != window) {
     // The window is not in the table yet, or is on its way out.
     return;
   }
-  observer_->WindowEvent(WindowEventInfo{
-      WindowHandle{window->id(), window->generation()}, kind,
-      StateOf(window->id()), title});
+  observer_->WindowEvent(
+      WindowEventInfo{WindowHandle{window->id(), window->generation()}, kind,
+                      StateOfWindow(*window), title});
 }
 
 void WindowManager::Drop(int64_t id, uint32_t generation) {
