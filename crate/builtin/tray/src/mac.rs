@@ -15,7 +15,7 @@
 //! back at the removal, on this thread.
 
 use std::{
-  ptr, slice,
+  mem, ptr, slice,
   sync::{Arc, Weak},
 };
 
@@ -249,7 +249,7 @@ fn sweep_start() {
 /// timer of its own.
 fn sweep_stop() {
   let mut timer = sweep_timer();
-  let address = std::mem::take(&mut *timer);
+  let address = mem::take(&mut *timer);
   if address == 0 {
     return;
   }

@@ -19,7 +19,7 @@ mod api {
   };
 
   use web0_plugin::{
-    Env, JsChannel, JsError, JsFunction, MutBuf, Own, OwnedBuf, Take, export, spawn_blocking,
+    Env, JsChannel, JsError, JsFunction, MutBuf, Own, OwnedBuf, Take, entry, export, spawn_blocking,
   };
 
   // The counters the V8 host test reads (0310). The body of an entry bumps
@@ -93,7 +93,7 @@ mod api {
   /// `fast_run`, so a call of the same body on the slow entry does not grow it.
   #[export]
   pub fn fast_entries() -> u64 {
-    web0_plugin::entry::fast_entries()
+    entry::fast_entries()
   }
 
   /// Zeros the counters of the calls; the drops and the thread stay (0310).
@@ -102,7 +102,7 @@ mod api {
     HEAT_CALLS.store(0, Ordering::Relaxed);
     SLOW_CALLS.store(0, Ordering::Relaxed);
     FAIL_CALLS.store(0, Ordering::Relaxed);
-    web0_plugin::entry::fast_entries_reset();
+    entry::fast_entries_reset();
   }
 
   /// Records the thread of the caller (0310).
