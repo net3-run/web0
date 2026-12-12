@@ -326,6 +326,11 @@ source_set("plugin_host") {
     "plugin/handle.h",
     "plugin/delivery.cc",
     "plugin/delivery.h",
+    "plugin/env_buffer.cc",
+    "plugin/env_channel.cc",
+    "plugin/env_handle.cc",
+    "plugin/env_host.cc",
+    "plugin/env_value.cc",
     "plugin/host_channel.cc",
     "plugin/host_channel.h",
     "plugin/host_service.cc",
@@ -365,8 +370,13 @@ source_set("plugin_host") {
 # whole.
 source_set("plugin_context") {
   sources = [
+    "plugin/plugin_builtin_bridge.cc",
+    "plugin/plugin_builtin_call.cc",
+    "plugin/plugin_builtin_value.cc",
     "plugin/plugin_context.cc",
     "plugin/plugin_context.h",
+    "plugin/plugin_dispatch.cc",
+    "plugin/plugin_future.cc",
     "plugin/window_options.cc",
     "plugin/window_options.h",
   ]

@@ -42,8 +42,30 @@ namespace web0 {
 struct Plugin;
 struct PluginFunction;
 class PluginContext;
-struct BuiltinEvent;
-struct BuiltinMsg;
+
+// The state of one event of a builtin subscription (1603): the host drops it on
+// the thread of the context, once, and the function of the page goes there.
+struct BuiltinEvent {
+  PluginContext* self = nullptr;
+  std::shared_ptr<std::atomic<bool>> alive;
+  v8::Global<v8::Function> fn;
+};
+
+// One subscription of the message channel (1303): the channels the page
+// watches, and the function it runs for each. The subscription lives in the
+// context alone: the messages of a page arrive on the thread of the page,
+// through the `__web0Msg` the client installed, and the host service has no
+// part in them.
+struct BuiltinMsg {
+  PluginContext* self = nullptr;
+  std::shared_ptr<std::atomic<bool>> alive;
+  // The id of the subscription, from the space of the ids of the service, so
+  // one `off` answers a subscription of the events and one of the messages
+  // alike without a second table of ids.
+  uint64_t id = 0;
+  std::vector<std::string> channel_li;
+  v8::Global<v8::Function> fn;
+};
 
 // The wake of the builtin calls of a context (1603): where a wake posts the
 // drain, and the flag that says the context is still there. It is one entry of
@@ -68,6 +90,11 @@ inline constexpr v8::EmbedderDataTypeTag kPluginContextTag = 2;
 inline PluginContext* ContextOf(v8::Local<v8::Context> context) {
   return static_cast<PluginContext*>(context->GetAlignedPointerFromEmbedderData(
       kPluginContextSlot, kPluginContextTag));
+}
+
+// The context of an env: the identity of the context the ABI hands out.
+inline PluginContext* EnvContext(web0_pl_env_t env) {
+  return env ? static_cast<PluginContext*>(env->context) : nullptr;
 }
 
 // The keys of the process: the id of `text`, interned once, and the string of
@@ -153,6 +180,17 @@ bool ChannelNamesOf(v8::Isolate* isolate,
                     v8::Local<v8::Context> context,
                     v8::Local<v8::Value> value,
                     std::vector<std::string>* out);
+
+// Settles `resolver` with a value or an exception, and answers whether V8 took
+// it. Settling runs no microtask: the checkpoint of a wake task comes after it,
+// and a call settles the promise by hand. A refusal leaves an exception
+// pending, which `rethrow` gives to the call under way, or this catch drops.
+bool SettleResolver(v8::Isolate* isolate,
+                    v8::Local<v8::Context> context,
+                    v8::Local<v8::Promise::Resolver> resolver,
+                    v8::Local<v8::Value> outcome,
+                    bool resolved,
+                    bool rethrow);
 
 // The bytes the string slots of one call hold (0303) live in the arena of
 // plugin_env.h: a text is written once into a page and read where it lies, and
