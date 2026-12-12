@@ -283,7 +283,7 @@ fn lock_round() -> MutexGuard<'static, Option<Arc<Sample>>> {
 /// The sampler, made on the first read of the host.
 fn sampler_of(slot: &mut Option<Sampler>) -> Result<&mut Sampler, JsError> {
   if slot.is_none() {
-    *slot = Some(Sampler::new().map_err(JsError::from_error)?);
+    *slot = Some(Sampler::new().map_err(|error| JsError::error(error.to_string()))?);
   }
   // The branch above filled it when it was empty.
   slot
@@ -776,7 +776,7 @@ fn watch_start(
     .spawn(move || watch_run(id, worker, kind, period, channel));
   if let Err(error) = spawned {
     watch_li().remove(&id);
-    return Err(JsError::from_error(error));
+    return Err(JsError::from(error));
   }
   Ok(id)
 }
