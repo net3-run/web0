@@ -4,10 +4,12 @@
 use core::{
   ffi::{CStr, c_char, c_void},
   mem::{offset_of, size_of},
-  ptr, slice, str,
+  slice, str,
 };
 #[cfg(panic = "unwind")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(feature = "fast_count")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use web0_plugin_sys as sys;
 
@@ -17,11 +19,33 @@ use crate::{
   error::JsError,
 };
 
+/// The fast entries the plugin ran, for the host test of the SDK (0310). The
+/// production build pays nothing: the counter is behind a feature the example
+/// plugin alone turns on.
+#[cfg(feature = "fast_count")]
+static FAST_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// The number of fast entries the plugin ran (0310).
+#[cfg(feature = "fast_count")]
+#[doc(hidden)]
+#[must_use]
+pub fn fast_entries() -> u64 {
+  FAST_ENTRIES.load(Ordering::Relaxed)
+}
+
+/// Zeros the counter of the fast entries (0310).
+#[cfg(feature = "fast_count")]
+#[doc(hidden)]
+pub fn fast_entries_reset() {
+  FAST_ENTRIES.store(0, Ordering::Relaxed);
+}
+
 /// Hands the table of the host to the SDK. The first table wins.
 ///
 /// # Safety
 ///
 /// `host` is the table the host handed to `web0_plugin_main`.
+#[doc(hidden)]
 pub unsafe fn set_host(host: *const sys::Host) -> bool {
   // SAFETY: the caller is the entry of the plugin, whose host made the table.
   unsafe { install_host(host) }
@@ -82,7 +106,7 @@ where
       }
       sys::THROW
     }
-    Err(()) => {
+    Err(_) => {
       env.throw(&JsError::error("the plugin panicked"));
       sys::THROW
     }
@@ -91,12 +115,40 @@ where
   status
 }
 
+/// The panic an entry caught: a zero sized marker, the payload itself being
+/// of no use to the page.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Panicked;
+
 /// Runs `f` with the exception of a panic caught where the plugin is built to
-/// unwind.
-pub(crate) fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, ()> {
+/// unwind. Every call of the host into the plugin, and every drop of a block
+/// the host owns, runs under it: a panic must not unwind across the ABI.
+#[doc(hidden)]
+pub fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, Panicked> {
   #[cfg(panic = "unwind")]
   {
-    catch_unwind(AssertUnwindSafe(f)).map_err(|_payload| ())
+    catch_unwind(AssertUnwindSafe(f)).map_err(|_payload| Panicked)
+  }
+  #[cfg(not(panic = "unwind"))]
+  {
+    Ok(f())
+  }
+}
+
+/// Runs `f` with the text of a panic, where the plugin is built to unwind. A
+/// closure of the UI thread answers the text its panic carried to the future
+/// of the plugin, rather than a generic one.
+pub(crate) fn guarded_text<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+  #[cfg(panic = "unwind")]
+  {
+    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
+      payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "the task of the UI panicked".to_owned())
+    })
   }
   #[cfg(not(panic = "unwind"))]
   {
@@ -106,19 +158,22 @@ pub(crate) fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, ()> {
 
 /// Runs one call of a fast entry (0307): the env of the call comes from the
 /// isolate the options of the call name, and `f` reads the arguments of the
-/// fast form and answers the scalar. Where the call throws, or where no
-/// context lives on the isolate, the entry answers `zero`.
+/// fast form and answers the scalar. Where the call throws, the entry answers
+/// `zero`, and the exception pending on the isolate is the one the page reads.
 ///
 /// An exception thrown here is never turned into a second call of the
 /// function: the fast path enters the C function after the types are checked,
 /// and once it threw through the isolate, Turboshaft reads the exception slot
-/// and propagates it, without a fallback to the slow path. The zero answers
-/// the boundary of a context that is gone, which no env can throw from.
+/// and propagates it, without a fallback to the slow path. The contexts that
+/// bind plugin functions are the pages and the workers, each with a
+/// `PluginContext`; the main script isolate binds none, so a bound entry has an
+/// env until its context closes, and the host throws there.
 ///
 /// # Safety
 ///
 /// `opts` is the one V8 passed to the fast entry of this call, and `f` borrows
 /// the bytes of its arguments, which live for the call.
+#[doc(hidden)]
 pub unsafe fn fast_run<R, F>(opts: *mut sys::FastApiCallbackOptions, zero: R, f: F) -> R
 where
   F: for<'scope> FnOnce(&Env<'scope>) -> Result<R, JsError>,
@@ -135,11 +190,12 @@ where
   // SAFETY: the options are the ones of this call.
   let raw_env = unsafe { env_of((*opts).isolate) };
   if raw_env.is_null() {
-    // No context lives on the isolate, so there is no env to throw from. The
-    // boundary shows on the functions of the main script isolate alone, which
-    // never take the fast path.
+    // The host threw the exception of a context that is gone; the answer is
+    // the default the fast path never reads.
     return zero;
   }
+  #[cfg(feature = "fast_count")]
+  FAST_ENTRIES.fetch_add(1, Ordering::Relaxed);
   // SAFETY: the env is the one of the call, and the host made it.
   let env = unsafe { Env::from_raw(raw_env, host) };
   // The env of the call under way, which the drop of a handle reads.
@@ -158,7 +214,7 @@ where
       }
       zero
     }
-    Err(()) => {
+    Err(_) => {
       env.throw(&JsError::error("the plugin panicked"));
       zero
     }
@@ -168,12 +224,15 @@ where
 }
 
 /// The text of the one byte string of a fast call, read where V8 keeps the
-/// bytes, without a copy.
+/// bytes, without a copy where they are ASCII. A byte of Latin-1 is
+/// transcoded into the arena of the call, as the slow path reads the same JS
+/// text as UTF-8.
 ///
 /// # Safety
 ///
 /// `raw` is the pointer V8 passed to the fast entry of this call, and the
 /// bytes of it live for the call, which is the lifetime the caller picks.
+#[doc(hidden)]
 pub unsafe fn fast_text<'call>(raw: *const sys::FastOneByteString) -> Result<&'call str, JsError> {
   let Some(string) = (unsafe { raw.as_ref() }) else {
     return Err(JsError::error("the string has no bytes"));
@@ -187,14 +246,29 @@ pub unsafe fn fast_text<'call>(raw: *const sys::FastOneByteString) -> Result<&'c
   }
   // SAFETY: the bytes of the string live for the call.
   let bytes = unsafe { slice::from_raw_parts(string.data, string.len as usize) };
-  str::from_utf8(bytes).map_err(|_| JsError::error("the string is not UTF-8"))
+  if bytes.is_ascii() {
+    // ASCII is UTF-8 as it stands: the bytes are the text.
+    return Ok(unsafe { str::from_utf8_unchecked(bytes) });
+  }
+  // The one byte form of a JS string is Latin-1: each byte is the code point
+  // of the text it stands for, and the text crosses as UTF-8, written into
+  // the arena of the call.
+  let (data, len) = arena::retain_latin1(bytes);
+  // SAFETY: the arena keeps the bytes until the next outermost call, and the
+  // transcode wrote UTF-8.
+  Ok(unsafe { str::from_utf8_unchecked(slice::from_raw_parts(data, len)) })
 }
 
 /// The error of one argument of a fast call, with the place in front of its
-/// message, as the slow path writes it.
+/// message, as the slow path writes it. An exception the host threw already
+/// keeps its own text.
 #[doc(hidden)]
 pub fn arg_error(error: JsError, name: &str, at: &str) -> JsError {
-  error.at(&format!("{name}: the argument \"{at}\""))
+  if error.is_pending() {
+    error
+  } else {
+    error.at(&format!("{name}: the argument \"{at}\""))
+  }
 }
 
 /// Registers the descriptors of the plugin, one by one: the functions, then the
@@ -284,8 +358,8 @@ pub unsafe fn main(
   if (size as usize) < need_name.max(need_register) {
     return sys::ERR_ABI;
   }
-  // SAFETY: the host allocated `size` bytes at `out`, and nothing borrows it.
-  unsafe { ptr::write_bytes((out as *mut sys::Plugin).cast::<u8>(), 0, size as usize) };
+  // The host zeroed the table it allocated; the plugin fills the fields it
+  // carries and writes back how many bytes it filled.
   out.struct_size = size;
   out.abi_version = sys::ABI_VERSION;
   out.plugin_name = name.as_ptr();

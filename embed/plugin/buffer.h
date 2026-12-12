@@ -62,8 +62,6 @@ class BufferTable {
   // is full, or where the store is borrowed exclusively by the call under way:
   // a pin is another shared borrow, and it must not alias a `&mut [u8]`.
   web0_pl_buf_pin_t Pin(std::shared_ptr<v8::BackingStore> store);
-  // The store of `pin`, empty where the pin is unknown: the caller checks.
-  std::shared_ptr<v8::BackingStore> Pinned(web0_pl_buf_pin_t pin) const;
   // Releases `pin` once; a second unpin of the same pin is a no-op.
   void Unpin(web0_pl_buf_pin_t pin);
 

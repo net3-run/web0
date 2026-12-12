@@ -8,3 +8,9 @@ fn the_fast_assertion_fails_where_the_signature_cannot() {
   let t = TestCases::new();
   t.compile_fail("tests/fast/*.rs");
 }
+
+#[test]
+fn a_plugin_of_inner_attributes_compiles() {
+  let t = TestCases::new();
+  t.pass("tests/plugin/*.rs");
+}

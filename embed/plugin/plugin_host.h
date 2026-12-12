@@ -90,7 +90,6 @@ class PluginHost {
   // The methods of the resource type `type_id`, in the order the plugin
   // registered them; null for a type with none (0308). The table is written
   // while the plugin loads, so the caller must not change what it reads.
-  const std::vector<PluginFunction>* FindMethods(const void* type_id) const;
   std::vector<PluginFunction>* FindMethods(const void* type_id);
 
   const std::vector<Plugin>& plugin_li() const { return plugin_li_; }
@@ -108,7 +107,6 @@ class PluginHost {
   // descriptor of a function whose arg 0 is the receiver.
   web0_pl_status_t RegisterMethod(const void* type_id,
                                   const web0_pl_fn_desc_t* desc);
-
   // The JS contexts alive in the process, and the two calls of their life.
   // `Load` refuses to change the table while one is alive.
   static int ContextCount();
@@ -134,6 +132,13 @@ class PluginHost {
   // The plugin whose registration calls are running, and the one it builds.
   Plugin* loading_plugin_ = nullptr;
 };
+
+// Reads the descriptor of a function, or of a method whose arg 0 is the
+// receiver, into `fn`: the checks both registration calls make, and the read
+// of the fast entry that a lying shape refuses (0311). The tests call it
+// directly; a host of the client reads the shape through `RegisterFn` and
+// `RegisterMethod`.
+bool ReadFunction(const web0_pl_fn_desc_t* desc, bool method, PluginFunction* fn);
 
 }  // namespace web0
 

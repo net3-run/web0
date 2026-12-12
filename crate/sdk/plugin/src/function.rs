@@ -28,12 +28,13 @@ use web0_plugin_sys as sys;
 use crate::{
   arena,
   convert::{FromJs, JsType, ToJs, tag_name},
+  entry,
   env::{Env, Value, enter_call, host_table, none_slot, value_slot},
   error::JsError,
 };
 
 /// The greatest number of arguments one call of a function of the page takes.
-pub const MAX_CALL_ARGS: usize = 4;
+pub const MAX_CALL_ARG: usize = 4;
 
 /// A function of the page, as it reaches the plugin in one call.
 ///
@@ -97,7 +98,7 @@ pub trait CallArgs {
   unsafe fn to_slot_li(
     &self,
     env: &Env<'_>,
-    out: &mut [sys::Slot; MAX_CALL_ARGS],
+    out: &mut [sys::Slot; MAX_CALL_ARG],
   ) -> Result<usize, JsError>;
 }
 
@@ -105,7 +106,7 @@ impl CallArgs for () {
   unsafe fn to_slot_li(
     &self,
     _env: &Env<'_>,
-    _out: &mut [sys::Slot; MAX_CALL_ARGS],
+    _out: &mut [sys::Slot; MAX_CALL_ARG],
   ) -> Result<usize, JsError> {
     Ok(0)
   }
@@ -117,7 +118,7 @@ macro_rules! call_args {
       unsafe fn to_slot_li(
         &self,
         env: &Env<'_>,
-        out: &mut [sys::Slot; MAX_CALL_ARGS],
+        out: &mut [sys::Slot; MAX_CALL_ARG],
       ) -> Result<usize, JsError> {
         $(
           // SAFETY: the env is the one of the call that reads the slots.
@@ -315,7 +316,7 @@ fn invoke<'scope, A: CallArgs>(
   let Some(value_call) = env.host().value_call else {
     return Err(abi_error());
   };
-  let mut slot_li = [none_slot(); MAX_CALL_ARGS];
+  let mut slot_li = [none_slot(); MAX_CALL_ARG];
   // SAFETY: the slots belong to the call of `env`.
   let argc = unsafe { args.to_slot_li(env, &mut slot_li)? };
   let fn_slot = function_slot(fn_word);
@@ -511,8 +512,11 @@ unsafe extern "C" fn call_drop<A, R>(data: *mut c_void) {
     return;
   }
   // SAFETY: the block came from `into_raw` in the poll, and the host frees it
-  // once.
-  unsafe { drop(Box::from_raw(data.cast::<CallBlock<A, R>>())) };
+  // once. The drop of the arguments stays inside the guard: a panic must not
+  // unwind across the ABI.
+  let _ = entry::guarded(|| {
+    drop(unsafe { Box::from_raw(data.cast::<CallBlock<A, R>>()) });
+  });
 }
 
 /// The future of one channel call: the first poll posts it, and the polls after
@@ -653,6 +657,7 @@ unsafe extern "C" fn emit_drop<A>(data: *mut c_void) {
     return;
   }
   // SAFETY: the block came from `into_raw` in `emit`, and the host frees it
-  // once.
-  unsafe { drop(Box::from_raw(data.cast::<EmitCall<A>>())) };
+  // once. The drop of the arguments stays inside the guard: a panic must not
+  // unwind across the ABI.
+  let _ = entry::guarded(|| drop(unsafe { Box::from_raw(data.cast::<EmitCall<A>>()) }));
 }

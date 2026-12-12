@@ -64,7 +64,7 @@ fn fn_line(plugin: &str, spec: &FnSpec, fast: bool) -> String {
 /// The `name:type` pairs of the arguments of a signature.
 fn args_text(spec: &FnSpec) -> String {
   spec
-    .args
+    .arg_li
     .iter()
     .map(|arg| format!("{}:{}", sig::js_ident(&arg.ident), sig::type_text(&arg.ty)))
     .collect::<Vec<_>>()

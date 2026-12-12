@@ -1,0 +1,5 @@
+error: a skipped function takes no fast entry: it is not registered
+ --> tests/fast/skips_a_fast_function.rs:3:4
+  |
+3 | fn hidden(a: u32) -> u32 {
+  |    ^^^^^^

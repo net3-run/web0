@@ -14,6 +14,14 @@ use crate::{
 
 /// Expands one `#[export]` function. The attribute is not in `item.attrs`.
 pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::TokenStream> {
+  // A skipped function is not exported at all, and a fast entry of it would be
+  // an assertion about an entry that never exists.
+  if attr.skip && attr.fast {
+    return Err(Error::new_spanned(
+      &item.sig.ident,
+      "a skipped function takes no fast entry: it is not registered",
+    ));
+  }
   if attr.skip {
     // The function stays for the plugin alone; counting it as used keeps a
     // skipped function out of the dead-code warning of the crate.
@@ -29,7 +37,7 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
   // A reference is a borrow of a resource, or the bytes of a string or a slice: a
   // reference to a scalar is no signature of a plugin, and says so here rather
   // than at the trait of the resource.
-  for arg in &spec.args {
+  for arg in &spec.arg_li {
     if let Some((inner, _)) = sig::resource_ref(&arg.ty)
       && sig::is_scalar(inner)
     {
@@ -66,7 +74,7 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
   let tag_static = format_ident!("__WEB0_TAG_{}", upper(name));
   let arg_name_static = format_ident!("__WEB0_ARG_NAME_{}", upper(name));
   let name_bytes = LitByteStr::new(format!("{js_name}\0").as_bytes(), Span::call_site());
-  let tag_li = spec.args.iter().map(|arg| {
+  let tag_li = spec.arg_li.iter().map(|arg| {
     let ty = &arg.ty;
     if sig::resource_ref(ty).is_some() {
       quote!(::web0_plugin::raw::TAG_RES)
@@ -74,20 +82,20 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
       quote!(<#ty as ::web0_plugin::JsType>::TAG)
     }
   });
-  let name_li = spec.args.iter().map(|arg| {
+  let name_li = spec.arg_li.iter().map(|arg| {
     let text = format!("{}\0", sig::js_ident(&arg.ident));
     let lit = LitByteStr::new(text.as_bytes(), Span::call_site());
     quote!(#lit.as_ptr().cast::<::core::ffi::c_char>())
   });
-  let argc = spec.args.len();
+  let argc = spec.arg_li.len();
   let ret = &spec.ret;
   // The last parameter takes the arguments the signature does not name.
   let rest_at = spec
-    .args
+    .arg_li
     .last()
     .filter(|arg| sig::is_rest(&arg.ty))
     .map(|_| argc - 1);
-  let bind_li = spec.args.iter().enumerate().map(|(at, arg)| {
+  let bind_li = spec.arg_li.iter().enumerate().map(|(at, arg)| {
     let ident = &arg.ident;
     let ty = &arg.ty;
     let arg_name = LitStr::new(&sig::js_ident(ident), Span::call_site());
@@ -116,7 +124,7 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
       quote!(let #ident: #ty = arg.get(#at, #arg_name)?;)
     }
   });
-  let arg_li = spec.args.iter().map(|arg| &arg.ident);
+  let arg_li = spec.arg_li.iter().map(|arg| &arg.ident);
   // The env of the call is the first parameter, and none of the arguments.
   let env_li = spec.env.map(|by_value| {
     if by_value {
@@ -294,7 +302,7 @@ pub fn expand_impl(mut item: ItemImpl, attr: &ExportAttr) -> syn::Result<proc_ma
     }
     // A reference is a borrow of a resource, or the bytes of a string or a
     // slice: a reference to a scalar is no signature of a plugin.
-    for arg in &spec.fn_spec.args {
+    for arg in &spec.fn_spec.arg_li {
       if let Some((inner, _)) = sig::resource_ref(&arg.ty)
         && sig::is_scalar(inner)
       {
@@ -381,7 +389,7 @@ fn method_tokens(
   let arg_name_static = format_ident!("__WEB0_METHOD_ARG_NAME_{tail}");
   let name_bytes = LitByteStr::new(format!("{js_name}\0").as_bytes(), Span::call_site());
   // The receiver, then the arguments the descriptor declares.
-  let tag_li = fn_spec.args.iter().map(|arg| {
+  let tag_li = fn_spec.arg_li.iter().map(|arg| {
     let ty = &arg.ty;
     if sig::resource_ref(ty).is_some() {
       quote!(::web0_plugin::raw::TAG_RES)
@@ -389,22 +397,22 @@ fn method_tokens(
       quote!(<#ty as ::web0_plugin::JsType>::TAG)
     }
   });
-  let name_li = fn_spec.args.iter().map(|arg| {
+  let name_li = fn_spec.arg_li.iter().map(|arg| {
     let text = format!("{}\0", sig::js_ident(&arg.ident));
     let lit = LitByteStr::new(text.as_bytes(), Span::call_site());
     quote!(#lit.as_ptr().cast::<::core::ffi::c_char>())
   });
-  let argc = fn_spec.args.len() + 1;
+  let argc = fn_spec.arg_li.len() + 1;
   let ret = &fn_spec.ret;
   // The rest of the arguments is the last declared one, whose slot sits behind
   // the receiver.
   let rest_at = fn_spec
-    .args
+    .arg_li
     .last()
     .filter(|arg| sig::is_rest(&arg.ty))
-    .map(|_| fn_spec.args.len());
+    .map(|_| fn_spec.arg_li.len());
   // The arguments of the call are the slots after the receiver.
-  let bind_li = fn_spec.args.iter().enumerate().map(|(at, arg)| {
+  let bind_li = fn_spec.arg_li.iter().enumerate().map(|(at, arg)| {
     let ident = &arg.ident;
     let ty = &arg.ty;
     let arg_name = LitStr::new(&sig::js_ident(ident), Span::call_site());
@@ -453,7 +461,7 @@ fn method_tokens(
       quote!(env)
     });
   }
-  for arg in &fn_spec.args {
+  for arg in &fn_spec.arg_li {
     let ident = &arg.ident;
     call_arg_li.push(quote!(#ident));
   }

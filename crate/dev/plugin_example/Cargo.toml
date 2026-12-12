@@ -11,4 +11,4 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-web0_plugin = { path = "../../sdk/plugin" }
+web0_plugin = { path = "../../sdk/plugin", features = ["fast_count"] }

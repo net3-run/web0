@@ -18,19 +18,9 @@
 #include "v8/include/v8-template.h"
 #include "v8/include/v8-value.h"
 #include "web0/plugin/plugin_host.h"
+#include "web0/plugin/v8_util.h"
 
 namespace web0 {
-
-namespace {
-
-v8::Local<v8::String> StringOf(v8::Isolate* isolate, std::string_view text) {
-  return v8::String::NewFromUtf8(isolate, text.empty() ? "" : text.data(),
-                                 v8::NewStringType::kNormal,
-                                 static_cast<int>(text.size()))
-      .ToLocalChecked();
-}
-
-}  // namespace
 
 PluginHandle::PluginHandle(v8::Isolate* isolate) : isolate_(isolate) {}
 
@@ -85,7 +75,7 @@ v8::MaybeLocal<v8::Object> PluginHandle::NewResource(
     return v8::MaybeLocal<v8::Object>();
   }
   v8::Local<v8::ObjectTemplate> tmpl;
-  if (!WrapperTemplate(context).ToLocal(&tmpl)) {
+  if (!WrapperTemplate().ToLocal(&tmpl)) {
     return v8::MaybeLocal<v8::Object>();
   }
   // The internal field of an object is a slot of the cpp heap of the isolate: a
@@ -433,8 +423,7 @@ void PluginHandle::Erase(HandleSlot& slot) {
   delete &slot;
 }
 
-v8::MaybeLocal<v8::ObjectTemplate> PluginHandle::WrapperTemplate(
-    v8::Local<v8::Context> context) {
+v8::MaybeLocal<v8::ObjectTemplate> PluginHandle::WrapperTemplate() {
   if (!wrapper_template_.IsEmpty()) {
     return wrapper_template_.Get(isolate_);
   }

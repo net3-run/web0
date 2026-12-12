@@ -159,9 +159,10 @@ class PluginHandle {
                                        v8::FunctionCallback callback);
 
   // The data of `slot` goes back to the plugin, which drops it: the bytes of
-  // the value leave the accounting and the slot is closed. WEB0_PL_ERR_CLOSED
-  // where the data is gone, WEB0_PL_ERR_BORROW where the call under way
-  // borrows the slot.
+  // the value leave the accounting, and the slot names no value from here on
+  // (its wrapper object stays, and a second take or a borrow is
+  // WEB0_PL_ERR_CLOSED). WEB0_PL_ERR_CLOSED where the data is gone,
+  // WEB0_PL_ERR_BORROW where the call under way borrows the slot.
   web0_pl_status_t Take(HandleSlot& slot, void** out);
 
   // The data of `slot` for the call under way. A borrow that conflicts with the
@@ -239,8 +240,7 @@ class PluginHandle {
   void ReleaseData(HandleSlot& slot, v8::Isolate* isolate);
   // Takes a slot out of the table and frees it.
   void Erase(HandleSlot& slot);
-  v8::MaybeLocal<v8::ObjectTemplate> WrapperTemplate(
-      v8::Local<v8::Context> context);
+  v8::MaybeLocal<v8::ObjectTemplate> WrapperTemplate();
   // The constructor function of a resource type whose methods are on its
   // prototype (0308), made once in the context: the instances it makes carry
   // the internal field of a wrapper, and `new T()` throws.

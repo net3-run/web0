@@ -187,7 +187,6 @@ TEST(Buffer, AnUnknownTokenNamesNothing) {
   EXPECT_FALSE(table.PendingLen(0, &len));
   EXPECT_EQ(table.TakePending(0), nullptr);
   table.Abort(0);
-  EXPECT_EQ(table.Pinned(0), nullptr);
   table.Unpin(0);
 }
 

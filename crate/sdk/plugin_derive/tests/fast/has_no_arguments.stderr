@@ -1,4 +1,4 @@
-error: the function takes no fast entry: a function without arguments takes no fast entry: the receiver and the options of the call would be all it gets
+error: the function takes no fast entry: a function without arguments stays on the slow path: the receiver and the options of the call would be all it gets
  --> tests/fast/has_no_arguments.rs:4:4
   |
 4 | fn tick() -> u32 {

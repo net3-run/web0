@@ -10,6 +10,7 @@
 #include "base/logging.h"
 #include "base/no_destructor.h"
 #include "base/synchronization/lock.h"
+#include "web0/plugin/process_id.h"
 
 namespace web0 {
 
@@ -25,19 +26,6 @@ struct WakerRegistry {
 WakerRegistry& Wakers() {
   static base::NoDestructor<WakerRegistry> registry;
   return *registry;
-}
-
-// The ids of the process, from 1: 0 is no waker. An id is never given twice,
-// so it names one entry for its whole life: a waker that fires late finds no
-// entry or the one of another future, never a freed block. The counter only
-// turns over past 2^64 ids, which no process reaches.
-uint64_t NextId() {
-  static std::atomic<uint64_t> next{1};
-  uint64_t id = next.fetch_add(1, std::memory_order_relaxed);
-  if (id == 0) {
-    id = next.fetch_add(1, std::memory_order_relaxed);
-  }
-  return id;
 }
 
 // The entry of `id`, where it is pending still.
@@ -95,7 +83,7 @@ uint64_t AsyncTable::Add(const web0_pl_future_t& future) {
     return 0;
   }
   FutureEntryRef entry = base::MakeRefCounted<FutureEntry>();
-  entry->id = NextId();
+  entry->id = NextProcessId();
   entry->future = future;
   entry->poll = poll_;
   entry->runner = runner_;
@@ -187,8 +175,12 @@ void BlockingTask::Run() {
   Drop();
 }
 
-void BlockingTask::DropNow() {
-  Drop();
+void BlockingTask::Abandon() {
+  if (dropped_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  // The block goes back to the plugin: the host drops nothing.
+  desc_ = {};
 }
 
 void BlockingTask::Drop() {

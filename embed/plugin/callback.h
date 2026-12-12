@@ -124,7 +124,7 @@ class ChannelTable {
   // own.
   void set_run(ChannelRunCallback run) { run_ = std::move(run); }
 
-  // The channels this context holds.
+  // The channels this context holds: the tests read it.
   size_t size() const { return id_li_.size(); }
 
   // Lets every channel go on the thread of the isolate: the calls that did not

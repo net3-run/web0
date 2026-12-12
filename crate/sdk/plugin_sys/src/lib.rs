@@ -131,10 +131,6 @@ pub struct Future {
   pub drop: Option<DropFn>,
 }
 
-// SAFETY: a future is plain data; it names the calls of the plugin, which live
-// for the process.
-unsafe impl Sync for Future {}
-
 /// A V8 local handle as one machine word, 0 is an empty handle.
 pub type Value = usize;
 
@@ -278,10 +274,6 @@ pub struct ClosureDesc {
   pub drop: Option<DropFn>,
 }
 
-// SAFETY: a descriptor is plain data, and the data, the call and the drop it
-// names live as long as the context does.
-unsafe impl Sync for ClosureDesc {}
-
 /// Work of the plugin on a thread of the pool of the host: `run` has no env,
 /// no V8 and no host call, and `drop` frees the allocation after it.
 pub type BlockingRun = unsafe extern "C" fn(data: *mut c_void);
@@ -295,10 +287,6 @@ pub struct BlockingDesc {
   pub run: Option<BlockingRun>,
   pub drop: Option<DropFn>,
 }
-
-// SAFETY: a descriptor is plain data; the run, the drop and the data live as
-// long as the host runs the work.
-unsafe impl Sync for BlockingDesc {}
 
 /// The host runs a blocking descriptor on a thread of its pool.
 pub type SpawnBlocking = unsafe extern "C" fn(env: *mut Env, desc: *const BlockingDesc) -> Status;
@@ -334,10 +322,6 @@ pub struct ChannelDesc {
   pub run: Option<ChannelRun>,
   pub drop: Option<DropFn>,
 }
-
-// SAFETY: a descriptor is plain data; the data, the run and the drop it names
-// live until the host runs or cancels it.
-unsafe impl Sync for ChannelDesc {}
 
 /// The host keeps the JS function `fn` and names it with an id, never 0.
 pub type ChannelNew =
@@ -574,9 +558,6 @@ pub struct UiTask {
   pub run: Option<UiRun>,
   pub drop: Option<DropFn>,
 }
-
-// SAFETY: a task is plain data; the run and the drop live for the process.
-unsafe impl Sync for UiTask {}
 
 /// The host fills the identity of the caller.
 pub type CallerGet = unsafe extern "C" fn(env: *mut Env, out: *mut Caller) -> Status;

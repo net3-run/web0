@@ -7,8 +7,8 @@ use std::ffi::CString;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::{
-  Attribute, Error, Expr, ExprArray, ImplItem, Item, ItemMod, LitCStr, Path, PathArguments, Type,
-  parse::ParseStream,
+  AttrStyle, Attribute, Error, Expr, ExprArray, ImplItem, Item, ItemMod, LitCStr, Path,
+  PathArguments, Type, parse::ParseStream,
 };
 
 use crate::{
@@ -205,6 +205,26 @@ pub fn expand(attr: PluginAttr, item: ItemMod) -> syn::Result<TokenStream> {
       )));
     }
   }
+  // A module of `fn_li` registers the functions the list names, and the
+  // functions of the module itself stay unregistered: their descriptors would
+  // be a metadata record of a name the page cannot import.
+  if !fn_li.is_empty() {
+    for entry in item.content.iter().flat_map(|(_, items)| items) {
+      let Item::Fn(function) = entry else {
+        continue;
+      };
+      let Some(attr) = export_attr(&function.attrs) else {
+        continue;
+      };
+      if sig::parse_export(attr)?.skip {
+        continue;
+      }
+      return Err(Error::new_spanned(
+        &function.sig.ident,
+        "a plugin with fn_li registers no #[export] function of its module: name the function in fn_li, or drop the list",
+      ));
+    }
+  }
   let desc_ref_li = if fn_li.is_empty() {
     // The functions live in the module, each with its `#[export]`; that
     // attribute expands after this one, so the descriptors are only named.
@@ -343,7 +363,17 @@ pub fn expand(attr: PluginAttr, item: ItemMod) -> syn::Result<TokenStream> {
     || quote!(::core::option::Option::None),
     |path| quote!(::core::option::Option::Some(#path)),
   );
-  let attrs = &item.attrs;
+  // syn folds the inner attributes of a module into `attrs` beside the outer
+  // ones: printing them all before `mod` would move `#![...]` out of the
+  // module, and it would attach to the file or refuse to compile.
+  let outer_li = item
+    .attrs
+    .iter()
+    .filter(|attr| matches!(attr.style, AttrStyle::Outer));
+  let inner_li = item
+    .attrs
+    .iter()
+    .filter(|attr| matches!(attr.style, AttrStyle::Inner(_)));
   let vis = &item.vis;
   // The methods are read at runtime: a static of raw integers and statics is
   // no const, and the type id comes of a static of the type.
@@ -359,8 +389,10 @@ pub fn expand(attr: PluginAttr, item: ItemMod) -> syn::Result<TokenStream> {
   };
   let has_content = item.content.is_some();
   let module = match &item.content {
-    Some((_, items)) => quote!(#(#attrs)* #vis mod #ident { #(#items)* #method_li }),
-    None => quote!(#(#attrs)* #vis mod #ident;),
+    Some((_, items)) => quote! {
+      #(#outer_li)* #vis mod #ident { #(#inner_li)* #(#items)* #method_li }
+    },
+    None => quote!(#(#outer_li)* #vis mod #ident;),
   };
   let method_arg = if has_content {
     quote!(&#ident::__web0_method_li())

@@ -45,13 +45,15 @@ bool IsPath(std::string_view name) {
 }
 
 // A tag a function or a method takes for an argument, or answers with.
-bool ArgumentTagOkay(web0_pl_tag_t tag) {
+bool ValueTagOkay(web0_pl_tag_t tag) {
   return (tag >= WEB0_PL_TAG_BOOL && tag <= WEB0_PL_TAG_STR) ||
          tag == WEB0_PL_TAG_VALUE || tag == WEB0_PL_TAG_FN;
 }
 
-// Reads the descriptor of a function, or of a method whose arg 0 is the
-// receiver, into `fn`: the checks both registration calls make.
+}  // namespace
+
+// The descriptor of a function, or of a method whose arg 0 is the receiver,
+// read into `fn`: the checks both registration calls make.
 bool ReadFunction(const web0_pl_fn_desc_t* desc,
                   bool method,
                   PluginFunction* fn) {
@@ -80,12 +82,12 @@ bool ReadFunction(const web0_pl_fn_desc_t* desc,
   // to write cross as arguments of a function, and the host makes none of them,
   // so no function answers with one.
   if (desc->ret_tag != WEB0_PL_TAG_NONE &&
-      desc->ret_tag != WEB0_PL_TAG_FUTURE && !ArgumentTagOkay(desc->ret_tag)) {
+      desc->ret_tag != WEB0_PL_TAG_FUTURE && !ValueTagOkay(desc->ret_tag)) {
     return false;
   }
   for (uint32_t at = 0; at < desc->argc; ++at) {
     const web0_pl_tag_t tag = UNSAFE_BUFFERS(desc->arg_tag_li[at]);
-    if (!ArgumentTagOkay(tag) && tag != WEB0_PL_TAG_RES &&
+    if (!ValueTagOkay(tag) && tag != WEB0_PL_TAG_RES &&
         tag != WEB0_PL_TAG_BUF_MUT) {
       return false;
     }
@@ -123,8 +125,6 @@ bool ReadFunction(const web0_pl_fn_desc_t* desc,
   }
   return true;
 }
-
-}  // namespace
 
 // The contexts alive in the process: a plugin table may only be written while
 // there is none.
@@ -305,20 +305,6 @@ const web0_pl_obj_desc_t* PluginHost::FindObj(const void* type_id) const {
   return at == obj_at_.end()
              ? nullptr
              : &plugin_li_[at->second.first].obj_li[at->second.second];
-}
-
-const std::vector<PluginFunction>* PluginHost::FindMethods(
-    const void* type_id) const {
-  if (!type_id) {
-    return nullptr;
-  }
-  const auto at = obj_at_.find(type_id);
-  if (at == obj_at_.end()) {
-    return nullptr;
-  }
-  const Plugin& plugin = plugin_li_[at->second.first];
-  const auto found = plugin.method_li.find(type_id);
-  return found == plugin.method_li.end() ? nullptr : &found->second;
 }
 
 std::vector<PluginFunction>* PluginHost::FindMethods(const void* type_id) {

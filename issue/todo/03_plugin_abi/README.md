@@ -14,5 +14,5 @@
 | 0308 | [回调、资源方法与跨线程通道](../../done/03_plugin_abi/0308_sdk_callback_class.md) | 0304, 0306 |
 | 0309 | [插件开发台：构建、JSDoc 存根与热重建](../../done/03_plugin_abi/0309_plugin_dev_kit.md) | 0302, 0303, 0304, 0305, 0306, 0308 |
 | 0310 | [真实 V8 宿主测试台](../../done/03_plugin_abi/0310_plugin_v8_bench.md) | 0309 |
-| 0311 | [SDK、快速调用与插件宿主审查修订](./0311_sdk_fast_call_review.md) | 0307 |
+| 0311 | [SDK、快速调用与插件宿主审查修订](../../done/03_plugin_abi/0311_sdk_fast_call_review.md) | 0307 |
 | 0312 | [插件开发台审查修订](./0312_plugin_devkit_review.md) | 0309, 0311 |

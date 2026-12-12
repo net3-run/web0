@@ -10,8 +10,8 @@
 #include "base/no_destructor.h"
 #include "v8/include/v8-fast-api-calls.h"
 #include "web0/plugin/plugin_context.h"
-#include "web0/plugin/plugin_env.h"
 #include "web0/plugin/plugin_host.h"
+#include "web0/plugin/v8_util.h"
 
 namespace web0 {
 
@@ -19,35 +19,25 @@ namespace {
 
 // The type a tag crosses as in the arguments of a fast call, none where the
 // host keeps the slow entry for it. Only what marshals the same on both
-// paths is here. An integer crosses with its range enforced: a value out of
-// it falls back to the slow entry and its exception, where V8 would cut it
-// to the width of the type. A bool (V8 takes the truth of any value), a
-// string (the one byte string of V8 is Latin-1, not UTF-8) and a 64 bit
-// integer (V8 cuts a BigInt to the width) stay with the slow entry, whose
-// conversion is the one the SDK promises.
-//
-// V8 marks the flag of the range deprecated and asks the function to check
-// the range itself. The fast entry of a plugin cannot: V8 cuts the value
-// before the entry sees it. The check moves into the entry, where an integer
-// crosses as a double, with a later card; until then the flag is the one way
-// to keep the two paths the same.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+// paths is here. A 32 bit integer crosses as the double of the call site: the
+// entry checks the integrality and the range the slow entry checks, and V8
+// cuts nothing behind its back. A one byte string crosses as its Latin-1
+// bytes, which the entry reads as the text of the page. A bool (V8 takes the
+// truth of any value) and a 64 bit integer (V8 cuts a BigInt to the width)
+// stay with the slow entry, whose conversion is the one the SDK promises.
 std::optional<v8::CTypeInfo> ArgOf(web0_pl_tag_t tag) {
   switch (tag) {
     case WEB0_PL_TAG_I32:
-      return v8::CTypeInfo(v8::CTypeInfo::Type::kInt32,
-                           v8::CTypeInfo::Flags::kEnforceRangeBit);
     case WEB0_PL_TAG_U32:
-      return v8::CTypeInfo(v8::CTypeInfo::Type::kUint32,
-                           v8::CTypeInfo::Flags::kEnforceRangeBit);
+      return v8::CTypeInfo(v8::CTypeInfo::Type::kFloat64);
     case WEB0_PL_TAG_F64:
       return v8::CTypeInfo(v8::CTypeInfo::Type::kFloat64);
+    case WEB0_PL_TAG_STR:
+      return v8::CTypeInfo(v8::CTypeInfo::Type::kSeqOneByteString);
     default:
       return std::nullopt;
   }
 }
-#pragma clang diagnostic pop
 
 // What an entry answers with: nothing, or a value of the kinds an argument
 // crosses as.
@@ -115,20 +105,19 @@ web0_pl_env_t FastEnvOf(void* isolate) {
   // The context under way is the one the call came from: the fast path runs
   // on the thread of it. Both reads touch no handle and no heap of V8.
   v8::Local<v8::Context> context = v8_isolate->GetCurrentContext();
-  if (context.IsEmpty()) {
-    return nullptr;
-  }
-  PluginContext* self = ContextOf(context);
+  PluginContext* self = context.IsEmpty() ? nullptr : ContextOf(context);
   if (!self || self->is_closed()) {
+    // The function outlived its context. The fast entry has no env to throw
+    // from, so the host throws on the isolate of the call: Turboshaft reads
+    // the exception slot and propagates it, without a second call of the
+    // function and without the zero of the entry reaching the page.
+    ThrowPlain(v8_isolate, "the plugin context is gone");
     return nullptr;
   }
   return self->env();
 }
 
 bool FastOf(const web0_pl_fn_desc_t* desc, bool method, PluginFunction* fn) {
-  if (!desc || !fn) {
-    return false;
-  }
   // A method of a resource takes no fast entry on this host: the receiver of
   // it is a wrapper of V8, and unwrapping it goes through the host (a later
   // card moves it over). The SDK declares none, so one that does lies.
@@ -138,7 +127,7 @@ bool FastOf(const web0_pl_fn_desc_t* desc, bool method, PluginFunction* fn) {
   // The receiver and the options of the call are the least a fast entry
   // carries, so a signature without arguments has none, and neither the SDK
   // nor the host takes one. A descriptor of another shape lies.
-  if (desc->argc == 0 || desc->argc > WEB0_PL_MAX_ARGS || !desc->arg_tag_li) {
+  if (desc->argc == 0) {
     return false;
   }
   const std::optional<v8::CTypeInfo> ret = RetOf(desc->ret_tag);
@@ -174,13 +163,11 @@ bool FastOf(const web0_pl_fn_desc_t* desc, bool method, PluginFunction* fn) {
   if (!info) {
     info = std::make_unique<FastInfo>(std::move(arg_li), *ret);
   }
-  // The host answers the env of the call: without the entry of it, a fast
-  // call would answer the default where an exception was due, so the host
-  // binds none, and every call goes through the callback.
-  if (PluginHostTable()->fast_env_of) {
-    fn->c_fn = v8::CFunction(desc->fast_entry, &info->info);
-    fn->fast_entry = desc->fast_entry;
-  }
+  // The host answers the env of the call. The table of the process carries
+  // the entry from its initialization on: a function of the tags the host
+  // takes gets the binding of its own.
+  fn->c_fn = v8::CFunction(desc->fast_entry, &info->info);
+  fn->fast_entry = desc->fast_entry;
   return true;
 }
 

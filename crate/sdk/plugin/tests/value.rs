@@ -1040,8 +1040,35 @@ mod api {
 
   /// Asserts the fast entry of the signature at compile time.
   #[export(fast)]
-  pub fn fast_assert(v: u64) -> u64 {
+  pub fn fast_assert(v: i32) -> i32 {
     v
+  }
+
+  /// A value whose drop panics: the drop the host calls across the ABI must
+  /// catch the panic and let the process go on.
+  #[web0_plugin::resource]
+  pub struct Bomb;
+
+  impl Drop for Bomb {
+    fn drop(&mut self) {
+      panic!("the drop of the bomb")
+    }
+  }
+
+  /// Gives JS a value whose drop panics.
+  #[export]
+  pub fn make_bomb() -> Own<Bomb> {
+    Own::new(Bomb)
+  }
+
+  /// Gives JS a function whose closure holds a value whose drop panics.
+  #[export]
+  pub fn make_bomb_fn(env: &Env<'_>) -> Result<JsFn, JsError> {
+    let bomb = Bomb;
+    env.create_function(move |_env, _arg| {
+      let _ = &bomb;
+      Ok(0u32)
+    })
   }
 }
 
@@ -1327,11 +1354,19 @@ struct State {
   desc_drops: usize,
   // The switch of a host that refuses a channel call without taking it.
   refuse_channel_call: bool,
+  // The kind of the caller the host fills, `CALLER_PAGE` unless a test names
+  // another one.
+  caller_kind: raw::CallerKind,
 }
 
 fn state() -> &'static Mutex<State> {
   static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-  STATE.get_or_init(|| Mutex::new(State::default()))
+  STATE.get_or_init(|| {
+    Mutex::new(State {
+      caller_kind: raw::CALLER_PAGE,
+      ..State::default()
+    })
+  })
 }
 
 /// The state of the host. A test that fails inside the lock poisons it, and the
@@ -2553,7 +2588,7 @@ fn fake_caller() -> raw::Caller {
   raw::Caller {
     abi_version: raw::ABI_VERSION,
     struct_size: size_of::<raw::Caller>() as u32,
-    kind: raw::CALLER_PAGE,
+    kind: lock_state().caller_kind,
     window_id: 1,
     context: 7,
     token_hi: 11,
@@ -3998,6 +4033,8 @@ fn the_plugin_fills_its_table_and_registers_its_functions() {
       "fast_fail",
       "fast_boom",
       "fast_assert",
+      "make_bomb",
+      "make_bomb_fn",
     ]
   );
   // The life of a context: the plugin takes one, and hears its end.
@@ -4010,7 +4047,7 @@ fn the_plugin_fills_its_table_and_registers_its_functions() {
     .iter()
     .map(|entry| entry.name.clone())
     .collect();
-  assert_eq!(types, ["Meter", "Slab", "Lie", "Counter"]);
+  assert_eq!(types, ["Meter", "Slab", "Lie", "Counter", "Bomb"]);
 }
 
 #[test]
@@ -5313,6 +5350,42 @@ fn is_cancelled(token: u64) -> bool {
 }
 
 #[test]
+fn a_drop_that_panics_stays_inside_the_guard() {
+  let _serial = serial();
+  install();
+  register();
+  reset_window();
+  // The drop of a resource goes through the generated drop of the ABI, which
+  // catches the panic; the test thread reads the value of the drop after it.
+  let (status, ret) = call(&api::__WEB0_FN_MAKE_BOMB, &[]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  finalize_res(res_at(unsafe { ret.u.val }));
+  // The drop of a closure holds a value whose drop panics, and the closure
+  // drop catches it the same way.
+  let (status, ret) = call(&api::__WEB0_FN_MAKE_BOMB_FN, &[]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  let Some(Value::Fn(at)) = value_of(unsafe { ret.u.val }) else {
+    panic!("the answer is a function");
+  };
+  finalize_closure(at);
+}
+
+#[test]
+fn an_unknown_caller_kind_is_no_abi() {
+  let _serial = serial();
+  install();
+  reset_window();
+  lock_state().caller_kind = 99;
+  let (status, _) = call(&api::__WEB0_FN_WHO, &[]);
+  lock_state().caller_kind = raw::CALLER_PAGE;
+  assert_eq!(status, raw::THROW);
+  assert_eq!(
+    thrown().message,
+    "the plugin and this client do not share an ABI"
+  );
+}
+
+#[test]
 fn the_host_fills_the_identity_and_the_capabilities() {
   let _serial = serial();
   install();
@@ -6122,14 +6195,14 @@ fn a_fast_entry_answers_the_call() {
   register();
   let mut opts = fast_opts(fast_isolate());
   // SAFETY: the options name the isolate of a context of the tests.
-  let got = unsafe { api::__web0_fast_fast_h(ptr::null(), 2, 40, &mut opts) };
+  let got = unsafe { api::__web0_fast_fast_h(ptr::null(), 2.0, 40.0, &mut opts) };
   assert_eq!(got, 42);
   // The receiver of the call is read by none, and the answer crosses as the
   // scalar of the tag.
-  let got = unsafe { api::__web0_fast_fast_assert(ptr::null(), 7, &mut opts) };
+  let got = unsafe { api::__web0_fast_fast_assert(ptr::null(), 7.0, &mut opts) };
   assert_eq!(got, 7);
   // SAFETY: the options name the isolate of a context of the tests.
-  unsafe { api::__web0_fast_fast_void(ptr::null(), 3, &mut opts) };
+  unsafe { api::__web0_fast_fast_void(ptr::null(), 3.0, &mut opts) };
 }
 
 #[test]
@@ -6140,10 +6213,10 @@ fn a_fast_call_allocates_nothing_on_its_way() {
   let mut opts = fast_opts(fast_isolate());
   // The thread locals of the entry go up once: a second call reads them only.
   // SAFETY: the options name the isolate of a context of the tests.
-  unsafe { api::__web0_fast_fast_h(ptr::null(), 1, 1, &mut opts) };
+  unsafe { api::__web0_fast_fast_h(ptr::null(), 1.0, 1.0, &mut opts) };
   let (_, allocations) = count_allocations(|| {
     // SAFETY: the options name the isolate of a context of the tests.
-    unsafe { api::__web0_fast_fast_h(ptr::null(), 2, 40, &mut opts) }
+    unsafe { api::__web0_fast_fast_h(ptr::null(), 2.0, 40.0, &mut opts) }
   });
   assert_eq!(allocations, 0);
 }
@@ -6173,25 +6246,24 @@ fn the_text_of_a_fast_call_is_read_where_it_is() {
 }
 
 #[test]
-fn a_text_that_is_no_utf8_throws_and_answers_the_default() {
+fn the_latin1_of_a_fast_string_is_the_utf8_of_the_slow_call() {
   let _serial = serial();
   install();
   register();
   let mut opts = fast_opts(fast_isolate());
-  let bytes = [0xffu8, 0xfe];
+  // U+00A0 is one byte in the one byte form of V8, and two bytes in UTF-8.
+  let bytes = [0x61u8, 0xa0, 0x62];
   let string = raw::FastOneByteString {
     data: bytes.as_ptr(),
     len: u32::try_from(bytes.len()).expect("a length"),
   };
-  // SAFETY: the string names the bytes of the test.
-  let got = unsafe { api::__web0_fast_fast_len(ptr::null(), &string, &mut opts) };
-  assert_eq!(got, 0);
-  let thrown = thrown();
-  assert_eq!(thrown.kind, raw::ERR_KIND_ERROR);
-  assert_eq!(
-    thrown.message,
-    "fast_len: the argument \"text\" the string is not UTF-8"
-  );
+  // SAFETY: the string names the bytes of the test, which live for the call.
+  let fast = unsafe { api::__web0_fast_fast_len(ptr::null(), &string, &mut opts) };
+  assert_eq!(fast, 4);
+  // The same text crosses the slow entry as the UTF-8 bytes of the host.
+  let (status, ret) = call(&api::__WEB0_FN_FAST_LEN, &[str_slot("a\u{a0}b")]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  assert_eq!((ret.tag, unsafe { ret.u.u32 }), (raw::TAG_U32, 4));
 }
 
 #[test]
@@ -6201,10 +6273,10 @@ fn a_narrow_argument_is_ranged_on_the_fast_path() {
   register();
   let mut opts = fast_opts(fast_isolate());
   // SAFETY: the wide value of the call is ranged in the entry.
-  let got = unsafe { api::__web0_fast_fast_narrow(ptr::null(), 7, &mut opts) };
+  let got = unsafe { api::__web0_fast_fast_narrow(ptr::null(), 7.0, &mut opts) };
   assert_eq!(got, 7);
   // A value past the range of i8 throws, and the entry answers the default.
-  let got = unsafe { api::__web0_fast_fast_narrow(ptr::null(), 300, &mut opts) };
+  let got = unsafe { api::__web0_fast_fast_narrow(ptr::null(), 300.0, &mut opts) };
   assert_eq!(got, 0);
   let thrown = thrown();
   assert_eq!(thrown.kind, raw::ERR_KIND_RANGE);
@@ -6221,7 +6293,7 @@ fn an_error_of_a_fast_call_answers_the_default_and_throws() {
   register();
   let mut opts = fast_opts(fast_isolate());
   // SAFETY: the options name the isolate of a context of the tests.
-  let got = unsafe { api::__web0_fast_fast_fail(ptr::null(), 9, &mut opts) };
+  let got = unsafe { api::__web0_fast_fast_fail(ptr::null(), 9.0, &mut opts) };
   assert_eq!(got, 0);
   let thrown = thrown();
   assert_eq!(thrown.kind, raw::ERR_KIND_ERROR);
@@ -6235,7 +6307,7 @@ fn a_panic_of_a_fast_call_answers_the_default_and_throws() {
   register();
   let mut opts = fast_opts(fast_isolate());
   // SAFETY: the options name the isolate of a context of the tests.
-  let got = unsafe { api::__web0_fast_fast_boom(ptr::null(), 1, &mut opts) };
+  let got = unsafe { api::__web0_fast_fast_boom(ptr::null(), 1.0, &mut opts) };
   assert_eq!(got, 0);
   assert_eq!(thrown().message, "the plugin panicked");
 }
@@ -6250,7 +6322,7 @@ fn a_fast_call_without_a_context_answers_the_default_and_throws_nothing() {
   let mut opts = fast_opts(ptr::null_mut());
   lock_state().thrown = None;
   // SAFETY: the options name no context, which the entry reads only.
-  let got = unsafe { api::__web0_fast_fast_h(ptr::null(), 1, 2, &mut opts) };
+  let got = unsafe { api::__web0_fast_fast_h(ptr::null(), 1.0, 2.0, &mut opts) };
   assert_eq!(got, 0);
   // No exception went out: there was no env to throw from.
   assert!(lock_state().thrown.is_none());

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -39,6 +40,7 @@
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"
+#include "web0/plugin/v8_util.h"
 
 namespace web0 {
 
@@ -58,11 +60,13 @@ web0_pl_slot_t ValueSlot(web0_pl_value_t word) {
   return slot;
 }
 
-// The keys of the process: a text interned once keeps its id everywhere.
+// The keys of the process: a text interned once keeps its id everywhere. The
+// text lives in the deque, whose entries never move, and the map of the texts
+// reads it where it is.
 struct KeyTable {
   base::Lock lock;
-  std::map<std::string, uint32_t, std::less<>> id_of;
-  std::vector<std::string> text_li;
+  std::map<std::string_view, uint32_t> id_of;
+  std::deque<std::string> text_li;
 };
 
 KeyTable& Keys() {
@@ -78,8 +82,8 @@ uint32_t InternKey(std::string_view text) {
   }
   // 0 is not a key.
   const auto id = static_cast<uint32_t>(keys.text_li.size()) + 1;
-  keys.text_li.emplace_back(text);
-  keys.id_of.emplace(keys.text_li.back(), id);
+  std::string& kept = keys.text_li.emplace_back(text);
+  keys.id_of.emplace(kept, id);
   return id;
 }
 
@@ -96,25 +100,6 @@ std::string KeyText(uint32_t id) {
 // The context of an env: the identity of the context the ABI hands out.
 PluginContext* EnvContext(web0_pl_env_t env) {
   return env ? static_cast<PluginContext*>(env->context) : nullptr;
-}
-
-// The bytes of a text cross as a length the V8 API takes as an int: a longer one
-// is cut, and a null pointer with bytes is a bug of the plugin.
-constexpr size_t kMaxTextLen =
-    static_cast<size_t>(std::numeric_limits<int>::max());
-
-std::string_view TextOf(const char* data, size_t len) {
-  if (!data || len == 0) {
-    return std::string_view();
-  }
-  return std::string_view(data, std::min(len, kMaxTextLen));
-}
-
-v8::Local<v8::String> StringOf(v8::Isolate* isolate, std::string_view text) {
-  return v8::String::NewFromUtf8(isolate, text.empty() ? "" : text.data(),
-                                 v8::NewStringType::kNormal,
-                                 static_cast<int>(text.size()))
-      .ToLocalChecked();
 }
 
 v8::Local<v8::Value> LocalOfWord(web0_pl_value_t word) {
@@ -182,21 +167,6 @@ static_assert(!FitsUnsignedInteger(kMaxSafeIntegerUint + 1));
 
 bool IsIntegral(double number) {
   return std::isfinite(number) && std::trunc(number) == number;
-}
-
-bool ThrowType(v8::Isolate* isolate, std::string_view text) {
-  isolate->ThrowException(v8::Exception::TypeError(StringOf(isolate, text)));
-  return false;
-}
-
-bool ThrowPlain(v8::Isolate* isolate, std::string_view text) {
-  isolate->ThrowException(v8::Exception::Error(StringOf(isolate, text)));
-  return false;
-}
-
-bool ThrowRange(v8::Isolate* isolate, std::string_view text) {
-  isolate->ThrowException(v8::Exception::RangeError(StringOf(isolate, text)));
-  return false;
 }
 
 // The message of a value that does not fit: "add: the argument "a" wants
@@ -582,28 +552,7 @@ void ClosureCall(const v8::FunctionCallbackInfo<v8::Value>& info) {
       return;
     }
   }
-  if (status == WEB0_PL_THROW) {
-    ThrowPlain(isolate, "the plugin threw");
-    return;
-  }
-  if (status == WEB0_PL_ERR_CLOSED) {
-    ThrowType(isolate, "the closure is closed");
-    return;
-  }
-  if (status == WEB0_PL_ERR_BORROW) {
-    ThrowType(isolate, "the resource is borrowed");
-    return;
-  }
-  if (status == WEB0_PL_ERR_ABI) {
-    ThrowPlain(isolate, "the plugin and this client do not share an ABI");
-    return;
-  }
-  if (status == WEB0_PL_ERR_ARG) {
-    ThrowType(isolate, "the plugin was given an argument it does not take");
-    return;
-  }
-  if (status != WEB0_PL_OK) {
-    ThrowPlain(isolate, "the plugin failed: " + std::to_string(status));
+  if (ThrowStatus(isolate, status, "the closure is closed")) {
     return;
   }
   v8::Local<v8::Value> value;
@@ -1034,9 +983,10 @@ web0_pl_status_t SpawnBlocking(web0_pl_env_t env,
       FROM_HERE, {base::TaskPriority::USER_VISIBLE, base::MayBlock()},
       base::BindOnce(&BlockingTask::Run, task));
   if (!posted) {
-    // The pool takes no work: the block frees here, once, and the descriptor
-    // of the task carries nothing to free from now on.
-    task->DropNow();
+    // The pool takes no work: the block goes back to the plugin, which frees
+    // it with the status, and this thread drops nothing.
+    task->Abandon();
+    return WEB0_PL_ERR_STATE;
   }
   return WEB0_PL_OK;
 }
@@ -1096,9 +1046,11 @@ web0_pl_status_t CallerGet(web0_pl_env_t env, web0_pl_caller_t* out) {
     return WEB0_PL_ERR_STATE;
   }
   // The origin is borrowed for the call: the thread keeps the bytes the
-  // plugin reads after this entry returns.
-  static thread_local std::string origin;
-  origin = std::move(caller.origin);
+  // plugin reads after this entry returns. The holder has no destructor, so a
+  // thread exit runs none; the bytes are reused by the next call of the
+  // thread.
+  static thread_local base::NoDestructor<std::string> origin;
+  *origin = std::move(caller.origin);
   out->abi_version = WEB0_PL_ABI_VERSION;
   out->struct_size = sizeof(web0_pl_caller_t);
   out->kind = static_cast<int32_t>(caller.kind);
@@ -1106,7 +1058,7 @@ web0_pl_status_t CallerGet(web0_pl_env_t env, web0_pl_caller_t* out) {
   out->context = caller.context;
   out->token_hi = caller.token_hi;
   out->token_lo = caller.token_lo;
-  out->origin = web0_pl_str_t{origin.c_str(), origin.size()};
+  out->origin = web0_pl_str_t{origin->c_str(), origin->size()};
   return WEB0_PL_OK;
 }
 
@@ -1495,9 +1447,10 @@ web0_pl_status_t CallTake(web0_pl_env_t env,
     return status;
   }
   // `message` is borrowed for this call: the thread keeps the bytes the plugin
-  // reads after the entry returns.
-  static thread_local std::string message;
-  message = std::move(result.message);
+  // reads after the entry returns. The holder has no destructor, so a thread
+  // exit runs none.
+  static thread_local base::NoDestructor<std::string> message;
+  *message = std::move(result.message);
   const uint32_t size = std::min(
       out->struct_size, static_cast<uint32_t>(sizeof(web0_pl_result_t)));
   out->abi_version = WEB0_PL_ABI_VERSION;
@@ -1526,7 +1479,7 @@ web0_pl_status_t CallTake(web0_pl_env_t env,
     out->state.focused = result.state.focused;
   }
   if (size >= WEB0_PL_FIELD_END(web0_pl_result_t, message)) {
-    out->message = web0_pl_str_t{message.c_str(), message.size()};
+    out->message = web0_pl_str_t{message->c_str(), message->size()};
   }
   return WEB0_PL_OK;
 }
@@ -1585,7 +1538,7 @@ web0_pl_status_t ValueCall(web0_pl_env_t env,
   for (uint32_t at = 0; at < argc; ++at) {
     // The bytes of a WEB0_PL_TAG_BUF argument are copied into a value of the
     // call: the plugin may free its own before the function runs.
-    if (!ValueFromSlot(env, arg_li[at]).ToLocal(&arg_word_li[at])) {
+    if (!ValueFromSlot(env, UNSAFE_BUFFERS(arg_li[at])).ToLocal(&arg_word_li[at])) {
       return WEB0_PL_ERR_ARG;
     }
   }

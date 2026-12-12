@@ -10,6 +10,7 @@
 #include "base/location.h"
 #include "base/no_destructor.h"
 #include "v8/include/v8-isolate.h"
+#include "web0/plugin/process_id.h"
 
 namespace web0 {
 
@@ -41,17 +42,6 @@ RetiredChannelLi& RetiredChannels() {
   return *retired;
 }
 
-// The ids of the process, from 1: 0 is no channel. An id is never given twice,
-// so a late call finds no channel or the one of another, never a freed entry.
-uint64_t NextChannelId() {
-  static std::atomic<uint64_t> next{1};
-  uint64_t id = next.fetch_add(1, std::memory_order_relaxed);
-  if (id == 0) {
-    id = next.fetch_add(1, std::memory_order_relaxed);
-  }
-  return id;
-}
-
 // Takes the entry of `id` out of the registry.
 ChannelEntryRef TakeChannel(uint64_t id) {
   ChannelRegistry& registry = Channels();
@@ -80,9 +70,8 @@ void CancelQueued(ChannelEntry& entry) {
 
 // Takes the task `task` out of the queue of its channel, where a close did not
 // take it first. False where the queue no longer holds it, so the host already
-// owns the descriptor.
-bool Unqueue(ChannelEntry& entry, const ChannelTaskRef& task) {
-  base::AutoLock lock(entry.lock);
+// owns the descriptor. The caller holds `entry.lock`.
+bool EraseQueuedLocked(ChannelEntry& entry, const ChannelTaskRef& task) {
   const auto at = std::remove_if(
       entry.task_li.begin(), entry.task_li.end(),
       [&task](const ChannelTaskRef& queued) {
@@ -93,6 +82,12 @@ bool Unqueue(ChannelEntry& entry, const ChannelTaskRef& task) {
   }
   entry.task_li.erase(at, entry.task_li.end());
   return true;
+}
+
+// Takes the task `task` out of the queue of its channel, on any thread.
+bool Unqueue(ChannelEntry& entry, const ChannelTaskRef& task) {
+  base::AutoLock lock(entry.lock);
+  return EraseQueuedLocked(entry, task);
 }
 
 // The function of a channel waits for the close of its context: this task
@@ -109,12 +104,7 @@ void RunChannelTask(ChannelEntryRef entry,
   bool closed = false;
   {
     base::AutoLock lock(entry->lock);
-    entry->task_li.erase(
-        std::remove_if(entry->task_li.begin(), entry->task_li.end(),
-                       [&task](const ChannelTaskRef& queued) {
-                         return queued.get() == task.get();
-                       }),
-        entry->task_li.end());
+    EraseQueuedLocked(*entry, task);
     closed = entry->closed;
   }
   const std::shared_ptr<std::atomic<bool>> alive = entry->alive;
@@ -215,7 +205,7 @@ uint64_t ChannelTable::Add(v8::Global<v8::Function> fn,
     return 0;
   }
   ChannelEntryRef entry = base::MakeRefCounted<ChannelEntry>();
-  entry->id = NextChannelId();
+  entry->id = NextProcessId();
   entry->runner = std::move(runner);
   entry->alive = alive_;
   entry->fn = std::move(fn);
@@ -225,10 +215,7 @@ uint64_t ChannelTable::Add(v8::Global<v8::Function> fn,
     ChannelRegistry& registry = Channels();
     base::AutoLock lock(registry.lock);
     // The ids only grow and are never reused, so the entry takes.
-    if (!registry.entry_li.emplace(id, entry).second) {
-      entry->fn.Reset();
-      return 0;
-    }
+    registry.entry_li.emplace(id, entry);
   }
   id_li_.push_back(id);
   return id;

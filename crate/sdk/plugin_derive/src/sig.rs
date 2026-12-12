@@ -96,7 +96,7 @@ pub struct FnSpec {
   /// The name the page imports.
   pub js_name: String,
   /// The parameters, in order.
-  pub args: Vec<ArgSpec>,
+  pub arg_li: Vec<ArgSpec>,
   /// How the function takes the env of the call, where it takes it: by value, or
   /// by reference. The env is the first parameter and none of the arguments.
   pub env: Option<bool>,
@@ -138,7 +138,7 @@ impl FnSpec {
         "an exported function takes no variadic arguments",
       ));
     }
-    let mut args = Vec::new();
+    let mut arg_li = Vec::new();
     let mut env = None;
     for (at, input) in inputs.iter().enumerate() {
       let FnArg::Typed(typed) = input else {
@@ -163,7 +163,7 @@ impl FnSpec {
         env = Some(by_value);
         continue;
       }
-      args.push(ArgSpec {
+      arg_li.push(ArgSpec {
         ident: pat.ident.clone(),
         ty: (*typed.ty).clone(),
       });
@@ -176,10 +176,14 @@ impl FnSpec {
     };
     let js_name = attr.js_name.clone().unwrap_or_else(|| js_ident(&sig.ident));
     check_js_name(&js_name, sig.ident.span())?;
+    for arg in &arg_li {
+      check_scalar_conversion(&arg.ty)?;
+    }
+    check_scalar_conversion(&ret)?;
     Ok(Self {
       ident: sig.ident.clone(),
       js_name,
-      args,
+      arg_li,
       env,
       ret,
       returns_result,
@@ -385,9 +389,8 @@ pub fn resource_ref(ty: &Type) -> Option<(&Type, bool)> {
 /// Whether the type is a scalar, which no plugin borrows: the scalars cross as
 /// values of their own, and a reference to one is a bug of the signature.
 pub fn is_scalar(ty: &Type) -> bool {
-  const SCALAR_LI: [&str; 15] = [
-    "bool", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "isize", "usize",
-    "f32", "f64",
+  const SCALAR_LI: [&str; 12] = [
+    "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f64",
   ];
   let Type::Path(path) = ty else {
     return false;
@@ -398,6 +401,29 @@ pub fn is_scalar(ty: &Type) -> bool {
       .segments
       .last()
       .is_some_and(|segment| SCALAR_LI.contains(&segment.ident.to_string().as_str()))
+}
+
+/// A scalar the conversions of the SDK do not take, with the type to use
+/// instead. The bound of the conversion trait names the type alone; the
+/// signature says what to write.
+fn check_scalar_conversion(ty: &Type) -> syn::Result<()> {
+  let Type::Path(path) = ty else {
+    return Ok(());
+  };
+  if path.qself.is_some() || path.path.segments.len() != 1 {
+    return Ok(());
+  }
+  let name = path
+    .path
+    .segments
+    .last()
+    .map(|segment| segment.ident.to_string());
+  let hint = match name.as_deref() {
+    Some("i128" | "u128") => "a 128 bit integer has no conversion of the host: use i64 or u64",
+    Some("f32") => "an f32 has no conversion of the host: use f64",
+    _ => return Ok(()),
+  };
+  Err(Error::new_spanned(ty, hint))
 }
 
 /// The identifier of the descriptor a `#[export]` function generates.

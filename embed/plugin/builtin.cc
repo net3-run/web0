@@ -88,6 +88,27 @@ constexpr BuiltinConstant kWindowConstantLi[] = {
     {"NAV_ALLOW", WEB0_PL_NAV_ALLOW},
 };
 
+// The constant table and the export table name the same constants: each one
+// once, with no capability, and for every kind of caller (0311).
+constexpr bool ConstantsMatchExports() {
+  for (const BuiltinConstant& constant : kWindowConstantLi) {
+    size_t count = 0;
+    const BuiltinExport* found = nullptr;
+    for (const BuiltinExport& entry : kWindowExportLi) {
+      if (constant.name == entry.name) {
+        ++count;
+        found = &entry;
+      }
+    }
+    if (count != 1 || !found || found->cap != 0 ||
+        found->caller != (kCallerMain | kCallerPage | kCallerWorker)) {
+      return false;
+    }
+  }
+  return true;
+}
+static_assert(ConstantsMatchExports());
+
 // The exports of `web0:app` (1603). The startup script keeps the calls of
 // 1606; a page and a worker read the constants alone.
 constexpr BuiltinExport kAppExportLi[] = {

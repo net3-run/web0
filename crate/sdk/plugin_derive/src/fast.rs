@@ -1,11 +1,17 @@
 //! The plan of a fast entry (0307): what a signature of an `#[export]`
 //! function can answer to the fast call of V8, and the tokens of the entry.
 //!
-//! The fast call carries scalars, a single byte string, a boolean or nothing
-//! back, and it reaches no call of the host: the receiver of the call and the
-//! options of it (which name the isolate) are all it gets beside its
-//! arguments. A signature outside that set stays on the slow path, and
-//! `#[export(fast)]` turns the reason into a compile error.
+//! The fast call carries a 32 bit integer, a double, a one byte string or the
+//! receiver of a method (which no fast entry takes yet), and it answers void, a
+//! 32 bit integer or a double; it reaches no call of the host. A signature
+//! outside that set stays on the slow path, and `#[export(fast)]` turns the
+//! reason into a compile error.
+//!
+//! The integer of the fast call crosses as the double of the call site, and the
+//! entry checks the integrality and the range itself: V8 cuts a value past the
+//! width of the type, where the slow path throws, and the two paths promise the
+//! same answer. A boolean, and a 64 bit integer (which V8 cuts, and which a
+//! BigInt past the safe range does not reach), stay with the slow path.
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -30,8 +36,10 @@ impl Form {
   pub fn c_type(self) -> TokenStream {
     match self {
       Self::Bool => quote!(bool),
-      Self::I32 => quote!(i32),
-      Self::U32 => quote!(u32),
+      // The host takes a 32 bit integer as the double of the call site: the
+      // entry checks the integrality and the range, and V8 never cuts the
+      // value behind the back of the entry.
+      Self::I32 | Self::U32 => quote!(f64),
       Self::I64 => quote!(i64),
       Self::U64 => quote!(u64),
       Self::F64 => quote!(f64),
@@ -42,17 +50,16 @@ impl Form {
   }
 
   /// The scalar the entry answers with, from the form of the value.
-  fn ret(self) -> Ret {
-    match self {
-      Self::Bool => Ret::Bool,
+  fn ret(self) -> Option<Ret> {
+    Some(match self {
       Self::I32 => Ret::I32,
       Self::U32 => Ret::U32,
-      Self::I64 => Ret::I64,
-      Self::U64 => Ret::U64,
       Self::F64 => Ret::F64,
-      // A string crosses as an argument alone; the caller checked that.
-      Self::Str => Ret::Void,
-    }
+      // A string crosses as an argument alone, and a boolean and a 64 bit
+      // integer stay on the slow path: the caller checked the argument side,
+      // and the answer side refuses them before the plan is made.
+      Self::Str | Self::Bool | Self::I64 | Self::U64 => return None,
+    })
   }
 }
 
@@ -60,11 +67,8 @@ impl Form {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ret {
   Void,
-  Bool,
   I32,
   U32,
-  I64,
-  U64,
   F64,
 }
 
@@ -73,11 +77,8 @@ impl Ret {
   fn form(self) -> Option<Form> {
     match self {
       Self::Void => None,
-      Self::Bool => Some(Form::Bool),
       Self::I32 => Some(Form::I32),
       Self::U32 => Some(Form::U32),
-      Self::I64 => Some(Form::I64),
-      Self::U64 => Some(Form::U64),
       Self::F64 => Some(Form::F64),
     }
   }
@@ -86,11 +87,8 @@ impl Ret {
   fn c_type(self) -> TokenStream {
     match self {
       Self::Void => quote!(()),
-      Self::Bool => quote!(bool),
       Self::I32 => quote!(i32),
       Self::U32 => quote!(u32),
-      Self::I64 => quote!(i64),
-      Self::U64 => quote!(u64),
       Self::F64 => quote!(f64),
     }
   }
@@ -100,11 +98,8 @@ impl Ret {
   fn zero(self) -> TokenStream {
     match self {
       Self::Void => quote!(()),
-      Self::Bool => quote!(false),
       Self::I32 => quote!(0i32),
       Self::U32 => quote!(0u32),
-      Self::I64 => quote!(0i64),
-      Self::U64 => quote!(0u64),
       Self::F64 => quote!(0.0f64),
     }
   }
@@ -129,11 +124,15 @@ pub struct FastPlan {
 
 /// The form of a scalar, from the type as the function spells it. A type
 /// alias of a scalar reads as the alias: the assertion takes the type as
-/// written.
+/// written. A path of more than one segment is no scalar of the SDK, however
+/// its last segment is named.
 fn scalar_form(ty: &Type) -> Option<Form> {
   let Type::Path(path) = ty else {
     return None;
   };
+  if path.qself.is_some() || path.path.segments.len() != 1 {
+    return None;
+  }
   let name = path.path.segments.last()?.ident.to_string();
   Some(match name.as_str() {
     "bool" => Form::Bool,
@@ -152,13 +151,13 @@ fn exact_form(ty: &Type) -> Option<Form> {
   let Type::Path(path) = ty else {
     return None;
   };
+  if path.qself.is_some() || path.path.segments.len() != 1 {
+    return None;
+  }
   let name = path.path.segments.last()?.ident.to_string();
   Some(match name.as_str() {
-    "bool" => Form::Bool,
     "i32" => Form::I32,
     "u32" => Form::U32,
-    "i64" => Form::I64,
-    "u64" => Form::U64,
     "f64" => Form::F64,
     _ => return None,
   })
@@ -203,13 +202,13 @@ pub fn fast_sig(spec: &FnSpec) -> Result<FastPlan, &'static str> {
   // A fast entry carries the receiver and the options of the call beside its
   // arguments: a function without arguments has no use for it, and the SDK
   // leaves it on the slow path.
-  if spec.args.is_empty() {
+  if spec.arg_li.is_empty() {
     return Err(
-      "a function without arguments takes no fast entry: the receiver and the options of the call would be all it gets",
+      "a function without arguments stays on the slow path: the receiver and the options of the call would be all it gets",
     );
   }
-  let mut arg_li = Vec::with_capacity(spec.args.len());
-  for arg in &spec.args {
+  let mut arg_li = Vec::with_capacity(spec.arg_li.len());
+  for arg in &spec.arg_li {
     if sig::resource_ref(&arg.ty).is_some() {
       return Err(
         "a borrow of a resource goes through the host of the call, which a fast entry cannot reach (a later card moves it over)",
@@ -232,6 +231,19 @@ pub fn fast_sig(spec: &FnSpec) -> Result<FastPlan, &'static str> {
         "the argument has no value of JS a fast entry can take: only the scalars of the SDK and single byte strings cross on their own",
       )?
     };
+    match form {
+      Form::Bool => {
+        return Err(
+          "a boolean crosses a fast call as the truth of any value, where the slow path takes a boolean alone",
+        );
+      }
+      Form::I64 | Form::U64 => {
+        return Err(
+          "a 64 bit integer has no fast entry: V8 cuts the value to its width, where the slow path keeps the BigInt and its range",
+        );
+      }
+      Form::I32 | Form::U32 | Form::F64 | Form::Str => {}
+    }
     arg_li.push(FastArg {
       form,
       rust: arg.ty.clone(),
@@ -241,8 +253,11 @@ pub fn fast_sig(spec: &FnSpec) -> Result<FastPlan, &'static str> {
     Ret::Void
   } else {
     scalar_form(&spec.ret)
-      .map(Form::ret)
-      .ok_or("the function answers a value of the host, which a fast entry cannot answer: V8 takes a scalar, a boolean or nothing back")?
+      .ok_or("the function answers a value of the host, which a fast entry cannot answer: V8 takes a scalar or nothing back")?
+      .ret()
+      .ok_or(
+        "the fast call answers void, i32, u32 or f64, and this value stays on the slow path",
+      )?
   };
   Ok(FastPlan {
     ret,
@@ -270,36 +285,36 @@ pub fn tokens(spec: &FnSpec, plan: &FastPlan) -> TokenStream {
   let js_name = LitStr::new(&spec.js_name, Span::call_site());
   let c_ret = plan.ret.c_type();
   let zero = plan.ret.zero();
-  let c_param_li = plan.arg_li.iter().zip(&spec.args).map(|(arg, spec_arg)| {
+  let c_param_li = plan.arg_li.iter().zip(&spec.arg_li).map(|(arg, spec_arg)| {
     let c_type = arg.form.c_type();
     let arg_name = &spec_arg.ident;
     quote!(#arg_name: #c_type)
   });
-  let conversion_li = plan.arg_li.iter().zip(&spec.args).map(|(arg, spec_arg)| {
+  let conversion_li = plan.arg_li.iter().zip(&spec.arg_li).map(|(arg, spec_arg)| {
     let arg_name = &spec_arg.ident;
     let at = sig::js_ident(arg_name);
     if arg.form == Form::Str {
-      // The bytes of V8 are read where they are, and the text is ranged as
-      // UTF-8, the same as the slow path ranges it.
+      // The bytes of V8 are read where they are: ASCII is UTF-8 as it stands,
+      // and a byte of Latin-1 is transcoded into the arena of the call.
       let error = arg_error(&js_name, &at);
       quote! {
         let #arg_name: &str =
           unsafe { ::web0_plugin::entry::fast_text(#arg_name) } #error;
       }
-    } else if exact_form(&arg.rust) == Some(arg.form) {
+    } else if arg.form == Form::F64 {
       // The type of the function is the one of the call: no conversion.
       quote!()
     } else {
-      // A narrower type than its form: the range of it is checked here, the
-      // same as the slow path checks it.
+      // The integer of the call crosses as a double: the entry checks its
+      // integrality and its range, the same as the slow path checks them.
       let rust = &arg.rust;
       let error = arg_error(&js_name, &at);
       quote! {
-        let #arg_name: #rust = ::web0_plugin::convert::narrow(#arg_name) #error;
+        let #arg_name: #rust = ::web0_plugin::convert::fast_int(#arg_name) #error;
       }
     }
   });
-  let arg_ident_li = spec.args.iter().map(|arg| &arg.ident);
+  let arg_ident_li = spec.arg_li.iter().map(|arg| &arg.ident);
   let call_expr = quote!(#name(#(#arg_ident_li),*));
   let call = if spec.returns_result {
     quote!(let value = #call_expr?;)
@@ -372,22 +387,22 @@ mod test {
   #[test]
   fn scalars_and_a_string_cross_the_fast_call() {
     let plan = plan_of(syn::parse_quote! {
-      fn f(a: u32, b: &str, c: bool, d: f64, e: i64) -> u64 { 0 }
+      fn f(a: u32, b: &str, c: f64) -> u32 { 0 }
     })
     .expect("the plan");
     assert_eq!(
       plan.arg_li.iter().map(|arg| arg.form).collect::<Vec<_>>(),
-      [Form::U32, Form::Str, Form::Bool, Form::F64, Form::I64]
+      [Form::U32, Form::Str, Form::F64]
     );
-    assert_eq!(plan.ret, Ret::U64);
+    assert_eq!(plan.ret, Ret::U32);
     // The narrow types ride in the form of the wider kind they are ranged in.
     let plan = plan_of(syn::parse_quote! {
-      fn f(a: i8, b: u16, c: usize) -> i32 { 0 }
+      fn f(a: i8, b: u16, c: i32) -> i32 { 0 }
     })
     .expect("the plan");
     assert_eq!(
       plan.arg_li.iter().map(|arg| arg.form).collect::<Vec<_>>(),
-      [Form::I32, Form::U32, Form::U64]
+      [Form::I32, Form::U32, Form::I32]
     );
     assert_eq!(plan.ret, Ret::I32);
   }
@@ -395,10 +410,10 @@ mod test {
   #[test]
   fn a_result_of_a_scalar_is_the_fast_call_of_it() {
     let plan = plan_of(syn::parse_quote! {
-      fn f(a: u32) -> Result<u64, String> { Ok(0) }
+      fn f(a: u32) -> Result<u32, String> { Ok(0) }
     })
     .expect("the plan");
-    assert_eq!(plan.ret, Ret::U64);
+    assert_eq!(plan.ret, Ret::U32);
     let plan = plan_of(syn::parse_quote! {
       fn f(a: u32) { }
     })
@@ -423,7 +438,18 @@ mod test {
     assert!(plan_of(syn::parse_quote! { fn f(a: String) -> u32 { 0 } }).is_err());
     assert!(plan_of(syn::parse_quote! { fn f(a: Value) -> u32 { 0 } }).is_err());
     assert!(plan_of(syn::parse_quote! { fn f(a: u32) -> String { String::new() } }).is_err());
+    assert!(plan_of(syn::parse_quote! { fn f(a: u32) -> &'static str { "" } }).is_err());
     assert!(plan_of(syn::parse_quote! { fn f(a: u32) -> Vec<u32> { Vec::new() } }).is_err());
     assert!(plan_of(syn::parse_quote! { fn f(a: u32) -> (u32, u32) { (0, 0) } }).is_err());
+    // A boolean, and a 64 bit integer, cross another way than the slow entry
+    // marshals them: the host keeps them on the slow path.
+    assert!(plan_of(syn::parse_quote! { fn f(a: bool) -> u32 { 0 } }).is_err());
+    assert!(plan_of(syn::parse_quote! { fn f(a: i64) -> i64 { 0 } }).is_err());
+    assert!(plan_of(syn::parse_quote! { fn f(a: u64) -> u64 { 0 } }).is_err());
+    assert!(plan_of(syn::parse_quote! { fn f(a: usize) -> u32 { 0 } }).is_err());
+    assert!(plan_of(syn::parse_quote! { fn f(a: u32 ) -> bool { false } }).is_err());
+    // A path of more than one segment is no scalar, however its last segment
+    // is named.
+    assert!(plan_of(syn::parse_quote! { fn f(a: other::u32) -> u32 { 0 } }).is_err());
   }
 }

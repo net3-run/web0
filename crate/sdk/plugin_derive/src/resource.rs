@@ -89,7 +89,8 @@ pub fn expand(item: ItemStruct, attr: &ResourceAttr) -> syn::Result<TokenStream>
     pub static #name_static: &[u8] = #name_bytes;
 
     /// The drop of a box of the type: the host calls it once, on the thread of
-    /// the context, and no call of the host runs in it.
+    /// the context, and no call of the host runs in it. A panic of the drop
+    /// stays inside the guard: it must not unwind across the ABI.
     ///
     /// # Safety
     ///
@@ -99,7 +100,9 @@ pub fn expand(item: ItemStruct, attr: &ResourceAttr) -> syn::Result<TokenStream>
       if obj.is_null() {
         return;
       }
-      unsafe { ::core::mem::drop(::std::boxed::Box::from_raw(obj.cast::<#name>())) };
+      let _ = ::web0_plugin::entry::guarded(|| unsafe {
+        ::core::mem::drop(::std::boxed::Box::from_raw(obj.cast::<#name>()))
+      });
     }
 
     /// The type, as the registration hands it over.

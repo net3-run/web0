@@ -1,0 +1,5 @@
+error: a plugin with fn_li registers no #[export] function of its module: name the function in fn_li, or drop the list
+  --> tests/fast/fn_li_with_an_exported_function.rs:13:10
+   |
+13 |   pub fn extra(a: u32) -> u32 {
+   |          ^^^^^

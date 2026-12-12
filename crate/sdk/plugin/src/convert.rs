@@ -62,7 +62,7 @@ pub(crate) fn tag_name(tag: sys::Tag) -> &'static str {
   }
 }
 
-fn wrong<T: JsType>(slot: &sys::Slot) -> JsError {
+pub(crate) fn wrong<T: JsType>(slot: &sys::Slot) -> JsError {
   JsError::type_error(format!("wants {}, got {}", T::NAME, tag_name(slot.tag)))
 }
 
@@ -383,6 +383,60 @@ pub fn narrow<W, N: TryFrom<W>>(wide: W) -> Result<N, JsError> {
       type_name::<N>()
     ))
   })
+}
+
+/// A 32 bit scalar of a fast entry, from the double V8 hands over. The entry
+/// checks the integrality and the range the slow path checks: V8 cuts a value
+/// past the width of the type, where both paths throw.
+#[doc(hidden)]
+pub trait FastInt: Sized {
+  /// The value of the call, in the range of the type.
+  fn of_f64(value: f64) -> Result<Self, JsError>;
+}
+
+macro_rules! fast_int {
+  ($rust:ty, $min:expr, $max:expr) => {
+    impl FastInt for $rust {
+      fn of_f64(value: f64) -> Result<Self, JsError> {
+        if !value.is_finite() || value.trunc() != value {
+          return Err(JsError::type_error("wants integer, got number"));
+        }
+        if value < $min || value > $max {
+          return Err(JsError::range_error(format!(
+            "is out of the range of {}",
+            stringify!($rust)
+          )));
+        }
+        // The value is whole and inside the range of the type.
+        Ok(value as $rust)
+      }
+    }
+  };
+}
+
+fast_int!(i32, i32::MIN as f64, i32::MAX as f64);
+fast_int!(u32, 0.0, u32::MAX as f64);
+
+macro_rules! fast_narrow {
+  ($rust:ty, $wide:ty) => {
+    impl FastInt for $rust {
+      fn of_f64(value: f64) -> Result<Self, JsError> {
+        let wide: $wide = <$wide>::of_f64(value)?;
+        narrow(wide)
+      }
+    }
+  };
+}
+
+fast_narrow!(i8, i32);
+fast_narrow!(i16, i32);
+fast_narrow!(u8, u32);
+fast_narrow!(u16, u32);
+
+/// The 32 bit scalar of a fast entry, from the double V8 hands over.
+#[doc(hidden)]
+pub fn fast_int<T: FastInt>(value: f64) -> Result<T, JsError> {
+  T::of_f64(value)
 }
 
 /// A scalar of a narrower type than its tag carries: the host marshals the

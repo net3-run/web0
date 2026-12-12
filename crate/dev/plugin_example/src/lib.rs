@@ -89,12 +89,20 @@ mod api {
     marked != 0 && marked == LAST_ENTRY_THREAD.load(Ordering::Relaxed)
   }
 
+  /// Answers how many calls reached a fast entry (0310). The counter lives in
+  /// `fast_run`, so a call of the same body on the slow entry does not grow it.
+  #[export]
+  pub fn fast_entries() -> u64 {
+    web0_plugin::entry::fast_entries()
+  }
+
   /// Zeros the counters of the calls; the drops and the thread stay (0310).
   #[export]
   pub fn reset_calls() {
     HEAT_CALLS.store(0, Ordering::Relaxed);
     SLOW_CALLS.store(0, Ordering::Relaxed);
     FAIL_CALLS.store(0, Ordering::Relaxed);
+    web0_plugin::entry::fast_entries_reset();
   }
 
   /// Records the thread of the caller (0310).
@@ -236,9 +244,24 @@ mod api {
     a.wrapping_add(b)
   }
 
-  /// Asserts the fast entry of 0307 at compile time.
-  #[export(fast)]
+  /// Answers the 64 bit value as it came: a BigInt past the safe range, on
+  /// the slow entry alone (0310).
+  #[export]
   pub fn heat2(a: u64) -> u64 {
+    a
+  }
+
+  /// Answers the length of the text in UTF-8 bytes, on the fast entry where
+  /// the call site is optimized (0310).
+  #[export]
+  pub fn text_len(text: &str) -> u32 {
+    text.len() as u32
+  }
+
+  /// Answers a 32 bit number as it came: the fast entry ranges the double of
+  /// the call site as the slow entry ranges the number (0310).
+  #[export]
+  pub fn echo_u32(a: u32) -> u32 {
     a
   }
 
@@ -289,11 +312,7 @@ mod api {
   /// (0310): the call may reenter the plugin, and the second borrow of the
   /// same value refuses with `resource is borrowed`.
   #[export]
-  pub fn reenter(
-    env: &Env<'_>,
-    counter: &mut Counter,
-    f: JsFunction<'_>,
-  ) -> Result<u32, JsError> {
+  pub fn reenter(env: &Env<'_>, counter: &mut Counter, f: JsFunction<'_>) -> Result<u32, JsError> {
     counter.n += 1;
     let answer: u32 = env.call(&f, None, ())?;
     Ok(counter.n + answer)

@@ -176,15 +176,11 @@ TEST(PluginFast, AnEntryWhoseTagsTheHostTakesGetsABindingOfItsOwn) {
   EXPECT_EQ(info->ArgumentCount(), 3u);
   EXPECT_TRUE(info->HasOptions());
   EXPECT_EQ(info->ArgumentInfo(0).GetType(), v8::CTypeInfo::Type::kV8Value);
-  EXPECT_EQ(info->ArgumentInfo(1).GetType(), v8::CTypeInfo::Type::kUint32);
   EXPECT_EQ(info->ReturnInfo().GetType(), v8::CTypeInfo::Type::kUint32);
-  // An integer crosses with its range enforced: a value out of it goes back
-  // to the slow entry and its exception, where V8 would cut it to the width.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  EXPECT_EQ(info->ArgumentInfo(1).GetFlags(),
-            v8::CTypeInfo::Flags::kEnforceRangeBit);
-#pragma clang diagnostic pop
+  // An integer crosses as the double of the call site: the entry checks the
+  // integrality and the range itself, and no flag of V8 cuts the value.
+  EXPECT_EQ(info->ArgumentInfo(1).GetType(), v8::CTypeInfo::Type::kFloat64);
+  EXPECT_EQ(info->ArgumentInfo(1).GetFlags(), v8::CTypeInfo::Flags::kNone);
   // A second function of the same signature shares the information of the
   // call, whose address holds for the process as V8 caches the one it names,
   // and keeps the entry of its own: two functions must not call one entry.
@@ -204,11 +200,6 @@ TEST(PluginFast, ALieAboutTheShapeRefusesTheEntry) {
   // The receiver and the options of the call are the least an entry carries.
   const web0_pl_fn_desc_t none_desc = FastDescOf(nullptr, 0, WEB0_PL_TAG_U32);
   EXPECT_FALSE(FastOf(&none_desc, /*method=*/false, &fn));
-  // More arguments than a call carries.
-  static const web0_pl_tag_t many_li[WEB0_PL_MAX_ARGS + 1] = {};
-  const web0_pl_fn_desc_t many_desc =
-      FastDescOf(many_li, WEB0_PL_MAX_ARGS + 1, WEB0_PL_TAG_U32);
-  EXPECT_FALSE(FastOf(&many_desc, /*method=*/false, &fn));
   // A method takes no fast entry on this host: the receiver of it goes
   // through the host of the call.
   static const web0_pl_tag_t res_li[] = {WEB0_PL_TAG_RES, WEB0_PL_TAG_U32};
@@ -219,6 +210,61 @@ TEST(PluginFast, ALieAboutTheShapeRefusesTheEntry) {
   EXPECT_EQ(fn.c_fn.GetAddress(), nullptr);
 }
 
+// The entry of a test the descriptor names, whose address alone is read.
+web0_pl_status_t ReadFunctionEntry(web0_pl_env_t /* env */,
+                                   const web0_pl_slot_t* /* arg_li */,
+                                   uint32_t /* argc */,
+                                   web0_pl_slot_t* /* ret */) {
+  return WEB0_PL_OK;
+}
+
+// The descriptor of a function of a test, as the registration reads it.
+web0_pl_fn_desc_t FullDescOf(const web0_pl_tag_t* tag_li,
+                             uint32_t argc,
+                             web0_pl_tag_t ret,
+                             void* fast_entry) {
+  web0_pl_fn_desc_t desc = {};
+  desc.abi_version = WEB0_PL_ABI_VERSION;
+  desc.struct_size = WEB0_PL_FIELD_END(web0_pl_fn_desc_t, fast_entry);
+  desc.name = "probe";
+  desc.arg_tag_li = tag_li;
+  desc.argc = argc;
+  desc.ret_tag = ret;
+  desc.entry = &ReadFunctionEntry;
+  desc.fast_entry = fast_entry;
+  return desc;
+}
+
+TEST(PluginFast, ReadFunctionRefusesALyingFastTail) {
+  PluginFunction fn;
+  // The receiver and the options of the call are the least an entry carries:
+  // a fast entry without arguments lies about its shape.
+  const web0_pl_fn_desc_t none_desc =
+      FullDescOf(nullptr, 0, WEB0_PL_TAG_U32,
+                 reinterpret_cast<void*>(&FastEntryOfTest));
+  EXPECT_FALSE(ReadFunction(&none_desc, /*method=*/false, &fn));
+  // A method takes no fast entry on this host.
+  static const web0_pl_tag_t res_li[] = {WEB0_PL_TAG_RES, WEB0_PL_TAG_U32};
+  const web0_pl_fn_desc_t method_desc =
+      FullDescOf(res_li, 2, WEB0_PL_TAG_U32,
+                 reinterpret_cast<void*>(&FastEntryOfTest));
+  EXPECT_FALSE(ReadFunction(&method_desc, /*method=*/true, &fn));
+  // More arguments than a call carries.
+  static const web0_pl_tag_t many_li[WEB0_PL_MAX_ARGS + 1] = {};
+  const web0_pl_fn_desc_t many_desc =
+      FullDescOf(many_li, WEB0_PL_MAX_ARGS + 1, WEB0_PL_TAG_U32,
+                 reinterpret_cast<void*>(&FastEntryOfTest));
+  EXPECT_FALSE(ReadFunction(&many_desc, /*method=*/false, &fn));
+  // A descriptor of the shape the host takes registers with its binding.
+  static const web0_pl_tag_t ok_li[] = {WEB0_PL_TAG_U32, WEB0_PL_TAG_U32};
+  const web0_pl_fn_desc_t ok_desc =
+      FullDescOf(ok_li, 2, WEB0_PL_TAG_U32,
+                 reinterpret_cast<void*>(&FastEntryOfTest));
+  EXPECT_TRUE(ReadFunction(&ok_desc, /*method=*/false, &fn));
+  EXPECT_EQ(fn.fast_entry, reinterpret_cast<void*>(&FastEntryOfTest));
+  EXPECT_NE(fn.c_fn.GetAddress(), nullptr);
+}
+
 TEST(PluginFast, ASignatureTheHostKeepsSlowRegistersWithoutABinding) {
   // A value of JS, a bool, a string and a 64 bit integer cross a fast call
   // another way than the slow entry marshals them, and a string is no answer
@@ -227,13 +273,11 @@ TEST(PluginFast, ASignatureTheHostKeepsSlowRegistersWithoutABinding) {
   // lose a function over it.
   static const web0_pl_tag_t value_li[] = {WEB0_PL_TAG_VALUE};
   static const web0_pl_tag_t bool_li[] = {WEB0_PL_TAG_BOOL};
-  static const web0_pl_tag_t str_li[] = {WEB0_PL_TAG_STR};
   static const web0_pl_tag_t wide_li[] = {WEB0_PL_TAG_I64};
   static const web0_pl_tag_t u32_li[] = {WEB0_PL_TAG_U32};
   const web0_pl_fn_desc_t slow_li[] = {
       FastDescOf(value_li, 1, WEB0_PL_TAG_U32),
       FastDescOf(bool_li, 1, WEB0_PL_TAG_U32),
-      FastDescOf(str_li, 1, WEB0_PL_TAG_U32),
       FastDescOf(wide_li, 1, WEB0_PL_TAG_U32),
       FastDescOf(u32_li, 1, WEB0_PL_TAG_STR)};
   for (const web0_pl_fn_desc_t& desc : slow_li) {
@@ -246,6 +290,17 @@ TEST(PluginFast, ASignatureTheHostKeepsSlowRegistersWithoutABinding) {
 
 TEST(PluginFast, TheEnvOfAFastCallIsNoneWithoutAnIsolate) {
   EXPECT_EQ(FastEnvOf(nullptr), nullptr);
+}
+
+TEST(PluginFast, AOneByteStringGetsTheOneByteStringBinding) {
+  static const web0_pl_tag_t tag_li[] = {WEB0_PL_TAG_STR};
+  const web0_pl_fn_desc_t desc = FastDescOf(tag_li, 1, WEB0_PL_TAG_U32);
+  PluginFunction fn;
+  ASSERT_TRUE(FastOf(&desc, /*method=*/false, &fn));
+  const v8::CFunctionInfo* info = fn.c_fn.GetTypeInfo();
+  ASSERT_NE(info, nullptr);
+  EXPECT_EQ(info->ArgumentInfo(1).GetType(),
+            v8::CTypeInfo::Type::kSeqOneByteString);
 }
 
 // A table of one test context, with the runner that stands for its sequence and
@@ -382,24 +437,26 @@ TEST(PluginAsync, ABlockingTaskDropsOnceWithItsWork) {
   scoped_refptr<BlockingTask> task = base::MakeRefCounted<BlockingTask>(
       BlockingDescOf(new BlockingProbe{&runs, &drops}));
   task->Run();
-  // A second drop, of the run and of the release of the task, frees nothing.
-  task->DropNow();
+  // The release of the task frees nothing more.
   task.reset();
   EXPECT_EQ(runs, 1);
   EXPECT_EQ(drops, 1);
 }
 
-TEST(PluginAsync, ABlockingTaskThePoolRefusedDropsOnTheCallerThread) {
+TEST(PluginAsync, ABlockingTaskThePoolRefusedGoesBackToThePlugin) {
   int runs = 0;
   int drops = 0;
-  scoped_refptr<BlockingTask> task = base::MakeRefCounted<BlockingTask>(
-      BlockingDescOf(new BlockingProbe{&runs, &drops}));
-  // The pool took no task, so the host drops the block itself: the reference a
-  // leaked task would keep drops nothing after it.
-  task->DropNow();
+  auto* probe = new BlockingProbe{&runs, &drops};
+  scoped_refptr<BlockingTask> task =
+      base::MakeRefCounted<BlockingTask>(BlockingDescOf(probe));
+  // The pool took no task, so the host drops nothing: the block goes back to
+  // the plugin with the status, which frees it.
+  task->Abandon();
   task.reset();
+  // The test is the plugin here, and lets the probe go.
+  delete probe;
   EXPECT_EQ(runs, 0);
-  EXPECT_EQ(drops, 1);
+  EXPECT_EQ(drops, 0);
 }
 
 // The descriptors of the channel calls of a test: the run counts itself, and
@@ -834,6 +891,15 @@ web0_pl_ui_task_t UiTaskOf() {
 // What the events of a test carried last, as the deliver read it.
 int g_delivered = 0;
 int32_t g_last_kind = -1;
+
+// The kind of the event the callback read last, as the drop of a subscription
+// sees it: the drop runs after the closed event of the window.
+int g_drop_kind = -1;
+
+void CountSubDropAfterEvent(void* /* data */) {
+  g_drop_kind = g_last_kind;
+  ++g_sub_drops;
+}
 std::u16string& LastTitle() {
   static base::NoDestructor<std::u16string> title;
   return *title;
@@ -1516,9 +1582,12 @@ TEST(HostService, ARefusedSubscriptionPostsNoEventAndDropsOnce) {
 TEST(HostService, TheCloseOfAWindowEmitsClosedThenDrops) {
   ContextFixture fixture;
   g_sub_drops = 0;
+  g_delivered = 0;
+  g_last_kind = -1;
+  g_drop_kind = -1;
   HostEventCallback cb;
   cb.call = &CountEvent;
-  cb.drop = &CountSubDrop;
+  cb.drop = &CountSubDropAfterEvent;
   uint64_t subscription = 0;
   ASSERT_EQ(HostService::Get().Subscribe(fixture.id, 5, WEB0_PL_EVENT_ALL, cb,
                                         &subscription),
@@ -1528,6 +1597,11 @@ TEST(HostService, TheCloseOfAWindowEmitsClosedThenDrops) {
   // The closed event and the removal are two tasks of the runner, in order.
   EXPECT_EQ(fixture.runner->NumPendingTasks(), 2u);
   fixture.runner->RunPendingTasks();
+  // The callback heard the closed event once, and the drop ran after it, on
+  // the kind of that event.
+  EXPECT_EQ(g_delivered, 1);
+  EXPECT_EQ(g_last_kind, WEB0_PL_EVENT_CLOSED);
+  EXPECT_EQ(g_drop_kind, WEB0_PL_EVENT_CLOSED);
   EXPECT_EQ(g_sub_drops, 1);
   EXPECT_EQ(HostService::Get().SubscriptionCount(), 0u);
 }
@@ -2059,21 +2133,25 @@ TEST(HostService, ThePresetsExpandIntoTheirShapeBits) {
   EXPECT_EQ(ExpandWindowMode(WEB0_PL_MODE_TRANSPARENT, &shape, &shape_have,
                              &skip_taskbar),
             WEB0_PL_OK);
-  EXPECT_EQ((shape | shape_have),
-            WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_TRANSPARENT);
+  EXPECT_EQ(shape, WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_TRANSPARENT);
+  EXPECT_EQ(shape_have, WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_TRANSPARENT);
+  EXPECT_FALSE(skip_taskbar);
   EXPECT_EQ(ExpandWindowMode(WEB0_PL_MODE_PET, &shape, &shape_have,
                              &skip_taskbar),
             WEB0_PL_OK);
-  EXPECT_EQ((shape | shape_have),
-            WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_TRANSPARENT |
-                WEB0_PL_SHAPE_ON_TOP);
+  EXPECT_EQ(shape, WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_TRANSPARENT |
+                       WEB0_PL_SHAPE_ON_TOP);
+  EXPECT_EQ(shape_have, WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_TRANSPARENT |
+                            WEB0_PL_SHAPE_ON_TOP);
   // The pets and the tools live out of the task bar, where the platform has
   // one to stay out of.
   EXPECT_TRUE(skip_taskbar);
   EXPECT_EQ(ExpandWindowMode(WEB0_PL_MODE_FULLSCREEN, &shape, &shape_have,
                              &skip_taskbar),
             WEB0_PL_OK);
+  EXPECT_EQ(shape, WEB0_PL_SHAPE_FULLSCREEN);
   EXPECT_EQ(shape_have, WEB0_PL_SHAPE_FULLSCREEN);
+  EXPECT_FALSE(skip_taskbar);
   EXPECT_EQ(ExpandWindowMode(99, &shape, &shape_have, &skip_taskbar),
             WEB0_PL_ERR_ARG);
   // A platform with no task bar keeps no window out of it.

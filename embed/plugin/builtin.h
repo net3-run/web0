@@ -46,7 +46,8 @@ BuiltinPlatform BuiltinPlatformOfBuild();
 // The bits of the capability vocabulary (web0_cap.h), whose order is stable:
 // `win:read`, `win:write`, `win:shape`, `win:create`, `win:others`, ...
 // The names are the authority; the bits are the ones the grant of a window
-// carries.
+// carries. `off` unsubscribes, which asks for `win:read` alone: writing a
+// window is no part of it.
 inline constexpr uint32_t kCapWinRead = 1u << 0;
 inline constexpr uint32_t kCapWinWrite = 1u << 1;
 inline constexpr uint32_t kCapWinShape = 1u << 2;

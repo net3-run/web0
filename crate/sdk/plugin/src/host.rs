@@ -1220,15 +1220,15 @@ where
   let Some(f) = block.f.take() else {
     return sys::ERR_STATE;
   };
-  let outcome = entry::guarded(f);
+  let outcome = entry::guarded_text(f);
   let mut out = lock_or_poison(&block.out);
   match outcome {
     Ok(value) => {
       *out = Some(Ok(value));
       sys::OK
     }
-    Err(()) => {
-      *out = Some(Err(JsError::error("the task of the UI panicked")));
+    Err(text) => {
+      *out = Some(Err(JsError::error(text)));
       sys::ERR_STATE
     }
   }
@@ -1873,7 +1873,14 @@ fn caller_raw(env: *mut sys::Env) -> Result<Caller, HostError> {
   // SAFETY: the env is the one of the call, and the struct is local.
   let status = unsafe { get(env, &mut raw) };
   match HostError::of_status(status) {
-    None => Ok(Caller::of(&raw)),
+    None
+      if raw.kind == sys::CALLER_HOST
+        || raw.kind == sys::CALLER_PAGE
+        || raw.kind == sys::CALLER_WORKER =>
+    {
+      Ok(Caller::of(&raw))
+    }
+    None => Err(HostError::abi()),
     Some(error) => Err(error),
   }
 }

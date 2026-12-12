@@ -9,6 +9,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Counts the fast entries of the plugin, for the host test of the V8 bench
+# (0310). The production build leaves it off, and the counter with it.
+fast_count = []
+
 [dependencies]
 thiserror = "2.0.21"
 web0_plugin_derive = { version = "0.1.0", path = "../plugin_derive" }

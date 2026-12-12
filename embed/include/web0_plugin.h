@@ -383,9 +383,12 @@ typedef void (*web0_pl_channel_drop_t)(uint64_t id);
 // The fast call (0307). A fast entry runs without the host in between, so it
 // reads the env of its context through this one call: the host maps the
 // isolate the options of the call name to the env of the context that lives
-// there, and answers NULL where none does. The reads touch no handle and no
-// heap of V8, which the fast call forbids. NULL in a table that ends at the
-// window operations, and no fast entry is registered with a template then.
+// there. Where the context is gone or none is current, the host throws the
+// exception on the isolate and answers NULL: the fast entry has no env to
+// throw from, and V8 propagates the exception the entry left. The reads touch
+// no handle and no heap of V8, which the fast call forbids. The table of this
+// ABI carries the entry: a host that binds a fast template is one of this
+// version.
 typedef web0_pl_env_t (*web0_pl_fast_env_of_t)(void* isolate);
 
 struct web0_pl_host_t;

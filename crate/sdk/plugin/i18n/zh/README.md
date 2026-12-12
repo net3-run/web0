@@ -2,7 +2,7 @@
 
 web0 的插件 SDK。用 Rust 写函数，编译成动态库，页面里的 JS 直接调用。
 
-调用同步直调，也支持异步；二进制零拷贝，Rust 侧的对象交给 V8 的垃圾回收管理。只依赖 `web0_plugin_sys` 与过程宏 `web0_plugin_derive`，不依赖 serde 与 tokio。
+调用同步直调，也支持异步；二进制零拷贝，Rust 侧的对象交给 V8 的垃圾回收管理。只依赖 `web0_plugin_sys`、过程宏 `web0_plugin_derive` 与 `thiserror`，不依赖 serde 与 tokio。
 
 ```rust
 use web0_plugin::{export, plugin};
@@ -29,7 +29,8 @@ mod api {
 页面里 `import { add } from 'web0:math'` 后直接调用。
 
 - 转换 trait（`FromJs`/`ToJs`）的读写方法是 `unsafe fn`：槽要么是宿主为这次调用填好的，要么是本 crate 从这样的槽做出的，手写 `impl` 要自己承担这个约定；SDK 的 derive 与宏已经处理好。
-- 参数与返回值：布尔、各宽度整数、`f64`、`String`、`&str`（借用宿主的字节，调用内有效）、`Option<T>`、2–4 元组（定长 JS 数组）、`Vec<T>`（JS 数组）、`Value`（原样透传）与结构体（对象，字段名即属性名，`#[web0(js_name = "...")]` 可改名）。
+- 参数与返回值：`bool`、`i8`/`i16`/`i32`/`i64`/`isize`、`u8`/`u16`/`u32`/`u64`/`usize`、`f64`、`String`、`&str`（借用宿主的字节，调用内有效）、`Option<T>`、2–4 元组（定长 JS 数组）、`Vec<T>`（JS 数组）、`Value`（原样透传）与结构体（对象，字段名即属性名，`#[web0(js_name = "...")]` 可改名）。`i128`/`u128`/`f32` 没有宿主的转换，展开期直接报错并提示改用 `i64`/`u64` 或 `f64`。
+- `#[derive(ToJs)]` 只生成 `ToJs`，类型还需要一个 `JsType`：`#[derive(FromJs)]` 会一并生成；只出不进的类型（只有 `ToJs`）手写三行 `impl JsType`。
 - 二进制用 `Buf<'_>`（只读）、`MutBuf<'_>`（可写）、`OwnedBuf`（插件给 JS 的字节）与 `PinnedBuf`（跨调用的只读字节）；`Vec<u8>` 仍是 JS 数字数组，不特化。
 - 整数先判类型再判范围：类型不符是 `TypeError`，越界是 `RangeError`，消息带函数名与参数名。
 - `i64`/`u64` 在 ±2^53 以内按 JS number 过界，超出按 BigInt；入参与返回同一个约定。
@@ -39,7 +40,7 @@ mod api {
 - 导出的函数返回 `Result<T, JsError>` 时，`Err` 变成 JS 异常；`JsError` 带种类（`Error`、`TypeError`、`RangeError` 或自定义类名）、消息与可选数值 `code`。
 - 入口在 `panic = "unwind"` 的构建里包一层捕获，panic 变成 JS 的 `Error`。
 - 结构体的属性键由宿主按进程驻留，插件侧用 `OnceLock<u32>` 记第一次拿到的 id，之后不再构造字符串。
-- 同步函数的参数与返回值落在 Fast API 支持集内（标量、`&str`、`Result<标量>`）时，`#[export]` 自动生成 0307 的快速入口，TurboFan 优化过的调用点直接进 Rust，其余走慢入口，两边语义一致。`#[export(fast)]` 是编译期强制断言：签名不可快时报错并说明原因。
+- 同步函数的参数与返回值落在宿主快速集内时，`#[export]` 自动生成 0307 的快速入口，TurboFan 优化过的调用点直接进 Rust，其余走慢入口，两边语义一致。`#[export(fast)]` 是编译期强制断言：签名不可快时报错并说明原因。快速集与平台限制见[快速调用](#快速调用)。
 - 参数第一位可以是 `env: &Env`（或按值 `Env`），它拿到这次调用的上下文，不算参数、不进描述符。
 
 ## 异步
@@ -273,9 +274,31 @@ mod api {
 
 上下文有生命周期时，`#[plugin]` 的 `context_created = path` 与 `context_destroyed = path` 把插件的两个回调写进插件表：前者在上下文第一次导入插件时调用，后者在上下文销毁时调用，参数与 `web0_pl_context_fn_t`、`web0_pl_release_fn_t` 相同。后者只在插件的状态里释放东西，不能再调宿主。
 
-登记有两种写法：一是 `#[plugin(name = "math")] mod api { ... }`，模块里每个 `#[export]` 与 `#[resource]` 都登记；二是 `#[plugin(name = "math", fn_li = [math::add], obj_li = [math::Window])] mod api;`，登记别处写好的函数与资源类型，`const_li = [...]` 里的常量写进元数据。一个类型只属于一个插件，同一个 `type_id` 登记两次由宿主拒绝。Rust 的宏命名空间里一个名字不能同时是属性宏与 `!` 宏，所以后一种写成模块属性而不是 `plugin!(...)`。
+登记有两种写法：一是 `#[plugin(name = "math")] mod api { ... }`，模块里每个 `#[export]` 与 `#[resource]` 都登记；二是 `#[plugin(name = "math", fn_li = [math::add], obj_li = [math::Window])] mod api;`，登记别处写好的函数与资源类型，`const_li = [...]` 里的常量写进元数据。`fn_li` 与模块内 `#[export]` 并存、以及 `#[export(skip, fast)]`，都在展开期报错。`#[export] impl T` 必须写在 `#[plugin]` 模块内：宏看不到模块外的兄弟项，模块外的 impl 会生成入口但没有登记路径；资源方法登记靠模块内的 impl 扫描。一个类型只属于一个插件，同一个 `type_id` 登记两次由宿主拒绝。Rust 的宏命名空间里一个名字不能同时是属性宏与 `!` 宏，所以后一种写成模块属性而不是 `plugin!(...)`。
 
 `web0_plugin_main` 由 `#[plugin]` 生成并导出；宿主按名字加载后完成握手与登记。编译时若设置了 `WEB0_META_OUT`，过程宏把函数名、参数名、类型、`///` 注释与常量按行追加到该文件，供 0309 生成纯 JS 的 JSDoc 存根。
+
+## 快速调用
+
+同步函数落在宿主快速集内时，`#[export]` 自动生成 V8 Fast API 入口：TurboFan 优化过的调用点直接进 Rust，其余走慢入口，两边结果与错误文本一致。`#[export(fast)]` 在编译期断言签名可快。
+
+当前快速集（0311）：
+
+- 参数：`i32`/`u32`（以及骑在它们上的 `i8`/`i16`/`u8`/`u16`）以 double 过界，入口自己判整与判界，`3.5`、`2^31`、`-1` 的 `TypeError`/`RangeError` 与慢入口一致；`f64`；`&str`。V8 的单字节串是 Latin-1，入口把 `U+0080..U+00FF` 转成 UTF-8 放进本次调用的 arena，纯 ASCII 零拷贝。
+- 返回：`()`、`i32`、`u32`、`f64`；窄整数按自己的宽度收窄后返回。
+- 不进快速集：`bool`（V8 取任意值的真值，快入口恢复不了慢入口的严格 boolean 类型，长期留在慢路径）、`String` 返回、`i64`/`u64`/`isize`/`usize`（V8 把 number 截到 64 位；BigInt 入参在 `engine/src/v8/src/compiler/turboshaft/fast-api-call-lowering-reducer.h` 没有 `kEnforceRange` 那条越界回退分支，整类留在慢路径，range 与 BigInt 语义由慢入口保证）、带 `Env`、资源借用、`Option`、`Rest`、async，以及资源方法（接收者是 V8 包装对象）。
+- 零参函数留在慢路径是 SDK 与宿主的策略选择，不是 V8 的限制：V8 允许带接收者与 options 的零参入口，但宿主把零参快速描述符当成结构性谎报拒载（0307 的理由按此勘误）。
+- 平台限制：Apple arm64 上 C 参数多于 8 个时 V8 放弃快速路径；32 位目标上 `i64`/`u64` 返回同样被弃用。`WEB0_PL_MAX_ARGS` 是 32，是描述符与调用的上限，不是快速调用的上限。
+- 快速调用里的异常经 isolate 抛出后由 Turboshaft 直接传播，不会再调一次慢入口，函数体只执行一次。函数所属上下文关闭后，快入口在调用方 isolate 上抛 `the plugin context is gone`，不会静默返回 0。
+
+## 已知缺口
+
+以下接口尚未设计，`issue/` 是设计的唯一来源：
+
+- 导出的入口返回后没有可取消的宿主侧后台任务：`spawn_blocking` 是一次性工作，结果仍须 JS 线程轮询。
+- async 导出里没有可跨 `.await` 借用的资源句柄：`Ref`/`RefMut` 与 `Buf` 过不了 `'static + Send`，`Take` 消费句柄，跨 await 的资源只能用数字 id。
+- 没有可在 async 导出里跨 `.await` 的零拷贝缓冲：`PinnedBuf` 非 `Send`。
+- 没有可在 async 导出中跨 `.await` 的私有槽路径：`Env::attach` 与 `Env::attached` 只作用于本次调用的对象，key 也由本次调用驻留。
 
 ## 版本
 

@@ -20,7 +20,7 @@ use core::{
 use web0_plugin_sys as sys;
 
 use crate::{
-  convert::{FromJs, JsType, ToJs, tag_name},
+  convert::{FromJs, JsType, ToJs, wrong},
   env::{Env, Value, call_env, host_table, value_slot},
   error::JsError,
 };
@@ -213,10 +213,6 @@ unsafe fn bytes_of_mut<'scope>(slot: &sys::Slot) -> Result<&'scope mut [u8], JsE
 fn empty_mut<'scope>() -> &'scope mut [u8] {
   // SAFETY: a zero-length slice of a dangling pointer reads and writes nothing.
   unsafe { slice::from_raw_parts_mut(ptr::NonNull::<u8>::dangling().as_ptr(), 0) }
-}
-
-fn wrong<T: JsType>(slot: &sys::Slot) -> JsError {
-  JsError::type_error(format!("wants {}, got {}", T::NAME, tag_name(slot.tag)))
 }
 
 /// A reference to the life of the bytes of the context (0305). The host marks it

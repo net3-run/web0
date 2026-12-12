@@ -41,6 +41,7 @@ thread_local! {
 ///
 /// `host` is the table the host handed to `web0_plugin_main`, and it outlives
 /// every call into the plugin.
+#[doc(hidden)]
 pub unsafe fn set_host(host: *const sys::Host) -> bool {
   HOST
     .compare_exchange(
@@ -918,6 +919,7 @@ unsafe extern "C" fn closure_drop<F>(data: *mut c_void) {
     return;
   }
   // SAFETY: the host drops the data of the closure once, the data of a box of
-  // `Box::into_raw`.
-  unsafe { drop(Box::from_raw(data.cast::<F>())) };
+  // `Box::into_raw`. The drop of what the closure holds stays inside the
+  // guard: a panic must not unwind across the ABI.
+  let _ = entry::guarded(|| drop(unsafe { Box::from_raw(data.cast::<F>()) }));
 }

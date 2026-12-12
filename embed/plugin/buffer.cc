@@ -149,12 +149,6 @@ web0_pl_buf_pin_t BufferTable::Pin(std::shared_ptr<v8::BackingStore> store) {
   return PackHandle(at, entry.generation);
 }
 
-std::shared_ptr<v8::BackingStore> BufferTable::Pinned(
-    web0_pl_buf_pin_t pin) const {
-  const Entry<std::shared_ptr<v8::BackingStore>>* entry = Find(pin_, pin);
-  return entry ? entry->value : std::shared_ptr<v8::BackingStore>();
-}
-
 void BufferTable::Unpin(web0_pl_buf_pin_t pin) {
   Entry<std::shared_ptr<v8::BackingStore>>* entry = Find(pin_, pin);
   if (!entry) {

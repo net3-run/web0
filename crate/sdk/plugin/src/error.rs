@@ -81,12 +81,6 @@ impl JsError {
     error
   }
 
-  /// A plain <code>Error</code> of any error type, whose text is its message.
-  #[must_use]
-  pub fn from_error(error: impl Error) -> Self {
-    Self::error(error.to_string())
-  }
-
   /// The same error with `code` on it.
   #[must_use]
   pub fn with_code(mut self, code: i32) -> Self {

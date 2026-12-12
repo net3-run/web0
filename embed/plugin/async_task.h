@@ -16,9 +16,9 @@ namespace web0 {
 
 // Work of the plugin on a thread of the pool (0306): the block of the plugin,
 // and the run and the drop of its descriptor. `drop` runs exactly once: after
-// the work, in place of it where the pool never ran it, or by `DropNow` where
-// the pool refused the task. The descriptor is cleared with the drop, so a task
-// that outlives the block drops nothing.
+// the work, or in place of it where the task never runs, at the shutdown of the
+// process. The descriptor is cleared with the drop, so a task that outlives the
+// block drops nothing.
 class BlockingTask : public base::RefCountedThreadSafe<BlockingTask> {
  public:
   explicit BlockingTask(const web0_pl_blocking_desc_t& desc);
@@ -27,8 +27,9 @@ class BlockingTask : public base::RefCountedThreadSafe<BlockingTask> {
 
   // Runs the work, then drops the block.
   void Run();
-  // Drops the block without running the work: the pool refused the task.
-  void DropNow();
+  // Gives the block back to the plugin with the status of the refusal: the
+  // host drops nothing, and the plugin frees its own allocation.
+  void Abandon();
 
  private:
   friend class base::RefCountedThreadSafe<BlockingTask>;
@@ -80,8 +81,9 @@ using FutureEntryRef = scoped_refptr<FutureEntry>;
 // it only reads an atomic flag and posts a task.
 class AsyncTable {
  public:
-  // `poll` settles one future on `runner`; a null runner is a context that
-  // cannot wait, and its pending futures are settled at once.
+  // `poll` settles one future on `runner`. A null runner is a context with no
+  // sequence of its own: the entry that answered the future rejects its
+  // promise, and a wake posts nothing.
   AsyncTable(scoped_refptr<base::SequencedTaskRunner> runner,
              base::RepeatingCallback<void(FutureEntry&)> poll);
   AsyncTable(const AsyncTable&) = delete;
@@ -95,7 +97,7 @@ class AsyncTable {
 
   // Whether a pending future of this table can be polled again.
   bool has_runner() const { return runner_ != nullptr; }
-  // The number of futures that are pending.
+  // The number of futures that are pending: the tests read it.
   size_t size() const { return id_li_.size(); }
   bool is_closed() const { return closed_; }
 

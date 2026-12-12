@@ -162,7 +162,7 @@ where
       }
       sys::THROW
     }
-    Err(()) => {
+    Err(_) => {
       if let Some(inner) = future.take() {
         let _ = entry::guarded(|| drop(inner));
       }

@@ -406,7 +406,11 @@ TEST_F(Web0PluginV8Test, ChannelRoundTrip) {
   // once, in place of the run (0308): the queue drains with no second run of
   // the function of the page, and no second drop of the block.
   EXPECT_TRUE(bench.Run("demo.emit_now(21)")->IsUndefined());
-  EXPECT_EQ(1, bench.RunInt("demo.forget_channel()"));
+  // The drops of the channels before this one are the baseline: the process
+  // keeps the counter across the tests of the suite.
+  const int64_t drops_before = bench.RunInt("demo.channel_drops()");
+  EXPECT_EQ(drops_before + 1, bench.RunInt("demo.forget_channel()"));
+  EXPECT_EQ(drops_before + 1, bench.RunInt("demo.channel_drops()"));
   bench.runner->RunPendingTasks();
   EXPECT_EQ(6, bench.RunInt("answer"));
 }
@@ -458,14 +462,19 @@ TEST_F(Web0PluginV8Test, CallsFailAfterClose) {
 TEST_F(Web0PluginV8Test, GcDropsWrappers) {
   Bench bench(test_isolate());
   // The wrappers of the tests before this one are collected here, so the
-  // count below names the drops of this test alone.
+  // counts below name the drops of this test alone.
   isolate_->RequestGarbageCollectionForTesting(
       v8::Isolate::kFullGarbageCollection);
   isolate_->RequestGarbageCollectionForTesting(
       v8::Isolate::kFullGarbageCollection);
+  const int64_t drops_before = bench.RunInt("demo.counter_drops()");
+  // The accounting is of the process, not of this test: the baseline is what
+  // the tests before it left.
+  const int64_t external_before =
+      v8::ExternalMemoryAccounter::
+          GetTotalAmountOfExternalAllocatedMemoryForTesting(isolate_);
   // A hundred wrappers the page holds no more: the weak callback of each
   // drops the value of the plugin (0304).
-  const int64_t drops_before = bench.RunInt("demo.counter_drops()");
   bench.Run("for (let i = 0; i < 100; ++i) { demo.bump(demo.make(), 2); }");
   isolate_->RequestGarbageCollectionForTesting(
       v8::Isolate::kFullGarbageCollection);
@@ -475,10 +484,10 @@ TEST_F(Web0PluginV8Test, GcDropsWrappers) {
       v8::Isolate::kFullGarbageCollection);
   EXPECT_EQ(drops_before + 100, bench.RunInt("demo.counter_drops()"));
   // The bytes the wrappers reported left the accounting of the isolate with
-  // them (0304).
-  EXPECT_EQ(0, v8::ExternalMemoryAccounter::
-                   GetTotalAmountOfExternalAllocatedMemoryForTesting(
-                       isolate_));
+  // them (0304): the count is back to what it was.
+  EXPECT_EQ(external_before,
+            v8::ExternalMemoryAccounter::
+                GetTotalAmountOfExternalAllocatedMemoryForTesting(isolate_));
 }
 
 TEST_F(Web0PluginV8Test, ThousandInstances) {
@@ -496,38 +505,34 @@ TEST_F(Web0PluginV8Test, FastEntryHit) {
   // Natural JIT: a warm loop of ten thousand calls, no natives syntax. The
   // optimized call sites take the fast entry of 0307, the calls before the
   // optimization the slow one.
-  EXPECT_EQ(0, bench.RunInt("demo.reset_calls(); demo.fast_calls()"));
+  EXPECT_EQ(0, bench.RunInt("demo.reset_calls(); demo.fast_entries()"));
   EXPECT_EQ(49995000, bench.RunInt(
                           "let s = 0;"
                           " for (let i = 0; i < 10000; ++i)"
                           " { s += demo.heat(i, 0); }"
                           " s"));
-  // Every call crossed exactly one entry: a call of the fast entry never
-  // re-runs over the slow one (the Turboshaft reducer propagates the
-  // exception without a fallback, 0307), so the two counts sum to all the
-  // calls. The hit of TurboFan is `fast > 0`, and the loop of this size is
-  // expected to be fully optimized, where `slow` is 0: V8 reaches the
-  // C function only over the fast entry, so zero slow calls is the direct
-  // evidence, better than a comparison of times. Where an entry of this V8
-  // still runs the slow path of an unoptimized frame, the sum and the
-  // lopsidedness below still hold.
-  EXPECT_GT(bench.RunInt("demo.fast_calls()"), 0);
-  EXPECT_EQ(10000,
-            bench.RunInt("demo.fast_calls() + demo.slow_calls()"));
-  EXPECT_LT(bench.RunInt("demo.slow_calls()"),
-            bench.RunInt("demo.fast_calls()"));
-  // The wide scalar crosses as a BigInt, on the fast entry of the asserted
-  // `heat2` (0307). Past the safe integer, both entries answer a BigInt, so
-  // the strict equality holds either way the call site sits.
+  // The body of `heat` ran ten thousand times, and the counter of the fast
+  // entry is where the entry ran: a call site TurboFan optimized takes the
+  // fast entry, and the calls before it took the slow one. The counter lives
+  // in `fast_run`, so no slow call of the body grows it.
+  EXPECT_EQ(10000, bench.RunInt("demo.fast_calls()"));
+  const int64_t fast_entries = bench.RunInt("demo.fast_entries()");
+  EXPECT_GT(fast_entries, 0);
+  EXPECT_LE(fast_entries, 10000);
+  // The 64 bit integer crosses as a BigInt on the slow entry: `heat2` takes
+  // no fast entry (0307), and the strict equality pins the clone of the
+  // value that went over the boundary.
   EXPECT_TRUE(bench.RunIsTrue(
       "demo.heat2(1152921504606846976n) === 1152921504606846976n"));
   // The slow control: a function that answers a `String` has no fast entry,
-  // and every one of ten thousand calls lands on the slow one.
+  // and every one of ten thousand calls lands on the slow one, where the
+  // counter of the fast entry does not move.
   EXPECT_EQ(10000, bench.RunInt(
                        "demo.reset_calls();"
                        " for (let i = 0; i < 10000; ++i)"
                        " { demo.heat_slow(i); }"
                        " demo.slow_calls()"));
+  EXPECT_EQ(0, bench.RunInt("demo.fast_entries()"));
   // The side effect of a `Result` path runs once at an optimized call site:
   // the fast entry throws on the `Err`, and no slow call repeats it (0307).
   v8::Local<v8::Value> outcome = bench.Run(
@@ -551,6 +556,118 @@ TEST_F(Web0PluginV8Test, FastEntryHit) {
   EXPECT_EQ(1, fail_calls);
   EXPECT_EQ("the example fails at 7",
             LocalText(test_isolate(), message));
+}
+
+TEST_F(Web0PluginV8Test, FastEntryFailsAfterClose) {
+  Bench bench(test_isolate());
+  // Warm the call site: the loop below reaches the fast entry, which the
+  // counter of the plugin reports.
+  EXPECT_EQ(49995000, bench.RunInt(
+                          "demo.reset_calls();"
+                          "globalThis.drive = function(n) {"
+                          " let s = 0;"
+                          " for (let i = 0; i < n; ++i) { s += demo.heat(i, 0); }"
+                          " return s;"
+                          "};"
+                          " drive(10000)"));
+  EXPECT_GT(bench.RunInt("demo.fast_entries()"), 0);
+  // The context of the function goes away, and the optimized call site of
+  // `drive` still names it: the fast entry finds no env, and the host throws
+  // on the isolate of the call, where the function outlived its context
+  // (0311, item 3).
+  bench.plugin->Release();
+  v8::Local<v8::Value> drive;
+  ASSERT_TRUE(bench.context->Global()
+                  ->Get(bench.context,
+                        v8::String::NewFromUtf8Literal(test_isolate(),
+                                                       "drive"))
+                  .ToLocal(&drive));
+  ASSERT_TRUE(drive->IsFunction());
+  v8::Local<v8::Value> arg = v8::Integer::New(test_isolate(), 1);
+  v8::TryCatch try_catch(test_isolate());
+  v8::Local<v8::Value> answer;
+  const bool called = drive.As<v8::Function>()
+                          ->Call(bench.context, bench.context->Global(), 1,
+                                 &arg)
+                          .ToLocal(&answer);
+  EXPECT_FALSE(called);
+  ASSERT_TRUE(try_catch.HasCaught());
+  EXPECT_EQ("the plugin context is gone",
+            LocalText(test_isolate(), try_catch.Exception()));
+  try_catch.Reset();
+}
+
+TEST_F(Web0PluginV8Test, FastTextReadsLatin1AsUtf8) {
+  Bench bench(test_isolate());
+  // The one byte form of V8 is Latin-1: U+00A0 is one byte there and two in
+  // UTF-8, and the fast entry reads the same length the slow entry does. The
+  // read before the loop is the slow entry; the loop is optimized by TurboFan,
+  // and its fast entry reads the Latin-1 text of the same call.
+  v8::Local<v8::Value> outcome = bench.Run(
+      "demo.reset_calls();"
+      "const slow = demo.text_len('a\\u00a0b');"
+      "let sum = 0;"
+      "for (let i = 0; i < 10000; ++i) {"
+      " sum += demo.text_len('a\\u00a0b');"
+      "}"
+      "[slow, sum]");
+  ASSERT_TRUE(outcome->IsArray());
+  v8::Local<v8::Array> pair = outcome.As<v8::Array>();
+  v8::Local<v8::Value> slow;
+  v8::Local<v8::Value> sum;
+  ASSERT_TRUE(pair->Get(bench.context, 0).ToLocal(&slow));
+  ASSERT_TRUE(pair->Get(bench.context, 1).ToLocal(&sum));
+  EXPECT_EQ(4, LocalInt(test_isolate(), bench.context, slow));
+  EXPECT_EQ(40000, LocalInt(test_isolate(), bench.context, sum));
+  // The count of the fast entry is not asserted here: whether the loop of a
+  // repeated run optimizes within its ten thousand turns is a matter of the
+  // tiering budget of the isolate. The entry of the text is asserted where
+  // the SDK calls it directly, and in `FastEntryHit`.
+}
+
+TEST_F(Web0PluginV8Test, FastIntegerRangesLikeTheSlowEntry) {
+  Bench bench(test_isolate());
+  const Plugin* demo = PluginHost::Get().Find("demo");
+  ASSERT_NE(demo, nullptr);
+  bool echo_found = false;
+  for (const PluginFunction& fn : demo->fn_li) {
+    if (fn.name == "echo_u32") {
+      echo_found = true;
+      EXPECT_NE(fn.fast_entry, nullptr);
+    }
+  }
+  EXPECT_TRUE(echo_found);
+  // The same values on the two entries: the slow one at a call site no
+  // optimized code reaches, the fast one at a loop TurboFan optimized, whose
+  // last iteration hands the value to the same call. The answers and the
+  // errors are compared, text and all (0311, item 2b).
+  v8::Local<v8::Value> outcome = bench.Run(
+      "demo.reset_calls();"
+      "function read(f, v) {"
+      " try { return 'ok:' + f(v); }"
+      " catch (e) { return e.name + '|' + e.message; }"
+      "}"
+      "const slow = [read(demo.echo_u32, 7), read(demo.echo_u32, 3.5),"
+      " read(demo.echo_u32, 4294967296), read(demo.echo_u32, -1)].join(';');"
+      "function drive(v) {"
+      " let last = 0;"
+      " for (let i = 0; i < 10000; ++i) {"
+      "  last = demo.echo_u32(i < 9999 ? 1 : v);"
+      " }"
+      " return last;"
+      "}"
+      "const fast = [read(drive, 7), read(drive, 3.5),"
+      " read(drive, 4294967296), read(drive, -1)].join(';');"
+      "slow + '\\n' + fast");
+  ASSERT_TRUE(outcome->IsString());
+  const std::string both = LocalText(test_isolate(), outcome);
+  const std::string expected =
+      "ok:7;"
+      "TypeError|echo_u32: the argument \"a\" wants integer, got number;"
+      "RangeError|echo_u32: the argument \"a\" is out of the range of u32;"
+      "RangeError|echo_u32: the argument \"a\" is out of the range of u32";
+  EXPECT_EQ(expected + "\n" + expected, both);
+  EXPECT_GT(bench.RunInt("demo.fast_entries()"), 0);
 }
 
 TEST_F(Web0PluginV8Test, EntriesRunOnIsolateThread) {

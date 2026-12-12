@@ -88,7 +88,7 @@ where
   };
   let result = match entry::guarded(f) {
     Ok(value) => Ok(value),
-    Err(()) => Err(JsError::error("the plugin panicked")),
+    Err(_) => Err(JsError::error("the plugin panicked")),
   };
   let waker = {
     let mut inner = call.shared.lock();
