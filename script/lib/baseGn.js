@@ -122,4 +122,9 @@ export const BASE_LI = [
     ['dawn_use_swiftshader', false, ['mac']],
     ['tint_build_glsl_writer', false, ['mac']],
     ['tint_build_hlsl_writer', false, ['mac']]
-  ]
+  ],
+  // The arguments of one target platform, [name, value, os_li], written for
+  // the `target_os` values in the third place. `//web0:web0` depends on
+  // `//content`, which asserts `use_blink`: upstream leaves it off on iOS,
+  // so the embedding build turns it on there.
+  PLATFORM_LI = [['use_blink', true, ['ios']]]

@@ -8,7 +8,12 @@ import reach from '../../lib/graph.js'
 import { optOf } from '../../lib/arg.js'
 import { tripleLi } from '../../lib/host.js'
 import { OUT_DIR, SRC_DIR, verRead } from '../../lib/path.js'
-import { DEFAULT_FEATURE, FEATURE_LI, FEATURE_MAP } from './featureTable.js'
+import {
+  DEFAULT_FEATURE,
+  FEATURE_LI,
+  FEATURE_MAP,
+  LINK_LI
+} from './featureTable.js'
 import { argsLi, buildKey } from './gnArg.js'
 
 // One build of one feature set: the `args.gn` of its build directory, and
@@ -87,12 +92,15 @@ export const ERR_GN = 5, // `gn` failed, or does not declare an argument
   OPT_VER = 6, // Chromium tag, `engine/chromium.ver` by default
   OPT_OUT_DIR = 7, // where `<build_key>/args.gn` goes
   OPT_SRC_DIR = 8, // the source root `gn` checks the arguments in
+  // 9 is the ninja target of build.js, whose options reach `gnRun` too.
+  OPT_TARGET_ENV = 10, // iOS: `device` or `simulator`, `device` by default
   // The options of the two entries that write `args.gn`, gnGen.js and
   // build.js: one table, so the two cannot drift apart.
   GN_SPEC = {
     '--dry-run': [OPT_IS_DRY, true],
     '--no-cc-wrapper': [OPT_CC_WRAPPER, ''],
     '--target': [OPT_TARGET_TRIPLE],
+    '--target-env': [OPT_TARGET_ENV],
     '--features': [OPT_FEATURES],
     '--cc-wrapper': [OPT_CC_WRAPPER],
     '--ver': [OPT_VER],
@@ -101,7 +109,7 @@ export const ERR_GN = 5, // `gn` failed, or does not declare an argument
   },
   // The option lines of the usage of both, to follow the name of the entry.
   GN_USAGE_OPT =
-    ' [--dry-run] [--target <triple>]\n' +
+    ' [--dry-run] [--target <triple>] [--target-env <device|simulator>]\n' +
     '                        [--features <a,b,...>] [--cc-wrapper <name>] [--no-cc-wrapper]\n' +
     '                        [--ver <tag>] [--out <dir>] [--src <dir>]\n' +
     'an option takes the next argument as its value, or --name=<value>; a value\n' +
@@ -131,7 +139,13 @@ export const ERR_GN = 5, // `gn` failed, or does not declare an argument
       build_key = buildKey(ver, target_triple, [...active_set]),
       cc_wrapper = optOf(opt_li, OPT_CC_WRAPPER) ?? ccWrapperFind(),
       // `cc_wrapper` sits behind the baseline: it is not a feature.
-      [head_li, ...rest_li] = argsLi(target_li, active_set),
+      [head_li, ...rest_li] = argsLi(
+        target_li,
+        active_set,
+        FEATURE_LI,
+        LINK_LI,
+        optOf(opt_li, OPT_TARGET_ENV, 'device')
+      ),
       line_li = [
         ...head_li,
         ...(cc_wrapper

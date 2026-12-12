@@ -16,6 +16,7 @@ import {
 const MODULE_LI = [
     'rule/buildMount.js',
     'rule/contentGn.js',
+    'rule/iosBlink.js',
     'rule/singleProcess.js'
   ],
   ID_RE = /^[a-z][a-z0-9_]*$/,

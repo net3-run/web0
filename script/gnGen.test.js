@@ -30,8 +30,14 @@ const tmpMake = testOf('/tmp/web0-gn-'),
   path_backup = process.env.PATH,
   activeOf = (name_li) => reach(name_li, FEATURE_MAP),
   // The lines of `args.gn` after the baseline.
-  linesOf = (name_li, triple = MAC) => {
-    const [head_li, ...rest_li] = argsLi(tripleLi(triple), activeOf(name_li))
+  linesOf = (name_li, triple = MAC, target_env = 'device') => {
+    const [head_li, ...rest_li] = argsLi(
+      tripleLi(triple),
+      activeOf(name_li),
+      FEATURE_LI,
+      LINK_LI,
+      target_env
+    )
     return rest_li
   },
   // `gnGen.js` on the command line, with the Chromium tag of the vectors.
@@ -234,6 +240,47 @@ test('args.gn carries the baseline, the target and every feature argument', () =
     'web0_svg',
     'web0_canvas2d',
     'web0_storage_local'
+  ])
+})
+
+test('the iOS target writes use_blink and the environment of the build', async () => {
+  const default_li = linesOf(['preset-minimal'], 'aarch64-apple-ios'),
+    sim_li = linesOf(['preset-minimal'], 'aarch64-apple-ios', 'simulator')
+  expect(default_li.slice(0, 5)).toEqual([
+    '# Target.',
+    'target_os = "ios"',
+    'target_cpu = "arm64"',
+    'target_environment = "device"',
+    'use_blink = true'
+  ])
+  expect(hasLine(sim_li, 'target_environment = "simulator"')).toBe(true)
+  // The other platforms name neither: `use_blink` is on upstream, the
+  // environment exists only where GN asserts it.
+  const mac_li = linesOf(['preset-minimal'])
+  expect(mac_li.slice(0, 3)).toEqual([
+    '# Target.',
+    'target_os = "mac"',
+    'target_cpu = "arm64"'
+  ])
+  expect(
+    mac_li.some(
+      (line) =>
+        line.startsWith('target_environment') || line.startsWith('use_blink')
+    )
+  ).toBe(false)
+  // The option of the command line reaches `args.gn`.
+  const [code, out] = await cli(
+    '--target',
+    'aarch64-apple-ios',
+    '--target-env',
+    'simulator',
+    '--features',
+    'preset-minimal',
+    '--dry-run'
+  )
+  expect([code, out.includes('target_environment = "simulator"')]).toEqual([
+    0,
+    true
   ])
 })
 

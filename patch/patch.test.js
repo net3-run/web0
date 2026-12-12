@@ -1166,3 +1166,70 @@ test('the single process rules give the utility thread a run loop and keep the a
   ).toBe(true)
   expect(state_set.size).toBe(1)
 })
+
+test('the iOS bundle rule leaves the optimization guide data to the filelist', async () => {
+  const { root_dir, embed_dir, state_path } = await setup(),
+    { rule_li } = await import('./rule/iosBlink.js'),
+    file = 'components/optimization_guide/core/BUILD.gn',
+    source_li = [
+      '//components/test/data/optimization_guide/bert_page_topics_model.tflite',
+      '//components/test/data/optimization_guide/invalid_model.crx3',
+      '//components/test/data/optimization_guide/simple_test.tflite'
+    ],
+    sourceLineLi = (indent) =>
+      source_li.map((source) => indent + '"' + source + '",'),
+    // The bundle target of the card.
+    body = [
+      'bundle_data("unit_tests_bundle_data") {',
+      '  visibility = [ ":unit_tests" ]',
+      '  testonly = true',
+      '  sources = [',
+      ...sourceLineLi('    '),
+      '  ]',
+      '  outputs = [ "{{bundle_resources_dir}}/" +',
+      '              "{{source_root_relative_dir}}/{{source_file_part}}" ]',
+      '}',
+      ''
+    ].join('\n')
+  await write(join(root_dir, file), body)
+  await gitInit(root_dir)
+  const [code] = await patchApply(
+    rule_li,
+    root_dir,
+    embed_dir,
+    state_path,
+    '161.0.8207.0'
+  )
+  expect(code).toBe(0)
+  // On iOS the target is a group, the filelist of `components/test` alone
+  // carries the three files; every other platform keeps the bundle_data.
+  expect(await read(join(root_dir, file))).toBe(
+    [
+      'if (is_ios) {',
+      '  # The iOS filelist of',
+      '  # //components/test:optimization_guide_test_bundle_data names the files.',
+      '  group("unit_tests_bundle_data") {',
+      '    visibility = [ ":unit_tests" ]',
+      '    testonly = true',
+      '  }',
+      '} else {',
+      '  bundle_data("unit_tests_bundle_data") {',
+      '    visibility = [ ":unit_tests" ]',
+      '    testonly = true',
+      '    sources = [',
+      ...sourceLineLi('      '),
+      '    ]',
+      '    outputs = [ "{{bundle_resources_dir}}/" +',
+      '                "{{source_root_relative_dir}}/{{source_file_part}}" ]',
+      '  }',
+      '}',
+      ''
+    ].join('\n')
+  )
+  expect(await patchCheck(rule_li, root_dir, embed_dir, state_path)).toEqual([
+    0,
+    ['patch: 1 rules, unapplied 0, applied 1']
+  ])
+  expect(await patchRevert(root_dir, state_path)).toEqual([0, [file]])
+  expect(await read(join(root_dir, file))).toBe(body)
+})

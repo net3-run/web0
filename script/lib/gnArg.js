@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import sha from '../../lib/sha.js'
 import { EMBED_DIR, ROOT } from '../../lib/path.js'
-import { BASE_LI, PURGE_LI } from './baseGn.js'
+import { BASE_LI, PLATFORM_LI, PURGE_LI } from './baseGn.js'
 import { FEATURE_LI, FEATURE_MAP, LINK_LI, PRESET_LI } from './featureTable.js'
 
 // The text of one build as pure functions of the feature set and the
@@ -49,6 +49,14 @@ const HASH_LEN = 12,
     PURGE_LI.filter(([, , os_li]) => !os_li || os_li.includes(os)).map(
       ([name, value]) => [name, value]
     ),
+  // The lines of the target platform, after `target_os` and `target_cpu`.
+  // iOS leaves `target_environment` empty and asserts it is named.
+  platformLi = (os, target_env) => [
+    ...(os === 'ios' ? [['target_environment', target_env]] : []),
+    ...PLATFORM_LI.filter(([, , os_li]) => os_li.includes(os)).map(
+      ([name, value]) => [name, value]
+    )
+  ],
   // The argument lines of a list of arguments on one platform: an argument
   // that names the `target_os` in `no_os_li` is left out, the upstream
   // default holds there.
@@ -83,7 +91,8 @@ export const // The build key: <chromium_ver>-<target_triple>-<sha256_12>. The h
     target_li,
     active_set,
     feature_li = FEATURE_LI,
-    link_li = LINK_LI
+    link_li = LINK_LI,
+    target_env = 'device'
   ) => [
     ['# Baseline shared by every feature set.', ...lineLi(BASE_LI)],
     '# Target.',
@@ -91,6 +100,7 @@ export const // The build key: <chromium_ver>-<target_triple>-<sha256_12>. The h
       ['target_os', target_li[0]],
       ['target_cpu', target_li[1]]
     ]),
+    ...lineLi(platformLi(target_li[0], target_env)),
     '# Upstream arguments switched by the active features.',
     ...feature_li.flatMap((entry) =>
       isEntry(entry)
