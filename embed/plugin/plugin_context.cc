@@ -1431,6 +1431,12 @@ void PluginContext::BuiltinCall(
       self->Refuse(error);
       return;
     }
+    // The startup script opens a page by its url; the answer of a
+    // `new_window` ask is the one place that may leave it out (1303).
+    if (host && !op.url_have) {
+      self->Refuse("open wants a url of the page");
+      return;
+    }
     op.kind = WindowOpKind::kCreate;
     result = BuiltinResult::kHandle;
   } else if (name == "self") {

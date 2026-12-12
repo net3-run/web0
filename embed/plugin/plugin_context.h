@@ -94,7 +94,8 @@ void BuiltinPreventClose(const v8::FunctionCallbackInfo<v8::Value>& info);
 // on the way may throw.
 int64_t BuiltinWindowIdArg(v8::Local<v8::Context> context,
                            const v8::FunctionCallbackInfo<v8::Value>& info,
-                           int at);bool BuiltinIntArg(v8::Local<v8::Context> context,
+                           int at);
+bool BuiltinIntArg(v8::Local<v8::Context> context,
                    const v8::FunctionCallbackInfo<v8::Value>& info,
                    int at,
                    int32_t* out);
@@ -132,9 +133,10 @@ bool ChannelNamesOf(v8::Isolate* isolate,
                     v8::Local<v8::Value> value,
                     std::vector<std::string>* out);
 
-// The web0 side of one JS context of a page: `__web0Bind` and the plugin
-// modules it has bound. It lives on the thread of the context, from
-// DidCreateScriptContext to WillReleaseScriptContext (0302).
+// The web0 side of one JS context: `__web0Bind`, the plugin modules and the
+// modules of the client it has bound, for a page, a worker or the startup
+// script. It lives on the thread of the context, from DidCreateScriptContext
+// to WillReleaseScriptContext (0302).
 class PluginContext {
  public:
   // `runner` is the sequence of the context, where a pending future is polled
