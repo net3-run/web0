@@ -1,0 +1,187 @@
+#include "web0/client/loader_support.h"
+
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <utility>
+
+#include "base/byte_size.h"
+#include "base/functional/callback_helpers.h"
+#include "base/strings/strcat.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/time/time.h"
+#include "mojo/public/cpp/bindings/self_owned_receiver.h"
+#include "mojo/public/cpp/system/data_pipe.h"
+#include "net/http/http_response_headers.h"
+#include "services/network/public/cpp/parsed_headers.h"
+#include "services/network/public/cpp/url_loader_completion_status.h"
+#include "services/network/public/mojom/url_response_head.mojom.h"
+
+namespace web0 {
+
+std::string_view StatusLineOf(int status) {
+  switch (status) {
+    case 200:
+      return "HTTP/1.1 200 OK\r\n";
+    case 206:
+      return "HTTP/1.1 206 Partial Content\r\n";
+    case 301:
+      return "HTTP/1.1 301 Moved Permanently\r\n";
+    case 403:
+      return "HTTP/1.1 403 Forbidden\r\n";
+    case 404:
+      return "HTTP/1.1 404 Not Found\r\n";
+    case 405:
+      return "HTTP/1.1 405 Method Not Allowed\r\n";
+  }
+  return "HTTP/1.1 500 Internal Server Error\r\n";
+}
+
+std::string HeadersOf(int status, std::string_view mime, size_t len) {
+  std::string raw(StatusLineOf(status));
+  if (!mime.empty()) {
+    base::StrAppend(&raw, {"Content-Type: ", mime, "\r\n"});
+  }
+  base::StrAppend(
+      &raw, {"Content-Length: ", base::NumberToString(len), "\r\n"});
+  return raw;
+}
+
+BytesSource::BytesSource(scoped_refptr<base::RefCountedMemory> bytes,
+                         size_t offset,
+                         size_t len)
+    : bytes_(std::move(bytes)),
+      data_(static_cast<base::span<const uint8_t>>(*bytes_)),
+      offset_(offset),
+      len_(len) {}
+
+BytesSource::ReadResult BytesSource::Read(uint64_t offset,
+                                          base::span<char> buffer) {
+  ReadResult result;
+  // The producer never reads past the length it was given: nothing to read is
+  // the end of the source, and says so.
+  if (offset >= len_) {
+    return result;
+  }
+  const size_t copy =
+      std::min(buffer.size(), len_ - static_cast<size_t>(offset));
+  base::as_writable_bytes(buffer).copy_prefix_from(
+      base::span(data_).subspan(offset_ + static_cast<size_t>(offset), copy));
+  result.bytes_read = copy;
+  return result;
+}
+
+MemoryLoader::MemoryLoader(
+    mojo::PendingRemote<network::mojom::URLLoaderClient> client)
+    : client_(std::move(client)) {}
+
+MemoryLoader::~MemoryLoader() = default;
+
+void MemoryLoader::SendBytes(int status,
+                             std::string_view mime,
+                             std::string_view extra_headers,
+                             scoped_refptr<base::RefCountedMemory> bytes,
+                             size_t offset,
+                             size_t len,
+                             bool head) {
+  std::string raw_headers = HeadersOf(status, mime, len);
+  raw_headers.append(extra_headers);
+  raw_headers.append("\r\n");
+  scoped_refptr<net::HttpResponseHeaders> headers =
+      net::HttpResponseHeaders::TryToCreate(raw_headers);
+  if (!headers) {
+    Fail(net::ERR_FAILED);
+    return;
+  }
+  mojo::ScopedDataPipeProducerHandle producer;
+  mojo::ScopedDataPipeConsumerHandle consumer;
+  if (mojo::CreateDataPipe(/*capacity_num_bytes=*/0u, producer, consumer) !=
+      MOJO_RESULT_OK) {
+    Fail(net::ERR_INSUFFICIENT_RESOURCES);
+    return;
+  }
+  if (head) {
+    // The answer of a HEAD is its headers, and the length of the body a GET
+    // would bring: the pipe is not written at all.
+    producer.reset();
+  } else {
+    // The pipe is written as the client reads it: the thread that serves a
+    // page does not wait for it.
+    auto writer = std::make_unique<mojo::DataPipeProducer>(std::move(producer));
+    writer->Write(std::make_unique<BytesSource>(std::move(bytes), offset, len),
+                  base::DoNothingWithBoundArgs(std::move(writer)));
+  }
+
+  auto response = network::mojom::URLResponseHead::New();
+  response->headers = std::move(headers);
+  const size_t semi = mime.find(';');
+  response->mime_type = std::string(mime.substr(0, semi));
+  const size_t charset = mime.find("charset=");
+  if (charset != std::string_view::npos) {
+    response->charset = std::string(mime.substr(charset + 8));
+  }
+  response->parsed_headers =
+      network::PopulateParsedHeaders(response->headers.get(), GURL());
+  const base::Time now = base::Time::Now();
+  const base::TimeTicks ticks = base::TimeTicks::Now();
+  response->request_time = now;
+  response->request_start = ticks;
+  response->response_time = now;
+  response->response_start = ticks;
+  response->load_timing.request_start_time = now;
+  response->load_timing.request_start = ticks;
+  response->content_length = static_cast<int64_t>(len);
+  client_->OnReceiveResponse(std::move(response), std::move(consumer),
+                             std::nullopt);
+
+  // A HEAD brought nothing: the body it did not bring is counted as nothing.
+  CompleteBytes(head ? 0 : len);
+}
+
+void MemoryLoader::CompleteBytes(size_t body) {
+  if (!client_.is_bound()) {
+    return;
+  }
+  network::URLLoaderCompletionStatus status(net::OK);
+  status.encoded_data_length = base::ByteSize(body);
+  status.encoded_body_length = base::ByteSize(body);
+  status.decoded_body_length = base::ByteSize(body);
+  status.completion_time = base::TimeTicks::Now();
+  client_->OnComplete(status);
+  client_.reset();
+}
+
+void MemoryLoader::Fail(int error) {
+  // The client may have dropped the request already, and nothing waits for an
+  // error then.
+  if (client_.is_bound()) {
+    client_->OnComplete(network::URLLoaderCompletionStatus(error));
+    client_.reset();
+  }
+}
+
+MemoryLoaderFactory::MemoryLoaderFactory(
+    mojo::PendingReceiver<network::mojom::URLLoaderFactory> receiver,
+    base::SelfDeletingPassKey key)
+    : network::SelfDeletingURLLoaderFactory(std::move(receiver), key) {}
+
+void MemoryLoaderFactory::CreateLoaderAndStart(
+    mojo::PendingReceiver<network::mojom::URLLoader> loader,
+    int32_t /* request_id */,
+    uint32_t /* options */,
+    const network::ResourceRequest& request,
+    mojo::PendingRemote<network::mojom::URLLoaderClient> client,
+    const net::MutableNetworkTrafficAnnotationTag& /* traffic_annotation */) {
+  if (!Accepts(request.url)) {
+    mojo::Remote<network::mojom::URLLoaderClient> remote(std::move(client));
+    remote->OnComplete(
+        network::URLLoaderCompletionStatus(net::ERR_INVALID_URL));
+    return;
+  }
+  std::unique_ptr<MemoryLoader> memory_loader = MakeLoader(std::move(client));
+  memory_loader->Start(request);
+  // The receiver owns the loader: the request ends when the client is gone.
+  mojo::MakeSelfOwnedReceiver(std::move(memory_loader), std::move(loader));
+}
+
+}  // namespace web0

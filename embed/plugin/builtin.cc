@@ -202,32 +202,6 @@ bool IsBuiltinName(std::string_view name) {
                      });
 }
 
-std::string BuiltinNameOfUrl(std::string_view url) {
-  constexpr std::string_view kScheme = "web0:";
-  constexpr size_t kMaxNameLen = 64;
-  if (!url.starts_with(kScheme)) {
-    return std::string();
-  }
-  std::string_view rest = url.substr(kScheme.size());
-  if (rest.starts_with("//")) {
-    rest.remove_prefix(2);
-  }
-  while (!rest.empty() && rest.front() == '/') {
-    rest.remove_prefix(1);
-  }
-  const size_t slash = rest.find('/');
-  const std::string_view name = rest.substr(0, slash);
-  // A slash past the name is a path, and no module of the client has one; a
-  // single trailing slash names the module all the same.
-  if (slash != std::string_view::npos && !rest.substr(slash + 1).empty()) {
-    return std::string();
-  }
-  if (name.empty() || name.size() > kMaxNameLen) {
-    return std::string();
-  }
-  return std::string(name);
-}
-
 bool IsBuiltinAvailable(const BuiltinModule& module,
                         BuiltinPlatform platform) {
   return ServesPlatform(module.platform, platform);

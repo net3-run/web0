@@ -123,12 +123,6 @@ bool IsBuiltinName(std::string_view name);
 // one export per such name (1609).
 bool IsExportIdentifier(std::string_view name);
 
-// The name a `web0:` URL brings: `web0:app`, `web0:app/`, `web0://app` and
-// `web0://app/` all name `app`; a path past the name names no module, and an
-// empty string is returned. Both loaders parse a module name with this one
-// rule.
-std::string BuiltinNameOfUrl(std::string_view url);
-
 // Whether the module is served on `platform`.
 bool IsBuiltinAvailable(const BuiltinModule& module, BuiltinPlatform platform);
 
