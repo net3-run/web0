@@ -498,6 +498,9 @@ PluginContext::PluginContext(v8::Isolate* isolate,
                                  base::Unretained(this))),
       channel_(record_->sink.alive) {
   env_.context = this;
+  // The keys of the fixed fields of `open` are here before the first call of
+  // the page, so reading the options of a window allocates no string (2302).
+  WindowKeyInit(this);
   // The channel service runs the calls of the plugin on the sequence of this
   // context, and the wrappers of a type carry its methods (0308).
   channel_.set_run(base::BindRepeating(&PluginContext::RunChannel,
@@ -1426,7 +1429,7 @@ void PluginContext::BuiltinCall(
     std::string error;
     v8::Local<v8::Value> options =
         info.Length() > 0 ? info[0] : v8::Undefined(isolate).As<v8::Value>();
-    if (!ReadWindowOp(isolate, context, options, &seed, &op, &error)) {
+    if (!ReadWindowOp(self, options, &seed, &op, &error)) {
       self->Refuse(error);
       return;
     }

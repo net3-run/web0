@@ -317,32 +317,6 @@ const uint8_t* DataOf(const BufferBytes& bytes) {
                         bytes.offset);
 }
 
-v8::MaybeLocal<v8::String> KeyOf(PluginContext* self, uint32_t id) {
-  if (id == 0) {
-    return v8::MaybeLocal<v8::String>();
-  }
-  v8::Isolate* isolate = self->isolate();
-  std::vector<v8::Global<v8::String>>& cache = self->key_li();
-  if (id <= cache.size() && !cache[id - 1].IsEmpty()) {
-    return cache[id - 1].Get(isolate);
-  }
-  const std::string_view text = KeyText(id);
-  if (text.empty()) {
-    return v8::MaybeLocal<v8::String>();
-  }
-  v8::Local<v8::String> key;
-  if (!v8::String::NewFromUtf8(isolate, text.data(), v8::NewStringType::kNormal,
-                               static_cast<int>(text.size()))
-           .ToLocal(&key)) {
-    return v8::MaybeLocal<v8::String>();
-  }
-  if (cache.size() < id) {
-    cache.resize(id);
-  }
-  cache[id - 1].Reset(isolate, key);
-  return key;
-}
-
 uint32_t KeyIntern(web0_pl_env_t env, const char* key, size_t len) {
   if (!EnvContext(env) || !key || len == 0) {
     return 0;
@@ -1581,6 +1555,59 @@ web0_pl_status_t AddObj(const web0_pl_host_t* /* host */,
 }
 
 }  // namespace
+
+// The keys of the process (1805): the text of each id lives in the pages of
+// the table, and a context makes the string of an id once.
+uint32_t InternKey(std::string_view text) {
+  KeyTable& keys = Keys();
+  base::AutoLock lock(keys.lock);
+  if (const auto at = keys.id_of.find(text); at != keys.id_of.end()) {
+    return at->second;
+  }
+  // A key is a name of a property, never a page of text: one past the page
+  // names no key.
+  if (text.size() > kKeyPageBytes) {
+    return 0;
+  }
+  if (keys.page_li.empty() || keys.used + text.size() > kKeyPageBytes) {
+    keys.page_li.emplace_back();
+    keys.used = 0;
+  }
+  char* const at = UNSAFE_BUFFERS(keys.page_li.back().data() + keys.used);
+  UNSAFE_BUFFERS(std::memcpy(at, text.data(), text.size()));
+  keys.used += text.size();
+  // 0 is not a key.
+  const auto id = static_cast<uint32_t>(keys.text_li.size()) + 1;
+  keys.id_of.emplace(std::string_view(at, text.size()), id);
+  keys.text_li.push_back(KeySpan{at, text.size()});
+  return id;
+}
+
+v8::MaybeLocal<v8::String> KeyOf(PluginContext* self, uint32_t id) {
+  if (id == 0) {
+    return v8::MaybeLocal<v8::String>();
+  }
+  v8::Isolate* isolate = self->isolate();
+  std::vector<v8::Global<v8::String>>& cache = self->key_li();
+  if (id <= cache.size() && !cache[id - 1].IsEmpty()) {
+    return cache[id - 1].Get(isolate);
+  }
+  const std::string_view text = KeyText(id);
+  if (text.empty()) {
+    return v8::MaybeLocal<v8::String>();
+  }
+  v8::Local<v8::String> key;
+  if (!v8::String::NewFromUtf8(isolate, text.data(), v8::NewStringType::kNormal,
+                               static_cast<int>(text.size()))
+           .ToLocal(&key)) {
+    return v8::MaybeLocal<v8::String>();
+  }
+  if (cache.size() < id) {
+    cache.resize(id);
+  }
+  cache[id - 1].Reset(isolate, key);
+  return key;
+}
 
 // The text of a key of the process, empty where the id is not one. The bytes
 // stay where the table put them for the life of the process.

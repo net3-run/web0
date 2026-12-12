@@ -70,6 +70,12 @@ inline PluginContext* ContextOf(v8::Local<v8::Context> context) {
       kPluginContextSlot, kPluginContextTag));
 }
 
+// The keys of the process: the id of `text`, interned once, and the string of
+// a key in `self`, made once and kept by the id. A key names the same text in
+// every context, so a fixed name is a table entry and no string of a call.
+uint32_t InternKey(std::string_view text);
+v8::MaybeLocal<v8::String> KeyOf(PluginContext* self, uint32_t id);
+
 // The shared readers of the arguments of `web0:window`, for the page and for
 // the startup script alike (1303). The handle of a window is an object of no
 // readable id: the id and the generation live in private slots of it, where

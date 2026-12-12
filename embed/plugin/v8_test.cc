@@ -861,8 +861,8 @@ bool ReadOp(Bench& bench,
             WindowOp* out,
             std::string* error) {
   WindowOp seed = OpenSeed();
-  return ReadWindowOp(bench.isolate, bench.context, bench.Run(source), &seed,
-                      out, error);
+  return ReadWindowOp(bench.plugin.get(), bench.Run(source), &seed, out,
+                      error);
 }
 
 TEST_F(Web0PluginV8Test, WindowOpTakesTheFieldsOfTheAbi) {
@@ -897,6 +897,20 @@ TEST_F(Web0PluginV8Test, WindowOpTakesTheFieldsOfTheAbi) {
   EXPECT_EQ(op.trust, WEB0_PL_TRUST_APP);
   EXPECT_EQ(op.nav, WEB0_PL_NAV_EXTERNAL);
   EXPECT_EQ(op.cap, AppPageCap());
+}
+
+TEST_F(Web0PluginV8Test, WindowOpReadsTheInternedKeys) {
+  Bench bench(test_isolate());
+  WindowOp seed = OpenSeed();
+  WindowOp op;
+  std::string error;
+  v8::Local<v8::Value> options = bench.Run("({url: 'a', cap_li: ['win:read']})");
+  // The keys of the fixed fields are made when the context is made: a read of
+  // the options adds no key to the context (2302).
+  const size_t key_count = bench.plugin->key_li().size();
+  ASSERT_TRUE(ReadWindowOp(bench.plugin.get(), options, &seed, &op, &error))
+      << error;
+  EXPECT_EQ(bench.plugin->key_li().size(), key_count);
 }
 
 TEST_F(Web0PluginV8Test, WindowOpZeroKeepsTheDefaults) {
@@ -944,7 +958,7 @@ TEST_F(Web0PluginV8Test, WindowOpOfAPageKeepsItsGrant) {
   WindowOp op;
   std::string error;
   ASSERT_TRUE(ReadWindowOp(
-      bench.isolate, bench.context,
+      bench.plugin.get(),
       bench.Run("({url: 'a', cap_li: ['win:write', 'msg:host']})"), &seed,
       &op, &error))
       << error;
@@ -959,8 +973,8 @@ TEST_F(Web0PluginV8Test, WindowOpKeepsTheUrlOfTheRequest) {
   seed.url = "https://example.com/next";
   WindowOp op;
   std::string error;
-  ASSERT_TRUE(ReadWindowOp(bench.isolate, bench.context,
-                           bench.Run("({width: 10})"), &seed, &op, &error))
+  ASSERT_TRUE(ReadWindowOp(bench.plugin.get(), bench.Run("({width: 10})"),
+                           &seed, &op, &error))
       << error;
   EXPECT_EQ(op.url, "https://example.com/next");
   EXPECT_FALSE(op.url_have);
