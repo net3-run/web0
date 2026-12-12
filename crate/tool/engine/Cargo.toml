@@ -15,7 +15,7 @@ tar = "0.4.46"
 thiserror = { workspace = true }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 web0_cfg = { version = "0.1.0", path = "../cfg" }
-zstd = { version = "0.14.5", default-features = false }
+zstd = { version = "0.14.5", default-features = false, features = ["zstdmt"] }
 
 [lints]
 workspace = true
