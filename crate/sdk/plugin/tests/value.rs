@@ -13,6 +13,7 @@ use std::{
   collections::BTreeMap,
   mem::take,
   sync::{OnceLock, atomic::Ordering, mpsc::channel},
+  thread::{spawn, yield_now},
 };
 
 use web0_plugin::raw::{self, Env, Host, Slot, SlotU};
@@ -88,9 +89,13 @@ mod api {
     mem::forget,
     pin::Pin,
     sync::atomic::{AtomicI32, AtomicUsize, Ordering},
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
   };
-  use std::{cell::RefCell, sync::mpsc::Receiver, thread};
+  use std::{
+    cell::RefCell,
+    sync::mpsc::{Receiver, Sender},
+    thread,
+  };
 
   use web0_plugin::{
     Buf, Env, FromJs, JsChannel, JsError, JsFn, JsFunction, JsType, Mode, MutBuf, Own, OwnedBuf,
@@ -983,9 +988,37 @@ mod api {
     }
   }
 
+  /// A future that hands the waker of its first poll to the test and waits for
+  /// ever: the test drops the future, then wakes the waker.
+  pub struct Handoff(pub bool);
+
+  impl Future for Handoff {
+    type Output = u32;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+      if !self.0 {
+        self.0 = true;
+        WAKER_TX.with(|tx| {
+          if let Some(tx) = tx.borrow().as_ref() {
+            let _ = tx.send(context.waker().clone());
+          }
+        });
+      }
+      Poll::Pending
+    }
+  }
+
+  /// A future that hands its waker to the test.
+  #[export]
+  pub async fn async_handoff() -> u32 {
+    Handoff(false).await
+  }
+
   thread_local! {
     /// The receiver of the work of the pool a test gates.
     pub static GATE: RefCell<Option<Receiver<u32>>> = const { RefCell::new(None) };
+    /// The sender of the wakers the futures of a test hand over.
+    pub static WAKER_TX: RefCell<Option<Sender<Waker>>> = const { RefCell::new(None) };
   }
 
   thread_local! {
@@ -1468,6 +1501,7 @@ fn the_plugin_fills_its_table_and_registers_its_functions() {
       "unwatch",
       "async_panic",
       "async_panic_tojs",
+      "async_handoff",
       "fast_h",
       "fast_len",
       "fast_narrow",
@@ -2691,6 +2725,43 @@ fn a_future_dropped_before_its_work_ends_wakes_nothing() {
   join_threads();
   assert!(take_wakes().is_empty());
   reopen_context();
+}
+
+#[test]
+fn a_waker_that_outlives_its_future_wakes_reads_no_freed_byte() {
+  let _serial = serial();
+  let (sender, receiver) = channel();
+  api::WAKER_TX.with(|tx| *tx.borrow_mut() = Some(sender));
+  let promise = call_future(&api::__WEB0_FN_ASYNC_HANDOFF, &[]);
+  assert!(matches!(promise_at(promise.at), Promise::Pending));
+  let waker = receiver.recv().expect("the waker of the future");
+  // The future goes first, and a task of another thread wakes its waker after:
+  // the block stands while the waker holds a reference, whatever the order.
+  finish_future(promise.at);
+  let handle = spawn(move || {
+    waker.wake_by_ref();
+    drop(waker);
+  });
+  handle.join().expect("the thread of the waker");
+  assert_eq!(take_wakes(), [promise.id]);
+}
+
+#[test]
+fn a_drop_that_races_the_work_of_the_pool_reads_no_freed_byte() {
+  let _serial = serial();
+  for _ in 0..256 {
+    let (sender, receiver) = channel();
+    api::GATE.with(|gate| *gate.borrow_mut() = Some(receiver));
+    let promise = call_future(&api::__WEB0_FN_ASYNC_GATED, &[]);
+    assert!(matches!(promise_at(promise.at), Promise::Pending));
+    // The worker leaves the gate and takes the waker while the future goes: a
+    // wake that lost the race reads no freed byte.
+    sender.send(1).expect("the work of the pool");
+    yield_now();
+    finish_future(promise.at);
+    join_threads();
+    take_wakes();
+  }
 }
 
 #[test]

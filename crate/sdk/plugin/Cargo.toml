@@ -15,6 +15,7 @@ repository.workspace = true
 fast_count = []
 
 [dependencies]
+parking_lot = { workspace = true }
 web0_plugin_derive = { version = "0.1.0", path = "../plugin_derive" }
 web0_plugin_sys = { path = "../plugin_sys" }
 

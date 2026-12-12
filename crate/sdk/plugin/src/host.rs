@@ -34,13 +34,9 @@ use core::{
   slice::from_raw_parts,
   task::{Context, Poll},
 };
-use std::{
-  borrow::Cow,
-  error::Error,
-  string::String,
-  sync::{Arc, Mutex, MutexGuard},
-};
+use std::{borrow::Cow, error::Error, string::String, sync::Arc};
 
+use parking_lot::Mutex;
 use web0_plugin_sys as sys;
 
 use crate::{
@@ -1222,10 +1218,6 @@ impl<T> Drop for Call<T> {
   }
 }
 
-/// Where the closure of a UI task leaves its result, shared by the UI thread
-/// and the future of the plugin.
-type UiOut<R> = Arc<Mutex<Option<Result<R, JsError>>>>;
-
 /// The future of a closure of the plugin on the UI thread.
 ///
 /// The first poll hands the closure to the host; the UI thread runs it where
@@ -1234,7 +1226,9 @@ type UiOut<R> = Arc<Mutex<Option<Result<R, JsError>>>>;
 /// the closure to the host, which frees it exactly once.
 pub struct RunOnUi<F, R> {
   f: Option<F>,
-  out: Option<UiOut<R>>,
+  // The clone of the block the host owns: the future reads the result through
+  // it, and a drop before the task runs only lets the clone go.
+  block: Option<Arc<UiBlock<F, R>>>,
   token: sys::CallToken,
   ctx: u64,
   // The env of the first poll, as the one of a [`Call`].
@@ -1245,12 +1239,16 @@ pub struct RunOnUi<F, R> {
 // The future is never self-referential: a poll may move it out of its pin.
 impl<F, R> Unpin for RunOnUi<F, R> {}
 
-/// The block the host of the UI thread owns: the closure, and where the result
-/// goes.
-#[repr(C)]
+/// The closure and where its result goes, in one allocation: the UI thread
+/// takes the closure and leaves the result under the same lock, which is never
+/// held across the closure.
 struct UiBlock<F, R> {
+  inner: Mutex<UiInner<F, R>>,
+}
+
+struct UiInner<F, R> {
   f: Option<F>,
-  out: UiOut<R>,
+  out: Option<Result<R, JsError>>,
 }
 
 /// Runs the closure on the UI thread. A panic is caught here and answered as an
@@ -1265,19 +1263,19 @@ where
   }
   // SAFETY: the host runs the task of `Env::run_on_ui` once, and the block is
   // the one its `drop` frees.
-  let block = unsafe { &mut *data.cast::<UiBlock<F, R>>() };
-  let Some(f) = block.f.take() else {
+  let block = unsafe { &*data.cast::<UiBlock<F, R>>() };
+  let Some(f) = block.inner.lock().f.take() else {
     return sys::ERR_STATE;
   };
   let outcome = entry::guarded_text(f);
-  let mut out = lock_or_poison(&block.out);
+  let mut inner = block.inner.lock();
   match outcome {
     Ok(value) => {
-      *out = Some(Ok(value));
+      inner.out = Some(Ok(value));
       sys::OK
     }
     Err(text) => {
-      *out = Some(Err(JsError::error(text)));
+      inner.out = Some(Err(JsError::error(text)));
       sys::ERR_STATE
     }
   }
@@ -1290,15 +1288,15 @@ unsafe extern "C" fn drop_ui<F, R>(data: *mut c_void) {
     return;
   }
   // SAFETY: the host drops the task of `Env::run_on_ui` once, and the block
-  // came from `Box::into_raw`.
-  let _ = entry::guarded(|| drop(unsafe { Box::from_raw(data.cast::<UiBlock<F, R>>()) }));
+  // came from `Arc::into_raw`.
+  let _ = entry::guarded(|| drop(unsafe { Arc::from_raw(data.cast::<UiBlock<F, R>>()) }));
 }
 
 impl<F, R> RunOnUi<F, R> {
   fn new(f: F) -> Self {
     Self {
       f: Some(f),
-      out: None,
+      block: None,
       token: 0,
       ctx: 0,
       env: ptr::null_mut(),
@@ -1339,15 +1337,17 @@ where
       // The origin of the caller stays alive until the task is taken.
       let caller = caller_own.to_sys();
       this.ctx = wake::register(cx.waker().clone());
-      let out = Arc::new(Mutex::new(None));
-      let data = Box::into_raw(Box::new(UiBlock {
-        f: Some(f),
-        out: Arc::clone(&out),
-      }));
+      let block = Arc::new(UiBlock {
+        inner: Mutex::new(UiInner {
+          f: Some(f),
+          out: None,
+        }),
+      });
+      let data = Arc::into_raw(Arc::clone(&block));
       let task = sys::UiTask {
         abi_version: sys::ABI_VERSION,
         struct_size: size_of::<sys::UiTask>() as u32,
-        data: data.cast::<c_void>(),
+        data: data.cast_mut().cast::<c_void>(),
         run: Some(run_ui::<F, R>),
         drop: Some(drop_ui::<F, R>),
       };
@@ -1361,19 +1361,19 @@ where
       // for the call, and the token is local.
       let status = unsafe { post(env, &caller, &task, &call, &mut token) };
       if let Err(error) = HostError::of_status(status) {
-        // The host did not take the task: the block is the one of the plugin
-        // still, and the closure goes with it.
+        // The host did not take the task: the strong reference is the one of
+        // the plugin still, and the closure goes with it.
         this.done = true;
         wake::remove(this.ctx);
-        // SAFETY: the block came from `Box::into_raw` just above.
-        drop(unsafe { Box::from_raw(data) });
+        // SAFETY: the pointer came from `Arc::into_raw` just above.
+        drop(unsafe { Arc::from_raw(data) });
         return Poll::Ready(Err(JsError::from(error)));
       }
       this.token = token;
-      this.out = Some(out);
+      this.block = Some(block);
       return Poll::Pending;
     }
-    let Some(out) = &this.out else {
+    let Some(block) = &this.block else {
       this.done = true;
       return Poll::Ready(Err(JsError::error("the task went over already")));
     };
@@ -1397,7 +1397,7 @@ where
         this.token = 0;
         this.done = true;
         wake::remove(this.ctx);
-        match lock_or_poison(out).take() {
+        match block.inner.lock().out.take() {
           Some(Ok(value)) => Poll::Ready(Ok(value)),
           Some(Err(error)) => Poll::Ready(Err(error)),
           None => Poll::Ready(Err(JsError::from(HostError::failed(result.status)))),
@@ -1702,8 +1702,8 @@ unsafe extern "C" fn event_drop<F>(data: *mut c_void) {
 /// whatever thread it runs on, and an id never names two futures.
 mod wake {
   use core::task::Waker;
-  use std::sync::{Mutex, MutexGuard};
 
+  use parking_lot::{Mutex, MutexGuard};
   use web0_plugin_sys as sys;
 
   use crate::entry;
@@ -1731,7 +1731,7 @@ mod wake {
   }
 
   fn lock() -> MutexGuard<'static, Table> {
-    table().lock().unwrap_or_else(|poison| poison.into_inner())
+    table().lock()
   }
 
   /// The id of the slot `index`, at `generation`: the low half names the
@@ -1832,12 +1832,6 @@ mod wake {
       wake: Some(wake_of),
     }
   }
-}
-
-/// The lock of a block of the plugin: a panic of a holder poisons it, and the
-/// value it wrote is still the one the other side reads.
-fn lock_or_poison<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
-  lock.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 /// The identity of the caller of the call under way.

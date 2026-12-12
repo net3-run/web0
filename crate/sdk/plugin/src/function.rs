@@ -8,9 +8,9 @@
 //! of a channel call are `ToJs + Send + 'static`, and they cross to slots on the
 //! thread of the function, so no slot ever leaves it.
 //!
-//! The crate links nothing beyond `web0_plugin_sys`: the state of a call is a
-//! `std::sync::Mutex`, as the pool of `task.rs` has it, and the poisoning of a
-//! run is read past.
+//! The state of a call is a `parking_lot::Mutex`, as the pool of `task.rs` has
+//! it: a panic of a run leaves the lock usable, and the crate links nothing
+//! beyond `web0_plugin_sys` and `parking_lot`.
 
 use core::{
   ffi::c_void,
@@ -21,8 +21,9 @@ use core::{
   ptr, slice,
   task::{Context as TaskContext, Poll, Waker},
 };
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
+use parking_lot::{Mutex, MutexGuard};
 use web0_plugin_sys as sys;
 
 use crate::{
@@ -420,13 +421,9 @@ impl<R> ChannelState<R> {
     }
   }
 
-  /// The state of the call. A panic of a run poisons the lock, and the result it
-  /// wrote is still the one the future reads.
+  /// The state of the call.
   fn lock(&self) -> MutexGuard<'_, ChannelInner<R>> {
-    self
-      .inner
-      .lock()
-      .unwrap_or_else(|poison| poison.into_inner())
+    self.inner.lock()
   }
 }
 
