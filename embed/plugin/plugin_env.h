@@ -2,8 +2,10 @@
 #define WEB0_PLUGIN_PLUGIN_ENV_H_
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "v8/include/v8-local-handle.h"
 #include "v8/include/v8-maybe.h"
@@ -13,6 +15,58 @@
 namespace web0 {
 
 struct PluginFunction;
+
+// The text of a key of the process, empty where the id is not one. The bytes
+// live as long as the process, so the view outlives every call that reads it.
+std::string_view KeyText(uint32_t id);
+
+// The bytes the string slots of one call hold (0303). A text is written once
+// into a page of the arena and read where it lies: a page never moves, so the
+// view of a text outlives the call of the V8 API that wrote it, and the end of
+// a call only moves the cursor back. The pages stay for the next call, so a
+// steady stream of calls that fit a page allocates nothing.
+class TextArena {
+ public:
+  TextArena();
+  TextArena(const TextArena&) = delete;
+  TextArena& operator=(const TextArena&) = delete;
+  ~TextArena();
+
+  // Where a call starts in the arena: the page and the bytes used of it.
+  struct Mark {
+    size_t page = 0;
+    size_t at = 0;
+  };
+
+  // The UTF-8 bytes of `value`, written into the arena.
+  std::string_view Add(v8::Isolate* isolate, v8::Local<v8::String> value);
+  // Bytes already in UTF-8, kept as they are.
+  std::string_view Add(std::string_view bytes);
+
+  Mark mark() const { return Mark{page_, used_}; }
+  // Moves the cursor back: the pages past the one of `mark` go, and a page a
+  // text longer than one made goes back to the fixed size with it.
+  void Reset(Mark mark);
+  // Lets the pages go: the context is closing.
+  void Clear() {
+    page_li_.clear();
+    page_ = 0;
+    used_ = 0;
+  }
+
+ private:
+  // The bytes a page holds before the cursor moves on; a longer text gets a
+  // page of its own, and the pages are reused when the cursor comes back.
+  static constexpr size_t kPageBytes = 64 * 1024;
+
+  // The bytes of `len` at the cursor, on the page that will hold them.
+  char* Reserve(size_t len);
+
+  std::deque<std::vector<char>> page_li_;
+  // The page the cursor is on and the bytes used of it.
+  size_t page_ = 0;
+  size_t used_ = 0;
+};
 
 // The table of the host, the same for the process: registration and the group
 // of the values and exceptions (0303).

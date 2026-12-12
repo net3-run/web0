@@ -1,6 +1,5 @@
 #include "web0/plugin/buffer.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <utility>
 
@@ -69,7 +68,7 @@ web0_pl_buf_pin_t BufferTable::Pin(std::shared_ptr<v8::BackingStore> store) {
   if (pin == 0) {
     return 0;
   }
-  AddPinStore(pinned);
+  ++StateOf(pinned).pins;
   return pin;
 }
 
@@ -78,7 +77,11 @@ void BufferTable::Unpin(web0_pl_buf_pin_t pin) {
   if (!entry) {
     return;
   }
-  RemovePinStore(entry->value.get());
+  const void* pinned = entry->value.get();
+  if (const auto at = state_li_.find(pinned); at != state_li_.end()) {
+    --at->second.pins;
+    Prune(pinned);
+  }
   pin_.Release(pin);
 }
 
@@ -86,20 +89,20 @@ bool BufferTable::Borrow(const void* store, bool exclusive) {
   if (closed_ || !store) {
     return false;
   }
-  for (const BorrowEvent& event : borrow_li_) {
-    if (event.store != store) {
-      continue;
-    }
-    // An exclusive borrow aliases no other borrow of the store, and a shared
-    // one aliases no exclusive borrow.
-    if (event.exclusive || exclusive) {
-      return false;
-    }
-  }
-  // A pinned store is read through a reference the plugin keeps: no exclusive
-  // borrow may point at the same bytes.
-  if (exclusive && IsPinned(store)) {
+  StoreState& state = StateOf(store);
+  // An exclusive borrow aliases no other borrow of the store and no pin of it;
+  // a shared one aliases no exclusive borrow.
+  const bool taken = exclusive ? state.exclusive != 0 || state.shared != 0 ||
+                                    state.pins != 0
+                              : state.exclusive != 0;
+  if (taken) {
+    Prune(store);
     return false;
+  }
+  if (exclusive) {
+    ++state.exclusive;
+  } else {
+    ++state.shared;
   }
   borrow_li_.push_back(BorrowEvent{store, exclusive});
   return true;
@@ -110,8 +113,21 @@ size_t BufferTable::EnterCall() const {
 }
 
 void BufferTable::LeaveCall(size_t mark) {
-  if (borrow_li_.size() > mark) {
-    borrow_li_.resize(mark);
+  // The borrows of a call go back in the order it took them; the events of the
+  // call around it are the ones before its mark.
+  while (borrow_li_.size() > mark) {
+    const BorrowEvent event = borrow_li_.back();
+    borrow_li_.pop_back();
+    const auto at = state_li_.find(event.store);
+    if (at == state_li_.end()) {
+      continue;
+    }
+    if (event.exclusive) {
+      --at->second.exclusive;
+    } else {
+      --at->second.shared;
+    }
+    Prune(event.store);
   }
 }
 
@@ -133,43 +149,21 @@ void BufferTable::ReleaseLive(web0_pl_buf_live* live) {
   }
 }
 
+BufferTable::StoreState& BufferTable::StateOf(const void* store) {
+  return state_li_.try_emplace(store).first->second;
+}
+
+void BufferTable::Prune(const void* store) {
+  const auto at = state_li_.find(store);
+  if (at != state_li_.end() && at->second.pins == 0 &&
+      at->second.shared == 0 && at->second.exclusive == 0) {
+    state_li_.erase(at);
+  }
+}
+
 bool BufferTable::IsExclusive(const void* store) const {
-  return std::any_of(borrow_li_.begin(), borrow_li_.end(),
-                     [store](const BorrowEvent& event) {
-                       return event.store == store && event.exclusive;
-                     });
-}
-
-bool BufferTable::IsPinned(const void* store) const {
-  return std::any_of(pin_count_li_.begin(), pin_count_li_.end(),
-                     [store](const PinCount& pin) {
-                       return pin.store == store && pin.count > 0;
-                     });
-}
-
-void BufferTable::AddPinStore(const void* store) {
-  const auto at = std::find_if(pin_count_li_.begin(), pin_count_li_.end(),
-                               [store](const PinCount& pin) {
-                                 return pin.store == store;
-                               });
-  if (at != pin_count_li_.end()) {
-    ++at->count;
-    return;
-  }
-  pin_count_li_.push_back(PinCount{store, 1});
-}
-
-void BufferTable::RemovePinStore(const void* store) {
-  const auto at = std::find_if(pin_count_li_.begin(), pin_count_li_.end(),
-                               [store](const PinCount& pin) {
-                                 return pin.store == store;
-                               });
-  if (at == pin_count_li_.end()) {
-    return;
-  }
-  if (--at->count <= 0) {
-    pin_count_li_.erase(at);
-  }
+  const auto at = state_li_.find(store);
+  return at != state_li_.end() && at->second.exclusive != 0;
 }
 
 void BufferTable::Close() {
@@ -189,8 +183,8 @@ void BufferTable::Close() {
   pending_.Clear();
   pending_len_li_.clear();
   pin_.Clear();
+  state_li_.clear();
   borrow_li_.clear();
-  pin_count_li_.clear();
 }
 
 }  // namespace web0

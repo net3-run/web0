@@ -3,11 +3,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
-#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "v8/include/v8-external-memory-accounter.h"
 #include "v8/include/v8-forward.h"
 #include "v8/include/v8-object.h"
@@ -154,12 +153,11 @@ class PluginHandle {
   size_t EnterCall();
   void LeaveCall(size_t mark);
 
-  // The private slot `key` of the context, from the text the key was interned
-  // with. JS cannot enumerate, read or write it.
+  // The private slot `key` of the context: the text of the key, read from the
+  // table of the process on the first ask, makes the symbol. JS cannot
+  // enumerate, read or write it.
   v8::MaybeLocal<v8::Private> PrivateOf(v8::Local<v8::Context> context,
-                                        uint32_t key,
-                                        std::string_view text);
-
+                                        uint32_t key);
   // Keeps `value` for the context, strong or weak, and answers its handle; 0
   // where the table cannot keep it. A weak handle observes the value without
   // keeping it.
@@ -236,10 +234,11 @@ class PluginHandle {
   // The values the plugin keeps, by the handle word: the generation of an entry
   // that comes back is one no handle names.
   SlotTable<GlobalSlot, kTokenSlotBits> global_li_;
-  std::map<uint32_t, v8::Global<v8::Private>> private_li_;
+  // The private slots of the context, by a key dense from 1.
+  std::vector<v8::Global<v8::Private>> private_li_;
   v8::Global<v8::ObjectTemplate> wrapper_template_;
   // The constructor of each resource type with methods, by the type it makes.
-  std::map<const void*, v8::Global<v8::Function>> ctor_li_;
+  absl::flat_hash_map<const void*, v8::Global<v8::Function>> ctor_li_;
   bool closed_ = false;
 };
 

@@ -1,5 +1,6 @@
 #include "web0/plugin/plugin_env.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -7,12 +8,13 @@
 #include <cstring>
 #include <deque>
 #include <limits>
-#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "base/compiler_specific.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
@@ -43,6 +45,63 @@
 
 namespace web0 {
 
+TextArena::TextArena() = default;
+
+TextArena::~TextArena() = default;
+
+void TextArena::Reset(Mark mark) {
+  if (page_li_.size() > mark.page + 1) {
+    page_li_.erase(page_li_.begin() + mark.page + 1, page_li_.end());
+  }
+  page_ = mark.page;
+  used_ = mark.at;
+  // A page made for a text longer than one is no state of the context: it goes
+  // back to the fixed size once the call that read that text is over.
+  if (page_ < page_li_.size() && page_li_[page_].size() > kPageBytes &&
+      used_ < kPageBytes) {
+    page_li_[page_].resize(kPageBytes);
+  }
+}
+
+char* TextArena::Reserve(size_t len) {
+  if (page_li_.empty()) {
+    page_li_.emplace_back(std::max(kPageBytes, len));
+    page_ = 0;
+    used_ = 0;
+  } else if (used_ + len > page_li_[page_].size()) {
+    // The page is full, or a text past its size is the one that comes: the
+    // cursor moves on, and a page left by an earlier call comes back as it was.
+    ++page_;
+    used_ = 0;
+    if (page_ == page_li_.size()) {
+      page_li_.emplace_back(std::max(kPageBytes, len));
+    } else if (page_li_[page_].size() < len) {
+      // The page holds no byte of a call under way: the cursor is past it.
+      page_li_[page_].resize(len);
+    }
+  }
+  char* const at = UNSAFE_BUFFERS(page_li_[page_].data() + used_);
+  used_ += len;
+  return at;
+}
+
+std::string_view TextArena::Add(v8::Isolate* isolate,
+                                v8::Local<v8::String> value) {
+  const size_t len = value->Utf8Length(isolate);
+  char* const at = Reserve(len);
+  const size_t written = value->WriteUtf8(
+      isolate, at, len, v8::String::WriteFlags::kReplaceInvalidUtf8);
+  return std::string_view(at, written);
+}
+
+std::string_view TextArena::Add(std::string_view bytes) {
+  char* const at = Reserve(bytes.size());
+  if (!bytes.empty()) {
+    UNSAFE_BUFFERS(std::memcpy(at, bytes.data(), bytes.size()));
+  }
+  return std::string_view(at, bytes.size());
+}
+
 namespace {
 
 web0_pl_slot_t NoneSlot() {
@@ -60,12 +119,25 @@ web0_pl_slot_t ValueSlot(web0_pl_value_t word) {
 }
 
 // The keys of the process: a text interned once keeps its id everywhere. The
-// text lives in the deque, whose entries never move, and the map of the texts
-// reads it where it is.
+// text is copied once into a page of the table, whose entries never move, and
+// the map reads it where it lies: a lookup of the text of an id is an index,
+// and neither a hit nor a miss copies a byte.
+constexpr size_t kKeyPageBytes = 64 * 1024;
+
+// The bytes of one key and where they lie.
+struct KeySpan {
+  const char* data;
+  size_t len;
+};
+
 struct KeyTable {
   base::Lock lock;
-  std::map<std::string_view, uint32_t> id_of;
-  std::deque<std::string> text_li;
+  absl::flat_hash_map<std::string_view, uint32_t> id_of;
+  std::deque<std::array<char, kKeyPageBytes>> page_li;
+  // The text of each key, by `id - 1`.
+  std::vector<KeySpan> text_li;
+  // The bytes committed in the last page.
+  size_t used = kKeyPageBytes;
 };
 
 KeyTable& Keys() {
@@ -79,21 +151,23 @@ uint32_t InternKey(std::string_view text) {
   if (const auto at = keys.id_of.find(text); at != keys.id_of.end()) {
     return at->second;
   }
+  // A key is a name of a property, never a page of text: one past the page
+  // names no key.
+  if (text.size() > kKeyPageBytes) {
+    return 0;
+  }
+  if (keys.page_li.empty() || keys.used + text.size() > kKeyPageBytes) {
+    keys.page_li.emplace_back();
+    keys.used = 0;
+  }
+  char* const at = UNSAFE_BUFFERS(keys.page_li.back().data() + keys.used);
+  UNSAFE_BUFFERS(std::memcpy(at, text.data(), text.size()));
+  keys.used += text.size();
   // 0 is not a key.
   const auto id = static_cast<uint32_t>(keys.text_li.size()) + 1;
-  std::string& kept = keys.text_li.emplace_back(text);
-  keys.id_of.emplace(kept, id);
+  keys.id_of.emplace(std::string_view(at, text.size()), id);
+  keys.text_li.push_back(KeySpan{at, text.size()});
   return id;
-}
-
-// The text of a key of the process, empty where the id is not one.
-std::string KeyText(uint32_t id) {
-  KeyTable& keys = Keys();
-  base::AutoLock lock(keys.lock);
-  if (id == 0 || id > keys.text_li.size()) {
-    return std::string();
-  }
-  return keys.text_li[id - 1];
 }
 
 // The context of an env: the identity of the context the ABI hands out.
@@ -244,23 +318,28 @@ const uint8_t* DataOf(const BufferBytes& bytes) {
 }
 
 v8::MaybeLocal<v8::String> KeyOf(PluginContext* self, uint32_t id) {
-  v8::Isolate* isolate = self->isolate();
-  std::map<uint32_t, v8::Global<v8::String>>& cache = self->key_li();
-  if (const auto at = cache.find(id);
-      at != cache.end() && !at->second.IsEmpty()) {
-    return at->second.Get(isolate);
+  if (id == 0) {
+    return v8::MaybeLocal<v8::String>();
   }
-  const std::string text = KeyText(id);
+  v8::Isolate* isolate = self->isolate();
+  std::vector<v8::Global<v8::String>>& cache = self->key_li();
+  if (id <= cache.size() && !cache[id - 1].IsEmpty()) {
+    return cache[id - 1].Get(isolate);
+  }
+  const std::string_view text = KeyText(id);
   if (text.empty()) {
     return v8::MaybeLocal<v8::String>();
   }
   v8::Local<v8::String> key;
   if (!v8::String::NewFromUtf8(isolate, text.data(), v8::NewStringType::kNormal,
-                               text.size())
+                               static_cast<int>(text.size()))
            .ToLocal(&key)) {
     return v8::MaybeLocal<v8::String>();
   }
-  cache[id].Reset(isolate, key);
+  if (cache.size() < id) {
+    cache.resize(id);
+  }
+  cache[id - 1].Reset(isolate, key);
   return key;
 }
 
@@ -529,8 +608,12 @@ void ClosureCall(const v8::FunctionCallbackInfo<v8::Value>& info) {
   // declare their tags. The bytes of the slots the closure reads, of a private
   // slot among them, live until the call ends.
   const auto argc = static_cast<uint32_t>(info.Length());
+  if (argc > WEB0_PL_MAX_ARGS) {
+    ThrowType(isolate, "the closure takes too many arguments");
+    return;
+  }
   RetainFrame retain_frame(*self);
-  std::vector<web0_pl_slot_t> slot_li(argc);
+  std::array<web0_pl_slot_t, WEB0_PL_MAX_ARGS> slot_li;
   for (uint32_t at = 0; at < argc; ++at) {
     slot_li[at].tag = WEB0_PL_TAG_VALUE;
     slot_li[at].u.val = ValueWord(info[at]);
@@ -543,8 +626,7 @@ void ClosureCall(const v8::FunctionCallbackInfo<v8::Value>& info) {
       v8::MicrotasksScope microtasks(
           context, v8::MicrotasksScope::kDoNotRunMicrotasks);
       status = slot->call(self->env(), slot->data,
-                          slot_li.empty() ? nullptr : slot_li.data(), argc,
-                          &ret);
+                          argc == 0 ? nullptr : slot_li.data(), argc, &ret);
     }
     if (try_catch.HasCaught()) {
       try_catch.ReThrow();
@@ -641,7 +723,7 @@ web0_pl_status_t Attach(web0_pl_env_t env,
   }
   v8::Local<v8::Private> private_key;
   if (!self->handle()
-           .PrivateOf(self->context(), key, KeyText(key))
+           .PrivateOf(self->context(), key)
            .ToLocal(&private_key)) {
     return WEB0_PL_ERR_ARG;
   }
@@ -673,7 +755,7 @@ web0_pl_status_t Attached(web0_pl_env_t env,
   }
   v8::Local<v8::Private> private_key;
   if (!self->handle()
-           .PrivateOf(self->context(), key, KeyText(key))
+           .PrivateOf(self->context(), key)
            .ToLocal(&private_key)) {
     return WEB0_PL_ERR_ARG;
   }
@@ -1395,12 +1477,11 @@ web0_pl_status_t ValueCall(web0_pl_env_t env,
           }
         }
         if (!text_value.IsEmpty() && text_value->IsString()) {
-          auto text =
-              std::make_unique<v8::String::Utf8Value>(isolate, text_value);
-          if (**text) {
+          const std::string_view text =
+              self->text().Add(isolate, text_value.As<v8::String>());
+          if (!text.empty()) {
             *thrown_message =
-                web0_pl_str_t{**text, static_cast<size_t>(text->length())};
-            self->text_li().push_back(std::move(text));
+                web0_pl_str_t{text.data(), static_cast<size_t>(text.size())};
           }
         }
       }
@@ -1501,6 +1582,18 @@ web0_pl_status_t AddObj(const web0_pl_host_t* /* host */,
 
 }  // namespace
 
+// The text of a key of the process, empty where the id is not one. The bytes
+// stay where the table put them for the life of the process.
+std::string_view KeyText(uint32_t id) {
+  KeyTable& keys = Keys();
+  base::AutoLock lock(keys.lock);
+  if (id == 0 || id > keys.text_li.size()) {
+    return std::string_view();
+  }
+  const KeySpan span = keys.text_li[id - 1];
+  return std::string_view(span.data, span.len);
+}
+
 Place Place::Argument(const PluginFunction& fn, uint32_t at) {
   Place place;
   place.kind_ = Kind::kArgument;
@@ -1543,8 +1636,12 @@ std::string Place::text() const {
       }
       return text;
     }
-    case Kind::kProperty:
-      return "the property \"" + KeyText(id_) + "\"";
+    case Kind::kProperty: {
+      std::string text("the property \"");
+      text.append(KeyText(id_));
+      text.push_back('"');
+      return text;
+    }
     case Kind::kElement:
       return "the element " + std::to_string(id_);
     case Kind::kReturn:
@@ -1703,13 +1800,10 @@ bool SlotFromValue(web0_pl_env_t env,
       if (!value->IsString()) {
         return ThrowType(isolate, WantText(place.text(), "string", TypeName(value)));
       }
-      auto text = std::make_unique<v8::String::Utf8Value>(isolate, value);
-      if (!**text) {
-        return false;
-      }
-      slot->tag = tag;
-      slot->u.str = web0_pl_str_t{**text, static_cast<size_t>(text->length())};
-      self->text_li().push_back(std::move(text));
+      const std::string_view text =
+          self->text().Add(isolate, value.As<v8::String>());
+          slot->tag = tag;
+      slot->u.str = web0_pl_str_t{text.data(), text.size()};
       return true;
     }
     case WEB0_PL_TAG_BUF:

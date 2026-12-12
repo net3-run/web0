@@ -1,14 +1,16 @@
 #ifndef WEB0_PLUGIN_PLUGIN_CONTEXT_H_
 #define WEB0_PLUGIN_PLUGIN_CONTEXT_H_
 
+#include <array>
 #include <atomic>
-#include <map>
 #include <memory>
-#include <set>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/task/sequenced_task_runner.h"
 #include "url/origin.h"
@@ -26,6 +28,7 @@
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/buffer.h"
 #include "web0/plugin/handle.h"
+#include "web0/plugin/plugin_env.h"
 #include "web0/plugin/wake_table.h"
 
 // The env a plugin gets on the thread of one JS context. 0303 adds the host
@@ -145,6 +148,10 @@ bool ChannelNamesOf(v8::Isolate* isolate,
                     v8::Local<v8::Value> value,
                     std::vector<std::string>* out);
 
+// The bytes the string slots of one call hold (0303) live in the arena of
+// plugin_env.h: a text is written once into a page and read where it lies, and
+// the end of a call only moves the cursor back.
+
 // The web0 side of one JS context: `__web0Bind`, the plugin modules and the
 // modules of the client it has bound, for a page, a worker or the startup
 // script. It lives on the thread of the context, from DidCreateScriptContext
@@ -231,11 +238,9 @@ class PluginContext {
   // The interned keys of this context: an id of the process-wide table, made
   // into a V8 string once. The globals go with `Release`, so the handles of a
   // context do not outlive it.
-  std::map<uint32_t, v8::Global<v8::String>>& key_li() { return key_li_; }
-  // The bytes of the string and buffer slots of the call under way.
-  std::vector<std::unique_ptr<v8::String::Utf8Value>>& text_li() {
-    return text_li_;
-  }
+  std::vector<v8::Global<v8::String>>& key_li() { return key_li_; }
+  // The bytes of the string slots of the call under way.
+  TextArena& text() { return text_; }
   std::vector<std::shared_ptr<v8::BackingStore>>& buf_li() { return buf_li_; }
 
   // One call of a method of a resource, on the thread of its context: the
@@ -381,20 +386,20 @@ class PluginContext {
   // not have at birth is never gained from a window that went away (1603).
   uint32_t builtin_grant_ = 0;
   web0_pl_env env_;
-  std::map<std::string, v8::Global<v8::Object>, std::less<>> module_li_;
+  absl::flat_hash_map<std::string, v8::Global<v8::Object>> module_li_;
   std::vector<const Plugin*> created_li_;
   // A plugin is prepared once per context, on its first import; one that
   // failed to prepare is refused from then on.
-  std::set<std::string, std::less<>> prepared_li_;
-  std::set<std::string, std::less<>> failed_li_;
-  // The keys of this context, by the id of the process-wide table.
-  std::map<uint32_t, v8::Global<v8::String>> key_li_;
-  // The bytes of the string and buffer slots of the calls under way: the host
-  // reads them after an entry returns. A call records how long the two lists
-  // are when it starts and cuts them back to those marks when it ends, so a
-  // call nested by a getter or a proxy trap only releases what it added, and
-  // the bytes of the call around it stay.
-  std::vector<std::unique_ptr<v8::String::Utf8Value>> text_li_;
+  absl::flat_hash_set<std::string> prepared_li_;
+  absl::flat_hash_set<std::string> failed_li_;
+  // The keys of this context, by the id of the process-wide table: an id is
+  // dense from 1, so the vector indexes it.
+  std::vector<v8::Global<v8::String>> key_li_;
+  // The bytes of the string slots of the calls under way: the host reads them
+  // after an entry returns. A call marks the arena when it starts and moves the
+  // cursor back when it ends, so a call nested by a getter or a proxy trap only
+  // releases what it added, and the bytes of the call around it stay.
+  TextArena text_;
   std::vector<std::shared_ptr<v8::BackingStore>> buf_li_;
   // The resources, the closures and the handles of the plugin (0304).
   PluginHandle handle_;
@@ -403,19 +408,20 @@ class PluginContext {
   // The futures that are pending (0306), and the promises they will settle,
   // kept strong so a promise the page dropped waits for its task.
   AsyncTable async_;
-  std::map<uint64_t, v8::Global<v8::Promise::Resolver>> resolver_li_;
+  absl::flat_hash_map<uint64_t, v8::Global<v8::Promise::Resolver>> resolver_li_;
   // The channels of the callbacks of the page (0308).
   ChannelTable channel_;
   // The builtin calls that wait for the UI thread, by the token of the call
   // (1603), and the events of the subscriptions of the page.
-  std::map<uint64_t, BuiltinCallEntry> builtin_call_li_;
-  std::set<BuiltinEvent*> builtin_event_li_;
+  absl::flat_hash_map<uint64_t, BuiltinCallEntry> builtin_call_li_;
+  absl::flat_hash_set<BuiltinEvent*> builtin_event_li_;
   // The subscriptions of the message channel (1303), by the pointer of the
   // entry: few, and walked by channel on arrival.
-  std::set<BuiltinMsg*> msg_sub_li_;
+  absl::flat_hash_set<BuiltinMsg*> msg_sub_li_;
   // The exports of the modules of the client this context may see, cropped on
-  // the first ask (1703).
-  std::map<BuiltinModuleId, std::vector<const BuiltinExport*>> export_li_;
+  // the first ask (1703), by the id of the module.
+  using ExportLi = std::optional<std::vector<const BuiltinExport*>>;
+  std::array<ExportLi, kBuiltinModuleCount> export_li_;
   // A module of a plugin was bound here (1609).
   bool bound_module_ = false;
   // A worker context is kept by the global of its JS context; the callback
@@ -423,26 +429,26 @@ class PluginContext {
   v8::Global<v8::Object> weak_anchor_;
 };
 
-// The bytes one call added to the lists of retained slot data and to the
-// exclusive borrows of the buffers, cut back when the call ends. A call nested
-// inside another one takes its own marks after these, so its end leaves the
-// bytes and the borrows of the call around it in place, a call that threw too.
+// The bytes one call added to the arena of the slots and to the exclusive
+// borrows of the buffers, cut back when the call ends. A call nested inside
+// another one takes its own marks after these, so its end leaves the bytes and
+// the borrows of the call around it in place, a call that threw too.
 class RetainFrame {
  public:
   explicit RetainFrame(PluginContext& context)
-      : RetainFrame(context.text_li(), context.buf_li(), context.handle(),
+      : RetainFrame(context.text(), context.buf_li(), context.handle(),
                     context.buffer()) {}
-  // The frame of a call over the lists of a context, for the places that hold
+  // The frame of a call over the state of a context, for the places that hold
   // no context of their own, a test among them.
-  RetainFrame(std::vector<std::unique_ptr<v8::String::Utf8Value>>& text_li,
+  RetainFrame(TextArena& text,
               std::vector<std::shared_ptr<v8::BackingStore>>& buf_li,
               PluginHandle& handle,
               BufferTable& buffer)
-      : text_li_(text_li),
+      : text_(text),
         buf_li_(buf_li),
         handle_(handle),
         buffer_(buffer),
-        text_mark_(text_li.size()),
+        text_mark_(text.mark()),
         buf_mark_(buf_li.size()),
         borrow_mark_(handle.EnterCall()),
         store_mark_(buffer.EnterCall()) {}
@@ -453,20 +459,18 @@ class RetainFrame {
   ~RetainFrame() {
     buffer_.LeaveCall(store_mark_);
     handle_.LeaveCall(borrow_mark_);
-    if (text_li_.size() > text_mark_) {
-      text_li_.resize(text_mark_);
-    }
+    text_.Reset(text_mark_);
     if (buf_li_.size() > buf_mark_) {
       buf_li_.resize(buf_mark_);
     }
   }
 
  private:
-  std::vector<std::unique_ptr<v8::String::Utf8Value>>& text_li_;
+  TextArena& text_;
   std::vector<std::shared_ptr<v8::BackingStore>>& buf_li_;
   PluginHandle& handle_;
   BufferTable& buffer_;
-  size_t text_mark_;
+  TextArena::Mark text_mark_;
   size_t buf_mark_;
   size_t borrow_mark_;
   size_t store_mark_;

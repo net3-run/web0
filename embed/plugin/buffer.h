@@ -7,6 +7,7 @@
 #include <memory>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "v8/include/v8-array-buffer.h"
 #include "v8/include/v8-forward.h"
 #include "web0/include/web0_plugin.h"
@@ -95,19 +96,20 @@ class BufferTable {
     bool exclusive;
   };
 
-  // The pins of one store: the ones of the call under way and the ones that
-  // outlive it.
-  struct PinCount {
-    const void* store;
-    int32_t count;
+  // What a store carries while a call borrows it or a plugin pins it: the pins
+  // outlive the call, the borrows go with it.
+  struct StoreState {
+    uint32_t pins = 0;
+    uint32_t shared = 0;
+    uint32_t exclusive = 0;
   };
 
-  // Whether the call under way borrowed `store` exclusively, and how many pins
-  // it has.
+  // The state of `store`, made on the first borrow or pin of it.
+  StoreState& StateOf(const void* store);
+  // Lets the state of `store` go where no pin and no borrow is left.
+  void Prune(const void* store);
+  // Whether the call under way borrowed `store` exclusively.
   bool IsExclusive(const void* store) const;
-  bool IsPinned(const void* store) const;
-  void AddPinStore(const void* store);
-  void RemovePinStore(const void* store);
 
   v8::Isolate* const isolate_;
   SlotTable<std::unique_ptr<v8::BackingStore>, kTokenSlotBits> pending_;
@@ -115,10 +117,10 @@ class BufferTable {
   // The lengths of the pending allocations, by slot: a commit wraps exactly the
   // allocated bytes.
   std::vector<size_t> pending_len_li_;
-  // The borrows of the call under way, in the order it took them, and the pins
-  // of the stores they name.
+  // The pins of the stores, by address, and the borrows of the call under way
+  // in the order it took them.
+  absl::flat_hash_map<const void*, StoreState> state_li_;
   std::vector<BorrowEvent> borrow_li_;
-  std::vector<PinCount> pin_count_li_;
   web0_pl_buf_live* live_ = nullptr;
   bool closed_ = false;
 };

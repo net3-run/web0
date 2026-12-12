@@ -16,6 +16,7 @@
 #include "v8/include/v8-primitive.h"
 #include "v8/include/v8-template.h"
 #include "v8/include/v8-value.h"
+#include "web0/plugin/plugin_env.h"
 #include "web0/plugin/plugin_host.h"
 #include "web0/plugin/v8_util.h"
 
@@ -231,26 +232,31 @@ void PluginHandle::LeaveCall(size_t mark) {
 
 v8::MaybeLocal<v8::Private> PluginHandle::PrivateOf(
     v8::Local<v8::Context> context,
-    uint32_t key,
-    std::string_view text) {
-  // A key the host never interned has no text, and no private slot.
-  if (closed_ || key == 0 || text.empty()) {
+    uint32_t key) {
+  if (closed_ || key == 0) {
     return v8::MaybeLocal<v8::Private>();
   }
-  if (const auto at = private_li_.find(key);
-      at != private_li_.end() && !at->second.IsEmpty()) {
-    return at->second.Get(isolate_);
+  if (key <= private_li_.size() && !private_li_[key - 1].IsEmpty()) {
+    return private_li_[key - 1].Get(isolate_);
+  }
+  // A key the host never interned has no text, and no private slot.
+  const std::string_view text = KeyText(key);
+  if (text.empty()) {
+    return v8::MaybeLocal<v8::Private>();
   }
   v8::Local<v8::String> name;
-  if (!v8::String::NewFromUtf8(isolate_, text.empty() ? "" : text.data(),
-                               v8::NewStringType::kNormal, text.size())
+  if (!v8::String::NewFromUtf8(isolate_, text.data(), v8::NewStringType::kNormal,
+                               static_cast<int>(text.size()))
            .ToLocal(&name)) {
     return v8::MaybeLocal<v8::Private>();
   }
   // The same text answers the same private symbol in the isolate: JS cannot
   // name it, and the plugin reaches it by the key it interned.
   v8::Local<v8::Private> key_of = v8::Private::ForApi(isolate_, name);
-  private_li_[key].Reset(isolate_, key_of);
+  if (private_li_.size() < key) {
+    private_li_.resize(key);
+  }
+  private_li_[key - 1].Reset(isolate_, key_of);
   return key_of;
 }
 
@@ -326,8 +332,8 @@ void PluginHandle::Close(v8::Isolate* isolate) {
   slot_li_.Clear([](HandleSlot*) {});
   borrow_li_.clear();
   global_li_.Clear([](GlobalSlot& slot) { slot.value.Reset(); });
-  for (auto& entry : private_li_) {
-    entry.second.Reset();
+  for (v8::Global<v8::Private>& key : private_li_) {
+    key.Reset();
   }
   private_li_.clear();
   for (auto& entry : ctor_li_) {

@@ -52,7 +52,12 @@ BuiltinPlatform BuiltinPlatformOfBuild();
 enum class BuiltinModuleId : uint32_t {
   kWindow,
   kApp,
+  // Past the last module: the size of the table a context keeps by module.
+  kCount,
 };
+
+inline constexpr size_t kBuiltinModuleCount =
+    static_cast<size_t>(BuiltinModuleId::kCount);
 
 // The bit of a capability no caller holds, for a table entry whose name the
 // vocabulary dropped: the export is never cropped in, and a typo of the table

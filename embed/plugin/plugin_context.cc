@@ -549,8 +549,8 @@ PluginContext::~PluginContext() {
 }
 
 void PluginContext::ResetKeys() {
-  for (auto& entry : key_li_) {
-    entry.second.Reset();
+  for (v8::Global<v8::String>& key : key_li_) {
+    key.Reset();
   }
   key_li_.clear();
 }
@@ -772,7 +772,7 @@ void PluginContext::Close(v8::Isolate* isolate) {
   buffer_.Close();
   module_li_.clear();
   ResetKeys();
-  text_li_.clear();
+  text_.Clear();
   buf_li_.clear();
   weak_anchor_.Reset();
   env_.context = nullptr;
@@ -960,15 +960,13 @@ v8::MaybeLocal<v8::Object> PluginContext::Bind(std::string_view name) {
 
 const std::vector<const BuiltinExport*>& PluginContext::ExportsOf(
     const BuiltinModule& module) {
-  const auto at = export_li_.find(module.id);
-  if (at != export_li_.end()) {
-    return at->second;
+  std::optional<std::vector<const BuiltinExport*>>& kept =
+      export_li_[static_cast<size_t>(module.id)];
+  if (!kept) {
+    kept = CropBuiltin(module, CallerBitsOf(record_->kind), BuiltinGrant(),
+                       BuiltinPlatformOfBuild());
   }
-  return export_li_
-      .emplace(module.id,
-               CropBuiltin(module, CallerBitsOf(record_->kind), BuiltinGrant(),
-                           BuiltinPlatformOfBuild()))
-      .first->second;
+  return *kept;
 }
 
 v8::MaybeLocal<v8::Object> PluginContext::BindBuiltin(
@@ -1158,18 +1156,31 @@ void PluginContext::DrainBuiltinCalls() {
     return;
   }
   v8::Context::Scope context_scope(context);
-  bool settled = false;
-  for (auto it = builtin_call_li_.begin(); it != builtin_call_li_.end();) {
+  // The calls the service took, out of the map before a promise settles: a
+  // settle runs the microtasks of the page, and a call they start inserts
+  // another entry into the map.
+  struct Taken {
+    uint64_t token;
+    BuiltinCallEntry call;
+    HostResult result;
+    web0_pl_status_t status;
+  };
+  std::vector<Taken> taken_li;
+  for (auto& [token, call] : builtin_call_li_) {
     HostResult result;
     const web0_pl_status_t status =
-        HostService::Get().TakeCall(record_->id, it->first, &result);
+        HostService::Get().TakeCall(record_->id, token, &result);
     if (status == WEB0_PL_PENDING) {
-      ++it;
       continue;
     }
-    BuiltinCallEntry call = std::move(it->second);
-    it = builtin_call_li_.erase(it);
-    SettleBuiltinCall(call, status, result);
+    taken_li.push_back(Taken{token, std::move(call), result, status});
+  }
+  bool settled = false;
+  for (Taken& taken : taken_li) {
+    builtin_call_li_.erase(taken.token);
+  }
+  for (Taken& taken : taken_li) {
+    SettleBuiltinCall(taken.call, taken.status, taken.result);
     settled = true;
   }
   // The promises settled with the drain: the microtasks of the page run here,
@@ -2143,8 +2154,12 @@ bool PluginContext::SettleFuture(uint64_t id,
   if (at == resolver_li_.end()) {
     return true;
   }
+  const v8::Local<v8::Promise::Resolver> resolver = at->second.Get(isolate_);
+  // The entry goes before the promise settles: a settle runs the microtasks of
+  // the page, and a call they start inserts another resolver into this table.
+  at->second.Reset();
+  resolver_li_.erase(at);
   v8::Local<v8::Context> context = context_.Get(isolate_);
-  v8::Local<v8::Promise::Resolver> resolver = at->second.Get(isolate_);
   v8::Local<v8::Value> outcome;
   bool resolved = false;
   if (!thrown.IsEmpty()) {
@@ -2161,8 +2176,6 @@ bool PluginContext::SettleFuture(uint64_t id,
   }
   const bool settled =
       SettleResolver(isolate_, context, resolver, outcome, resolved, rethrow);
-  at->second.Reset();
-  resolver_li_.erase(at);
   // The promise is settled: the plugin frees its allocation, once, and the
   // waker of the future names nothing from now on.
   async_.Settle(id);
@@ -2179,13 +2192,14 @@ bool PluginContext::RejectFuture(uint64_t id,
   if (at == resolver_li_.end()) {
     return true;
   }
+  const v8::Local<v8::Promise::Resolver> resolver = at->second.Get(isolate_);
+  // The entry goes before the promise rejects, as the settle of a future does.
+  at->second.Reset();
+  resolver_li_.erase(at);
   v8::Local<v8::Context> context = context_.Get(isolate_);
-  v8::Local<v8::Promise::Resolver> resolver = at->second.Get(isolate_);
   const bool settled = SettleResolver(
       isolate_, context, resolver,
       ErrorOf(isolate_, text), /*resolved=*/false, rethrow);
-  at->second.Reset();
-  resolver_li_.erase(at);
   async_.Settle(id);
   if (!settled) {
     LOG(WARNING) << "web0: the promise of a plugin future did not settle";

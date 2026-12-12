@@ -335,7 +335,12 @@ source_set("plugin_host") {
     "plugin/window_op.h",
     "plugin/window_shape.h",
   ]
-  public_deps = [ "//base" ]
+  public_deps = [
+    # The flat tables of the hot paths: the keys, the slots and the bytes of a
+    # call (1805). The headers of this target name them.
+    "//third_party/abseil-cpp:absl",
+    "//base",
+  ]
   deps = [
     "//url",
     "//v8",

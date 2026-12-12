@@ -4,6 +4,7 @@
 // channels of the callbacks of the page run on the sequence of theirs (0308).
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -782,19 +783,64 @@ TEST(PluginCallback, ACloseThatTakesTheCallDropsItOnceAndThePostAnswersOk) {
 }
 
 TEST(PluginCallback, AFrameReleasesTheSlotDataOfTheCall) {
-  std::vector<std::unique_ptr<v8::String::Utf8Value>> text_li;
+  TextArena text;
   std::vector<std::shared_ptr<v8::BackingStore>> buf_li;
   PluginHandle handle(nullptr);
   BufferTable buffer(nullptr);
+  const TextArena::Mark mark = text.mark();
   {
-    RetainFrame frame(text_li, buf_li, handle, buffer);
+    RetainFrame frame(text, buf_li, handle, buffer);
     // The slots a call of a channel keeps: the text of a string and the store
     // of a buffer, both of the call alone.
-    text_li.push_back(nullptr);
+    EXPECT_EQ(text.Add("a text of the call"), "a text of the call");
     buf_li.push_back(nullptr);
   }
-  EXPECT_TRUE(text_li.empty());
+  EXPECT_EQ(text.mark().page, mark.page);
+  EXPECT_EQ(text.mark().at, mark.at);
   EXPECT_TRUE(buf_li.empty());
+}
+
+TEST(TextArena, ALongTextGetsAPageOfItsOwn) {
+  TextArena text;
+  const std::string long_text(100 * 1024, 'x');
+  const TextArena::Mark mark = text.mark();
+  EXPECT_EQ(text.Add(long_text), long_text);
+  EXPECT_EQ(text.Add("short"), "short");
+  // The call is over: the page of the long text went with it, and the cursor is
+  // where the call found it.
+  text.Reset(mark);
+  EXPECT_EQ(text.mark().page, mark.page);
+  EXPECT_EQ(text.mark().at, mark.at);
+  EXPECT_EQ(text.Add(long_text), long_text);
+}
+
+TEST(BufferTable, BorrowsAndPinsOfOneStore) {
+  BufferTable table(nullptr);
+  // The bytes are only an address to the table: no backing store is made.
+  const std::shared_ptr<v8::BackingStore> store(
+      reinterpret_cast<v8::BackingStore*>(uintptr_t{0x100}),
+      [](v8::BackingStore*) {});
+  const void* bytes = store.get();
+  const size_t mark = table.EnterCall();
+  // A shared borrow repeats, and no exclusive one aliases it.
+  EXPECT_TRUE(table.Borrow(bytes, /*exclusive=*/false));
+  EXPECT_TRUE(table.Borrow(bytes, /*exclusive=*/false));
+  EXPECT_FALSE(table.Borrow(bytes, /*exclusive=*/true));
+  table.LeaveCall(mark);
+  // An exclusive borrow is alone, and the call gives it back.
+  EXPECT_TRUE(table.Borrow(bytes, /*exclusive=*/true));
+  EXPECT_FALSE(table.Borrow(bytes, /*exclusive=*/false));
+  table.LeaveCall(mark);
+  // A pin outlives the call that took it: it refuses an exclusive borrow, not a
+  // shared one, and the store is free again once it goes.
+  const web0_pl_buf_pin_t pin = table.Pin(store);
+  EXPECT_NE(pin, 0u);
+  EXPECT_FALSE(table.Borrow(bytes, /*exclusive=*/true));
+  EXPECT_TRUE(table.Borrow(bytes, /*exclusive=*/false));
+  table.LeaveCall(mark);
+  table.Unpin(pin);
+  EXPECT_TRUE(table.Borrow(bytes, /*exclusive=*/true));
+  table.LeaveCall(mark);
 }
 
 
