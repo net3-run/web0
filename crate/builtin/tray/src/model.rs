@@ -8,7 +8,7 @@
 
 use std::sync::{
   Arc, Weak,
-  atomic::{AtomicU64, Ordering},
+  atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use parking_lot::{Mutex, MutexGuard};
@@ -137,6 +137,10 @@ pub fn pixel_bytes_of(rgba: &[u8], width: u32, height: u32) -> Result<Box<[u8]>,
 pub struct Core {
   /// What the lock holds.
   pub state: Mutex<CoreState>,
+  /// Set once the icon of the tray is on its way out: the `rm` of the page
+  /// and the drop of the wrapper both name it, and only one takes the icon
+  /// out of the status bar.
+  pub removed: AtomicBool,
 }
 
 /// What the lock of a tray holds.

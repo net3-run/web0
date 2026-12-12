@@ -20,7 +20,6 @@ const SELFTEST = location.search.includes('selftest'),
   BOB_MS = 420,
   BOB_PX = 3,
   ALPHA_HIT = 16,
-  HEARTBEAT_MS = 250,
   BC_NAME = 'web0-pet',
   WORKER_TASK = 100,
   SELFTEST_SETTINGS_MS = 600,
@@ -58,10 +57,21 @@ const petHit = (x, y) => {
   return pixel[3] > ALPHA_HIT
 }
 
+const emitStatus = () =>
+  bc.postMessage({
+    kind: 'pet-status',
+    passthrough,
+    fed: performance.now() < fed_until,
+  })
+
 const setPassthrough = async (on) => {
+  const changed = on !== passthrough
   passthrough = on
   await shapeSet(win, { accept_events: !on, forward_mouse: on })
   mode_btn.textContent = on ? '穿透' : '互动'
+  if (changed) {
+    emitStatus()
+  }
 }
 
 // The pet: a bobbing body with two eyes, over the transparency of the
@@ -161,12 +171,17 @@ onMsg('mode', (_from, data) => {
 
 onMsg('feed', (_from, data) => {
   fed_until = performance.now() + FEED_MS
+  emitStatus()
   console.log('PET_PAGE_FED', JSON.stringify(data))
 })
 
-// The settings page answers every heartbeat: the first answer is the proof
-// of the channel between the two pages.
+// The settings page asks for the status when it opens and answers every
+// update: the first answer is the proof of the channel between the two pages.
 bc.onmessage = ({ data }) => {
+  if (data.kind === 'hello') {
+    emitStatus()
+    return
+  }
   if (data.kind !== 'pong') {
     return
   }
@@ -175,14 +190,6 @@ bc.onmessage = ({ data }) => {
   }
   ++bc_pong
 }
-
-const heartbeat = setInterval(() => {
-  bc.postMessage({
-    kind: 'pet-status',
-    passthrough,
-    fed: performance.now() < fed_until,
-  })
-}, HEARTBEAT_MS)
 
 // The small task of the worker, where the engine starts one.
 if (worker !== null) {
@@ -196,7 +203,6 @@ if (worker !== null) {
 // The channel and the worker hold a service of the browser: the page lets
 // both go when the window goes, so the exit of the app is not held back.
 addEventListener('pagehide', () => {
-  clearInterval(heartbeat)
   bc.close()
   worker?.terminate()
 })
