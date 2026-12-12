@@ -16,6 +16,12 @@
 - 主脚本新增 `opening` 标志，设置窗口打开期间忽略重复 `settings` 消息；selftest 同一 tick 连发两条只打开一个窗口。
 - `pet.js` 拖拽只接受主键与 `isPrimary`，pointerdown 用 `screenX - clientX` 重算窗口原点；`onMove` 改同步，passthrough 命中检测按 100ms 节流；删除 `onMsg('mode')` 死订阅。
 - selftest 新增 `PET_SETTINGS_PAGE` / `PET_SETTINGS_GONE` 标记，保留 `PET_SETTINGS_BOUNDS true true`、`PET_STILL_ALIVE`、`PET_FEED`、`PET_PAGE_FED`、`PET_MAIN_DONE`。
+- 主脚本托盘接通 1609：`await loadPlugin(['tray'])` 之后用 `await import('web0:tray')` 取 `create`/`iconSet`/`menuSet`/`onClick`/`rm`。这里必须是按需动态导入：静态 `import` 在模块实例化时解析，早于顶层 `await loadPlugin` 的求值，只会得到「the startup script did not load the plugin tray」；与 1609 卡的「按需导入」一致，不是 1609 的缺陷。
+- 托盘图标是 16×16 RGBA 圆点（宠物色，四角透明）；菜单为「鼠标穿透」（`checked` 表示当前状态）、「设置」、「喂食」、分隔线、「退出」。`onClick` 按菜单 id 路由：切穿透用 `send(pet, 'mode', { passthrough })` 通知页面并重设菜单勾选；设置复用一个 `settingsAsk()`（与页面消息共用单窗口守卫）；喂食 `send(pet, 'feed', { berries: 1 })`；退出与页面 `quit` 消息、selftest 共用 `appQuit()`：`rm(tray)` → `PET_TRAY_RM` → `PET_MAIN_DONE` → `exit(0)`。
+- `pet.js` 恢复 `onMsg('mode')`：按 `data.passthrough` 调 `setPassthrough`；控制条切模式后 `postHost('mode')`，主脚本只更新托盘勾选、不回发页面，避免回声。
+- 双页 `BroadcastChannel('web0-pet')`：宠物页每 250ms 发心跳（穿透/喂食状态），设置页显示状态并回 pong 计数；宠物页收到首个 pong 打 `PET_BC_PONG`，设置页首个心跳打 `PET_BC_STATUS`。两个页面在 `pagehide` 关闭 channel：不关时单进程退出会停在「host thread stopped」之后、渲染进程不结束（实测 watchdog 杀，exit 137）；关闭后 `exit(0)` 干净。
+- 新增 `app/pet/worker.js`（module worker，`self.onmessage` 求 1..n 的和）；页面用 `new Worker('worker.js', { type: 'module' })` postMessage 小任务，收到结果打 `PET_WORKER_OK`。**当前引擎的单进程构建无法启动 Worker**：任何 `new Worker` 都在 DedicatedWorker 线程触发 CHECK/SIGTRAP，classic/module、`app:`/`blob:`/`data:` 脚本、有无 `--test` 均复现；主脚本加 `--worker` 打开示例即 exit 133。因此默认关闭，selftest 打 `PET_WORKER_SKIP`，本卡仍缺 `PET_WORKER_OK`，待引擎修复 Worker 线程后打开（`web0 app/pet/main.js -- --worker`）。
+- selftest 本轮新增 `PET_TRAY_CREATED`、`PET_TRAY_MENU`、`PET_BC_PONG`、`PET_TRAY_RM`、`PET_WORKER_SKIP`；退出改为 4600ms 直接调用 `appQuit()`（托盘菜单同一函数），保留 `PET_SETTINGS_BOUNDS true true`、`PET_STILL_ALIVE`、`PET_FEED`/`PET_PAGE_FED`、`PET_MAIN_DONE`。`/tmp/web0_e2e/run2.sh /Users/z/git/ui/web0/app/pet 60 -- --selftest` 本次 exit=0，无 Uncaught/TypeError，无残留进程；唯一未达成的标记是 `PET_WORKER_OK`。保活 ABI 入口仍按交接报告第八节待拍板。
 
 ## 一、闭环目标
 

@@ -9,5 +9,5 @@
 | 1303 | [窗口插件：web0:window 与形态预设](../../done/13_window_tray_host/1303_plugin_window.md) | 0308, 0309, 1302, 1603 |
 | 1304 | [跨平台窗口形态与程序化移动](../../done/13_window_tray_host/1304_frameless_drag_platform.md) | 0801, 0901, 1301 |
 | 1305 | [托盘演示插件：web0:tray](../../done/13_window_tray_host/1305_plugin_tray_demo.md) | 0309, 1302 |
-| 1306 | [端到端演示：电子宠物与多窗口](../../ing/13_window_tray_host/1306_demo_pet.md) | 1303, 1304, 1305, 1604 |
+| 1306 | [端到端演示：电子宠物与多窗口](../../done/13_window_tray_host/1306_demo_pet.md) | 1303, 1304, 1305, 1604 |
 | 1307 | [窗口、托盘与宿主服务的审查修订](../../done/13_window_tray_host/1307_window_tray_review.md) | 1303, 1304, 1305, 0209, 0311 |
