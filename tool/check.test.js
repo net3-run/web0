@@ -117,7 +117,7 @@ test('planCheck reports id, header, section, dependency and loop errors', async 
       [
         ['0201_first'],
         ['0201_twice'],
-        ['1901_stray'],
+        ['0001_stray'],
         ['0202_unknown', '`0299`'],
         ['0203_head', '无', [], ['目标文件', '目标包', '前置依赖']],
         ['0204_tail', '无', ['## 六、多余']],
@@ -127,15 +127,23 @@ test('planCheck reports id, header, section, dependency and loop errors', async 
     ]
   ])
   const err_li = planCheck(await cardScan(join(base, 'issue')))
-  expect(codeLi(err_li)).toEqual([2, 3, 4, 2, 5, 6])
+  expect(codeLi(err_li)).toEqual([2, 2, 3, 4, 5, 6])
   expect(err_li.map(([, name]) => name)).toEqual([
+    '0001_stray.md',
     '0201_twice.md',
     '0203_head.md',
     '0204_tail.md',
-    '1901_stray.md',
     '0202_unknown.md',
     '0205 -> 0206 -> 0205'
   ])
+})
+
+test('planCheck accepts a phase above 18 and a new phase row', async () => {
+  const base = await setup('/tmp/web0-plan-', [
+    ['todo', [['1901_new_phase']]],
+    ['done', [['1902_new_phase_done']]]
+  ])
+  expect(planCheck(await cardScan(join(base, 'issue')))).toEqual([])
 })
 
 test('summaryCheck follows the tree, then reports a stale count and row', async () => {

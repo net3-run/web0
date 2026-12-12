@@ -37,7 +37,7 @@ export const ERR_CARD_ID = 2, // file name, phase or title disagrees with the id
         err_li.push([
           ERR_CARD_ID,
           name,
-          'phase of id ' + id + ' must be 01..18'
+          'phase of id ' + id + ' must be two digits 01..99'
         ])
       if (!card.title.startsWith(id + ' '))
         err_li.push([

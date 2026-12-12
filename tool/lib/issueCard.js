@@ -49,10 +49,10 @@ export const // The five sections of a card, in order, and the three header fiel
   HEAD_KEY_LI = ['目标包', '目标文件', '前置依赖'],
   // A card moves todo -> ing -> done -> reviewed.
   ISSUE_STATE_LI = ['todo', 'ing', 'done', 'reviewed'],
-  // The phase of a card is the first two digits of its id, 01..18.
-  PHASE_ID_LI = ['01', '18'],
+  // The phase of a card is the first two digits of its id: 01..99, not 00.
+  PHASE_RE = /^(?!00)\d{2}$/,
   phaseOf = (id) => id.slice(0, 2),
-  isPhase = (phase) => phase >= PHASE_ID_LI[0] && phase <= PHASE_ID_LI[1],
+  isPhase = (phase) => PHASE_RE.test(phase),
   // Every state is scanned so a dependency may point at a card that already
   // left `todo/`; a card sits directly in its state directory.
   cardScan = async (issue_dir = ISSUE_DIR) => {
