@@ -1,7 +1,7 @@
 # 1307 窗口、托盘与宿主服务的审查修订
 
 目标包: embed, web0_plugin_tray
-目标文件: ./crate/builtin/tray/Cargo.toml, ./crate/builtin/tray/src/lib.rs, ./crate/builtin/tray/src/mac.rs, ./crate/builtin/tray/src/model.rs, ./crate/builtin/tray/src/stub.rs, ./crate/builtin/tray/tests/tray.rs, ./embed/plugin/plugin_context.cc, ./embed/plugin/plugin_env.cc, ./embed/plugin/host_service.h, ./embed/plugin/host_service.cc, ./embed/plugin/builtin.cc, ./embed/plugin/builtin.h, ./embed/client/window.h, ./embed/client/window.cc, ./embed/client/window_mgr.h, ./embed/client/window_mgr.cc, ./embed/client/window_create.cc, ./embed/client/window_create.h, ./embed/client/host/runtime.cc, ./embed/client/host_service_ui.cc, ./embed/client/browser_client.cc, ./embed/client/security.cc, ./embed/client/browser_main_parts.cc, ./embed/client/cap.h, ./embed/client/cap.cc, ./embed/client/config.cc, ./embed/client/config.h, ./embed/platform/native_window.h, ./embed/platform/mac/window_mac.mm, ./embed/plugin/plugin_host_test.cc, ./issue/done/13_window_tray_host/1303_plugin_window.md, ./issue/done/13_window_tray_host/1302_host_service_abi.md, ./issue/ing/13_window_tray_host/1306_demo_pet.md
+目标文件: ./crate/builtin/tray/Cargo.toml, ./crate/builtin/tray/src/lib.rs, ./crate/builtin/tray/src/mac.rs, ./crate/builtin/tray/src/model.rs, ./crate/builtin/tray/src/stub.rs, ./crate/builtin/tray/tests/tray.rs, ./embed/plugin/plugin_context.cc, ./embed/plugin/plugin_env.cc, ./embed/plugin/host_service.h, ./embed/plugin/host_service.cc, ./embed/plugin/builtin.cc, ./embed/plugin/builtin.h, ./embed/client/window.h, ./embed/client/window.cc, ./embed/client/window_mgr.h, ./embed/client/window_mgr.cc, ./embed/client/window_create.cc, ./embed/client/window_create.h, ./embed/client/host/runtime.cc, ./embed/client/host_service_ui.cc, ./embed/client/browser_client.cc, ./embed/client/security.cc, ./embed/client/browser_main_parts.cc, ./embed/client/cap.h, ./embed/client/cap.cc, ./embed/client/config.cc, ./embed/client/config.h, ./embed/platform/native_window.h, ./embed/platform/mac/window_mac.mm, ./embed/plugin/plugin_host_test.cc, ./issue/done/1303_plugin_window.md, ./issue/done/1302_host_service_abi.md, ./issue/done/1306_demo_pet.md
 前置依赖: 1303, 1304, 1305, 0209, 0311
 
 ## 一、闭环目标
@@ -98,7 +98,7 @@
 
 - ./engine/src/v8/src/execution/execution.cc
 - ./engine/src/v8/src/api/api.cc
-- ./issue/done/13_window_tray_host/1302_host_service_abi.md
+- ./issue/done/1302_host_service_abi.md
 - ./issue/index.md
 
 ## 五、验收标准与执行命令

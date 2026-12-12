@@ -9,7 +9,7 @@
 - `engine/src` 相对上游 tag 只差 19 条补丁（`bun patch.js --check`）；里面的软链是 `engine/src/web0 -> ../../embed`，改 `embed/` 就是改构建输入。
 - 构建键 `161.0.8207.0-aarch64-apple-darwin-9b9d4e316b28`；客户端在 `engine/out/<构建键>/web0.app`，目前只有 macOS 目标。
 - 工作方式（用户 2026-12-12 的指令）：主代理只拆分、调度与甄别，开发和只读审查交子代理；每完成一张卡就提交并推送；性能优先，不做向下兼容，清死代码与不必要的回退，禁防御式编程。
-- 认领卡片：从 `issue/todo/<工期>/` 挑前置已归档的，移到 `issue/ing/<工期>/`，同步工期 README 的链接与 `issue/todo/README.md` 的计数。做完移 `issue/done/` 并同步计数；三个校验 0 错误才算归档：
+- 认领卡片：从 `issue/todo/` 挑前置已归档的（卡片直接放在状态目录下，文件名为 `PPMM_主题.md`），移到 `issue/ing/`，同步 `issue/todo/README.md` 的计数。做完移 `issue/done/` 并同步计数；三个校验 0 错误才算归档：
 
   ```sh
   bun tool/issuePlanCheck.js && bun tool/issueRefCheck.js && bun tool/featureMatrixCheck.js
@@ -63,10 +63,10 @@
 
 ## 2. 待办（按顺序）
 
-1. **1306 收尾**（`issue/ing/13_window_tray_host/1306_demo_pet.md`）：演示核心已完成；托盘菜单要接进 `app/pet`（1609 已通），再补两页 `BroadcastChannel`、Worker 重计算示例；保活 ABI 拍板后接托盘图标。托盘真机图标、全屏/半透明属人工验收，别在无人值守时开全屏。
+1. **1306 收尾**（`issue/done/1306_demo_pet.md`）：演示核心已完成；托盘菜单要接进 `app/pet`（1609 已通），再补两页 `BroadcastChannel`、Worker 重计算示例；保活 ABI 拍板后接托盘图标。托盘真机图标、全屏/半透明属人工验收，别在无人值守时开全屏。
 2. **待用户拍板**：托盘保活 ABI 入口（1307 第 26 条，按 1302 的版本化规则追加宿主表项，托盘在 `icon_new`/`icon_rm`/`sweep` 调用）；`app://` 安全姿态（1307 第 27 条 (a)，网页窗口主 frame 是否按离开应用来源拦下）。拍板前不动 ABI、不收紧 `security.cc`/`browser_client.cc` 的这一处。
 3. **`unresponsive` 夹具**：Chromium 只在输入事件等不到 ack 时判定，纯 `--test` 没有输入，20 秒后以 `host: FAIL:no unresponsive event` 退出 1。要验得加 0204 的合成鼠标事件，或改写夹具；否则留给人工。
-4. **其它工期卡**：P04–P12、P14/P15 的剩余需要别的平台/工具链或全量重编引擎，本机未做；接手前先看各工期 README 与卡上的前置。
+4. **其它工期卡**：P04–P12、P14/P15 的剩余需要别的平台/工具链或全量重编引擎，本机未做；接手前先看 `issue/todo/README.md` 的计划表与卡上的前置。
 
 ## 3. 已经定下的设计（不要再改）
 

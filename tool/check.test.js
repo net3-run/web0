@@ -43,8 +43,8 @@ const tmpMake = testOf(),
     ].join('\n'),
   setup = async (prefix, tree_li) => {
     const base = await tmpMake(prefix)
-    for (const [state, dir_name, card_li] of tree_li) {
-      const dir = join(base, 'issue', state, dir_name)
+    for (const [state, card_li] of tree_li) {
+      const dir = join(base, 'issue', state)
       await mkdir(dir, { recursive: true })
       for (const [name, dep_text, extra_li, key_li] of card_li)
         await writeFile(
@@ -54,41 +54,27 @@ const tmpMake = testOf(),
     }
     return base
   },
-  readmeWrite = (base, phase_row_li, card_row_li) =>
-    Promise.all([
-      writeFile(
-        join(base, 'issue', 'todo', 'README.md'),
-        [
-          '# plan',
-          '',
-          '<!-- plan:phase start -->',
-          '| 工期 | 名称 | 卡数 | 待开发 | 进行中 | 待审查 | 已归档 |',
-          '|---|---|---|---|---|---|---|',
-          ...phase_row_li,
-          '<!-- plan:phase end -->',
-          ''
-        ].join('\n')
-      ),
-      writeFile(
-        join(base, 'issue', 'todo', '02_phase', 'README.md'),
-        [
-          '# P02 demo',
-          '',
-          '| 编号 | 主题 | 前置依赖 |',
-          '|---|---|---|',
-          ...card_row_li,
-          ''
-        ].join('\n')
-      )
-    ]),
-  PHASE_ROW = '| P02 | [demo](./02_phase/README.md) | 2 | 1 | 0 | 1 | 0 |',
-  CARD_ROW_LI = [
-    '| 0201 | [first](./0201_first.md) | 无 |',
-    '| 0202 | [second](../../done/02_phase/0202_second.md) | `0201` |'
-  ],
+  // The plan table of `todo/README.md`, with its summary line on top.
+  readmeWrite = (base, phase_row_li, summary_text = '共 1 个工期、2 张卡。') =>
+    writeFile(
+      join(base, 'issue', 'todo', 'README.md'),
+      [
+        '# plan',
+        '',
+        summary_text,
+        '',
+        '<!-- plan:phase start -->',
+        '| 工期 | 名称 | 卡数 | 待开发 | 进行中 | 待审查 | 已归档 |',
+        '|---|---|---|---|---|---|---|',
+        ...phase_row_li,
+        '<!-- plan:phase end -->',
+        ''
+      ].join('\n')
+    ),
+  PHASE_ROW = '| P02 | demo | 2 | 1 | 0 | 1 | 0 |',
   VALID_TREE_LI = [
-    ['todo', '02_phase', [['0201_first']]],
-    ['done', '02_phase', [['0202_second', '`0201`']]]
+    ['todo', [['0201_first']]],
+    ['done', [['0202_second', '`0201`']]]
   ],
   // The fixture of the feature matrix and the preset table of index.md, with
   // the two features and two presets of the fixture table below.
@@ -128,11 +114,10 @@ test('planCheck reports id, header, section, dependency and loop errors', async 
   const base = await setup('/tmp/web0-plan-', [
     [
       'todo',
-      '02_phase',
       [
         ['0201_first'],
         ['0201_twice'],
-        ['0301_stray'],
+        ['1901_stray'],
         ['0202_unknown', '`0299`'],
         ['0203_head', '无', [], ['目标文件', '目标包', '前置依赖']],
         ['0204_tail', '无', ['## 六、多余']],
@@ -147,7 +132,7 @@ test('planCheck reports id, header, section, dependency and loop errors', async 
     '0201_twice.md',
     '0203_head.md',
     '0204_tail.md',
-    '0301_stray.md',
+    '1901_stray.md',
     '0202_unknown.md',
     '0205 -> 0206 -> 0205'
   ])
@@ -155,15 +140,27 @@ test('planCheck reports id, header, section, dependency and loop errors', async 
 
 test('summaryCheck follows the tree, then reports a stale count and row', async () => {
   const issue_dir = join(await setup('/tmp/web0-plan-', VALID_TREE_LI), 'issue')
-  await readmeWrite(dirname(issue_dir), [PHASE_ROW], CARD_ROW_LI)
+  await readmeWrite(dirname(issue_dir), [PHASE_ROW])
   expect(await summaryCheck(await cardScan(issue_dir), issue_dir)).toEqual([])
-  await readmeWrite(
-    dirname(issue_dir),
-    [PHASE_ROW.replace('| 1 | 0 |', '| 0 | 1 |')],
-    [CARD_ROW_LI[0], CARD_ROW_LI[1].replace('`0201`', '`0203`')]
-  )
-  const err_li = await summaryCheck(await cardScan(issue_dir), issue_dir)
-  expect(codeLi(err_li)).toEqual([7, 8])
+  await readmeWrite(dirname(issue_dir), [
+    PHASE_ROW.replace('| 1 | 0 | 1 |', '| 0 | 1 | 1 |')
+  ])
+  expect(
+    codeLi(await summaryCheck(await cardScan(issue_dir), issue_dir))
+  ).toEqual([8])
+  // A row of a phase the tree does not have.
+  await readmeWrite(dirname(issue_dir), [
+    PHASE_ROW,
+    '| P03 | ghost | 0 | 0 | 0 | 0 | 0 |'
+  ])
+  expect(
+    codeLi(await summaryCheck(await cardScan(issue_dir), issue_dir))
+  ).toEqual([8])
+  // The summary line disagrees with the tree.
+  await readmeWrite(dirname(issue_dir), [PHASE_ROW], '共 2 个工期、2 张卡。')
+  expect(
+    codeLi(await summaryCheck(await cardScan(issue_dir), issue_dir))
+  ).toEqual([8])
 })
 
 test('refScan tells a broken reference from a pending local path', async () => {
@@ -230,9 +227,9 @@ test('refScan tells a broken reference from a pending local path', async () => {
 
 test('issueRefCheck walks markdown files and strict mode fails on pending', async () => {
   const root_dir = join(await setup('/tmp/web0-ref-', []), 'repo')
-  await mkdir(join(root_dir, 'issue', 'todo', '02_phase'), { recursive: true })
+  await mkdir(join(root_dir, 'issue', 'todo'), { recursive: true })
   await writeFile(
-    join(root_dir, 'issue', 'todo', '02_phase', '0101.md'),
+    join(root_dir, 'issue', 'todo', '0101.md'),
     '`./crate/soon/lib.rs`\n`../git/gone/a.h`\n'
   )
   const pass = await issueRefCheck(['issue'], root_dir)

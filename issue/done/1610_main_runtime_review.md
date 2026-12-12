@@ -1,7 +1,7 @@
 # 1610 主脚本运行时、生命周期与消息通道审查修订
 
 目标包: embed
-目标文件: ./embed/client/host/runtime.cc, ./embed/client/host/runtime.h, ./embed/client/lifecycle.cc, ./embed/client/lifecycle.h, ./embed/client/browser_main_parts.cc, ./embed/client/browser_main_parts.h, ./embed/client/host/module_loader.cc, ./embed/plugin/host_service.h, ./embed/plugin/host_service.cc, ./embed/plugin/plugin_context.cc, ./embed/plugin/v8_util.h, ./embed/plugin/plugin_host_test.cc, ./embed/plugin/lifecycle_test.cc, ./issue/done/16_main_script_capability/1605_perf_rule.md
+目标文件: ./embed/client/host/runtime.cc, ./embed/client/host/runtime.h, ./embed/client/lifecycle.cc, ./embed/client/lifecycle.h, ./embed/client/browser_main_parts.cc, ./embed/client/browser_main_parts.h, ./embed/client/host/module_loader.cc, ./embed/plugin/host_service.h, ./embed/plugin/host_service.cc, ./embed/plugin/plugin_context.cc, ./embed/plugin/v8_util.h, ./embed/plugin/plugin_host_test.cc, ./embed/plugin/lifecycle_test.cc, ./issue/done/1605_perf_rule.md
 前置依赖: 1303, 1604, 1605, 0209
 
 ## 一、闭环目标
@@ -79,11 +79,11 @@
 
 - ./embed/include/web0_plugin.h
 - ./embed/plugin/plugin_host_test.cc
-- ./issue/done/16_main_script_capability/1601_host_runtime.md
-- ./issue/done/16_main_script_capability/1604_startup_lifecycle.md
-- ./issue/done/16_main_script_capability/1605_perf_rule.md
-- ./issue/todo/02_embed_core_mac/0209_client_core_review.md
-- ./issue/todo/13_window_tray_host/1307_window_tray_review.md
+- ./issue/done/1601_host_runtime.md
+- ./issue/done/1604_startup_lifecycle.md
+- ./issue/done/1605_perf_rule.md
+- ./issue/done/0209_client_core_review.md
+- ./issue/done/1307_window_tray_review.md
 
 ## 五、验收标准与执行命令
 

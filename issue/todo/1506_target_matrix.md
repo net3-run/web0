@@ -33,7 +33,7 @@
 
 - ./skill/test.md
 - ./skill/bench.md
-- ./issue/todo/14_app_scaffold_cli/1406_cross_docker_zigbuild.md
+- ./issue/todo/1406_cross_docker_zigbuild.md
 - ./app/sysinfo/test/main.nt
 - ./script/targetRun.js
 

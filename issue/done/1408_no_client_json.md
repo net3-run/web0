@@ -26,9 +26,9 @@
 
 - `./crate/tool/cfg/src/manifest.rs`
 - `./crate/tool/cfg/tests/manifest.rs`
-- `./issue/todo/14_app_scaffold_cli/1401_engine_lib_entry.md`
-- `./issue/todo/14_app_scaffold_cli/1405_web0_pack.md`
-- `./issue/todo/14_app_scaffold_cli/1407_web0_cli.md`
+- `./issue/todo/1401_engine_lib_entry.md`
+- `./issue/todo/1405_web0_pack.md`
+- `./issue/todo/1407_web0_cli.md`
 
 ## 五、验收标准与执行命令
 

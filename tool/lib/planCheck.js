@@ -1,29 +1,29 @@
-import { existsSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { join } from 'node:path'
 import read from '@1-/read'
-import { README, idLi, mdMarkRowLi, mdRowLi, sameLi } from '../../lib/md.js'
+import { README, mdMarkRowLi } from '../../lib/md.js'
 import {
   HEAD_KEY_LI,
   ISSUE_STATE_LI,
   SECTION_LI,
+  isPhase,
   phaseLi,
-  phaseReadme
+  phaseOf
 } from './issueCard.js'
 
 // The issue tree as a plan: every card in shape, every dependency known and
-// free of cycles, and the README tables following the tree.
+// free of cycles, and the plan table of `todo/README.md` following the tree.
 
 const PHASE_MARK_LI = ['<!-- plan:phase start -->', '<!-- plan:phase end -->'],
   PHASE_HEAD = '| 工期 | 名称 |',
-  CARD_HEAD = '| 编号 | 主题 | 前置依赖 |'
+  // The summary line above the table: `共 N 个工期、M 张卡。`
+  SUMMARY_RE = /共 (\d+) 个工期、(\d+) 张卡/
 
 export const ERR_CARD_ID = 2, // file name, phase or title disagrees with the id
   ERR_CARD_HEAD = 3, // header is not the three fields in order
   ERR_CARD_SECTION = 4, // the five sections are missing or out of order
   ERR_DEP_UNKNOWN = 5, // dependency points at no card
   ERR_DEP_LOOP = 6, // dependency cycle
-  ERR_README_ROW = 7, // a phase README table row disagrees with its card
-  ERR_README_COUNT = 8, // the phase summary counts disagree with the tree
+  ERR_README_COUNT = 8, // the plan table counts disagree with the tree
   planCheck = (card_li) => {
     const err_li = [],
       by_id = new Map()
@@ -33,8 +33,12 @@ export const ERR_CARD_ID = 2, // file name, phase or title disagrees with the id
         err_li.push([ERR_CARD_ID, name, 'file name must be PPMM_topic.md'])
         continue
       }
-      if (card.dir_name.slice(0, 2) !== id.slice(0, 2))
-        err_li.push([ERR_CARD_ID, name, 'id ' + id + ' is not in its phase'])
+      if (!isPhase(phaseOf(id)))
+        err_li.push([
+          ERR_CARD_ID,
+          name,
+          'phase of id ' + id + ' must be 01..18'
+        ])
       if (!card.title.startsWith(id + ' '))
         err_li.push([
           ERR_CARD_ID,
@@ -89,64 +93,33 @@ export const ERR_CARD_ID = 2, // file name, phase or title disagrees with the id
     for (const loop of loop_set) err_li.push([ERR_DEP_LOOP, loop])
     return err_li
   },
-  // The phase README of each phase lists its cards, and the README of `todo/`
-  // counts them per state; both must follow the tree as cards move around.
+  // The plan table of `todo/README.md` counts the cards of every phase in
+  // every state, and its summary line counts phases and cards; both must
+  // follow the tree as cards move around.
   summaryCheck = async (card_li, issue_dir) => {
     const err_li = [],
-      readme_li = [join(issue_dir, 'todo', README)],
-      dir_li = await phaseLi(issue_dir)
-    for (const dir_name of dir_li) {
-      const readme = phaseReadme(issue_dir, dir_name),
-        own_li = card_li.filter((card) => card.dir_name === dir_name),
-        row_map = new Map(
-          mdRowLi(await read(readme), CARD_HEAD).map((row) => [row[0], row])
-        )
-      readme_li.push(readme)
-      for (const card of own_li) {
-        const row = row_map.get(card.id)
-        if (!row) {
-          err_li.push([ERR_README_ROW, readme, card.id + ' has no row'])
-          continue
-        }
-        if (!existsSync(resolve(dirname(readme), row[1])))
-          err_li.push([ERR_README_ROW, readme, card.id + ' link is broken'])
-        if (!sameLi(idLi(row[2]), idLi(card.dep_text)))
-          err_li.push([
-            ERR_README_ROW,
-            readme,
-            card.id + ' dependency column differs'
-          ])
-      }
-      for (const [id] of row_map)
-        if (!own_li.some((card) => card.id === id))
-          err_li.push([
-            ERR_README_ROW,
-            readme,
-            id + ' is not a card of ' + dir_name
-          ])
-    }
-    const readme = readme_li[0],
-      text = await read(readme),
-      row_li = mdMarkRowLi(text, PHASE_MARK_LI, PHASE_HEAD)
+      readme = join(issue_dir, 'todo', README),
+      text = await read(readme)
     for (const mark of PHASE_MARK_LI)
       if (!text.includes(mark))
         err_li.push([ERR_README_COUNT, readme, 'missing ' + mark])
-    for (const dir_name of dir_li) {
-      const id = 'P' + dir_name.slice(0, 2),
+    const row_li = mdMarkRowLi(text, PHASE_MARK_LI, PHASE_HEAD),
+      phase_li = phaseLi(card_li)
+    for (const phase of phase_li) {
+      const id = 'P' + phase,
         row = row_li.find((item) => item[0] === id)
       if (!row) {
         err_li.push([ERR_README_COUNT, readme, id + ' has no row'])
         continue
       }
-      const own_li = card_li.filter((card) => card.dir_name === dir_name),
+      if (!row[1]) err_li.push([ERR_README_COUNT, readme, id + ' has no name'])
+      const own_li = card_li.filter((card) => phaseOf(card.id) === phase),
         count_li = [
           own_li.length,
           ...ISSUE_STATE_LI.map(
             (state) => own_li.filter((card) => card.state === state).length
           )
         ]
-      if (!existsSync(resolve(dirname(readme), row[1])))
-        err_li.push([ERR_README_COUNT, readme, id + ' link is broken'])
       if (row.slice(2).join() !== count_li.join())
         err_li.push([
           ERR_README_COUNT,
@@ -159,11 +132,26 @@ export const ERR_CARD_ID = 2, // file name, phase or title disagrees with the id
         ])
     }
     for (const [id] of row_li)
-      if (!dir_li.some((dir_name) => 'P' + dir_name.slice(0, 2) === id))
-        err_li.push([
-          ERR_README_COUNT,
-          readme,
-          id + ' is not a phase directory'
-        ])
+      if (!phase_li.some((phase) => 'P' + phase === id))
+        err_li.push([ERR_README_COUNT, readme, id + ' names no card phase'])
+    const hit = text.match(SUMMARY_RE)
+    if (!hit)
+      err_li.push([ERR_README_COUNT, readme, 'missing "共 N 个工期、M 张卡"'])
+    else if (
+      hit[1] !== String(phase_li.length) ||
+      hit[2] !== String(card_li.length)
+    )
+      err_li.push([
+        ERR_README_COUNT,
+        readme,
+        'summary says ' +
+          hit[1] +
+          ' phases, ' +
+          hit[2] +
+          ' cards, tree has ' +
+          phase_li.length +
+          ', ' +
+          card_li.length
+      ])
     return err_li
   }

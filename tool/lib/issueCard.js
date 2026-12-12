@@ -7,9 +7,8 @@ import { ISSUE_DIR } from '../../lib/path.js'
 
 // The format of a card: its file name, its header and its five sections.
 
-const // A card file is `PPMM_topic.md` and lives in `<state>/<PP_topic>/`.
+const // A card file is `PPMM_topic.md` and lives directly in one state directory.
   ID_RE = /^(\d{4})_/,
-  PHASE_DIR_RE = /^\d{2}_/,
   TITLE_RE = /^# (.+)$/,
   KEY_RE = /^([\u4e00-\u9fff]+):/,
   SECTION_RE = /^## (.+)$/,
@@ -50,41 +49,31 @@ export const // The five sections of a card, in order, and the three header fiel
   HEAD_KEY_LI = ['目标包', '目标文件', '前置依赖'],
   // A card moves todo -> ing -> done -> reviewed.
   ISSUE_STATE_LI = ['todo', 'ing', 'done', 'reviewed'],
+  // The phase of a card is the first two digits of its id, 01..18.
+  PHASE_ID_LI = ['01', '18'],
+  phaseOf = (id) => id.slice(0, 2),
+  isPhase = (phase) => phase >= PHASE_ID_LI[0] && phase <= PHASE_ID_LI[1],
   // Every state is scanned so a dependency may point at a card that already
-  // left `todo/`, and so the phase README tables can follow cards around.
+  // left `todo/`; a card sits directly in its state directory.
   cardScan = async (issue_dir = ISSUE_DIR) => {
     const card_li = []
     for (const state of ISSUE_STATE_LI) {
       const state_dir = join(issue_dir, state)
       if (!existsSync(state_dir)) continue
-      const entry_li = await readdir(state_dir, { withFileTypes: true })
-      for (const entry of entry_li) {
-        if (!entry.isDirectory() || !entry.name.match(PHASE_DIR_RE)) continue
-        const dir = join(state_dir, entry.name)
-        for (const name of (await readdir(dir)).sort()) {
-          if (!name.endsWith(MD_EXT) || name === README) continue
-          const path = join(dir, name)
-          card_li.push({
-            ...cardMeta(await read(path)),
-            path,
-            state,
-            dir_name: entry.name,
-            name,
-            id: idOf(name)
-          })
-        }
+      for (const name of (await readdir(state_dir)).sort()) {
+        if (!name.endsWith(MD_EXT) || name === README) continue
+        const path = join(state_dir, name)
+        card_li.push({
+          ...cardMeta(await read(path)),
+          path,
+          state,
+          name,
+          id: idOf(name)
+        })
       }
     }
     return card_li.sort((a, b) => a.id.localeCompare(b.id))
   },
-  // Phase directories are collected from `todo/`, where their READMEs live.
-  phaseLi = async (issue_dir = ISSUE_DIR) => {
-    const todo_dir = join(issue_dir, 'todo')
-    if (!existsSync(todo_dir)) return []
-    return (await readdir(todo_dir, { withFileTypes: true }))
-      .filter((entry) => entry.isDirectory() && entry.name.match(PHASE_DIR_RE))
-      .map((entry) => entry.name)
-      .sort()
-  },
-  phaseReadme = (issue_dir, dir_name) =>
-    join(issue_dir, 'todo', dir_name, README)
+  // The phases in play: one per distinct two-digit prefix of a card id.
+  phaseLi = (card_li) =>
+    [...new Set(card_li.map((card) => phaseOf(card.id)).filter(isPhase))].sort()

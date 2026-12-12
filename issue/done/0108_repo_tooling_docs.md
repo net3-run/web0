@@ -1,7 +1,7 @@
 # 0108 仓库工具、构建脚本与规划文档的审查修订
 
 目标包: 根工作区, patch, tool, script
-目标文件: ./script/lib/syncRun.js, ./script/lib/gnRun.js, ./script/lib/build.js, ./script/chromiumSync.js, ./patch.js, ./lib/arg.js, ./lib/cmd.js, ./embed/BUILD.gn, ./skill/js.md, ./script/build.test.js, ./script/gnGen.test.js, ./script/chromiumSync.test.js, ./patch/patch.test.js, ./issue/index.md, ./issue/todo/14_app_scaffold_cli/1401_engine_lib_entry.md, ./issue/todo/10_platform_android/1001_android_surface_host.md, ./issue/todo/11_platform_ios/1102_ios_uiview_metal.md, ./issue/todo/07_trim_tier_c_deep/0701_net_http_strip.md, ./issue/done/16_main_script_capability/1604_startup_lifecycle.md, ./issue/done/15_demo_offscreen_automation/1505_app_sysinfo.md, ./issue/done/13_window_tray_host/1305_plugin_tray_demo.md
+目标文件: ./script/lib/syncRun.js, ./script/lib/gnRun.js, ./script/lib/build.js, ./script/chromiumSync.js, ./patch.js, ./lib/arg.js, ./lib/cmd.js, ./embed/BUILD.gn, ./skill/js.md, ./script/build.test.js, ./script/gnGen.test.js, ./script/chromiumSync.test.js, ./patch/patch.test.js, ./issue/index.md, ./issue/todo/1401_engine_lib_entry.md, ./issue/todo/1001_android_surface_host.md, ./issue/todo/1102_ios_uiview_metal.md, ./issue/todo/0701_net_http_strip.md, ./issue/done/1604_startup_lifecycle.md, ./issue/done/1505_app_sysinfo.md, ./issue/done/1305_plugin_tray_demo.md
 前置依赖: 0102, 0103, 0105, 0201
 
 ## 一、闭环目标
