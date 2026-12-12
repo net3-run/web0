@@ -1,10 +1,10 @@
 //! The state one tray keeps, and the model of its menu.
 //!
 //! [`Core`] is shared between the thread of the context, which sets the
-//! channel of the click callback, and the UI thread, which keeps the rest:
-//! the addresses of the native objects and the rows of the menu. Everything
-//! sits behind one lock, and neither thread holds it beyond the moment of a
-//! read or a write.
+//! channel of the click callback, and the UI thread, which keeps the rows of
+//! the menu. The native objects live in the registry of the platform, which
+//! owns them. Everything sits behind one lock, and neither thread holds it
+//! beyond the moment of a read or a write.
 
 use std::sync::{
   Arc, Weak,
@@ -129,9 +129,10 @@ pub fn pixel_bytes_of(rgba: &[u8], width: u32, height: u32) -> Result<Box<[u8]>,
   Ok(rgba.into())
 }
 
-/// The state one tray keeps: the addresses of the native objects of the icon
-/// and the rows of its menu, all written on the UI thread, and the channel
-/// of the callback of `onClick`, set from the thread of the context.
+/// The state one tray keeps: the rows of its menu, written on the UI thread,
+/// and the channel of the callback of `onClick`, set from the thread of the
+/// context. The native objects of the icon live in the registry of the
+/// platform, which owns them.
 #[derive(Default)]
 pub struct Core {
   /// What the lock holds.
@@ -141,11 +142,6 @@ pub struct Core {
 /// What the lock of a tray holds.
 #[derive(Default)]
 pub struct CoreState {
-  /// The address of the native status item while the icon lives, 0 when it
-  /// does not.
-  pub item: usize,
-  /// The address of the native target of the clicks, with the icon.
-  pub target: usize,
   /// The rows of the menu, as the tags of the items name them.
   pub menu: Vec<MenuRow>,
   /// The channel the UI thread emits the ids through. The last channel goes

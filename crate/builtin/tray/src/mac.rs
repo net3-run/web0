@@ -7,15 +7,17 @@
 //! touches the state of the tray beyond one lock held for the moment of a
 //! read or a write.
 //!
-//! Ownership: the registry of this module keeps the native object of a live
-//! icon as the master reference, and keeps the tray of JS through a weak
-//! reference. The address goes into the state of the tray, so the closures
-//! of the later tasks find the object by address. The AppKit types are
-//! main-thread only, which the address carries: the reference of Rust comes
-//! back at the removal, on this thread.
+//! Ownership: the registry of this module owns the status item and the target
+//! of a live icon, and keeps the tray of JS through a weak reference. The
+//! item owns its menu; the control of the button and the items of the menu
+//! name the target weakly, so the reference of the registry is what answers
+//! the clicks. The registry is of this thread alone: no AppKit object is
+//! `Send`, and every task here runs on the main thread. The removal, on this
+//! thread, is the one place that lets the references go.
 
 use std::{
-  mem, ptr, slice,
+  cell::RefCell,
+  ptr, slice,
   sync::{Arc, Weak},
 };
 
@@ -30,7 +32,6 @@ use objc2_app_kit::{
   NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSInteger, NSSize, NSString, NSTimer};
-use parking_lot::{Mutex, MutexGuard};
 use web0_plugin::JsError;
 
 use crate::model::{BITS_PER_PIXEL, Core, MenuRow, PIXEL_BYTES, menu_id, state_of};
@@ -52,23 +53,38 @@ const BITS_PER_SAMPLE: NSInteger = 8;
 /// The samples of one pixel: red, green, blue and alpha.
 const SAMPLES_PER_PIXEL: NSInteger = 4;
 
-/// One live icon: the address of the native object, and the tray of JS it
-/// serves, held weakly so the sweep sees a page that let the tray go. The
-/// address is the master reference: the removal is the one place that lets it
-/// go.
+/// One live icon: the native objects and the tray of JS they serve. The
+/// registry owns the item and the target; the status bar and the control of
+/// the button keep references of their own, which they let go when told.
 struct UiTray {
-  /// The tray of JS, where it still lives.
+  /// The tray of JS, where it still lives: the sweep takes a lost icon out.
   core: Weak<Core>,
-  /// The address of the retained item of the status bar.
-  item: usize,
+  /// The item of the status bar, which owns its menu.
+  item: Retained<NSStatusItem>,
+  /// The target of the clicks of the button and of the items of the menu,
+  /// which both name it weakly.
+  target: Retained<TrayTarget>,
 }
 
-/// The icons of the process, on the UI thread alone.
-static ICON_LI: Mutex<Vec<UiTray>> = Mutex::new(Vec::new());
+/// The icons of the process and the timer that sweeps them, on the UI thread
+/// alone: the AppKit objects are no `Send`, and every task of the UI thread
+/// and every firing of the timer runs on the main thread.
+struct Registry {
+  /// The live icons, one per tray.
+  icon_li: Vec<UiTray>,
+  /// The one sweep timer, while any icon is up.
+  timer: Option<Retained<NSTimer>>,
+}
 
-/// The icons of the process, behind the one lock of the registry.
-fn icon_li() -> MutexGuard<'static, Vec<UiTray>> {
-  ICON_LI.lock()
+thread_local! {
+  /// The icons of the process, which the tasks of the UI thread reach.
+  static REGISTRY: RefCell<Registry> = const { RefCell::new(Registry::new()) };
+}
+
+/// Runs `f` with the registry. The borrow is held for the call, and `f` never
+/// reaches the registry again.
+fn registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
+  REGISTRY.with(|registry| f(&mut registry.borrow_mut()))
 }
 
 // The class of the target of the clicks of one tray.
@@ -118,8 +134,8 @@ impl TrayTarget {
 
 // The class of the one sweep timer of the process.
 define_class! {
-  /// The target of the sweep timer: it holds nothing, and the timer's run
-  /// loop holds it for as long as the timer runs.
+  /// The target of the sweep timer: it holds nothing, and the timer holds it
+  /// for as long as the timer runs.
   #[unsafe(super(NSObject))]
   #[name = "Web0TraySweep"]
   #[ivars = ()]
@@ -132,7 +148,7 @@ define_class! {
       // An NSTimer fires on the run loop it was scheduled on, which is the
       // main run loop: the AppKit calls of the sweep are at home here.
       debug_assert!(MainThreadMarker::new().is_some());
-      sweep_icons();
+      registry(|registry| registry.sweep());
     }
   }
 }
@@ -147,12 +163,93 @@ impl SweepTarget {
   }
 }
 
-/// The address of the one sweep timer, 0 while no icon is up.
-static SWEEP_TIMER: Mutex<usize> = Mutex::new(0);
+impl Registry {
+  /// A registry of no icons, with the sweep stopped.
+  const fn new() -> Self {
+    Self {
+      icon_li: Vec::new(),
+      timer: None,
+    }
+  }
 
-/// The sweep timer of the process.
-fn sweep_timer() -> MutexGuard<'static, usize> {
-  SWEEP_TIMER.lock()
+  /// Keeps the icon of a tray, and starts the sweep where it is the first.
+  /// The item and the target are the ones `icon_new` made, and the registry
+  /// is their one owner.
+  fn push(&mut self, core: &Arc<Core>, item: Retained<NSStatusItem>, target: Retained<TrayTarget>) {
+    self.icon_li.push(UiTray {
+      core: Arc::downgrade(core),
+      item,
+      target,
+    });
+    self.sweep_start();
+  }
+
+  /// Lets the icon at `at` go, and stops the sweep where it was the last.
+  fn remove(&mut self, at: usize) {
+    drop_icon(self.icon_li.remove(at));
+    if self.icon_li.is_empty() {
+      self.sweep_stop();
+    }
+  }
+
+  /// Runs `f` with the native objects of the tray of `core`, where the icon
+  /// lives: the item and the target. `f` runs under the borrow of the
+  /// registry and never reaches it again.
+  fn with_icon<R>(
+    &self,
+    core: &Arc<Core>,
+    f: impl FnOnce(&NSStatusItem, &TrayTarget) -> R,
+  ) -> Option<R> {
+    let icon = self.icon_li.iter().find(|icon| {
+      icon
+        .core
+        .upgrade()
+        .is_some_and(|held| Arc::ptr_eq(&held, core))
+    })?;
+    Some(f(&icon.item, &icon.target))
+  }
+
+  /// Takes the icons of the trays no tray of JS holds any more out of the
+  /// status bar, however they went.
+  fn sweep(&mut self) {
+    let mut at = 0;
+    while at < self.icon_li.len() {
+      if self.icon_li[at].core.upgrade().is_some() {
+        at += 1;
+      } else {
+        self.remove(at);
+      }
+    }
+  }
+
+  /// Starts the sweep of the icons: one timer of the process runs while any
+  /// icon is up, and the last removal stops it.
+  fn sweep_start(&mut self) {
+    if self.timer.is_some() {
+      return;
+    }
+    let target = SweepTarget::new();
+    // SAFETY: the target answers `sweep`, and the timer holds it for as long
+    // as it lives. The main run loop fires the timer on the main thread.
+    let timer = unsafe {
+      NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+        SWEEP_AFTER_SECONDS,
+        &target,
+        sel!(sweep),
+        None,
+        true,
+      )
+    };
+    self.timer = Some(timer);
+  }
+
+  /// Stops the sweep timer: no icon is up any more, and an idle client runs
+  /// no timer of its own.
+  fn sweep_stop(&mut self) {
+    if let Some(timer) = self.timer.take() {
+      timer.invalidate();
+    }
+  }
 }
 
 /// The tag the sender of an action carries: a menu item names its row, and
@@ -163,102 +260,16 @@ fn tag_of(sender: *mut AnyObject) -> NSInteger {
     .map_or(BUTTON_TAG, |item| item.tag())
 }
 
-/// Runs `f` with the icon of `core`, where it lives. The registry holds the
-/// native object, the state of the tray holds its address, and only the UI
-/// thread calls this.
-fn with_item<R>(core: &Core, f: impl FnOnce(&NSStatusItem) -> R) -> Option<R> {
-  // SAFETY: the address names a status item the registry holds for as long
-  // as the tray lives, and the UI thread reads it alone.
-  let item = unsafe { (state_of(core).item as *const NSStatusItem).as_ref() }?;
-  Some(f(item))
-}
-
-/// The target of the clicks of `core`, where it lives.
-fn with_target(core: &Core) -> Option<&TrayTarget> {
-  // SAFETY: the address names a target the registry holds for as long as the
-  // tray lives, and the UI thread reads it alone.
-  unsafe { (state_of(core).target as *const TrayTarget).as_ref() }
-}
-
-/// Lets the master reference of one icon go, and clears the addresses the
-/// state of its tray names. The item leaves the status bar before its last
-/// reference goes.
-fn drop_icon(icon_li: &mut Vec<UiTray>, at: usize) {
-  let icon = icon_li.remove(at);
-  // The state of the tray names the native objects: it goes with them, and
-  // nothing reads an address the registry let go.
+/// Takes one icon out of the status bar and drops the references of the
+/// registry to it. The item leaves the status bar before its last reference
+/// goes, and the menu, which the item owns, goes with it.
+fn drop_icon(icon: UiTray) {
+  // Only a live tray has rows to clear: the state of a tray that went with no
+  // `rm` went with the tray of JS.
   if let Some(core) = icon.core.upgrade() {
-    let mut state = state_of(&core);
-    state.item = 0;
-    state.target = 0;
-    state.menu.clear();
+    state_of(&core).menu.clear();
   }
-  if icon.item == 0 {
-    return;
-  }
-  // SAFETY: the address is the reference `icon_new` made, and the removal is
-  // the one place that lets it go.
-  let item = unsafe { Retained::from_raw(icon.item as *mut NSStatusItem) };
-  if let Some(item) = item {
-    NSStatusBar::systemStatusBar().removeStatusItem(&item);
-  }
-}
-
-/// The sweep of the icons: the trays no tray of JS holds any more leave the
-/// status bar here, on the UI thread, however they went.
-fn sweep_icons() {
-  let mut icon_li = icon_li();
-  let mut at = 0;
-  while at < icon_li.len() {
-    if icon_li[at].core.upgrade().is_some() {
-      at += 1;
-    } else {
-      drop_icon(&mut icon_li, at);
-    }
-  }
-  let empty = icon_li.is_empty();
-  drop(icon_li);
-  if empty {
-    sweep_stop();
-  }
-}
-
-/// Starts the sweep of the icons: one timer of the process runs while any
-/// icon is up, and the last removal stops it.
-fn sweep_start() {
-  let mut timer = sweep_timer();
-  if *timer != 0 {
-    return;
-  }
-  let target = SweepTarget::new();
-  // SAFETY: the target answers `sweep`, and the run loop of the main thread
-  // keeps the timer until it is invalidated.
-  let scheduled = unsafe {
-    NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-      SWEEP_AFTER_SECONDS,
-      &target,
-      sel!(sweep),
-      None,
-      true,
-    )
-  };
-  *timer = Retained::as_ptr(&scheduled) as usize;
-}
-
-/// Stops the sweep timer: no icon is up any more, and an idle client runs no
-/// timer of its own.
-fn sweep_stop() {
-  let mut timer = sweep_timer();
-  let address = mem::take(&mut *timer);
-  if address == 0 {
-    return;
-  }
-  // SAFETY: the address is the reference `sweep_start` made, and the run
-  // loop of the main thread held one too, which `invalidate` lets go.
-  let scheduled = unsafe { Retained::from_raw(address as *mut NSTimer) };
-  if let Some(scheduled) = scheduled {
-    scheduled.invalidate();
-  }
+  NSStatusBar::systemStatusBar().removeStatusItem(&icon.item);
 }
 
 /// Makes the icon of a tray: an item of the status bar that sizes itself
@@ -290,21 +301,10 @@ pub(crate) fn icon_new(core: Arc<Core>, title: Option<String>) -> Result<(), JsE
   if let Some(title) = &title {
     button.setTitle(&NSString::from_str(title));
   }
-  {
-    let mut state = state_of(&core);
-    state.item = Retained::as_ptr(&item) as usize;
-    state.target = Retained::as_ptr(&target) as usize;
-  }
-  let mut icon_li = icon_li();
-  let first = icon_li.is_empty();
-  icon_li.push(UiTray {
-    core: Arc::downgrade(&core),
-    item: Retained::as_ptr(&item) as usize,
-  });
-  drop(icon_li);
-  if first {
-    sweep_start();
-  }
+  // The control of the button and the items of the menu name the target
+  // weakly: the reference the registry takes is what keeps the clicks
+  // answered.
+  registry(|registry| registry.push(&core, item, target));
   Ok(())
 }
 
@@ -312,20 +312,22 @@ pub(crate) fn icon_new(core: Arc<Core>, title: Option<String>) -> Result<(), JsE
 /// first. The bytes of the page came in a box of their own; the bitmap of
 /// the system makes the second copy, and keeps it.
 pub(crate) fn icon_image_set(core: &Arc<Core>, rgba: Box<[u8]>, width: u32, height: u32) {
-  let _ = with_item(core, |item| {
-    let Some(mtm) = MainThreadMarker::new() else {
-      return;
-    };
-    let Some(button) = item.button(mtm) else {
-      return;
-    };
-    let Some(rep) = bitmap_of(&rgba, width, height) else {
-      return;
-    };
-    let image = NSImage::new();
-    image.setSize(NSSize::new(f64::from(width), f64::from(height)));
-    image.addRepresentation(&rep);
-    button.setImage(Some(&image));
+  let _ = registry(|registry| {
+    registry.with_icon(core, |item, _target| {
+      let Some(mtm) = MainThreadMarker::new() else {
+        return;
+      };
+      let Some(button) = item.button(mtm) else {
+        return;
+      };
+      let Some(rep) = bitmap_of(&rgba, width, height) else {
+        return;
+      };
+      let image = NSImage::new();
+      image.setSize(NSSize::new(f64::from(width), f64::from(height)));
+      image.addRepresentation(&rep);
+      button.setImage(Some(&image));
+    })
   });
 }
 
@@ -373,13 +375,12 @@ fn bitmap_of(rgba: &[u8], width: u32, height: u32) -> Option<Retained<NSBitmapIm
 /// the tray. An empty list hangs an empty menu, which the click of the
 /// button cannot open.
 pub(crate) fn icon_menu_set(core: &Arc<Core>, row_li: Vec<MenuRow>) {
-  let target = with_target(core);
-  let _ = with_item(core, |item| {
-    let Some(mtm) = MainThreadMarker::new() else {
-      return;
-    };
-    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(MENU_TITLE));
-    if let Some(target) = target {
+  let _ = registry(|registry| {
+    registry.with_icon(core, move |item, target| {
+      let Some(mtm) = MainThreadMarker::new() else {
+        return;
+      };
+      let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(MENU_TITLE));
       for (at, row) in row_li.iter().enumerate() {
         if row.separator {
           let line = NSMenuItem::separatorItem(mtm);
@@ -408,32 +409,28 @@ pub(crate) fn icon_menu_set(core: &Arc<Core>, row_li: Vec<MenuRow>) {
         entry.setEnabled(row.enabled);
         menu.addItem(&entry);
       }
-    }
-    item.setMenu(Some(&menu));
-    // The rows are the ones the tags of the items name: `fire` reads them
-    // back on the click of an item.
-    state_of(core).menu = row_li;
+      item.setMenu(Some(&menu));
+      // The rows are the ones the tags of the items name: `fire` reads them
+      // back on the click of an item.
+      state_of(core).menu = row_li;
+    })
   });
 }
 
-/// Removes the icon of a tray from the status bar at once, and forgets the
-/// addresses of its native objects. The tray of JS is gone before this task
-/// posted, so nothing but the registry still holds it.
+/// Removes the icon of a tray from the status bar at once, and drops the
+/// references of the registry to its native objects. The tray of JS is gone
+/// before this task posted, so nothing but the registry still holds it.
 pub(crate) fn icon_rm(core: &Arc<Core>) {
-  let mut icon_li = icon_li();
-  let Some(at) = icon_li.iter().position(|icon| {
-    icon
-      .core
-      .upgrade()
-      .is_some_and(|held| Arc::ptr_eq(&held, core))
-  }) else {
-    // The sweep got there first.
-    return;
-  };
-  drop_icon(&mut icon_li, at);
-  let empty = icon_li.is_empty();
-  drop(icon_li);
-  if empty {
-    sweep_stop();
-  }
+  registry(|registry| {
+    let Some(at) = registry.icon_li.iter().position(|icon| {
+      icon
+        .core
+        .upgrade()
+        .is_some_and(|held| Arc::ptr_eq(&held, core))
+    }) else {
+      // The sweep got there first.
+      return;
+    };
+    registry.remove(at);
+  });
 }
