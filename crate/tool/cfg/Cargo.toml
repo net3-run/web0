@@ -1,0 +1,27 @@
+[package]
+name = "web0_cfg"
+homepage = "https://atomgit.com/net3/web0/blob/main/crate/tool/cfg/README.md"
+description = "App manifest, build targets and build keys of web0, the model behind the scaffolding CLI"
+keywords = ["webview", "chromium", "manifest", "build", "nestedtext"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+phf = { version = "0.14.0", features = ["macros"] }
+serde = { version = "1.0.229", default-features = false, features = [
+  "derive",
+  "std"
+] }
+serde_nt = "0.2.2"
+sha2 = { version = "0.11.3", default-features = false }
+strum = { version = "0.28.0", features = ["derive"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+sonic-rs = "0.5.12"
+
+# The vector test reads the repository, not the package.
+[package.metadata.notice]
+vector_test = "tests/vector.rs reads ../../script/build_key_vector.json at compile time"

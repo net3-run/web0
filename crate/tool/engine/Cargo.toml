@@ -1,0 +1,18 @@
+[package]
+name = "web0_engine"
+description = "Engine cache, mirror download, source rebuild and package of web0, the scaffolding's engine supply"
+keywords = ["webview", "chromium", "engine", "cache", "mirror"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_nt = "0.2.2"
+sha2 = { version = "0.11.3", default-features = false }
+tar = "0.4.46"
+thiserror = "2.0.21"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+web0_cfg = { version = "0.1.0", path = "../cfg" }
+zstd = { version = "0.14.5", default-features = false }

@@ -1,0 +1,25 @@
+# The first test of the page: it comes up, the title is not empty, and the
+# picture stays for a person to look at.
+#
+#   web0-cdp run test/main.nt --chrome --out out
+#
+# The page is under ui/, the output under out/.
+open: index.html
+size: 1280x800
+dpr: 2
+# The share of the pixels that may differ from the golden, in percent.
+threshold: 0.5
+step_li:
+  - wait: body
+  - shot: page.png
+  - eval: document.title.length > 0
+    expect: true
+
+# A golden is a screenshot compared pixel by pixel: shoot once, copy the PNG
+# into test/golden/, and name it beside the shot. A run that differs marks the
+# pixels in out/page.diff.png.
+#  - shot: page.png
+#    golden: golden/page.png
+#
+# The other steps walk the page: `wait_ms: 300` waits, `click: "#button"`
+# clicks, and `type: "#input"` with `text: hello` types.

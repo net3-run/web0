@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>web0 pet settings</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #1e1e1e;
+        color: #eee;
+        -webkit-user-select: none;
+        user-select: none;
+        font:
+          13px system-ui,
+          sans-serif;
+      }
+
+      #panel {
+        box-sizing: border-box;
+        height: 100%;
+        padding: 16px;
+      }
+
+      #panel strong {
+        font-size: 15px;
+      }
+
+      #panel p {
+        margin: 8px 0 0;
+        line-height: 1.45;
+        color: #bbb;
+      }
+
+      #close {
+        margin-top: 12px;
+        border: 0;
+        border-radius: 8px;
+        padding: 5px 12px;
+        color: #111;
+        background: #ffd166;
+        font:
+          12px system-ui,
+          sans-serif;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="panel">
+      <strong>web0 pet 设置</strong>
+      <p>关闭它不结束进程，宠物还留在桌面上。</p>
+      <p id="status">等待宠物心跳…</p>
+      <p>拖动宠物移动窗口；「穿透」后透明区域交给桌面，移回宠物自动互动。</p>
+      <button id="close">关闭</button>
+    </div>
+    <script type="module" src="settings.js"></script>
+  </body>
+</html>

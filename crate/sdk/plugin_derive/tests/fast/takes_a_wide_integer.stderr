@@ -1,0 +1,5 @@
+error: the function takes no fast entry: a 64 bit integer has no fast entry: V8 cuts the value to its width, where the slow path keeps the BigInt and its range
+ --> tests/fast/takes_a_wide_integer.rs:4:4
+  |
+4 | fn wide(v: i64) -> i64 {
+  |    ^^^^

@@ -1,0 +1,651 @@
+# The embedding layer of web0 in the build graph of Chromium. The
+# link engine/src/web0, made by script/chromiumSync.js, puts this
+# directory at //web0, and `root_extra_deps` in args.gn adds the
+# client target at the bottom to the root target of the build.
+
+import("//build/buildflag_header.gni")
+import("//build/config/mac/rules.gni")
+import("//build/rust/rust_static_library.gni")
+import("//device/vr/buildflags/buildflags.gni")
+import("//testing/test.gni")
+import("//third_party/icu/config.gni")
+import("//tools/grit/repack.gni")
+import("//tools/v8_context_snapshot/v8_context_snapshot.gni")
+import("web0.gni")
+import("web0_flag.gni")
+
+# BUILDFLAG(WEB0_<FEATURE>) for the C++ of the layer and for the patched
+# files of upstream, one per build argument of web0.gni.
+buildflag_header("web0_buildflags") {
+  header = "web0_buildflags.h"
+  flags = web0_flag_li
+}
+
+# The policy engine, in Rust (0206): which page may use a permission or
+# import a module. The same sources are a crate of the cargo workspace, where
+# the tests of the engine run. The crate name is made up by GN: a target
+# outside third_party names none of its own.
+rust_static_library("policy") {
+  crate_root = "rust/policy/src/lib.rs"
+  sources = [
+    "rust/policy/src/error.rs",
+    "rust/policy/src/ffi.rs",
+    "rust/policy/src/lib.rs",
+    "rust/policy/src/origin.rs",
+  ]
+  edition = "2024"
+
+  # The C interface of the engine takes the pointers of the caller.
+  allow_unsafe = true
+  visibility = [
+    ":web0_client",
+    # The client unit test builds the config, which compiles a policy.
+    ":web0_client_test",
+    # The host test runs the config and the policy of the client (1609).
+    ":web0_host_test",
+  ]
+}
+
+# The capability vocabulary, in Rust (1602): the closed set of names a
+# caller or a window may hold, and the check that a grant is a subset of the
+# caller's own. The same sources are a crate of the cargo workspace, where
+# the tests of the engine run.
+rust_static_library("cap") {
+  crate_root = "rust/cap/src/lib.rs"
+  sources = [
+    "rust/cap/src/error.rs",
+    "rust/cap/src/ffi.rs",
+    "rust/cap/src/lib.rs",
+  ]
+  edition = "2024"
+
+  # The C interface of the vocabulary takes the pointers of the caller.
+  allow_unsafe = true
+  visibility = [
+    ":web0_client",
+    # The host test checks the bits the builtin table names against the
+    # vocabulary itself (1603).
+    ":web0_plugin_host_test",
+    # The V8 host test links the table of `cap.h`, whose names the Rust
+    # vocabulary resolves.
+    ":web0_plugin_v8_test",
+    # The host test binds a plugin of the capability vocabulary (1609).
+    ":web0_host_test",
+  ]
+}
+
+# The site engine, in Rust (0205): which file of the application directory a
+# path names, whether the file system keeps it inside, and the type of a file
+# by its extension. The same sources are a crate of the cargo workspace, where
+# the tests of the engine run.
+rust_static_library("site") {
+  crate_root = "rust/site/src/lib.rs"
+  sources = [
+    "rust/site/src/error.rs",
+    "rust/site/src/ffi.rs",
+    "rust/site/src/lib.rs",
+    "rust/site/src/mime.rs",
+  ]
+  edition = "2024"
+
+  # The C interface of the engine takes the pointers of the caller.
+  allow_unsafe = true
+  visibility = [
+    ":web0_client",
+    # The client unit test builds the config, which opens a site.
+    ":web0_client_test",
+    # The host test runs the startup script of a site (1609).
+    ":web0_host_test",
+  ]
+}
+
+# The plugin of the tests (0302): a loadable library that registers two
+# functions through the host table.
+loadable_module("web0_plugin_example") {
+  sources = [ "plugin/example/plugin.c" ]
+  output_name = "web0_example"
+  deps = []
+}
+
+# A library that names itself after a module of the client: the host refuses
+# it and keeps the builtin (1603).
+loadable_module("web0_plugin_reserved") {
+  sources = [ "plugin/example/reserved.c" ]
+  output_name = "web0_reserved"
+  deps = []
+}
+
+if (is_mac) {
+  # The client without a browser (0209): the command line it reads. The
+  # window and the policy of the config are types of the client, and the site
+  # and the policy engine are the real answers, so the test links both.
+  test("web0_client_test") {
+    sources = [
+      "client/config.cc",
+      "client/config_test.cc",
+      "client/policy.cc",
+      "client/site.cc",
+    ]
+    # The headers of the client name the options of a window and the
+    # vocabulary of the permissions, whose definitions the test does not
+    # link: what it includes stands for types only.
+    check_includes = false
+    deps = [
+      ":policy",
+      ":site",
+      "//base",
+      "//base/test:run_all_unittests",
+      "//testing/gtest",
+      "//third_party/blink/public/common",
+      "//ui/gfx:native_ui_types",
+      "//ui/gfx/geometry:geometry",
+      "//url",
+    ]
+  }
+
+  test("web0_plugin_host_test") {
+    sources = [
+      # The decisions of the lifecycle are plain: the service test covers
+      # them without //content (1604).
+      "client/lifecycle.cc",
+      "client/window_write.h",
+      "plugin/handle_test.cc",
+      "plugin/lifecycle_test.cc",
+      "plugin/plugin_host_test.cc",
+    ]
+    # The headers the test includes are headers of the client's own test
+    # fixture: the deps of what they include are public to it.
+    public_deps = [
+      "//base",
+      # The write of a window is coalesced by a header the test of the
+      # service exercises without //content.
+      "//ui/gfx/geometry:geometry",
+    ]
+    # `plugin_host_test.cc` takes only the `RetainFrame` of
+    # `plugin_context.h`, a type of the header, whose implementation belongs
+    # to `:plugin_context`; the client and the V8 bench (0310) each link the
+    # answers of it, and this test links neither, so the include check is off
+    # for that one header.
+    check_includes = false
+    deps = [
+      ":cap",
+      ":plugin_host",
+      ":web0_plugin_example",
+      ":web0_plugin_reserved",
+      "//base/test:run_all_unittests",
+      "//base/test:test_support",
+      "//testing/gtest",
+      # The table of the handles holds the globals of V8, and the test of it
+      # reads its header.
+      "//v8",
+    ]
+  }
+
+  # The V8 host test bench (0310): the plugin SDK on a real isolate. It loads
+  # `plugin/demo/libweb0_demo.dylib`, which `script/pluginBuild.js` makes
+  # before ninja runs (0310 二.7), and it links test_policy.cc in the place of
+  # the policy and the config of the client (0310 二.1). The includes of the
+  # client headers stand for answers this target links in itself, which `gn
+  # check` cannot see: the check of includes is off, as on `:plugin_context`.
+  test("web0_plugin_v8_test") {
+    sources = [
+      "plugin/test_policy.cc",
+      "plugin/test_policy.h",
+      "plugin/v8_test.cc",
+    ]
+    check_includes = false
+    deps = [
+      ":cap",
+      ":plugin_context",
+      ":plugin_host",
+      "//base",
+      "//base/test:run_all_unittests",
+      "//base/test:test_support",
+      "//testing/gtest",
+      # The headers of the config name the options of a window, which name
+      # the geometry and the types of the native UI.
+      "//ui/gfx:native_ui_types",
+      "//ui/gfx/geometry:geometry",
+      "//url",
+      "//v8",
+    ]
+  }
+
+  # The plugin modules of the startup script (1609): the real runtime, config
+  # and site of the host, the plugin context that binds a plugin function to
+  # the context of the script, and the whitelist `loadPlugin` keeps. The
+  # policy of a page is the one of the test: the startup script imports its
+  # plugins through `loadPlugin` alone, and never through a rule of `allow`.
+  test("web0_host_test") {
+    sources = [
+      "client/config.cc",
+      "client/host/module_loader.cc",
+      "client/host/runtime.cc",
+      "client/host/runtime_test.cc",
+      "client/lifecycle.cc",
+      "client/policy.cc",
+      "client/site.cc",
+    ]
+    # The snapshot V8 starts from is the file beside the binary, as in the
+    # client: the test loads it the way the process does.
+    configs += [ "//v8:external_startup_data" ]
+    # The headers of the client name the answers this target links in itself,
+    # which `gn check` cannot see: the check of includes is off, as on the
+    # targets above.
+    check_includes = false
+    deps = [
+      ":cap",
+      ":plugin_context",
+      ":plugin_host",
+      ":policy",
+      ":site",
+      ":web0_plugin_example",
+      "//base",
+      "//base/test:run_all_unittests",
+      "//base/test:test_support",
+      "//gin",
+      "//testing/gtest",
+      "//third_party/blink/public/common",
+      "//ui/gfx:native_ui_types",
+      "//ui/gfx/geometry:geometry",
+      "//url",
+      "//v8",
+    ]
+  }
+}
+
+# The plugin registry and the table the host hands a plugin (0302, 0303, 0304):
+# the loader test links these without the rest of the client, where Blink comes
+# in.
+source_set("plugin_host") {
+  sources = [
+    "plugin/async_task.cc",
+    "plugin/async_task.h",
+    "plugin/buffer.cc",
+    "plugin/buffer.h",
+    "plugin/builtin.cc",
+    "plugin/builtin.h",
+    "plugin/callback.cc",
+    "plugin/callback.h",
+    "plugin/cap.h",
+    "plugin/event_kind.h",
+    "plugin/fast_call.cc",
+    "plugin/fast_call.h",
+    "plugin/handle.cc",
+    "plugin/handle.h",
+    "plugin/host_service.cc",
+    "plugin/host_service.h",
+    "plugin/plugin_env.cc",
+    "plugin/plugin_env.h",
+    "plugin/plugin_host.cc",
+    "plugin/plugin_host.h",
+    "plugin/status.h",
+    "plugin/v8_util.h",
+    "plugin/window_op.h",
+    "plugin/window_shape.h",
+  ]
+  public_deps = [ "//base" ]
+  deps = [
+    "//url",
+    "//v8",
+  ]
+}
+
+# The plugin side of a JS context (0302-0308): one compilation, which the
+# client and the V8 host test (0310) both link. Its implementation calls the
+# policy and the config of the client (`web0/plugin/cap.h`, `config.h`,
+# `policy.h`, `security.h`): the client links the real answers, and
+# web0_plugin_v8_test links test_policy.cc instead (0310 二.1). The headers
+# of the answers belong to `:web0_client`, which depends on this target in
+# the other direction, so the check of includes is off for this target as a
+# whole.
+source_set("plugin_context") {
+  sources = [
+    "plugin/plugin_context.cc",
+    "plugin/plugin_context.h",
+    "plugin/window_options.cc",
+    "plugin/window_options.h",
+  ]
+  check_includes = false
+  public_deps = [
+    ":plugin_host",
+    "//base",
+    "//url",
+    "//v8",
+  ]
+}
+
+# The engine behind the layer: what the C++ of the layer includes and links.
+# No //chrome/ target is in its dependency closure; the public headers of
+# //content are the way in. The closure is not small: //content/browser and
+# the components and services it pulls in come along (232 targets of
+# //content/browser in the default build), UMA and UKM through the public
+# headers of Blink and media/mojo/services, sync, signin and google_apis
+# through content/browser, policy through the enterprise platform auth of the
+# network service, language detection through Blink platform. None of them has
+# a build argument, their removal is the work of 0610, 0611 and 0606.
+# `gn check` checks includes rather than the closure, so the closure stays a
+# command on the card: `gn desc <out> //web0:web0_core deps --all` filtered by
+# `^//chrome/` is empty.
+source_set("web0_core") {
+  public_deps = [
+    "//content/public/app",
+    "//content/public/browser",
+    "//content/public/child",
+    "//content/public/common",
+    "//content/public/gpu",
+    "//content/public/renderer",
+    "//content/public/utility",
+  ]
+
+  deps = [
+    "//base",
+    "//base:i18n",
+    "//content:content_resources",
+    "//device/bluetooth",
+    "//media",
+    "//media/mojo/services",
+    "//net",
+    "//net:net_resources",
+    "//services/network:network_service",
+    "//services/network/public/cpp",
+    "//skia",
+    "//third_party/blink/public:blink",
+    "//third_party/blink/public:resources",
+    "//ui/base",
+    "//ui/gfx",
+    "//ui/gl",
+    "//ui/platform_window",
+    "//url",
+    "//v8",
+  ]
+}
+
+# The C++ of the client beside its entry, see client/: the delegate of the
+# startup, the clients that answer for the browser process, the windows and
+# what they share. The window of each platform is in platform/.
+source_set("web0_client") {
+  sources = [
+    "client/app_url.h",
+    "client/browser_client.cc",
+    "client/browser_client.h",
+    "client/browser_main_parts.cc",
+    "client/browser_main_parts.h",
+    "client/clipboard.cc",
+    "client/clipboard.h",
+    "client/config.cc",
+    "client/config.h",
+    "client/content_client.cc",
+    "client/content_client.h",
+    "client/content_main_delegate.cc",
+    "client/content_main_delegate.h",
+    "client/file_dialog.cc",
+    "client/file_dialog.h",
+    "client/host/host_thread.cc",
+    "client/host/host_thread.h",
+    "client/host/module_loader.cc",
+    "client/host/module_loader.h",
+    "client/host/prewarm.cc",
+    "client/host/prewarm.h",
+    "client/host/runtime.cc",
+    "client/host/runtime.h",
+    "client/host_service_ui.cc",
+    "client/host_service_ui.h",
+    "client/lifecycle.cc",
+    "client/lifecycle.h",
+    "client/permission.cc",
+    "client/permission.h",
+    "client/policy.cc",
+    "client/policy.h",
+    "client/profile.cc",
+    "client/profile.h",
+    "client/renderer_client.cc",
+    "client/renderer_client.h",
+    "client/security.cc",
+    "client/security.h",
+    "client/site.cc",
+    "client/site.h",
+    "client/site_loader.cc",
+    "client/site_loader.h",
+    "client/window.cc",
+    "client/window.h",
+    "client/window_create.cc",
+    "client/window_create.h",
+    "client/window_kind.h",
+    "client/window_mgr.cc",
+    "client/window_write.h",
+    "client/window_mgr.h",
+    "platform/native_window.h",
+    "plugin/plugin_frame_observer.cc",
+    "plugin/plugin_frame_observer.h",
+    "plugin/plugin_loader.cc",
+    "plugin/plugin_loader.h",
+  ]
+
+  # Public: the headers of the client include the public headers of these,
+  # and `gn check` accepts that only along public deps. The plugin side is
+  # public because `plugin_context.h` includes the one, and the client's own
+  # sources include the other.
+  public_deps = [
+    ":plugin_context",
+    ":plugin_host",
+    ":web0_core",
+    "//base",
+    "//content/public/app",
+    "//content/public/browser",
+    "//content/public/common",
+    "//content/public/renderer",
+    "//gin",
+    "//third_party/blink/public/common",
+    "//v8",
+    # The definition of the file chooser, in a target of its own there: a
+    # header of the client includes it.
+    "//third_party/blink/public/mojom:android_mojo_bindings",
+    "//ui/base",
+    "//ui/gfx/geometry:geometry",
+    "//ui/gfx:native_ui_types",
+    "//ui/shell_dialogs",
+    # The lists of what a scheme may do, which the renderer client fills in.
+    "//third_party/blink/public:blink",
+    # The type of the loader factory, which a header of the client names.
+    "//mojo/public/cpp/bindings",
+    "//url",
+  ]
+
+  deps = [
+    ":cap",
+    ":policy",
+    ":site",
+    ":web0_buildflags",
+    "//base:compiler_specific",
+    "//content/browser",
+    "//components/embedder_support:user_agent",
+    # The clipboard in memory of the feature `clipboard` off.
+    "//components/headless/clipboard",
+    "//components/input",
+    "//components/keyed_service/content",
+    "//components/keyed_service/core",
+    "//content/public/common:switches",
+    # The loaders of the site, the pipes they answer with, and the responses
+    # they build.
+    "//mojo/public/cpp/system",
+    "//net",
+    "//services/network/public/cpp",
+    "//services/network/public/cpp:cpp_base",
+    "//services/network/public/mojom",
+    "//services/network/public/mojom:url_loader_base",
+    # The color a transparent page paints nothing on.
+    "//skia:skia_core_public_headers",
+    # The definitions of the media streams and of the features a page asks of
+    # a window, in targets of their own in //third_party/blink/public/mojom.
+    "//third_party/blink/public/mojom:mojom_platform",
+    # The state of a window, as the page asks for it.
+    "//ui/base/mojom:ui_base_types",
+    "//ui/display",
+  ]
+
+  if (is_mac) {
+    sources += [
+      "platform/mac/application_mac.h",
+      "platform/mac/application_mac.mm",
+      "platform/mac/menu_mac.h",
+      "platform/mac/menu_mac.mm",
+      "platform/mac/window_mac.h",
+      "platform/mac/window_mac.mm",
+    ]
+    deps += [ "//components/remote_cocoa/app_shim" ]
+  }
+}
+
+# The one pak of the client, as the one of content_shell: the data and the
+# English strings of //content and of the modules under it. The pages of a
+# feature are in the pak only while the feature is on. Left out of the list
+# of content_shell: the pages of UKM, //components/ukm/debug is not linked.
+# The name is the one ContentMainDelegate::PreSandboxStartup() looks for.
+repack("pak") {
+  sources = [
+    "$root_gen_dir/base/tracing/protos/tracing_proto_resources.pak",
+    "$root_gen_dir/content/browser/resources/media/media_internals_resources.pak",
+    "$root_gen_dir/content/content_resources.pak",
+    "$root_gen_dir/content/gpu_resources.pak",
+    "$root_gen_dir/content/histograms_resources.pak",
+    "$root_gen_dir/content/process_resources.pak",
+    "$root_gen_dir/content/quota_internals_resources.pak",
+    "$root_gen_dir/content/service_worker_resources.pak",
+    "$root_gen_dir/mojo/public/js/mojo_bindings_resources.pak",
+    "$root_gen_dir/net/net_resources.pak",
+    "$root_gen_dir/third_party/blink/public/resources/blink_resources.pak",
+    "$root_gen_dir/third_party/blink/public/resources/blink_scaled_resources_100_percent.pak",
+    "$root_gen_dir/third_party/blink/public/strings/blink_strings_en-US.pak",
+    "$root_gen_dir/third_party/blink/public/strings/permission_element_generated_strings.pak",
+    "$root_gen_dir/third_party/blink/public/strings/permission_element_strings_en-US.pak",
+    "$root_gen_dir/ui/resources/ui_lottie_resources.pak",
+    "$root_gen_dir/ui/resources/ui_resources_100_percent.pak",
+    "$root_gen_dir/ui/strings/app_locale_settings_en-US.pak",
+    "$root_gen_dir/ui/strings/auto_image_annotation_strings_en-US.pak",
+    "$root_gen_dir/ui/strings/ax_strings_en-US.pak",
+    "$root_gen_dir/ui/strings/ui_strings_en-US.pak",
+    "$root_gen_dir/ui/webui/resources/webui_resources.pak",
+  ]
+
+  deps = [
+    "//base/tracing/protos:chrome_track_event_resources",
+    "//content:content_resources",
+    "//content/browser/resources",
+    "//content/browser/resources/media:resources",
+    "//mojo/public/js:resources",
+    "//net:net_resources",
+    "//third_party/blink/public:resources",
+    "//third_party/blink/public:scaled_resources_100_percent",
+    "//third_party/blink/public/strings",
+    "//third_party/blink/public/strings:permission_element_generated_strings",
+    "//third_party/blink/public/strings:permission_element_strings",
+    "//ui/resources",
+    "//ui/strings",
+    "//ui/webui/resources",
+  ]
+
+  # The pages of the developer tools, on the platforms where upstream packs
+  # them too.
+  if (web0_devtools && !is_android && !is_fuchsia && !is_ios) {
+    sources += [
+      "$root_gen_dir/content/browser/devtools/devtools_resources.pak",
+      "$root_gen_dir/third_party/blink/public/resources/inspector_overlay_resources.pak",
+    ]
+    deps += [
+      "//content/browser/devtools:devtools_resources",
+      "//third_party/blink/public:devtools_inspector_resources",
+    ]
+  }
+
+  if (web0_webrtc) {
+    sources += [
+      "$root_gen_dir/content/browser/webrtc/resources/webrtc_internals_resources.pak",
+    ]
+    deps += [ "//content/browser/webrtc/resources" ]
+  }
+
+  # The pages of the internals, tools of a debug build of the engine.
+  if (!is_android && !is_ios) {
+    sources += [
+      "$root_gen_dir/content/browser/tracing/tracing_resources.pak",
+      "$root_gen_dir/content/traces_internals_resources.pak",
+    ]
+    deps += [ "//content/browser/tracing:resources" ]
+  }
+
+  if (enable_vr) {
+    sources += [ "$root_gen_dir/content/webxr_internals_resources.pak" ]
+  }
+
+  output = "$root_out_dir/web0.pak"
+}
+
+if (is_mac) {
+  # What the client reads at run time, in Resources/ of its bundle. //content
+  # looks for the ICU data and for the snapshot of V8 in the bundle and
+  # nowhere else (base/i18n/icu_util.cc, gin/v8_initializer.cc).
+  bundle_data("web0_resources") {
+    visibility = [ ":web0" ]
+
+    sources = [ "$root_out_dir/web0.pak" ]
+    public_deps = [ ":pak" ]
+
+    if (icu_use_data_file) {
+      sources += [ "$root_out_dir/icudtl.dat" ]
+
+      # Public: the bundle that copies the sources of this target checks
+      # that a dependency path made of public ones generates each of them.
+      public_deps += [ "//third_party/icu:icudata" ]
+    }
+
+    if (v8_use_external_startup_data) {
+      public_deps += [ "//v8" ]
+      if (use_v8_context_snapshot) {
+        sources += [ "$root_out_dir/$v8_context_snapshot_filename" ]
+        public_deps += [ "//tools/v8_context_snapshot" ]
+      }
+      if (!use_v8_context_snapshot || include_both_v8_snapshots) {
+        sources += [ "$root_out_dir/snapshot_blob.bin" ]
+        public_deps += [ "//v8:run_mksnapshot_default" ]
+      }
+    }
+
+    outputs = [ "{{bundle_resources_dir}}/{{source_file_part}}" ]
+  }
+
+  # The plugin of the tests goes where the client looks for a plugin by name
+  # (0302): plugin/example/libweb0_example.so beside the executable.
+  bundle_data("web0_plugin_example_data") {
+    sources = [ "$root_out_dir/web0_example.so" ]
+    public_deps = [ ":web0_plugin_example" ]
+    outputs =
+        [ "{{bundle_executable_dir}}/plugin/example/libweb0_example.so" ]
+  }
+
+  # The client of macOS: one bundle, one executable that holds the whole
+  # engine. There is no framework and no helper: the client runs in a
+  # single process (0202).
+  mac_app_bundle("web0") {
+    output_name = "web0"
+    sources = [ "client/main.cc" ]
+
+    deps = [
+      ":web0_client",
+      "//base",
+      "//content/public/app",
+      "//sandbox/mac:seatbelt",
+    ]
+
+    info_plist = "platform/mac/Info.plist"
+    bundle_deps = [
+      ":web0_plugin_example_data",
+      ":web0_resources",
+    ]
+  }
+} else {
+  # Linux, Windows, Android and iOS take their shape from their own cards.
+  group("web0") {
+    deps = [ ":web0_buildflags" ]
+  }
+}

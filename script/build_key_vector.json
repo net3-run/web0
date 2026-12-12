@@ -1,0 +1,83 @@
+[
+  {
+    "note": "preset-minimal shuffled in, the preset is not hashed",
+    "chromium_ver": "161.0.8207.0",
+    "target_triple": "aarch64-apple-darwin",
+    "feature_li": [
+      "storage-local",
+      "img-png",
+      "preset-minimal",
+      "img-jpeg",
+      "net-http",
+      "canvas2d"
+    ],
+    "build_key": "161.0.8207.0-aarch64-apple-darwin-1e919d12ed29"
+  },
+  {
+    "note": "the same features in another order and with a duplicate give the same key",
+    "chromium_ver": "161.0.8207.0",
+    "target_triple": "aarch64-apple-darwin",
+    "feature_li": [
+      "canvas2d",
+      "net-http",
+      "img-png",
+      "img-jpeg",
+      "storage-local",
+      "img-png",
+      "preset-minimal"
+    ],
+    "build_key": "161.0.8207.0-aarch64-apple-darwin-1e919d12ed29"
+  },
+  {
+    "note": "a preset and the host app flag macos-private-api are not hashed",
+    "chromium_ver": "161.0.8207.0",
+    "target_triple": "x86_64-unknown-linux-gnu",
+    "feature_li": ["preset-standard", "macos-private-api", "jit"],
+    "build_key": "161.0.8207.0-x86_64-unknown-linux-gnu-ec03a0a8851d"
+  },
+  {
+    "note": "no feature at all hashes an empty list",
+    "chromium_ver": "161.0.8207.0",
+    "target_triple": "x86_64-pc-windows-msvc",
+    "feature_li": [],
+    "build_key": "161.0.8207.0-x86_64-pc-windows-msvc-e3b0c44298fc"
+  },
+  {
+    "note": "webrtc with two of the members it implies",
+    "chromium_ver": "161.0.8207.0",
+    "target_triple": "aarch64-linux-android",
+    "feature_li": ["webrtc", "media-audio", "media-video"],
+    "build_key": "161.0.8207.0-aarch64-linux-android-66a69e76104e"
+  },
+  {
+    "note": "wasm on top of preset-minimal, jitless with DrumBrake",
+    "chromium_ver": "161.0.8207.0",
+    "target_triple": "aarch64-apple-ios",
+    "feature_li": [
+      "preset-minimal",
+      "wasm",
+      "img-png",
+      "storage-local",
+      "net-http",
+      "canvas2d",
+      "img-jpeg"
+    ],
+    "build_key": "161.0.8207.0-aarch64-apple-ios-091198ef58ba"
+  },
+  {
+    "note": "presets nest, every feature counts once",
+    "chromium_ver": "161.0.8207.0",
+    "target_triple": "x86_64-apple-darwin",
+    "feature_li": [
+      "preset-full",
+      "preset-standard",
+      "preset-minimal",
+      "webgl",
+      "webgpu",
+      "svg",
+      "http3-quic",
+      "net-http"
+    ],
+    "build_key": "161.0.8207.0-x86_64-apple-darwin-e762559e112d"
+  }
+]

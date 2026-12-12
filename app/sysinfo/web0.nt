@@ -1,0 +1,8 @@
+name: sysinfo
+id: org.web0.sysinfo
+version: 0.1.0
+logo: asset/logo.svg
+ui_dir: ui
+start: index.html
+plugin_li:
+  - sysinfo

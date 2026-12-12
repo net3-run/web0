@@ -1,0 +1,17 @@
+[package]
+name = "web0_plugin___NAME__"
+description = "__NAME__: a plugin of web0"
+version = "__VERSION__"
+edition = "2024"
+publish = false
+
+# A project of its own: it stays out of the workspace of the directory it is
+# copied into.
+[workspace]
+
+[lib]
+# `cdylib` is the library the host loads; `rlib` keeps the crate testable.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+web0_plugin = { path = "__SDK_PATH__" }

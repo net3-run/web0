@@ -1,0 +1,19 @@
+*.rlib
+.codegraph/
+node_modules/
+target/
+/sh
+/skill/*
+
+# engine: the Chromium tree is a checkout of the release tag named by
+# engine/chromium.ver, script/chromiumSync.js fetches it; build output, the
+# state of patch.js and what gclient writes next to .gclient: its
+# bookkeeping files, the package cache, the GCS index and the quarantine of a
+# failed sync
+/engine/src/
+/engine/out/
+/engine/patch_state.json
+/engine/.gclient_*
+/engine/.cipd/
+/engine/.gcs_entries
+/engine/_bad_scm/

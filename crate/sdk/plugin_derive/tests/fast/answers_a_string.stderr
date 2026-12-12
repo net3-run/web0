@@ -1,0 +1,5 @@
+error: the function takes no fast entry: the argument has no value of JS a fast entry can take: only the scalars of the SDK and single byte strings cross on their own
+ --> tests/fast/answers_a_string.rs:4:4
+  |
+4 | fn greet(who: String) -> String {
+  |    ^^^^^

@@ -1,0 +1,9 @@
+[package]
+name = "web0_policy"
+homepage = "https://atomgit.com/net3/web0/blob/main/embed/rust/policy/README.md"
+description = "The policy engine of web0: which page may use a permission or import a module, by origin patterns"
+keywords = ["webview", "chromium", "permission", "policy", "web0"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true

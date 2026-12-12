@@ -1,0 +1,5 @@
+error: an f32 has no conversion of the host: use f64
+ --> tests/fast/takes_a_float32.rs:3:14
+  |
+3 | fn narrow(v: f32) -> u32 {
+  |              ^^^
