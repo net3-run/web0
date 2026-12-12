@@ -3,11 +3,10 @@
 //! a silent fallback to a prebuilt engine.
 
 use std::{
-  env,
-  fs::{self, File},
-  io::{self, BufReader, BufWriter, Write},
+  env, fs, io,
   path::{Path, PathBuf},
   process::{Command, Stdio},
+  thread,
 };
 
 use web0_cfg::target::Target;
@@ -25,7 +24,6 @@ pub const BUN: &str = "bun";
 
 const BUILD: &str = "script/build.js";
 const HEADER: &str = "embed/include/web0_engine.h";
-const COPY_BUF: usize = 1 << 18;
 const TAIL_LINE: usize = 12;
 
 /// The repository root that holds `script/build.js`.
@@ -106,11 +104,12 @@ pub fn build(
     .ok_or_else(|| Error::Output(tail(&stdout)))?;
   let art_li = artifact_li(out_dir, &src, req.target, req.mode)?;
   let stage = Stage::new(root, Step::Rebuild)?;
-  let mut file_li = Vec::with_capacity(art_li.len());
+  // `fs::copy` clones on a filesystem that supports it, so a large artifact
+  // is not read through the user space at all.
   for (name, from) in &art_li {
-    let to = stage.path().join(name);
-    file_li.push(copy(from, &to, name)?);
+    fs::copy(from, stage.path().join(name)).map_err(|err| Error::io(Step::Rebuild, err))?;
   }
+  let file_li = digest_li(stage.path(), &art_li)?;
   let meta = Meta {
     version: req.ver.into(),
     target: req.target,
@@ -192,23 +191,40 @@ fn is_snapshot(name: &str) -> bool {
   name == cache::SNAPSHOT_BLOB || (name.starts_with(cache::SNAPSHOT) && name.ends_with(".bin"))
 }
 
-/// Copies an artifact and digests the bytes written.
-fn copy(from: &Path, to: &Path, name: &str) -> Result<FileMeta> {
-  let mut from = BufReader::with_capacity(
-    COPY_BUF,
-    File::open(from).map_err(|err| Error::io(Step::Rebuild, err))?,
-  );
-  let mut to = BufWriter::with_capacity(
-    COPY_BUF,
-    File::create(to).map_err(|err| Error::io(Step::Rebuild, err))?,
-  );
-  let (_, sha256) =
-    cache::copy_digest(&mut from, &mut to).map_err(|err| Error::io(Step::Rebuild, err))?;
-  to.flush().map_err(|err| Error::io(Step::Rebuild, err))?;
-  Ok(FileMeta {
-    name: name.into(),
-    sha256,
+/// Digests the artifacts copied into `stage`, one thread per chunk of the
+/// cores. The list keeps the order of `art_li`.
+fn digest_li(stage: &Path, art_li: &[(String, PathBuf)]) -> Result<Vec<FileMeta>> {
+  let n = art_li.len();
+  let chunk_n = n.div_ceil(cache::core_n().min(n));
+  let mut file_li: Vec<FileMeta> = art_li
+    .iter()
+    .map(|(name, _)| FileMeta {
+      name: name.clone(),
+      sha256: String::new(),
+    })
+    .collect();
+  thread::scope(|scope| {
+    let handle_li: Vec<_> = art_li
+      .chunks(chunk_n)
+      .zip(file_li.chunks_mut(chunk_n))
+      .map(|(art_chunk, file_chunk)| {
+        scope.spawn(move || {
+          art_chunk
+            .iter()
+            .zip(file_chunk)
+            .try_for_each(|((name, _), file)| {
+              file.sha256 = cache::digest_file(&stage.join(name))?;
+              Ok(())
+            })
+        })
+      })
+      .collect();
+    handle_li
+      .into_iter()
+      .try_for_each(|handle| handle.join().unwrap())
   })
+  .map_err(|err| Error::io(Step::Rebuild, err))?;
+  Ok(file_li)
 }
 
 fn spawn_err(err: io::Error) -> Error {

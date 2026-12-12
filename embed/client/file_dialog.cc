@@ -29,6 +29,10 @@ namespace web0 {
 
 namespace {
 
+// The files one folder upload hands the page: a larger folder is refused
+// rather than enumerated without a bound.
+constexpr size_t kMaxFolderUploadFiles = 65536;
+
 // Takes the extensions of an entry of `accept`, as Blink gives the entry: an
 // extension by its dot (`.png`), or a MIME type, whose extensions the engine
 // of the network knows. Both come in the lower case.
@@ -73,6 +77,11 @@ std::vector<blink::mojom::FileChooserFileInfoPtr> FileLiUnder(
   std::vector<blink::mojom::FileChooserFileInfoPtr> file_li;
   base::FileEnumerator it(dir, /*recursive=*/true, base::FileEnumerator::FILES);
   for (base::FilePath path = it.Next(); !path.empty(); path = it.Next()) {
+    if (file_li.size() == kMaxFolderUploadFiles) {
+      LOG(WARNING) << "web0: file chooser, " << dir.AsUTF8Unsafe()
+                   << " has more than " << kMaxFolderUploadFiles << " files";
+      return {};
+    }
     file_li.push_back(InfoOf(path));
   }
   return file_li;

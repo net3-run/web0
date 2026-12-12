@@ -9,6 +9,7 @@ import { planCheck, summaryCheck } from './lib/planCheck.js'
 import { issueRefCheck, refScan } from './lib/refCheck.js'
 import {
   ERR_GEN_STALE,
+  argReadSet,
   genCheck,
   genCheckLi,
   implyCheck,
@@ -433,6 +434,22 @@ test('implyCheck reports unknown features, preset names, duplicates and cycles',
       preset_set
     ).map(([code, what]) => what)
   ).toEqual(['jit-baseline', 'jit'])
+})
+
+test('argReadSet reads whole words from BUILD.gn and .gni only', async () => {
+  const src = join(await tmpMake('src-'), 'src')
+  await mkdir(join(src, 'build'), { recursive: true })
+  await writeFile(
+    join(src, 'build', 'args.gni'),
+    'read_arg = true\nread_arg_more = false\n'
+  )
+  await writeFile(join(src, 'BUILD.gn'), 'x = "read_arg"\n')
+  // Not a build file of the walk.
+  await writeFile(join(src, 'read_arg.gn'), 'read_arg = true\n')
+  // `read_arg_more` is another word, `read_arg.gn` another file.
+  expect(await argReadSet(src, ['read_arg', 'dead_arg'])).toEqual(
+    new Set(['read_arg'])
+  )
 })
 
 test('the real matrix, the presets and the generated files agree', async () => {
