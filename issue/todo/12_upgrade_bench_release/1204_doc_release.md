@@ -44,3 +44,14 @@
 - 前提核对：`README.mdt`、`i18n/zh/README.md`、`crate/sdk/plugin/README.mdt`、`crate/sdk/plugin/i18n/zh/README.md` 都在；根 README 已重写，`grep -i tauri` 无命中，卡里「旧描述全部清除」已由前序工作完成；`i18n-site` 在 `~/.cargo/bin`，`mdt` 在 `~/.bun/bin` 与 `node_modules/.bin`，`i18n.nt` 已配置 `./*/i18n`；`script/pluginNew.js` 在；`./issue/bench_summary.md` 要等 1202，`web0` CLI 小节要等 1407。
 - 修订：把「重写根 README、清旧描述」改成「已核对，只补基准与 CLI 两节」；补上插件 README 的三项缺口；删掉「经用户审阅确认」之外的模糊步骤，明确生成命令与幂等检查；验收全部写成可执行命令。
 - 顺序：中文稿与 clippy 现在就能做；基准摘要等 1202，CLI 小节等 1407；最后跑 `i18n-site` 与 `mdt`，避免生成物反复改。
+
+### 实现记录（2026-12-12，文档收尾）
+
+- 根中文稿 `i18n/zh/README.md` 在概述后新增「体积与性能」：macOS 基线的裸体积与压缩体积、同机 Chrome 158 的对照、`opt-size` 档，以及 1605 的运行期数字（窗口服务往返、`open` 到 `ready`、拖动事件合并）；量法与按符号归因链 `./issue/baseline_mac.md`。未用表格。
+- 仓库布局的 `crate/` 行补 `web0_engine`（1404 已归档）。
+- 未写 `web0` CLI 小节：1407 未落地；`web0_pack`、`web0_cli` 的 crate 列表同样等 1405、1407。待 1407 归档后补。
+- 插件 README 的「已知缺口」四项逐条对当前 SDK：`spawn_blocking` 无宿主侧取消、`Ref`/`RefMut`/`Buf` 不能跨 await、`PinnedBuf` 非 `Send`（跨线程零拷贝缺失）、`Env::attach`/`attached` 只在本次调用的 `Env` 上可用；无功能矛盾。补清 `Js<T>` 跨 await 只能持值、`key_cached` 只缓存 key id 两点，避免与正文的跨 await 说法读起来冲突。
+- `53cd2ac` 的旧说法复查：`cap()`、`ignoreMouse`、旧 CLI 开关（`--window-size`/`--frameless`/`--fullscreen`）、消息通道「下一轮」、Tauri 与 `client.json` 均无残留。
+- 生成：根与 `crate/sdk/plugin` 各跑两次 `bun x mdt`，第二次 `git diff` 与第一次相同（幂等）；根生成只改根 `README.md`，插件目录只改 `crate/sdk/plugin/README.md`。根目录的 `mdt` 会顺带重生成 `crate/dev/cdp/README.md`（该文档与中文源既有的不同步），已还原，不在本卡范围。
+- 校验：`bun tool/issuePlanCheck.js`、`bun tool/issueRefCheck.js`、`bun tool/featureMatrixCheck.js` 均 0 错误；按范围未跑 `./test.sh` 与 `./sh/clippy.sh`。
+- 剩余：`web0` CLI 小节（1407）、`web0_pack` 与 `web0_cli` 的 crate 列表（1405、1407）；`./issue/bench_summary.md` 尚不存在，基准摘要暂链 `./issue/baseline_mac.md`。

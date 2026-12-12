@@ -296,9 +296,9 @@ mod api {
 以下接口尚未设计，`issue/` 是设计的唯一来源：
 
 - 导出的入口返回后没有可取消的宿主侧后台任务：`spawn_blocking` 是一次性工作，结果仍须 JS 线程轮询。
-- async 导出里没有可跨 `.await` 借用的资源句柄：`Ref`/`RefMut` 与 `Buf` 过不了 `'static + Send`，`Take` 消费句柄，跨 await 的资源只能用数字 id。
+- async 导出里没有可跨 `.await` 借用的资源句柄：`Ref`/`RefMut` 与 `Buf` 过不了 `'static + Send`，`Take` 消费句柄；`Js<T>` 只能持住值，跨 await 后没有 `Env` 读它，跨 await 操作资源只能用数字 id。
 - 没有可在 `spawn_blocking` 的线程上读的零拷贝缓冲：`PinnedBuf` 非 `Send`，交给线程池的字节要先拷成 `Vec<u8>` 或 `Box<[u8]>`。
-- 没有可在 async 导出中跨 `.await` 的私有槽路径：`Env::attach` 与 `Env::attached` 只作用于本次调用的对象，key 也由本次调用驻留。
+- 没有可在 async 导出中跨 `.await` 的私有槽路径：`Env::attach` 与 `Env::attached` 都要当前调用的 `Env` 与 `Value`，`Env` 过不了 `.await`；`key_cached` 只缓存 key id，换不来一个可用的 `Env`。
 
 ## 版本
 

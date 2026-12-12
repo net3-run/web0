@@ -12,6 +12,7 @@
 
 架构与排期见 [issue/index.md](./issue/index.md)，开发按 [issue/todo](./issue/todo/README.md) 的卡片推进。
 
+- [体积与性能](#体积与性能)
 - [仓库布局](#仓库布局)
 - [开发](#开发)
 - [同步内核源码](#同步内核源码)
@@ -26,13 +27,21 @@
   - [插件](#插件)
   - [插件开发台](#插件开发台)
 
+## 体积与性能
+
+macOS 基线，Chromium 161.0.8207.0，`preset-full,jit`：`web0.app` 裸体积 163.6 MB，压缩后 55.1 MB；同机 Chrome 158 分别是 751.9 MB 与 281.0 MB。可执行文件占裸体积的 89%，裁剪的余地主要在链接进来的代码里。开 `opt-size` 后裸体积 144.6 MB，压缩后 49.6 MB。
+
+运行期在同一构建上实测：主脚本调一次窗口服务再拿到结果 0.118 ms，从 `open` 返回到 `ready` 100 ms；拖动 3 秒，页面发出 361 次 `move`，主脚本收到 353 个 `moved`，1 万次 `move` 突发只合并成 2 个事件。
+
+量法、分档与按符号的体积归因见 [issue/baseline_mac.md](./issue/baseline_mac.md)。
+
 ## 仓库布局
 
 | 目录 | 内容 |
 |---|---|
 | `embed/` | 客户端与插件宿主，挂进内核构建图：`client/`、`platform/`、`include/` 是接 `//content` 与平台的 C++ 与 ObjC，`rust/` 是判定逻辑的树内 crate：策略引擎 `web0_policy`、站点路径 `web0_site` 与能力词表 `web0_cap` |
 | `engine/` | 内核版本、同步配置与源码树 |
-| `crate/` | Rust 包，按给谁用分组：`sdk/` 是插件 SDK（`web0_plugin_sys`、`web0_plugin`、`web0_plugin_derive`），`tool/` 是应用脚手架的工具链（`web0_cfg`、`web0_icon`） |
+| `crate/` | Rust 包，按给谁用分组：`sdk/` 是插件 SDK（`web0_plugin_sys`、`web0_plugin`、`web0_plugin_derive`），`tool/` 是工具链（`web0_cfg`、`web0_icon`、`web0_engine`） |
 | `app/` | 应用，一个目录一个包：`sysinfo` 是参考应用，包旁边是清单 `web0.nt`、页面 `ui/`、图标 `asset/` |
 | `patch/` | 补丁：`patch.js` 是入口，`rule/` 里一个上游子系统一个规则文件，`lib/` 是引擎 |
 | `script/` | 源码同步与构建参数生成器 |
