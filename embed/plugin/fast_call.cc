@@ -1,15 +1,20 @@
 #include "web0/plugin/fast_call.h"
 
-#include <map>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/hash/hash.h"
 #include "base/compiler_specific.h"
 #include "base/no_destructor.h"
 #include "v8/include/v8-fast-api-calls.h"
+#include "web0/plugin/handle.h"
 #include "web0/plugin/plugin_context.h"
+#include "web0/plugin/plugin_env.h"
 #include "web0/plugin/plugin_host.h"
 #include "web0/plugin/status.h"
 #include "web0/plugin/v8_util.h"
@@ -81,6 +86,35 @@ struct FastInfo {
   v8::CFunctionInfo info;
 };
 
+// The answer of a fast signature: the tags of it in one fixed key, so the
+// lookup of the process needs no vector and no tree.
+struct FastKey {
+  web0_pl_tag_t ret = WEB0_PL_TAG_NONE;
+  uint32_t argc = 0;
+  web0_pl_tag_t arg[WEB0_PL_MAX_ARGS] = {};
+
+  bool operator==(const FastKey& other) const {
+    if (ret != other.ret || argc != other.argc) {
+      return false;
+    }
+    for (uint32_t at = 0; at < argc; ++at) {
+      if (UNSAFE_BUFFERS(arg[at]) != UNSAFE_BUFFERS(other.arg[at])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  template <typename H>
+  friend H AbslHashValue(H h, const FastKey& key) {
+    h = H::combine(std::move(h), key.ret, key.argc);
+    for (uint32_t at = 0; at < key.argc; ++at) {
+      h = H::combine(std::move(h), UNSAFE_BUFFERS(key.arg[at]));
+    }
+    return h;
+  }
+};
+
 // The informations of the process, by the tags that describe them: the
 // answer first, then the arguments, without the receiver and the options of
 // the call, which every entry carries. Two functions of one signature share
@@ -89,11 +123,111 @@ struct FastInfo {
 // functions, under the lock of the loading, and read by the templates of the
 // renderer afterwards.
 using FastInfoLi =
-    std::map<std::vector<web0_pl_tag_t>, std::unique_ptr<FastInfo>>;
+    absl::flat_hash_map<FastKey, std::unique_ptr<FastInfo>>;
 
 FastInfoLi& InfoLi() {
   static base::NoDestructor<FastInfoLi> info_li;
   return *info_li;
+}
+
+// The zero a method answers where the call cannot run: the page reads the
+// exception of the isolate, not the value.
+template <typename R>
+R ZeroOf() {
+  return R();
+}
+
+template <>
+void ZeroOf<void>() {}
+
+// The borrows a method takes through the host, given back when the call ends.
+class MethodCall {
+ public:
+  MethodCall(PluginHandle& handle, size_t mark)
+      : handle_(handle), mark_(mark) {}
+  ~MethodCall() { handle_.LeaveCall(mark_); }
+  MethodCall(const MethodCall&) = delete;
+  MethodCall& operator=(const MethodCall&) = delete;
+
+ private:
+  PluginHandle& handle_;
+  size_t mark_;
+};
+
+// The fast entry of a method: V8 hands the receiver as the first value, and
+// the thunk reads the entry of the plugin behind the template data, gives the
+// host the call to release its borrows, and hands the value word of the
+// receiver over. The plugin entry finds the box behind it through the host,
+// which checks the type of the wrapper and the borrows of the call.
+template <typename R, typename... Args>
+R MethodEntry(v8::Local<v8::Value> receiver,
+              Args... args,
+              v8::FastApiCallbackOptions& options) {
+  v8::Isolate* isolate = options.isolate;
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  PluginContext* self = context.IsEmpty() ? nullptr : ContextOf(context);
+  if (!self || self->is_closed() || options.data.IsEmpty() ||
+      !options.data->IsValue() ||
+      !options.data.As<v8::Value>()->IsExternal()) {
+    ThrowError(isolate, "the plugin context is gone");
+    return ZeroOf<R>();
+  }
+  auto* fn = static_cast<const PluginFunction*>(
+      options.data.As<v8::Value>().As<v8::External>()->Value(
+          v8::kExternalPointerTypeTagDefault));
+  if (!fn || !fn->fast_entry) {
+    ThrowError(isolate, "the method has no fast entry");
+    return ZeroOf<R>();
+  }
+  PluginHandle& handle = self->handle();
+  MethodCall call(handle, handle.EnterCall());
+  using Entry = R (*)(void*, Args..., v8::FastApiCallbackOptions*);
+  auto* entry = reinterpret_cast<Entry>(fn->fast_entry);
+  void* word =
+      reinterpret_cast<void*>(static_cast<uintptr_t>(ValueWord(receiver)));
+  if constexpr (std::is_void_v<R>) {
+    entry(word, args..., &options);
+  } else {
+    return entry(word, args..., &options);
+  }
+}
+
+// One argument of a method fast call crosses as a double, and this names the
+// type of the one at `I`.
+template <typename T, size_t /*I*/>
+using Decl = T;
+
+template <typename R, size_t... I>
+void* ThunkOf(std::index_sequence<I...>) {
+  return reinterpret_cast<void*>(&MethodEntry<R, Decl<double, I>...>);
+}
+
+// The thunk of a method of `argc` scalar arguments, or null for a count no
+// call carries.
+template <typename R, size_t N>
+void* ThunkAt(uint32_t argc) {
+  if (argc == N) {
+    return ThunkOf<R>(std::make_index_sequence<N>{});
+  }
+  if constexpr (N > 0) {
+    return ThunkAt<R, N - 1>(argc);
+  }
+  return nullptr;
+}
+
+void* MethodThunkOf(web0_pl_tag_t ret, uint32_t argc) {
+  switch (ret) {
+    case WEB0_PL_TAG_I32:
+      return ThunkAt<int32_t, WEB0_PL_MAX_ARGS>(argc);
+    case WEB0_PL_TAG_U32:
+      return ThunkAt<uint32_t, WEB0_PL_MAX_ARGS>(argc);
+    case WEB0_PL_TAG_F64:
+      return ThunkAt<double, WEB0_PL_MAX_ARGS>(argc);
+    case WEB0_PL_TAG_NONE:
+      return ThunkAt<void, WEB0_PL_MAX_ARGS>(argc);
+    default:
+      return nullptr;
+  }
 }
 
 }  // namespace
@@ -118,35 +252,30 @@ web0_pl_env_t FastEnvOf(void* isolate) {
   return self->env();
 }
 
-bool FastOf(const web0_pl_fn_desc_t* desc, bool method, PluginFunction* fn) {
-  // A method of a resource takes no fast entry on this host: the receiver of
-  // it is a wrapper of V8, and unwrapping it goes through the host (a later
-  // card moves it over). The SDK declares none, so one that does lies.
-  if (method) {
-    return false;
-  }
-  // The receiver and the options of the call are the least a fast entry
-  // carries, so a signature without arguments has none, and neither the SDK
-  // nor the host takes one. A descriptor of another shape lies.
-  if (desc->argc == 0) {
-    return false;
-  }
+void FastOf(const web0_pl_fn_desc_t* desc, bool method, PluginFunction* fn) {
+  // A method names its receiver in tag 0, and the receiver of the fast call is
+  // the value V8 hands first: the tags after it are the ones of the signature.
+  const uint32_t first = method ? 1 : 0;
+  const uint32_t count = desc->argc - first;
   const std::optional<v8::CTypeInfo> ret = RetOf(desc->ret_tag);
+  FastKey key;
   std::vector<v8::CTypeInfo> arg_li;
-  std::vector<web0_pl_tag_t> key;
   if (ret) {
-    arg_li.reserve(desc->argc + 2);
+    arg_li.reserve(count + 2);
     arg_li.emplace_back(v8::CTypeInfo::Type::kV8Value);
-    key.reserve(desc->argc + 1);
-    key.push_back(desc->ret_tag);
-    for (uint32_t at = 0; at < desc->argc; ++at) {
-      const web0_pl_tag_t tag = UNSAFE_BUFFERS(desc->arg_tag_li[at]);
-      const std::optional<v8::CTypeInfo> type = ArgOf(tag);
+    key.ret = desc->ret_tag;
+    key.argc = count;
+    for (uint32_t at = 0; at < count; ++at) {
+      const web0_pl_tag_t tag = UNSAFE_BUFFERS(desc->arg_tag_li[first + at]);
+      // The thunk of a method carries the scalars alone: a string is the slow
+      // entry of the host, which reads its bytes.
+      const std::optional<v8::CTypeInfo> type =
+          method && tag == WEB0_PL_TAG_STR ? std::nullopt : ArgOf(tag);
       if (!type) {
         arg_li.clear();
         break;
       }
-      key.push_back(tag);
+      UNSAFE_BUFFERS(key.arg[at]) = tag;
       arg_li.emplace_back(*type);
     }
   }
@@ -155,7 +284,7 @@ bool FastOf(const web0_pl_fn_desc_t* desc, bool method, PluginFunction* fn) {
   // disagree on what a fast call takes, and a page must not lose a function
   // over it.
   if (arg_li.empty()) {
-    return true;
+    return;
   }
   // The options of the fast call are the last argument: the entry reads the
   // isolate of the call from them, and throws through it.
@@ -164,12 +293,15 @@ bool FastOf(const web0_pl_fn_desc_t* desc, bool method, PluginFunction* fn) {
   if (!info) {
     info = std::make_unique<FastInfo>(std::move(arg_li), *ret);
   }
-  // The host answers the env of the call. The table of the process carries
-  // the entry from its initialization on: a function of the tags the host
-  // takes gets the binding of its own.
-  fn->c_fn = v8::CFunction(desc->fast_entry, &info->info);
+  // A method runs the thunk of its signature, which unwraps the receiver and
+  // releases the borrows of the call; a function runs the entry of the plugin
+  // itself.
+  void* entry = method ? MethodThunkOf(desc->ret_tag, count) : desc->fast_entry;
+  if (!entry) {
+    return;
+  }
+  fn->c_fn = v8::CFunction(entry, &info->info);
   fn->fast_entry = desc->fast_entry;
-  return true;
 }
 
 }  // namespace web0

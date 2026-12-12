@@ -1,0 +1,5 @@
+error: the method takes no fast call: a borrow of a resource goes through the host of the call, which the fast call of a function cannot reach
+ --> tests/fast/method_borrows_a_resource.rs:9:6
+  |
+9 |   fn read(&self, meter: &Meter) -> u32 {
+  |      ^^^^

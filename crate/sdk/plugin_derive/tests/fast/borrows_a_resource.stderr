@@ -1,4 +1,4 @@
-error: the function takes no fast entry: a borrow of a resource goes through the host of the call, which a fast entry cannot reach (a later card moves it over)
+error: the function takes no fast call: a borrow of a resource goes through the host of the call, which the fast call of a function cannot reach
  --> tests/fast/borrows_a_resource.rs:6:4
   |
 6 | fn read(meter: &Meter) -> u32 {

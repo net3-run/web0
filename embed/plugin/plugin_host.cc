@@ -143,10 +143,8 @@ bool ReadFunction(const web0_pl_fn_desc_t* desc,
     }
   }
   // A signature the host keeps slow registers with the slow entry alone.
-  if (desc->fast_entry && !FastOf(desc, method, fn)) {
-    LOG(WARNING) << "web0: the fast entry of " << fn->name
-                 << " does not match its tags";
-    return false;
+  if (desc->fast_entry) {
+    FastOf(desc, method, fn);
   }
   return true;
 }

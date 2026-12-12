@@ -674,6 +674,39 @@ TEST_F(Web0PluginV8Test, FastEntryHit) {
             LocalText(test_isolate(), message));
 }
 
+TEST_F(Web0PluginV8Test, FastMethodEntryHit) {
+  Bench bench(test_isolate());
+  // A method of a resource with scalar arguments takes the fast call: the
+  // thunk of the host unwraps the receiver, and the entry borrows it through
+  // the host and gives it back. The warm loop runs until the optimized call
+  // site reports the fast entry, and the counted run after it reaches it.
+  v8::Local<v8::Value> outcome = bench.Run(
+      "const c = demo.make();"
+      "function drive(n) {"
+      " let last = 0;"
+      " for (let i = 0; i < n; ++i) { last = c.bump(1); }"
+      " return last;"
+      "}"
+      "demo.reset_calls();"
+      "const deadline = Date.now() + 5000;"
+      "while (demo.fast_entries() === 0 && Date.now() < deadline) { drive(100); }"
+      "const before = c.count();"
+      "demo.reset_calls();"
+      "const last = drive(1000);"
+      "[before, last, demo.fast_entries()]");
+  ASSERT_TRUE(outcome->IsArray());
+  v8::Local<v8::Array> triple = outcome.As<v8::Array>();
+  v8::Local<v8::Value> before;
+  v8::Local<v8::Value> last;
+  v8::Local<v8::Value> fast;
+  ASSERT_TRUE(triple->Get(bench.context, 0).ToLocal(&before));
+  ASSERT_TRUE(triple->Get(bench.context, 1).ToLocal(&last));
+  ASSERT_TRUE(triple->Get(bench.context, 2).ToLocal(&fast));
+  EXPECT_EQ(1000, LocalInt(test_isolate(), bench.context, last) -
+                      LocalInt(test_isolate(), bench.context, before));
+  EXPECT_GT(LocalInt(test_isolate(), bench.context, fast), 0);
+}
+
 TEST_F(Web0PluginV8Test, FastEntryFailsAfterClose) {
   Bench bench(test_isolate());
   // Warm the call site: the loop below reaches the fast entry, which the

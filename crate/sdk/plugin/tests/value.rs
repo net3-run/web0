@@ -3614,6 +3614,40 @@ fn a_fast_entry_answers_the_call() {
 }
 
 #[test]
+fn a_method_fast_entry_borrows_the_receiver() {
+  let _serial = serial();
+  install();
+  register();
+  reset_window();
+  let counter = counter_for(4);
+  let mut opts = fast_opts(fast_isolate());
+  // SAFETY: the receiver is the word of the wrapper of the counter, and the
+  // options name the isolate of its context.
+  let got = unsafe { api::__web0_method_fast_counter_get(counter as *const c_void, &mut opts) };
+  assert_eq!(got, 4);
+  release_borrows();
+  // SAFETY: the same receiver, and `add` borrows it for writing.
+  let got =
+    unsafe { api::__web0_method_fast_counter_add(counter as *const c_void, 3.0, &mut opts) };
+  assert_eq!(got, 7);
+  release_borrows();
+}
+
+/// Gives the borrows of the call back, as the host thunk of a method does
+/// around its entry.
+fn release_borrows() {
+  let mut state = lock_state();
+  while let Some((at, exclusive)) = state.borrow_li.pop() {
+    let held = &mut state.res_li[at];
+    if exclusive {
+      held.exclusive = false;
+    } else {
+      held.shared -= 1;
+    }
+  }
+}
+
+#[test]
 fn a_fast_call_allocates_nothing_on_its_way() {
   let _serial = serial();
   install();
@@ -3729,11 +3763,28 @@ fn a_fast_call_without_a_context_answers_the_default_and_throws_nothing() {
   // the main script names none that imported the plugin.
   let mut opts = fast_opts(ptr::null_mut());
   lock_state().thrown = None;
+  // The panic needs an env to throw from, and the call names none: the entry
+  // answers the default the fast path never reads.
   // SAFETY: the options name no context, which the entry reads only.
-  let got = unsafe { api::__web0_fast_fast_h(ptr::null(), 1.0, 2.0, &mut opts) };
+  let got = unsafe { api::__web0_fast_fast_boom(ptr::null(), 1.0, &mut opts) };
   assert_eq!(got, 0);
   // No exception went out: there was no env to throw from.
   assert!(lock_state().thrown.is_none());
+}
+
+#[test]
+fn a_plain_fast_entry_reads_no_context() {
+  let _serial = serial();
+  install();
+  register();
+  // The isolate names no context of the tests: a plain signature reads none,
+  // and answers the value the function made.
+  let mut opts = fast_opts(usize::MAX as *mut c_void);
+  // SAFETY: the options name an isolate the entry never reads.
+  let got = unsafe { api::__web0_fast_fast_h(ptr::null(), 2.0, 40.0, &mut opts) };
+  assert_eq!(got, 42);
+  let got = unsafe { api::__web0_fast_fast_assert(ptr::null(), 7.0, &mut opts) };
+  assert_eq!(got, 7);
 }
 
 #[test]
@@ -3746,8 +3797,14 @@ fn the_descriptors_carry_the_fast_entry_of_the_signatures() {
   assert!(!api::__WEB0_FN_FAST_ASSERT.fast_entry.is_null());
   assert!(api::__WEB0_FN_GREET.fast_entry.is_null());
   // A function without arguments has the receiver and the options alone, and
-  // stays on the slow path.
-  assert!(api::__WEB0_FN_FAIL.fast_entry.is_null());
+  // takes the fast call now.
+  assert!(!api::__WEB0_FN_FAIL.fast_entry.is_null());
+  // A string argument keeps its bytes in the arena, and is still fast.
+  assert!(!api::__WEB0_FN_FAST_LEN.fast_entry.is_null());
+  // A method of a resource with scalar arguments carries the entry of the
+  // host's thunk.
+  assert!(!api::__WEB0_METHOD_COUNTER_GET.fast_entry.is_null());
+  assert!(!api::__WEB0_METHOD_COUNTER_ADD.fast_entry.is_null());
 }
 
 #[test]

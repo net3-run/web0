@@ -10,6 +10,12 @@ fn the_fast_assertion_fails_where_the_signature_cannot() {
 }
 
 #[test]
+fn a_fast_signature_compiles_where_it_can() {
+  let t = TestCases::new();
+  t.pass("tests/fast_pass/*.rs");
+}
+
+#[test]
 fn a_plugin_of_inner_attributes_compiles() {
   let t = TestCases::new();
   t.pass("tests/plugin/*.rs");

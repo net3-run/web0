@@ -17,6 +17,7 @@ use crate::{
   arena,
   env::{ArgLi, Env, enter_call, host_table, set_host as install_host},
   error::JsError,
+  handle::Resource,
 };
 
 /// The fast entries the plugin ran, for the host test of the SDK (0310). The
@@ -156,10 +157,11 @@ pub(crate) fn guarded_text<R>(f: impl FnOnce() -> R) -> Result<R, String> {
   }
 }
 
-/// Runs one call of a fast entry (0307): the env of the call comes from the
-/// isolate the options of the call name, and `f` reads the arguments of the
-/// fast form and answers the scalar. Where the call throws, the entry answers
-/// `zero`, and the exception pending on the isolate is the one the page reads.
+/// Runs one call of a fast entry (0307): `f` reads the arguments of the fast
+/// form and answers the scalar. The table of the host, the env of the context
+/// and the arena of the call are read only where the call needs them: a scalar
+/// signature touches none of them, a string enters the arena, and an error or a
+/// panic reads the env once to throw through it.
 ///
 /// An exception thrown here is never turned into a second call of the
 /// function: the fast path enters the C function after the types are checked,
@@ -174,53 +176,187 @@ pub(crate) fn guarded_text<R>(f: impl FnOnce() -> R) -> Result<R, String> {
 /// `opts` is the one V8 passed to the fast entry of this call, and `f` borrows
 /// the bytes of its arguments, which live for the call.
 #[doc(hidden)]
-pub unsafe fn fast_run<R, F>(opts: *mut sys::FastApiCallbackOptions, zero: R, f: F) -> R
+pub unsafe fn fast_run<R, F>(opts: *mut sys::FastApiCallbackOptions, f: F) -> R
 where
-  F: for<'scope> FnOnce(&Env<'scope>) -> Result<R, JsError>,
+  R: Default,
+  F: FnOnce() -> Result<R, JsError>,
 {
-  let Some(host) = host_table() else {
-    return zero;
-  };
-  let Some(env_of) = host.fast_env_of else {
-    return zero;
-  };
-  if opts.is_null() {
-    return zero;
-  }
-  // SAFETY: the options are the ones of this call.
-  let raw_env = unsafe { env_of((*opts).isolate) };
-  if raw_env.is_null() {
-    // The host threw the exception of a context that is gone; the answer is
-    // the default the fast path never reads.
-    return zero;
-  }
-  #[cfg(feature = "fast_count")]
-  FAST_ENTRIES.fetch_add(1, Ordering::Relaxed);
-  // SAFETY: the env is the one of the call, and the host made it.
-  let env = unsafe { Env::from_raw(raw_env, host) };
-  // The env of the call under way, which the drop of a handle reads.
-  let frame = enter_call(raw_env);
-  // The frame of the call, inside the guard: a borrow of the arena that fails
-  // cannot unwind across the boundary of the entry.
+  unsafe { finish_fast(opts, guarded(f)) }
+}
+
+/// Runs one call of a fast entry whose string arguments keep their bytes in
+/// the arena of the call: `f` runs inside it, and the bytes live until the next
+/// outermost call. The env of the call is still read only where it throws.
+///
+/// # Safety
+///
+/// The same as [`fast_run`], and the bytes `f` borrows live for the call.
+#[doc(hidden)]
+pub unsafe fn fast_run_arena<R, F>(opts: *mut sys::FastApiCallbackOptions, f: F) -> R
+where
+  R: Default,
+  F: FnOnce() -> Result<R, JsError>,
+{
   let call = || {
     let _frame = arena::enter();
-    f(&env)
+    f()
   };
-  let value = match guarded(call) {
+  unsafe { finish_fast(opts, guarded(call)) }
+}
+
+/// The answer of a fast entry from its call: the value it made, else the
+/// default the fast path never reads after the exception went out.
+unsafe fn finish_fast<R: Default>(
+  opts: *mut sys::FastApiCallbackOptions,
+  result: Result<Result<R, JsError>, Panicked>,
+) -> R {
+  #[cfg(feature = "fast_count")]
+  FAST_ENTRIES.fetch_add(1, Ordering::Relaxed);
+  match result {
+    Ok(Ok(value)) => value,
+    Ok(Err(error)) => {
+      unsafe { throw_fast(opts, &error) };
+      R::default()
+    }
+    Err(_) => {
+      unsafe { throw_fast(opts, &JsError::error("the plugin panicked")) };
+      R::default()
+    }
+  }
+}
+
+/// Throws the exception of a fast call that failed, on the cold path: the env
+/// of the call comes from the isolate the options name, and the host throws
+/// there as the slow entry does. A call without a context has no env to throw
+/// from, which the host reports on the isolate itself where the context went.
+#[cold]
+unsafe fn throw_fast(opts: *mut sys::FastApiCallbackOptions, error: &JsError) {
+  if error.is_pending() {
+    return;
+  }
+  let Some(env) = (unsafe { fast_env(opts) }) else {
+    return;
+  };
+  env.throw(error);
+}
+
+/// The env of one fast call, from the isolate the options name: the table of
+/// the host and the context the host maps the isolate to.
+unsafe fn fast_env(opts: *mut sys::FastApiCallbackOptions) -> Option<Env<'static>> {
+  let host = host_table()?;
+  let env_of = host.fast_env_of?;
+  // SAFETY: the options are the ones of this call.
+  let opts = unsafe { opts.as_ref() }?;
+  // SAFETY: the host maps the isolate of a live context to its env.
+  let raw = unsafe { env_of(opts.isolate) };
+  (!raw.is_null()).then(|| unsafe { Env::from_raw(raw, host) })
+}
+
+/// Runs one method of a resource on the fast path: the receiver crossed as the
+/// first argument, and `f` borrows it for the call. The host checks the type
+/// of the receiver and the borrows of the call, as the slow entry does; the
+/// host of the method releases the borrow when the entry returns.
+///
+/// # Safety
+///
+/// `opts` and `receiver` are the ones V8 passed to the fast entry of this call.
+#[doc(hidden)]
+pub unsafe fn fast_borrow<T, R, F>(
+  opts: *mut sys::FastApiCallbackOptions,
+  receiver: *const c_void,
+  f: F,
+) -> R
+where
+  T: Resource,
+  R: Default,
+  F: FnOnce(&T) -> Result<R, JsError>,
+{
+  let Some((env, box_)) = (unsafe { method_box::<T>(opts, receiver, false) }) else {
+    return R::default();
+  };
+  count_fast();
+  let call = || {
+    // SAFETY: the host lends the box of a `T` for the call.
+    f(unsafe { &*box_.cast::<T>() })
+  };
+  finish_method(env, guarded(call))
+}
+
+/// The same for an exclusive borrow of the receiver.
+///
+/// # Safety
+///
+/// The same as [`fast_borrow`].
+#[doc(hidden)]
+pub unsafe fn fast_borrow_mut<T, R, F>(
+  opts: *mut sys::FastApiCallbackOptions,
+  receiver: *const c_void,
+  f: F,
+) -> R
+where
+  T: Resource,
+  R: Default,
+  F: FnOnce(&mut T) -> Result<R, JsError>,
+{
+  let Some((env, box_)) = (unsafe { method_box::<T>(opts, receiver, true) }) else {
+    return R::default();
+  };
+  count_fast();
+  let call = || {
+    // SAFETY: the host lends the box of a `T` for the call, for writing.
+    f(unsafe { &mut *box_.cast::<T>() })
+  };
+  finish_method(env, guarded(call))
+}
+
+/// The box of the receiver of a method, where the host lends it: the type of
+/// the wrapper and the borrows of the call are the checks of the slow entry.
+unsafe fn method_box<T: Resource>(
+  opts: *mut sys::FastApiCallbackOptions,
+  receiver: *const c_void,
+  exclusive: bool,
+) -> Option<(Env<'static>, *mut c_void)> {
+  let env = unsafe { fast_env(opts) }?;
+  // The slot the slow entry fills for a receiver: the word of the wrapper
+  // object, which the host checks against the type of the method.
+  let slot = sys::Slot {
+    tag: sys::TAG_RES,
+    u: sys::SlotU {
+      val: receiver as sys::Value,
+    },
+  };
+  match env.borrow_slot::<T>(&slot, exclusive) {
+    Ok(box_) => Some((env, box_)),
+    Err(error) => {
+      if !error.is_pending() {
+        env.throw(&error);
+      }
+      None
+    }
+  }
+}
+
+/// The answer of a method of a resource from its call.
+fn finish_method<R: Default>(env: Env<'_>, result: Result<Result<R, JsError>, Panicked>) -> R {
+  match result {
     Ok(Ok(value)) => value,
     Ok(Err(error)) => {
       if !error.is_pending() {
         env.throw(&error);
       }
-      zero
+      R::default()
     }
     Err(_) => {
       env.throw(&JsError::error("the plugin panicked"));
-      zero
+      R::default()
     }
-  };
-  drop(frame);
-  value
+  }
+}
+
+/// Counts one call of a fast entry, where the test feature is on.
+fn count_fast() {
+  #[cfg(feature = "fast_count")]
+  FAST_ENTRIES.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The text of the one byte string of a fast call, read where V8 keeps the

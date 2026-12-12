@@ -1892,6 +1892,7 @@ dependencies = [
 name = "web0_plugin_derive"
 version = "0.1.0"
 dependencies = [
+ "parking_lot",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -1925,6 +1926,8 @@ dependencies = [
 name = "web0_plugin_tray"
 version = "0.1.0"
 dependencies = [
+ "dispatch2",
+ "ihash",
  "log",
  "objc2",
  "objc2-app-kit",

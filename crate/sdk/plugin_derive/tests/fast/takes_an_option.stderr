@@ -1,4 +1,4 @@
-error: the function takes no fast entry: an optional argument crosses as the slot of the host, which a fast entry cannot take
+error: the function takes no fast call: an optional argument crosses as the slot of the host, which a fast call cannot take
  --> tests/fast/takes_an_option.rs:4:4
   |
 4 | fn maybe(a: Option<u32>) -> u32 {

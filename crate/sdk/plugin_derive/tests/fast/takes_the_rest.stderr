@@ -1,4 +1,4 @@
-error: the function takes no fast entry: the rest of the arguments crosses as a value of the host, which a fast entry cannot take
+error: the function takes no fast call: the rest of the arguments crosses as a value of the host, which a fast call cannot take
  --> tests/fast/takes_the_rest.rs:4:4
   |
 4 | fn take(a: u32, rest: web0_plugin::Rest<web0_plugin::Value<'_>>) -> u32 {

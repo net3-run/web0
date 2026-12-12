@@ -182,7 +182,7 @@ TEST(PluginFast, AnEntryWhoseTagsTheHostTakesGetsABindingOfItsOwn) {
   static const web0_pl_tag_t tag_li[] = {WEB0_PL_TAG_U32, WEB0_PL_TAG_U32};
   const web0_pl_fn_desc_t desc = FastDescOf(tag_li, 2, WEB0_PL_TAG_U32);
   PluginFunction fn;
-  ASSERT_TRUE(FastOf(&desc, /*method=*/false, &fn));
+  FastOf(&desc, /*method=*/false, &fn);
   EXPECT_EQ(fn.fast_entry, reinterpret_cast<void*>(&FastEntryOfTest));
   const v8::CFunctionInfo* info = fn.c_fn.GetTypeInfo();
   ASSERT_NE(info, nullptr);
@@ -204,26 +204,39 @@ TEST(PluginFast, AnEntryWhoseTagsTheHostTakesGetsABindingOfItsOwn) {
       FastDescOf(tag_li, 2, WEB0_PL_TAG_U32,
                  reinterpret_cast<void*>(&FastEntryOfAnotherTest));
   PluginFunction other;
-  ASSERT_TRUE(FastOf(&other_desc, /*method=*/false, &other));
+  FastOf(&other_desc, /*method=*/false, &other);
   EXPECT_EQ(other.c_fn.GetTypeInfo(), info);
   EXPECT_EQ(other.c_fn.GetAddress(),
             reinterpret_cast<void*>(&FastEntryOfAnotherTest));
   EXPECT_EQ(fn.c_fn.GetAddress(), reinterpret_cast<void*>(&FastEntryOfTest));
 }
 
-TEST(PluginFast, ALieAboutTheShapeRefusesTheEntry) {
+TEST(PluginFast, AFunctionWithoutArgumentsAndAMethodGetABinding) {
   PluginFunction fn;
-  // The receiver and the options of the call are the least an entry carries.
+  // A function without arguments carries the receiver and the options alone.
   const web0_pl_fn_desc_t none_desc = FastDescOf(nullptr, 0, WEB0_PL_TAG_U32);
-  EXPECT_FALSE(FastOf(&none_desc, /*method=*/false, &fn));
-  // A method takes no fast entry on this host: the receiver of it goes
-  // through the host of the call.
+  FastOf(&none_desc, /*method=*/false, &fn);
+  EXPECT_EQ(fn.fast_entry, reinterpret_cast<void*>(&FastEntryOfTest));
+  const v8::CFunctionInfo* none_info = fn.c_fn.GetTypeInfo();
+  ASSERT_NE(none_info, nullptr);
+  EXPECT_EQ(none_info->ArgumentCount(), 1u);
+  EXPECT_TRUE(none_info->HasOptions());
+  // A method names the receiver in tag 0, and the host binds the thunk that
+  // unwraps it: the signature is the receiver, the one argument and the
+  // options.
   static const web0_pl_tag_t res_li[] = {WEB0_PL_TAG_RES, WEB0_PL_TAG_U32};
   const web0_pl_fn_desc_t method_desc = FastDescOf(res_li, 2, WEB0_PL_TAG_U32);
-  EXPECT_FALSE(FastOf(&method_desc, /*method=*/true, &fn));
-  // The refusals left nothing behind.
-  EXPECT_EQ(fn.fast_entry, nullptr);
-  EXPECT_EQ(fn.c_fn.GetAddress(), nullptr);
+  PluginFunction method;
+  FastOf(&method_desc, /*method=*/true, &method);
+  EXPECT_EQ(method.fast_entry, reinterpret_cast<void*>(&FastEntryOfTest));
+  // The binding is the thunk of the host, not the entry of the plugin.
+  EXPECT_NE(method.c_fn.GetAddress(), method.fast_entry);
+  const v8::CFunctionInfo* info = method.c_fn.GetTypeInfo();
+  ASSERT_NE(info, nullptr);
+  EXPECT_EQ(info->ArgumentCount(), 2u);
+  EXPECT_TRUE(info->HasOptions());
+  EXPECT_EQ(info->ArgumentInfo(0).GetType(), v8::CTypeInfo::Type::kV8Value);
+  EXPECT_EQ(info->ArgumentInfo(1).GetType(), v8::CTypeInfo::Type::kFloat64);
 }
 
 // The entry of a test the descriptor names, whose address alone is read.
@@ -251,20 +264,25 @@ web0_pl_fn_desc_t FullDescOf(const web0_pl_tag_t* tag_li,
   return desc;
 }
 
-TEST(PluginFast, ReadFunctionRefusesALyingFastTail) {
+TEST(PluginFast, ReadFunctionChecksTheShapeOfAFastTail) {
   PluginFunction fn;
-  // The receiver and the options of the call are the least an entry carries:
-  // a fast entry without arguments lies about its shape.
+  // A function without arguments carries the receiver and the options alone,
+  // which the fast call takes.
   const web0_pl_fn_desc_t none_desc =
       FullDescOf(nullptr, 0, WEB0_PL_TAG_U32,
                  reinterpret_cast<void*>(&FastEntryOfTest));
-  EXPECT_FALSE(ReadFunction(&none_desc, /*method=*/false, &fn));
-  // A method takes no fast entry on this host.
+  EXPECT_TRUE(ReadFunction(&none_desc, /*method=*/false, &fn));
+  EXPECT_EQ(fn.fast_entry, reinterpret_cast<void*>(&FastEntryOfTest));
+  EXPECT_NE(fn.c_fn.GetAddress(), nullptr);
+  // A method names its receiver in tag 0, and registers with its binding too.
   static const web0_pl_tag_t res_li[] = {WEB0_PL_TAG_RES, WEB0_PL_TAG_U32};
   const web0_pl_fn_desc_t method_desc =
       FullDescOf(res_li, 2, WEB0_PL_TAG_U32,
                  reinterpret_cast<void*>(&FastEntryOfTest));
-  EXPECT_FALSE(ReadFunction(&method_desc, /*method=*/true, &fn));
+  PluginFunction method;
+  EXPECT_TRUE(ReadFunction(&method_desc, /*method=*/true, &method));
+  EXPECT_EQ(method.fast_entry, reinterpret_cast<void*>(&FastEntryOfTest));
+  EXPECT_NE(method.c_fn.GetAddress(), nullptr);
   // More arguments than a call carries.
   static const web0_pl_tag_t many_li[WEB0_PL_MAX_ARGS + 1] = {};
   const web0_pl_fn_desc_t many_desc =
@@ -298,7 +316,7 @@ TEST(PluginFast, ASignatureTheHostKeepsSlowRegistersWithoutABinding) {
       FastDescOf(u32_li, 1, WEB0_PL_TAG_STR)};
   for (const web0_pl_fn_desc_t& desc : slow_li) {
     PluginFunction fn;
-    EXPECT_TRUE(FastOf(&desc, /*method=*/false, &fn));
+    FastOf(&desc, /*method=*/false, &fn);
     EXPECT_EQ(fn.fast_entry, nullptr);
     EXPECT_EQ(fn.c_fn.GetAddress(), nullptr);
   }
@@ -312,7 +330,7 @@ TEST(PluginFast, AOneByteStringGetsTheOneByteStringBinding) {
   static const web0_pl_tag_t tag_li[] = {WEB0_PL_TAG_STR};
   const web0_pl_fn_desc_t desc = FastDescOf(tag_li, 1, WEB0_PL_TAG_U32);
   PluginFunction fn;
-  ASSERT_TRUE(FastOf(&desc, /*method=*/false, &fn));
+  FastOf(&desc, /*method=*/false, &fn);
   const v8::CFunctionInfo* info = fn.c_fn.GetTypeInfo();
   ASSERT_NE(info, nullptr);
   EXPECT_EQ(info->ArgumentInfo(1).GetType(),

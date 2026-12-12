@@ -2,10 +2,10 @@
 //! function can answer to the fast call of V8, and the tokens of the entry.
 //!
 //! The fast call carries a 32 bit integer, a double, a one byte string or the
-//! receiver of a method (which no fast entry takes yet), and it answers void, a
-//! 32 bit integer or a double; it reaches no call of the host. A signature
-//! outside that set stays on the slow path, and `#[export(fast)]` turns the
-//! reason into a compile error.
+//! receiver of a method, and it answers void, a 32 bit integer or a double. A
+//! scalar signature reaches no call of the host; a method reaches it for the
+//! borrow of its receiver alone. A signature outside that set stays on the slow
+//! path, and `#[export(fast)]` turns the reason into a compile error.
 //!
 //! The integer of the fast call crosses as the double of the call site, and the
 //! entry checks the integrality and the range itself: V8 cuts a value past the
@@ -14,10 +14,10 @@
 //! BigInt past the safe range does not reach), stay with the slow path.
 
 use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote};
+use quote::quote;
 use syn::{Ident, LitStr, Type};
 
-use crate::sig::{self, FnSpec};
+use crate::sig::{self, FnSpec, Receiver};
 
 /// How one argument crosses the fast call, as V8 hands it over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,17 +92,6 @@ impl Ret {
       Self::F64 => quote!(f64),
     }
   }
-
-  /// The default the entry answers where the call throws: all zero, so the
-  /// page reads the exception and a value that names nothing of its kind.
-  fn zero(self) -> TokenStream {
-    match self {
-      Self::Void => quote!(()),
-      Self::I32 => quote!(0i32),
-      Self::U32 => quote!(0u32),
-      Self::F64 => quote!(0.0f64),
-    }
-  }
 }
 
 /// One argument of the fast entry: the form V8 hands it over in, and the type
@@ -120,6 +109,16 @@ pub struct FastPlan {
   pub ret_rust: Type,
   /// The arguments, in the order of the signature.
   pub arg_li: Vec<FastArg>,
+  /// The call is of scalars of the exact width alone, and answers one: the
+  /// entry reads neither the host, nor the env of the context, nor the arena.
+  pub plain: bool,
+}
+
+impl FastPlan {
+  /// Whether the entry keeps bytes of its arguments in the arena of the call.
+  fn needs_arena(&self) -> bool {
+    self.arg_li.iter().any(|arg| arg.form == Form::Str)
+  }
 }
 
 /// The form of a scalar, from the type as the function spells it. A type
@@ -194,41 +193,33 @@ fn is_unit(ty: &Type) -> bool {
 /// the slow path.
 pub fn fast_sig(spec: &FnSpec) -> Result<FastPlan, &'static str> {
   if spec.is_async {
-    return Err("an async function answers a Promise, which no fast entry carries back");
+    return Err("an async function answers a Promise, which no fast call carries back");
   }
   if spec.env.is_some() {
-    return Err("a fast entry calls no host, and an argument of Env is the table of the host");
-  }
-  // A fast entry carries the receiver and the options of the call beside its
-  // arguments: a function without arguments has no use for it, and the SDK
-  // leaves it on the slow path.
-  if spec.arg_li.is_empty() {
-    return Err(
-      "a function without arguments stays on the slow path: the receiver and the options of the call would be all it gets",
-    );
+    return Err("a fast call reaches no host, and an argument of Env is the table of the host");
   }
   let mut arg_li = Vec::with_capacity(spec.arg_li.len());
   for arg in &spec.arg_li {
     if sig::resource_ref(&arg.ty).is_some() {
       return Err(
-        "a borrow of a resource goes through the host of the call, which a fast entry cannot reach (a later card moves it over)",
+        "a borrow of a resource goes through the host of the call, which the fast call of a function cannot reach",
       );
     }
     if sig::is_rest(&arg.ty) {
       return Err(
-        "the rest of the arguments crosses as a value of the host, which a fast entry cannot take",
+        "the rest of the arguments crosses as a value of the host, which a fast call cannot take",
       );
     }
     if is_option(&arg.ty) {
       return Err(
-        "an optional argument crosses as the slot of the host, which a fast entry cannot take",
+        "an optional argument crosses as the slot of the host, which a fast call cannot take",
       );
     }
     let form = if is_str(&arg.ty) {
       Form::Str
     } else {
       scalar_form(&arg.ty).ok_or(
-        "the argument has no value of JS a fast entry can take: only the scalars of the SDK and single byte strings cross on their own",
+        "the argument has no value of JS a fast call can take: only the scalars of the SDK and single byte strings cross on their own",
       )?
     };
     match form {
@@ -239,7 +230,7 @@ pub fn fast_sig(spec: &FnSpec) -> Result<FastPlan, &'static str> {
       }
       Form::I64 | Form::U64 => {
         return Err(
-          "a 64 bit integer has no fast entry: V8 cuts the value to its width, where the slow path keeps the BigInt and its range",
+          "a 64 bit integer stays on the slow path: V8 cuts the value to its width, where the slow path keeps the BigInt and its range",
         );
       }
       Form::I32 | Form::U32 | Form::F64 | Form::Str => {}
@@ -253,17 +244,37 @@ pub fn fast_sig(spec: &FnSpec) -> Result<FastPlan, &'static str> {
     Ret::Void
   } else {
     scalar_form(&spec.ret)
-      .ok_or("the function answers a value of the host, which a fast entry cannot answer: V8 takes a scalar or nothing back")?
+      .ok_or("the function answers a value of the host, which a fast call cannot answer: V8 takes a scalar or nothing back")?
       .ret()
       .ok_or(
         "the fast call answers void, i32, u32 or f64, and this value stays on the slow path",
       )?
   };
+  // A plain signature answers a scalar of the exact width of its form with no
+  // conversion that can fail: the entry reaches no host and no arena, and a
+  // failed call has no value of its own to answer.
+  let plain = !spec.returns_result
+    && (ret == Ret::Void || exact_form(&spec.ret).is_some())
+    && arg_li.iter().all(|arg| exact_form(&arg.rust).is_some());
   Ok(FastPlan {
     ret,
     ret_rust: spec.ret.clone(),
     arg_li,
+    plain,
   })
+}
+
+/// The plan of a fast entry of a method of a resource, or the reason the
+/// method stays on the slow path: the receiver and the arguments cross as
+/// scalars alone.
+pub fn fast_method_sig(spec: &FnSpec) -> Result<FastPlan, &'static str> {
+  let plan = fast_sig(spec)?;
+  if plan.needs_arena() {
+    return Err(
+      "a method of a resource takes no text on the fast call: the borrow of its receiver needs the host, and the bytes of a string are no part of it",
+    );
+  }
+  Ok(plan)
 }
 
 /// The error of one argument of the call, with the place in front of the
@@ -277,14 +288,19 @@ fn arg_error(js_name: &LitStr, at: &str) -> TokenStream {
   }
 }
 
-/// The tokens of the fast entry of one function: V8 calls it where the call
-/// site is optimized, the slow entry everywhere else.
-pub fn tokens(spec: &FnSpec, plan: &FastPlan) -> TokenStream {
-  let fast = format_ident!("__web0_fast_{}", sig::js_ident(&spec.ident));
+/// The tokens of the fast entry of one function, or of one method of a
+/// resource: V8 calls it where the call site is optimized, the slow entry
+/// everywhere else. `receiver` is the type of a method and its borrow, and the
+/// borrow of it is the one the host lends the entry.
+pub fn tokens(
+  spec: &FnSpec,
+  plan: &FastPlan,
+  receiver: Option<(&Type, Receiver)>,
+  fast: &Ident,
+) -> TokenStream {
   let name = &spec.ident;
   let js_name = LitStr::new(&spec.js_name, Span::call_site());
   let c_ret = plan.ret.c_type();
-  let zero = plan.ret.zero();
   let c_param_li = plan.arg_li.iter().zip(&spec.arg_li).map(|(arg, spec_arg)| {
     let c_type = arg.form.c_type();
     let arg_name = &spec_arg.ident;
@@ -315,7 +331,10 @@ pub fn tokens(spec: &FnSpec, plan: &FastPlan) -> TokenStream {
     }
   });
   let arg_ident_li = spec.arg_li.iter().map(|arg| &arg.ident);
-  let call_expr = quote!(#name(#(#arg_ident_li),*));
+  let call_expr = match receiver {
+    Some((ty, _)) => quote!(<#ty>::#name(__web0_self, #(#arg_ident_li),*)),
+    None => quote!(#name(#(#arg_ident_li),*)),
+  };
   let call = if spec.returns_result {
     quote!(let value = #call_expr?;)
   } else {
@@ -327,11 +346,37 @@ pub fn tokens(spec: &FnSpec, plan: &FastPlan) -> TokenStream {
   } else {
     quote!(value as #c_ret)
   };
+  let body = quote! {
+    #(#conversion_li)*
+    #call
+    ::core::result::Result::Ok(#ret_value)
+  };
+  let run = match receiver {
+    Some((ty, Receiver::Shared)) => quote! {
+      ::web0_plugin::entry::fast_borrow::<#ty, _, _>(
+        __web0_opts, __web0_recv, |__web0_self| { #body })
+    },
+    Some((ty, Receiver::Exclusive)) => quote! {
+      ::web0_plugin::entry::fast_borrow_mut::<#ty, _, _>(
+        __web0_opts, __web0_recv, |__web0_self| { #body })
+    },
+    // The plain signature reads no host and no arena: the scalars of the call
+    // are the only thing it touches.
+    None if plan.plain => quote! {
+      ::web0_plugin::entry::fast_run(__web0_opts, || { #body })
+    },
+    None if plan.needs_arena() => quote! {
+      ::web0_plugin::entry::fast_run_arena(__web0_opts, || { #body })
+    },
+    None => quote! {
+      ::web0_plugin::entry::fast_run(__web0_opts, || { #body })
+    },
+  };
   quote! {
-    /// The fast entry of the function (0307): V8 calls it where the call site
-    /// is optimized, and the slow entry everywhere else. The receiver of the
-    /// call comes first, then one argument per tag of the descriptor, and the
-    /// options of the fast call last, which name the isolate of the context.
+    /// The fast entry (0307): V8 calls it where the call site is optimized,
+    /// and the slow entry everywhere else. The receiver of the call comes
+    /// first, then one argument per tag of the descriptor, and the options of
+    /// the fast call last, which name the isolate of the context.
     ///
     /// # Safety
     ///
@@ -343,13 +388,7 @@ pub fn tokens(spec: &FnSpec, plan: &FastPlan) -> TokenStream {
       #(#c_param_li,)*
       __web0_opts: *mut ::web0_plugin::raw::FastApiCallbackOptions,
     ) -> #c_ret {
-      unsafe {
-        ::web0_plugin::entry::fast_run(__web0_opts, #zero, |_env| {
-          #(#conversion_li)*
-          #call
-          ::core::result::Result::Ok(#ret_value)
-        })
-      }
+      unsafe { #run }
     }
   }
 }
@@ -376,8 +415,8 @@ pub fn entry_ptr(plan: Option<(&FastPlan, &Ident)>) -> TokenStream {
 
 #[cfg(test)]
 mod test {
-  use super::{FastPlan, Form, Ret, fast_sig};
-  use crate::sig::{ExportAttr, FnSpec};
+  use super::{FastPlan, Form, Ret, fast_method_sig, fast_sig};
+  use crate::sig::{ExportAttr, FnSpec, MethodSpec};
 
   fn plan_of(item: syn::ItemFn) -> Result<FastPlan, String> {
     let spec = FnSpec::parse(&item, &ExportAttr::default()).expect("the signature");
@@ -422,9 +461,63 @@ mod test {
   }
 
   #[test]
+  fn a_plain_signature_reads_no_host_and_no_arena() {
+    let plan =
+      plan_of(syn::parse_quote! { fn f(a: u32, b: i32) -> f64 { 0.0 } }).expect("the plan");
+    assert!(plan.plain);
+    assert!(!plan.needs_arena());
+    // A zero argument signature carries the receiver and the options alone, and
+    // still crosses the fast call.
+    let plan = plan_of(syn::parse_quote! { fn f() -> u32 { 0 } }).expect("the plan");
+    assert!(plan.plain);
+    assert!(plan.arg_li.is_empty());
+    // A string keeps its bytes in the arena, a narrow type is ranged in the
+    // entry, and a Result answers through the error branch: none of them is
+    // plain.
+    assert!(
+      !plan_of(syn::parse_quote! { fn f(a: &str) -> u32 { 0 } })
+        .expect("the plan")
+        .plain
+    );
+    assert!(
+      !plan_of(syn::parse_quote! { fn f(a: i8) -> i8 { 0 } })
+        .expect("the plan")
+        .plain
+    );
+    assert!(
+      !plan_of(syn::parse_quote! { fn f(a: u32) -> Result<u32, String> { Ok(0) } })
+        .expect("the plan")
+        .plain
+    );
+  }
+
+  #[test]
+  fn a_method_crosses_the_fast_call_with_the_scalars_of_its_arguments() {
+    let method =
+      |item: syn::ImplItemFn| MethodSpec::parse(&item, &ExportAttr::default()).expect("the method");
+    let spec = method(syn::parse_quote! {
+      fn get(&self) -> u32 { 0 }
+    });
+    let plan = fast_method_sig(&spec.fn_spec).expect("the plan");
+    assert!(plan.plain);
+    let spec = method(syn::parse_quote! {
+      fn add(&mut self, by: u32) -> u32 { by }
+    });
+    assert!(fast_method_sig(&spec.fn_spec).is_ok());
+    // A method takes no text and no borrow of a resource on the fast call: the
+    // host lends the receiver alone.
+    let spec = method(syn::parse_quote! {
+      fn read(&self, text: &str) -> u32 { 0 }
+    });
+    assert!(fast_method_sig(&spec.fn_spec).is_err());
+    let spec = method(syn::parse_quote! {
+      fn read(&self, meter: &Meter) -> u32 { 0 }
+    });
+    assert!(fast_method_sig(&spec.fn_spec).is_err());
+  }
+
+  #[test]
   fn the_shapes_outside_the_fast_call_stay_on_the_slow_path() {
-    // A function without arguments has the receiver and the options alone.
-    assert!(plan_of(syn::parse_quote! { fn f() -> u32 { 0 } }).is_err());
     // An async function answers a Promise.
     assert!(plan_of(syn::parse_quote! { async fn f(a: u32) -> u32 { 0 } }).is_err());
     // The env of the call is the table of the host.

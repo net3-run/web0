@@ -8,9 +8,9 @@ use std::{
   fs::OpenOptions,
   io::{self, Write as _},
   path::Path,
-  sync::Mutex,
 };
 
+use parking_lot::Mutex;
 use proc_macro2::Span;
 use quote::quote;
 use syn::Error;
@@ -27,7 +27,7 @@ fn emit(line: &str) -> syn::Result<()> {
   let Some(path) = env::var_os("WEB0_META_OUT") else {
     return Ok(());
   };
-  let _guard = WRITE.lock().unwrap_or_else(|poison| poison.into_inner());
+  let _guard = WRITE.lock();
   append(Path::new(&path), line).map_err(|error| {
     Error::new(
       Span::call_site(),

@@ -446,11 +446,16 @@ v8::MaybeLocal<v8::Function> PluginHandle::ConstructorOf(
   // it, an enumeration of the fields of the value does not.
   const auto attributes = static_cast<v8::PropertyAttribute>(v8::DontEnum);
   for (PluginFunction& method : *method_li) {
+    // The fast entry rides on the template of the method, as the one of a
+    // function does: Turboshaft calls it where the call site is optimized, and
+    // the thunk of the host unwraps the receiver for it.
+    const bool fast = method.fast_entry != nullptr;
     v8::Local<v8::FunctionTemplate> method_tmpl = v8::FunctionTemplate::New(
         isolate_, method_callback_,
         v8::External::New(isolate_, &method,
                           v8::kExternalPointerTypeTagDefault),
-        v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kThrow);
+        v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kThrow,
+        v8::SideEffectType::kHasSideEffect, fast ? &method.c_fn : nullptr);
     proto->Set(StringOf(isolate_, method.name), method_tmpl, attributes);
   }
   v8::Local<v8::Function> ctor;

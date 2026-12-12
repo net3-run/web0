@@ -292,14 +292,16 @@ mod api {
 
 ## 快速调用
 
-同步函数落在宿主快速集内时，`#[export]` 自动生成 V8 Fast API 入口：TurboFan 优化过的调用点直接进 Rust，其余走慢入口，两边结果与错误文本一致。`#[export(fast)]` 在编译期断言签名可快。
+同步函数落在宿主快速集内时，`#[export]` 自动生成 V8 Fast API 入口：TurboFan 优化过的调用点直接进 Rust，其余走慢入口，两边结果与错误文本一致。`#[export(fast)]` 在编译期断言签名可快；写在 `#[export] impl` 上时断言它的每个方法。
 
-当前快速集（0311）：
+当前快速集（1804）：
 
 - 参数：`i32`/`u32`（以及骑在它们上的 `i8`/`i16`/`u8`/`u16`）以 double 过界，入口自己判整与判界，`3.5`、`2^31`、`-1` 的 `TypeError`/`RangeError` 与慢入口一致；`f64`；`&str`。V8 的单字节串是 Latin-1，入口把 `U+0080..U+00FF` 转成 UTF-8 放进本次调用的 arena，纯 ASCII 零拷贝。
 - 返回：`()`、`i32`、`u32`、`f64`；窄整数按自己的宽度收窄后返回。
-- 不进快速集：`bool`（V8 取任意值的真值，快入口恢复不了慢入口的严格 boolean 类型，长期留在慢路径）、`String` 返回、`i64`/`u64`/`isize`/`usize`（V8 把 number 截到 64 位；BigInt 入参在 `engine/src/v8/src/compiler/turboshaft/fast-api-call-lowering-reducer.h` 没有 `kEnforceRange` 那条越界回退分支，整类留在慢路径，range 与 BigInt 语义由慢入口保证）、带 `Env`、资源借用、`Option`、`Rest`、async，以及资源方法（接收者是 V8 包装对象）。
-- 零参函数留在慢路径是 SDK 与宿主的策略选择，不是 V8 的限制：V8 允许带接收者与 options 的零参入口，但宿主把零参快速描述符当成结构性谎报拒载（0307 的理由按此勘误）。
+- 零参函数与零参方法也在快速集内：签名是接收者、参数与 options。
+- 纯标量签名（参数与返回都是 `i32`/`u32`/`f64` 或 `()`）的快入口不查宿主表、不取上下文 env、不进 arena；带 `&str` 的只进 arena；只有抛错或 panic 时才取一次 env。
+- 资源方法：接收者与参数/返回都是标量时走快入口，宿主检查包装对象的类型与本次调用的借用，并在入口返回时释放借用；带 `&T`/`&mut T` 参数、`&str` 参数或 async 的方法留在慢路径。
+- 不进快速集：`bool`（V8 取任意值的真值，快入口恢复不了慢入口的严格 boolean 类型，长期留在慢路径）、`String` 返回、`i64`/`u64`/`isize`/`usize`（V8 把 number 截到 64 位；BigInt 入参在 `engine/src/v8/src/compiler/turboshaft/fast-api-call-lowering-reducer.h` 没有 `kEnforceRange` 那条越界回退分支，整类留在慢路径，range 与 BigInt 语义由慢入口保证）、带 `Env`、资源借用、`Option`、`Rest`、async。
 - 平台限制：Apple arm64 上 C 参数多于 8 个时 V8 放弃快速路径；32 位目标上 `i64`/`u64` 返回同样被弃用。`WEB0_PL_MAX_ARGS` 是 32，是描述符与调用的上限，不是快速调用的上限。
 - 快速调用里的异常经 isolate 抛出后由 Turboshaft 直接传播，不会再调一次慢入口，函数体只执行一次。函数所属上下文关闭后，快入口在调用方 isolate 上抛 `the plugin context is gone`，不会静默返回 0。
 
