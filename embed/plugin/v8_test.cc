@@ -640,15 +640,21 @@ TEST_F(Web0PluginV8Test, FastIntegerRangesLikeTheSlowEntry) {
   // The same values on the two entries: the slow one at a call site no
   // optimized code reaches, the fast one at a loop TurboFan optimized, whose
   // last iteration hands the value to the same call. The answers and the
-  // errors are compared, text and all (0311, item 2b).
+  // errors are compared, text and all (0311, item 2b). Whether the ten
+  // thousand turns of one loop reach the optimized code is a matter of the
+  // tiering budget of the isolate: TurboFan compiles the loop in the
+  // background, and a repeated run of the suite may sit on that queue, so the
+  // loop below warms until the fast entry is seen, and the compared calls run
+  // after it.
   v8::Local<v8::Value> outcome = bench.Run(
-      "demo.reset_calls();"
       "function read(f, v) {"
       " try { return 'ok:' + f(v); }"
       " catch (e) { return e.name + '|' + e.message; }"
       "}"
       "const slow = [read(demo.echo_u32, 7), read(demo.echo_u32, 3.5),"
       " read(demo.echo_u32, 4294967296), read(demo.echo_u32, -1)].join(';');"
+      // The slow calls are no part of the count the warm-up reads.
+      "demo.reset_calls();"
       "function drive(v) {"
       " let last = 0;"
       " for (let i = 0; i < 10000; ++i) {"
@@ -656,6 +662,14 @@ TEST_F(Web0PluginV8Test, FastIntegerRangesLikeTheSlowEntry) {
       " }"
       " return last;"
       "}"
+      // A queue busy with the compilations of the tests before this one can
+      // hold the optimized code past the first loop; the wait is bounded, and
+      // a fast entry that never comes is the failure of the test.
+      "const deadline = Date.now() + 5000;"
+      "while (demo.fast_entries() === 0 && Date.now() < deadline) { drive(1); }"
+      // Only the compared calls count from here: every one of them reaches the
+      // fast entry the warm-up saw.
+      "demo.reset_calls();"
       "const fast = [read(drive, 7), read(drive, 3.5),"
       " read(drive, 4294967296), read(drive, -1)].join(';');"
       "slow + '\\n' + fast");
