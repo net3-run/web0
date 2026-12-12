@@ -102,13 +102,17 @@ mod api {
   use std::{cell::RefCell, sync::mpsc::Receiver, thread};
 
   use web0_plugin::{
-    Buf, Env, FromJs, JsChannel, JsError, JsFn, JsFunction, JsType, MutBuf, Own, OwnedBuf,
-    PinnedBuf, Rest, Take, ToJs, Value, WindowChange, WindowOptions, export,
-    host::{Mode, Rect, Shape, create_window, run_on_ui, window},
-    raw as web0_plugin_raw,
+    Buf, Env, FromJs, JsChannel, JsError, JsFn, JsFunction, JsType, Mode, MutBuf, Own, OwnedBuf,
+    PinnedBuf, Rect, Rest, Shape, Take, ToJs, Value, Window, WindowChange, WindowId, WindowOptions,
+    export, raw as web0_plugin_raw,
     raw::{OK, SHAPE_TRANSPARENT, Status},
     spawn_blocking,
   };
+
+  /// The window `id`, as the calls of a test name it.
+  fn window_of(id: WindowId) -> Window {
+    Env::window(id)
+  }
 
   /// Adds two numbers.
   #[export]
@@ -826,70 +830,70 @@ mod api {
 
   /// Opens a window of the host.
   #[export]
-  pub async fn open_window() -> Result<i64, JsError> {
-    let id = create_window(WindowOptions::new("index.html")).await?;
-    Ok(id)
+  pub async fn open_window() -> Result<WindowId, JsError> {
+    Ok(Env::create_window(WindowOptions::new("index.html")).await?)
   }
 
   /// Opens a window of the host with the shape of 1303: a preset, the least
   /// size, and a window that stays off the screen.
   #[export]
-  pub async fn open_shaped_window() -> Result<i64, JsError> {
+  pub async fn open_shaped_window() -> Result<WindowId, JsError> {
     let options = WindowOptions {
       mode: Some(Mode::Pet),
       min_size: Some((320, 240)),
       show: false,
+      parent: Some(WindowId::from_raw(5)),
       ..WindowOptions::new("pet.html")
     };
-    create_window(options).await.map_err(JsError::from)
+    Env::create_window(options).await.map_err(JsError::from)
   }
 
   /// Shows a window and reads its content bounds.
   #[export]
-  pub async fn show_and_bounds(id: i64) -> Result<u32, JsError> {
-    window(id).show().await?;
-    let state = window(id).bounds().await?;
+  pub async fn show_and_bounds(id: WindowId) -> Result<u32, JsError> {
+    window_of(id).show().await?;
+    let state = window_of(id).bounds().await?;
     Ok(u32::try_from(state.bounds.width).unwrap_or(0))
   }
 
   /// Reads the text of the title bar of a window, as its length in bytes: the
   /// answer of the host rides in the message of the result.
   #[export]
-  pub async fn window_title(id: i64) -> Result<u32, JsError> {
-    let title = window(id).title().await?;
+  pub async fn window_title(id: WindowId) -> Result<u32, JsError> {
+    let title = window_of(id).title().await?;
     Ok(u32::try_from(title.len()).unwrap_or(u32::MAX))
   }
 
   /// Writes the text of the title bar of a window.
   #[export]
-  pub async fn set_title(id: i64, title: String) -> Result<(), JsError> {
-    window(id).set_title(title).await.map_err(JsError::from)
+  pub async fn set_title(id: WindowId, title: String) -> Result<(), JsError> {
+    window_of(id).set_title(title).await.map_err(JsError::from)
   }
 
   /// One call of each of the operations of 1303 that take no value but the id.
   #[export]
-  pub async fn window_focus(id: i64) -> Result<(), JsError> {
-    window(id).focus().await.map_err(JsError::from)
+  pub async fn window_focus(id: WindowId) -> Result<(), JsError> {
+    window_of(id).focus().await.map_err(JsError::from)
   }
 
   #[export]
-  pub async fn window_minimize(id: i64) -> Result<(), JsError> {
-    window(id).minimize().await.map_err(JsError::from)
+  pub async fn window_minimize(id: WindowId) -> Result<(), JsError> {
+    window_of(id).minimize().await.map_err(JsError::from)
   }
 
   #[export]
-  pub async fn window_maximize(id: i64) -> Result<(), JsError> {
-    window(id).maximize().await.map_err(JsError::from)
+  pub async fn window_maximize(id: WindowId) -> Result<(), JsError> {
+    window_of(id).maximize().await.map_err(JsError::from)
   }
 
   #[export]
-  pub async fn window_restore(id: i64) -> Result<(), JsError> {
-    window(id).restore().await.map_err(JsError::from)
+  pub async fn window_restore(id: WindowId) -> Result<(), JsError> {
+    window_of(id).restore().await.map_err(JsError::from)
   }
 
   /// Changes the bounds, the title and the shape of a window in one round trip.
   #[export]
-  pub async fn window_set(id: i64) -> Result<(), JsError> {
+  pub async fn window_set(id: WindowId) -> Result<(), JsError> {
     let change = WindowChange {
       bounds: Some(Rect {
         x: 3,
@@ -900,13 +904,13 @@ mod api {
       title: Some("pet".into()),
       shape: Some(Shape::none().set(SHAPE_TRANSPARENT, true)),
     };
-    window(id).set(change).await.map_err(JsError::from)
+    window_of(id).set(change).await.map_err(JsError::from)
   }
 
   /// Runs a closure on the UI thread of the host.
   #[export]
   pub async fn ui_sum(n: u32) -> Result<u32, JsError> {
-    run_on_ui(move || n + 1).await
+    Env::run_on_ui(move || n + 1).await
   }
 
   /// The events the callback of the subscription of a test heard.
@@ -917,11 +921,11 @@ mod api {
 
   /// Subscribes to the events of a window, holding a counted value.
   #[export]
-  pub fn watch(id: i64) -> Result<u64, JsError> {
+  pub fn watch(env: &Env<'_>, id: WindowId) -> Result<u64, JsError> {
     WATCHED.store(0, Ordering::SeqCst);
     LAST_KIND.store(-1, Ordering::SeqCst);
     let counted = Counted;
-    let sub = window(id).on(web0_plugin_raw::EVENT_ALL, move |event| {
+    let sub = window_of(id).on(env, web0_plugin_raw::EVENT_ALL, move |event| {
       let _ = &counted;
       LAST_KIND.store(event.kind.abi(), Ordering::SeqCst);
       WATCHED.fetch_add(1, Ordering::SeqCst);
@@ -931,8 +935,8 @@ mod api {
 
   /// Stops the events of a subscription.
   #[export]
-  pub fn unwatch(sub: u64) {
-    window(0).off(web0_plugin::Subscription(sub));
+  pub fn unwatch(env: &Env<'_>, sub: u64) -> Result<(), JsError> {
+    window_of(WindowId::from_raw(0)).off(env, web0_plugin::Subscription(sub))
   }
 
   /// A future whose poll panics.
@@ -2964,6 +2968,12 @@ unsafe extern "C" fn window_off(
   _caller: *const raw::Caller,
   subscription: u64,
 ) -> raw::Status {
+  let mut state = lock_state();
+  // The switch of the test: an unsubscribe the UI thread refuses.
+  if let Some(status) = state.next_error.take() {
+    return status;
+  }
+  drop(state);
   drop_subscription(subscription);
   raw::OK
 }
@@ -5451,7 +5461,7 @@ fn a_refused_window_call_rejects_with_its_error() {
   let promise = call_future(&api::__WEB0_FN_OPEN_WINDOW, &[]);
   match promise_at(promise.at) {
     Promise::Rejected(thrown) => {
-      assert_eq!(thrown.message, "the caller may not do this with the window");
+      assert_eq!(thrown.message, "the call was refused");
     }
     Promise::Pending | Promise::Resolved(_) => panic!("the promise rejected"),
   }
@@ -5547,6 +5557,26 @@ fn a_subscription_hears_events_until_it_is_dropped() {
     closed + 1,
     "the data of the subscription went once"
   );
+}
+
+#[test]
+fn a_refused_unsubscribe_reaches_the_entry() {
+  let _serial = serial();
+  install();
+  reset_window();
+  let (status, ret) = call(&api::__WEB0_FN_WATCH, &[i64_slot(5)]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  let sub = unsafe { ret.u.u64 };
+  // The UI thread refuses the unsubscribe: the entry throws the text of the
+  // status, and the subscription stays with the host.
+  lock_state().next_error = Some(raw::ERR_STATE);
+  let (status, _) = call(&api::__WEB0_FN_UNWATCH, &[u64_slot(sub)]);
+  assert_eq!(status, raw::THROW);
+  assert_eq!(thrown().message, "the call is not possible now");
+  deliver_event(sub);
+  assert_eq!(api::WATCHED.load(Ordering::SeqCst), 1);
+  let (status, _) = call(&api::__WEB0_FN_UNWATCH, &[u64_slot(sub)]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
 }
 
 #[test]
@@ -5827,7 +5857,7 @@ fn a_channel_drop_cancels_its_calls_and_answers_closed() {
   assert_eq!(channel_call_count(), 0);
   let (status, _) = call(&api::__WEB0_FN_EMIT_STASHED, &[u32_slot(6)]);
   assert_eq!(status, raw::THROW);
-  assert_eq!(thrown().message, "the channel is closed");
+  assert_eq!(thrown().message, "the resource is closed");
   call(&api::__WEB0_FN_DROP_STASHED_CHANNEL, &[]);
 }
 
@@ -6088,7 +6118,7 @@ fn the_create_ask_carries_the_shape_of_1303() {
   assert_eq!(state.create_mode, raw::MODE_PET);
   assert_eq!(state.create_show, 0);
   assert_eq!(state.create_center, 1);
-  assert_eq!(state.create_parent, 0);
+  assert_eq!(state.create_parent, 5);
   drop(state);
   complete_call(pending_token(), raw::OK);
   poll_wakes();
@@ -6340,4 +6370,119 @@ fn the_descriptors_carry_the_fast_entry_of_the_signatures() {
   // A function without arguments has the receiver and the options alone, and
   // stays on the slow path.
   assert!(api::__WEB0_FN_FAIL.fast_entry.is_null());
+}
+
+#[test]
+fn each_abi_value_maps_back_to_itself() {
+  use web0_plugin::{Mode, Nav, ShowState, Trust, WindowEventKind};
+
+  for abi in [raw::TRUST_APP, raw::TRUST_WEB] {
+    assert_eq!(Trust::of(abi).expect("the trust of the ABI").abi(), abi);
+  }
+  for abi in [raw::NAV_EXTERNAL, raw::NAV_DENY, raw::NAV_ALLOW] {
+    assert_eq!(Nav::of(abi).expect("the nav of the ABI").abi(), abi);
+  }
+  for abi in [
+    raw::MODE_NORMAL,
+    raw::MODE_FRAMELESS,
+    raw::MODE_TRANSPARENT,
+    raw::MODE_TOOL,
+    raw::MODE_PET,
+    raw::MODE_FULLSCREEN,
+  ] {
+    assert_eq!(Mode::of(abi).expect("the mode of the ABI").abi(), abi);
+  }
+  for abi in [
+    raw::SHOW_NORMAL,
+    raw::SHOW_MINIMIZED,
+    raw::SHOW_MAXIMIZED,
+    raw::SHOW_FULLSCREEN,
+  ] {
+    assert_eq!(ShowState::of(abi).expect("the show of the ABI").abi(), abi);
+  }
+  for abi in [
+    raw::EVENT_MOVED,
+    raw::EVENT_RESIZED,
+    raw::EVENT_FOCUSED,
+    raw::EVENT_BLURRED,
+    raw::EVENT_CLOSED,
+    raw::EVENT_SHOWN,
+    raw::EVENT_HIDDEN,
+    raw::EVENT_READY,
+    raw::EVENT_CLOSE,
+    raw::EVENT_TITLE,
+    raw::EVENT_UNRESPONSIVE,
+  ] {
+    assert_eq!(
+      WindowEventKind::of(abi)
+        .expect("the event of the ABI")
+        .abi(),
+      abi
+    );
+  }
+  assert!(Trust::of(-1).is_none());
+  assert!(Nav::of(-1).is_none());
+  assert!(Mode::of(-1).is_none());
+  assert!(ShowState::of(-1).is_none());
+  assert!(WindowEventKind::of(raw::EVENT_ALL as raw::EventKind).is_none());
+}
+
+#[test]
+fn each_capability_bit_maps_back_to_itself() {
+  use web0_plugin::WindowCapabilities;
+
+  let bit_li = [
+    raw::WINCAP_MULTI_WINDOW,
+    raw::WINCAP_FRAMELESS,
+    raw::WINCAP_TRANSPARENT,
+    raw::WINCAP_ON_TOP,
+    raw::WINCAP_SKIP_TASKBAR,
+    raw::WINCAP_IGNORE_MOUSE,
+    raw::WINCAP_FORWARD_MOUSE,
+    raw::WINCAP_MOVE,
+    raw::WINCAP_DRAG,
+    raw::WINCAP_TRAY,
+    raw::WINCAP_LIVE_SHAPE,
+    raw::WINCAP_SHOW_HIDE,
+  ];
+  let all = bit_li.iter().fold(0, |bits, bit| bits | bit);
+  assert_eq!(WindowCapabilities::of(all).bits(), all);
+  for bit in bit_li {
+    assert_eq!(WindowCapabilities::of(bit).bits(), bit);
+  }
+  assert_eq!(WindowCapabilities::default().bits(), 0);
+}
+
+#[test]
+fn the_status_map_names_one_error_of_each_kind() {
+  use web0_plugin::{HostError, JsError};
+
+  for (status, text) in [
+    (raw::ERR_NOT_ALLOWED, "the call was refused"),
+    (raw::ERR_NO_WINDOW, "there is no such window"),
+    (raw::ERR_UNSUPPORTED, "the platform cannot do that"),
+    (raw::ERR_STATE, "the call is not possible now"),
+    (raw::ERR_CLOSED, "the resource is closed"),
+    (
+      raw::ERR_ABI,
+      "the plugin and this client do not share an ABI",
+    ),
+    (
+      raw::ERR_ARG,
+      "the plugin was given an argument it does not take",
+    ),
+  ] {
+    let error = HostError::of(status, 0, String::new()).expect_err("the status names a refusal");
+    assert_eq!(error.to_string(), text);
+    assert_eq!(JsError::from(error).message(), text);
+  }
+  // The text and the code of the host win, and OK names no error.
+  let error = HostError::of(raw::ERR_ARG, 7, "the host says".into()).expect_err("a refusal");
+  assert_eq!(error.to_string(), "the host says");
+  let js = JsError::from(error);
+  assert_eq!(js.message(), "the host says");
+  assert_eq!(js.code(), Some(7));
+  assert!(HostError::of(raw::OK, 0, String::new()).is_ok());
+  let unknown = HostError::of(-1, 0, String::new()).expect_err("an unknown status");
+  assert_eq!(unknown.to_string(), "the host answered status -1: ");
 }

@@ -1881,7 +1881,6 @@ dependencies = [
 name = "web0_plugin"
 version = "0.1.0"
 dependencies = [
- "thiserror",
  "web0_plugin_derive",
  "web0_plugin_sys",
 ]

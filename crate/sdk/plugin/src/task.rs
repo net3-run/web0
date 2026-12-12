@@ -196,7 +196,7 @@ impl<F, R> Drop for Blocking<F, R> {
 /// # use web0_plugin::{JsError, export};
 /// #[export]
 /// pub async fn digest(text: String) -> Result<u64, JsError> {
-///   web0_plugin::task::spawn_blocking(move || text.len() as u64).await
+///   web0_plugin::spawn_blocking(move || text.len() as u64).await
 /// }
 /// # fn main() {}
 /// ```

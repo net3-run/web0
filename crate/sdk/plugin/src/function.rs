@@ -31,6 +31,7 @@ use crate::{
   entry,
   env::{Env, Value, enter_call, host_table, none_slot, value_slot},
   error::JsError,
+  host::HostError,
 };
 
 /// The greatest number of arguments one call of a function of the page takes.
@@ -250,7 +251,7 @@ impl JsChannel {
       status => {
         // SAFETY: the host took nothing, and the block came from `into_raw`.
         unsafe { drop(Box::from_raw(data)) };
-        Err(channel_status_error(status))
+        Err(status_error(status))
       }
     }
   }
@@ -266,7 +267,7 @@ const fn function_slot(word: sys::Value) -> sys::Slot {
 
 /// The error of a host that does not carry the callbacks of this ABI.
 fn abi_error() -> JsError {
-  JsError::error("the plugin and this client do not share an ABI")
+  JsError::from(HostError::abi())
 }
 
 /// The table of the host, where it carries the callbacks and the channels of
@@ -280,14 +281,14 @@ fn callback_host() -> Result<&'static sys::Host, JsError> {
   }
 }
 
-/// The error of a host that refused a call of a channel.
-fn channel_status_error(status: sys::Status) -> JsError {
-  match status {
-    sys::THROW => JsError::pending(),
-    sys::ERR_ABI => abi_error(),
-    sys::ERR_CLOSED => JsError::error("the channel is closed"),
-    sys::ERR_STATE => JsError::error("the context has no task runner"),
-    _ => JsError::error("the host cannot run the call"),
+/// The error of a host that refused a call of a channel. `THROW` is no refusal
+/// of its own: the exception of the host stays pending, and the entry answers
+/// it as it is.
+fn status_error(status: sys::Status) -> JsError {
+  if status == sys::THROW {
+    JsError::pending()
+  } else {
+    JsError::from(HostError::failed(status))
   }
 }
 
@@ -375,9 +376,7 @@ fn convert<'scope, R: FromJs<'scope>>(
         String::from_utf8_lossy(bytes).into_owned(),
       ))
     }
-    sys::ERR_ABI => Err(abi_error()),
-    sys::ERR_STATE | sys::ERR_CLOSED => Err(JsError::error("the context is gone")),
-    _ => Err(JsError::error("the host cannot call the function")),
+    status => Err(status_error(status)),
   }
 }
 
@@ -414,7 +413,7 @@ pub(crate) fn channel<'scope>(
   match unsafe { channel_new(env.raw(), &slot, &mut id) } {
     sys::OK if id != 0 => Ok(JsChannel::new(id)),
     sys::OK => Err(JsError::error("the host kept no function")),
-    status => Err(channel_status_error(status)),
+    status => Err(status_error(status)),
   }
 }
 
@@ -575,7 +574,7 @@ where
         // SAFETY: the host took nothing, and the block came from `into_raw`.
         unsafe { drop(Box::from_raw(data)) };
         this.done = true;
-        return Poll::Ready(Err(channel_status_error(status)));
+        return Poll::Ready(Err(status_error(status)));
       }
     }
     let Some(shared) = &this.shared else {

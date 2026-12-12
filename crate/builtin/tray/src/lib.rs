@@ -44,7 +44,7 @@ use web0_plugin::{plugin, raw::FnDesc};
 pub mod api {
   use std::sync::Arc;
 
-  use web0_plugin::{Env, JsError, JsFunction, Own, PinnedBuf, Take, export, host::run_on_ui};
+  use web0_plugin::{Env, JsError, JsFunction, Own, PinnedBuf, Take, export};
 
   use crate::{
     model::{
@@ -110,7 +110,7 @@ pub mod api {
     let title = title_of(opt_li.unwrap_or_default());
     check_support(supported())?;
     let core = Arc::new(Core::new());
-    run_on_ui({
+    Env::run_on_ui({
       let core = Arc::clone(&core);
       move || platform::icon_new(core, title)
     })
@@ -125,7 +125,7 @@ pub mod api {
   pub async fn rm(tray: Take<Tray>) -> Result<(), JsError> {
     let core = Arc::clone(&tray.core);
     drop(tray);
-    run_on_ui(move || platform::icon_rm(&core)).await
+    Env::run_on_ui(move || platform::icon_rm(&core)).await
   }
 
   /// Sets the image of a tray from RGBA bytes, one pixel 4 bytes, top row
@@ -137,7 +137,7 @@ pub mod api {
   pub async fn icon_set(id: u64, rgba: PinnedBuf, width: u32, height: u32) -> Result<(), JsError> {
     let core = core_of(id)?;
     let bytes = pixel_bytes_of(&rgba, width, height)?;
-    run_on_ui(move || platform::icon_image_set(&core, bytes, width, height)).await
+    Env::run_on_ui(move || platform::icon_image_set(&core, bytes, width, height)).await
   }
 
   /// Sets the menu of a tray: one item per entry, a `separator` entry as a
@@ -149,7 +149,7 @@ pub mod api {
   pub async fn menu_set(id: u64, item_li: Vec<MenuOpt>) -> Result<(), JsError> {
     let core = core_of(id)?;
     let row_li = row_li_of(item_li);
-    run_on_ui(move || platform::icon_menu_set(&core, row_li)).await
+    Env::run_on_ui(move || platform::icon_menu_set(&core, row_li)).await
   }
 
   /// Hangs the callback the clicks of a tray answer through: the click of

@@ -46,7 +46,7 @@
 //!
 //! An `async fn` is an export like the others: it answers a Promise, the host
 //! polls the future on the JS thread at once and again when the waker of a
-//! pending poll fires, and [`task::spawn_blocking`] brings the result of a
+//! pending poll fires, and [`spawn_blocking`] brings the result of a
 //! thread of the pool back. The future is `'static`: an [`Env`], a borrow, a
 //! [`Buf`] or a [`Value`] belongs to one call, so none crosses an `.await`;
 //! keep a value with a [`Js`] handle or its bytes with a [`PinnedBuf`].
@@ -340,15 +340,23 @@
 
 #[doc(hidden)]
 pub mod async_;
+#[doc(hidden)]
 pub mod buffer;
+#[doc(hidden)]
 pub mod convert;
 #[doc(hidden)]
 pub mod entry;
+#[doc(hidden)]
 pub mod env;
+#[doc(hidden)]
 pub mod error;
+#[doc(hidden)]
 pub mod function;
+#[doc(hidden)]
 pub mod handle;
+#[doc(hidden)]
 pub mod host;
+#[doc(hidden)]
 pub mod task;
 
 mod arena;
@@ -361,13 +369,19 @@ pub use error::{ErrorKind, JsError};
 pub use function::{CallArgs, JsChannel, JsFunction};
 pub use handle::{Js, JsFn, Own, Ref, RefMut, Resource, Take, WeakJs};
 pub use host::{
-  Call, Caller, CallerKind, HostError, Nav, Rect, RunOnUi, Shape, ShowState, Subscription, Trust,
-  Window, WindowCapabilities, WindowChange, WindowEvent, WindowEventKind, WindowId, WindowOptions,
-  WindowState,
+  Call, Caller, CallerKind, HostError, Mode, Nav, Rect, RunOnUi, Shape, ShowState, Subscription,
+  Trust, Window, WindowCapabilities, WindowChange, WindowEvent, WindowEventKind, WindowId,
+  WindowOptions, WindowState,
 };
 pub use name_li::NameLi;
 pub use task::spawn_blocking;
 pub use web0_plugin_derive::{FromJs, ToJs, export, plugin, resource};
+pub use web0_plugin_sys::{
+  EVENT_ALL, EVENT_BLURRED, EVENT_CLOSE, EVENT_CLOSED, EVENT_FOCUSED, EVENT_HIDDEN, EVENT_MOVED,
+  EVENT_READY, EVENT_RESIZED, EVENT_SHOWN, EVENT_TITLE, EVENT_UNRESPONSIVE, SHAPE_ACCEPT_EVENTS,
+  SHAPE_DECORATED, SHAPE_FOCUSABLE, SHAPE_FORWARD_MOUSE, SHAPE_FRAMELESS, SHAPE_FULLSCREEN,
+  SHAPE_ON_TOP, SHAPE_RESIZABLE, SHAPE_TRANSPARENT,
+};
 
 /// The raw C ABI: the types of `embed/include/web0_plugin.h`, for the macros
 /// the SDK makes and for a host of a test. A plugin writer does not need it.

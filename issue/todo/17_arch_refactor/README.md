@@ -11,5 +11,5 @@
 | 1705 | [URL loader 与 host 消息通道基础设施](./1705_loader_and_channel.md) | 1701, 1702 |
 | 1706 | [投递、预算、ask 与 context 合一](./1706_delivery_merge.md) | 1702, 1703 |
 | 1707 | [槽表与唤醒表统一](./1707_slot_wake.md) | 1701, 1703, 1706 |
-| 1708 | [Rust SDK 公共面收敛](../../ing/17_arch_refactor/1708_sdk_surface.md) | 1701 |
+| 1708 | [Rust SDK 公共面收敛](../../done/17_arch_refactor/1708_sdk_surface.md) | 1701 |
 | 1709 | [测试夹具、GN 目标与表驱动文档](./1709_test_fixture_gn.md) | 1701, 1703, 1704, 1706, 1707 |

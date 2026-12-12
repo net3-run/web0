@@ -15,6 +15,5 @@ repository.workspace = true
 fast_count = []
 
 [dependencies]
-thiserror = "2.0.21"
 web0_plugin_derive = { version = "0.1.0", path = "../plugin_derive" }
 web0_plugin_sys = { path = "../plugin_sys" }

@@ -8,10 +8,10 @@
 //!
 //! ```
 //! # use web0_plugin::{Env, JsError, WindowOptions};
-//! # async fn demo(env: &Env<'_>) -> Result<(), JsError> {
-//! let window = env.create_window(WindowOptions::new("index.html")).await?;
-//! env.window(window).show().await?;
-//! let state = env.window(window).bounds().await?;
+//! # async fn demo() -> Result<(), JsError> {
+//! let window = Env::create_window(WindowOptions::new("index.html")).await?;
+//! Env::window(window).show().await?;
+//! let state = Env::window(window).bounds().await?;
 //! let _ = (state.bounds.width, state.bounds.height);
 //! Ok(())
 //! # }
@@ -35,6 +35,7 @@ use core::{
   task::{Context, Poll},
 };
 use std::{
+  error::Error,
   string::String,
   sync::{Arc, Mutex, MutexGuard},
 };
@@ -42,10 +43,54 @@ use std::{
 use web0_plugin_sys as sys;
 
 use crate::{
+  convert::{FromJs, JsType, ToJs},
   entry,
   env::{Env, call_env, enter_call, host_table},
   error::JsError,
 };
+
+/// One table of ABI values, in the order of the variants of `$ty`: `abi` reads
+/// it by the discriminant, and `of` scans the same table back. The metas in
+/// front of the type belong to `abi`; `of` stays hidden.
+macro_rules! abi_li {
+  ($(#[$abi_meta:meta])* $ty:ident, $abi:ty, [$($raw:path => $variant:ident),+ $(,)?]) => {
+    impl $ty {
+      /// The ABI value of each variant, in the order of the variants.
+      const ABI_LI: [(Self, $abi); abi_li!(@count $($variant),+)] =
+        [$((Self::$variant, $raw)),+];
+
+      $(#[$abi_meta])*
+      #[must_use]
+      pub const fn abi(self) -> $abi {
+        Self::ABI_LI[self as usize].1
+      }
+
+      #[doc(hidden)]
+      #[must_use]
+      pub const fn of(abi: $abi) -> Option<Self> {
+        let mut at = 0;
+        while at < Self::ABI_LI.len() {
+          if Self::ABI_LI[at].1 == abi {
+            return Some(Self::ABI_LI[at].0);
+          }
+          at += 1;
+        }
+        None
+      }
+    }
+
+    // The table is in the order of the discriminants: `abi` reads it by index.
+    const _: () = {
+      let mut at = 0;
+      while at < $ty::ABI_LI.len() {
+        assert!($ty::ABI_LI[at].0 as usize == at);
+        at += 1;
+      }
+    };
+  };
+  (@count $($variant:ident),+) => { <[()]>::len(&[$(abi_li!(@one $variant)),+]) };
+  (@one $variant:ident) => { () };
+}
 
 // The end of each entry of the window group in the table of the host: a table
 // that ends before one of them answers HostError::Abi to that entry, and no
@@ -121,16 +166,19 @@ pub enum CallerKind {
   Unknown,
 }
 
-impl CallerKind {
-  const fn of(kind: sys::CallerKind) -> Self {
-    match kind {
-      sys::CALLER_HOST => CallerKind::Host,
-      sys::CALLER_PAGE => CallerKind::Page,
-      sys::CALLER_WORKER => CallerKind::Worker,
-      _ => CallerKind::Unknown,
-    }
-  }
-}
+abi_li!(
+  #[doc(hidden)]
+  CallerKind,
+  sys::CallerKind,
+  [
+    sys::CALLER_HOST => Host,
+    sys::CALLER_PAGE => Page,
+    sys::CALLER_WORKER => Worker,
+    // A kind of a newer host goes to the host, as the C side of this ABI has
+    // it; `of` reads `CALLER_HOST` as `Host` first.
+    sys::CALLER_HOST => Unknown,
+  ]
+);
 
 /// Who calls, as the host filled it. The identity of a page or a worker comes
 /// from the host, never from the arguments of the call; `window_id` is a hint
@@ -139,8 +187,8 @@ impl CallerKind {
 pub struct Caller {
   /// What the caller is.
   pub kind: CallerKind,
-  /// The window the host had in hand, 0 where it had none.
-  pub window_id: i64,
+  /// The window the host had in hand, `WindowId(0)` where it had none.
+  pub window_id: WindowId,
   /// The id of the host context, of the process.
   pub context: u64,
   /// The high word of the token of the frame or worker.
@@ -161,8 +209,8 @@ impl Caller {
       String::from_utf8_lossy(bytes).into_owned()
     };
     Self {
-      kind: CallerKind::of(raw.kind),
-      window_id: raw.window_id,
+      kind: CallerKind::of(raw.kind).unwrap_or(CallerKind::Unknown),
+      window_id: WindowId::from_raw(raw.window_id),
       context: raw.context,
       token_hi: raw.token_hi,
       token_lo: raw.token_lo,
@@ -174,13 +222,8 @@ impl Caller {
     sys::Caller {
       abi_version: sys::ABI_VERSION,
       struct_size: size_of::<sys::Caller>() as u32,
-      kind: match self.kind {
-        CallerKind::Host => sys::CALLER_HOST,
-        CallerKind::Page => sys::CALLER_PAGE,
-        CallerKind::Worker => sys::CALLER_WORKER,
-        CallerKind::Unknown => sys::CALLER_HOST,
-      },
-      window_id: self.window_id,
+      kind: self.kind.abi(),
+      window_id: self.window_id.to_raw(),
       context: self.context,
       token_hi: self.token_hi,
       token_lo: self.token_lo,
@@ -222,27 +265,42 @@ pub struct WindowCapabilities {
   pub show_hide: bool,
 }
 
-impl WindowCapabilities {
-  const fn of(bits: u32) -> Self {
-    const fn has(bits: u32, bit: u32) -> bool {
-      bits & bit != 0
+/// The capabilities of the platform and the bit of each: the one list behind
+/// `of` and `bits`.
+macro_rules! cap_li {
+  ($($field:ident => $bit:path),+ $(,)?) => {
+    impl WindowCapabilities {
+      #[doc(hidden)]
+      #[must_use]
+      pub const fn of(bits: u32) -> Self {
+        Self { $($field: bits & $bit != 0),+ }
+      }
+
+      /// The bits of the capabilities, as the ABI names them.
+      #[must_use]
+      pub const fn bits(self) -> u32 {
+        let mut bits = 0;
+        $( if self.$field { bits |= $bit; } )+
+        bits
+      }
     }
-    Self {
-      multi_window: has(bits, sys::WINCAP_MULTI_WINDOW),
-      frameless: has(bits, sys::WINCAP_FRAMELESS),
-      transparent: has(bits, sys::WINCAP_TRANSPARENT),
-      on_top: has(bits, sys::WINCAP_ON_TOP),
-      skip_taskbar: has(bits, sys::WINCAP_SKIP_TASKBAR),
-      ignore_mouse: has(bits, sys::WINCAP_IGNORE_MOUSE),
-      forward_mouse: has(bits, sys::WINCAP_FORWARD_MOUSE),
-      move_window: has(bits, sys::WINCAP_MOVE),
-      drag: has(bits, sys::WINCAP_DRAG),
-      tray: has(bits, sys::WINCAP_TRAY),
-      live_shape: has(bits, sys::WINCAP_LIVE_SHAPE),
-      show_hide: has(bits, sys::WINCAP_SHOW_HIDE),
-    }
-  }
+  };
 }
+
+cap_li!(
+  multi_window => sys::WINCAP_MULTI_WINDOW,
+  frameless => sys::WINCAP_FRAMELESS,
+  transparent => sys::WINCAP_TRANSPARENT,
+  on_top => sys::WINCAP_ON_TOP,
+  skip_taskbar => sys::WINCAP_SKIP_TASKBAR,
+  ignore_mouse => sys::WINCAP_IGNORE_MOUSE,
+  forward_mouse => sys::WINCAP_FORWARD_MOUSE,
+  move_window => sys::WINCAP_MOVE,
+  drag => sys::WINCAP_DRAG,
+  tray => sys::WINCAP_TRAY,
+  live_shape => sys::WINCAP_LIVE_SHAPE,
+  show_hide => sys::WINCAP_SHOW_HIDE,
+);
 
 /// What a window may show.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -254,14 +312,15 @@ pub enum Trust {
   Web,
 }
 
-impl Trust {
-  const fn abi(self) -> sys::Trust {
-    match self {
-      Trust::App => sys::TRUST_APP,
-      Trust::Web => sys::TRUST_WEB,
-    }
-  }
-}
+abi_li!(
+  #[doc(hidden)]
+  Trust,
+  sys::Trust,
+  [
+    sys::TRUST_APP => App,
+    sys::TRUST_WEB => Web,
+  ]
+);
 
 /// Where a top level navigation that leaves the trusted origins goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -275,15 +334,16 @@ pub enum Nav {
   Allow,
 }
 
-impl Nav {
-  const fn abi(self) -> sys::Nav {
-    match self {
-      Nav::External => sys::NAV_EXTERNAL,
-      Nav::Deny => sys::NAV_DENY,
-      Nav::Allow => sys::NAV_ALLOW,
-    }
-  }
-}
+abi_li!(
+  #[doc(hidden)]
+  Nav,
+  sys::Nav,
+  [
+    sys::NAV_EXTERNAL => External,
+    sys::NAV_DENY => Deny,
+    sys::NAV_ALLOW => Allow,
+  ]
+);
 
 /// The preset of the shape of a window: one value stands for a combination of
 /// the shape bits, and a switch of [`WindowOptions::shape`] written over it
@@ -305,18 +365,19 @@ pub enum Mode {
   Fullscreen,
 }
 
-impl Mode {
-  const fn abi(self) -> sys::Mode {
-    match self {
-      Mode::Normal => sys::MODE_NORMAL,
-      Mode::Frameless => sys::MODE_FRAMELESS,
-      Mode::Transparent => sys::MODE_TRANSPARENT,
-      Mode::Tool => sys::MODE_TOOL,
-      Mode::Pet => sys::MODE_PET,
-      Mode::Fullscreen => sys::MODE_FULLSCREEN,
-    }
-  }
-}
+abi_li!(
+  #[doc(hidden)]
+  Mode,
+  sys::Mode,
+  [
+    sys::MODE_NORMAL => Normal,
+    sys::MODE_FRAMELESS => Frameless,
+    sys::MODE_TRANSPARENT => Transparent,
+    sys::MODE_TOOL => Tool,
+    sys::MODE_PET => Pet,
+    sys::MODE_FULLSCREEN => Fullscreen,
+  ]
+);
 
 /// The shape of a window: the bits of it, and the ones the caller wrote. A bit
 /// left out of `have` is the shape the window comes up with, not false.
@@ -445,21 +506,18 @@ impl WindowOptions {
       x,
       y,
       center: i32::from(self.origin.is_none()),
-      title: match &self.title {
-        Some(title) => sys::Str {
-          data: title.as_ptr().cast(),
-          len: title.len(),
-        },
-        None => sys::Str {
+      title: self.title.as_deref().map_or(
+        sys::Str {
           data: ptr::null(),
           len: 0,
         },
-      },
+        str_of,
+      ),
       background: self.background.unwrap_or(0),
       has_background: i32::from(self.background.is_some()),
       skip_taskbar: 0,
       show: i32::from(self.show),
-      parent: self.parent.unwrap_or(0),
+      parent: self.parent.map_or(0, WindowId::to_raw),
     }
   }
 }
@@ -486,6 +544,23 @@ impl Rect {
       height: raw.height,
     }
   }
+
+  const fn to_sys(self) -> sys::Rect {
+    sys::Rect {
+      x: self.x,
+      y: self.y,
+      width: self.width,
+      height: self.height,
+    }
+  }
+}
+
+/// The text of the ABI, borrowing `text` for the call.
+fn str_of(text: &str) -> sys::Str {
+  sys::Str {
+    data: text.as_ptr().cast(),
+    len: text.len(),
+  }
 }
 
 /// What a window is doing, as the UI thread had it.
@@ -502,16 +577,17 @@ pub enum ShowState {
   Fullscreen,
 }
 
-impl ShowState {
-  const fn of(show: sys::Show) -> Self {
-    match show {
-      sys::SHOW_MINIMIZED => ShowState::Minimized,
-      sys::SHOW_MAXIMIZED => ShowState::Maximized,
-      sys::SHOW_FULLSCREEN => ShowState::Fullscreen,
-      _ => ShowState::Normal,
-    }
-  }
-}
+abi_li!(
+  #[doc(hidden)]
+  ShowState,
+  sys::Show,
+  [
+    sys::SHOW_NORMAL => Normal,
+    sys::SHOW_MINIMIZED => Minimized,
+    sys::SHOW_MAXIMIZED => Maximized,
+    sys::SHOW_FULLSCREEN => Fullscreen,
+  ]
+);
 
 /// The state of a window: its content area, what it is doing, and whether it
 /// is above the others and has the focus.
@@ -531,7 +607,11 @@ impl WindowState {
   const fn of(raw: &sys::WindowState) -> Self {
     Self {
       bounds: Rect::of(raw.bounds),
-      show: ShowState::of(raw.show),
+      show: match ShowState::of(raw.show) {
+        Some(show) => show,
+        // A show the ABI does not name is the ordinary one.
+        None => ShowState::Normal,
+      },
       on_top: raw.on_top != 0,
       focused: raw.focused != 0,
     }
@@ -566,47 +646,24 @@ pub enum WindowEventKind {
   Unresponsive,
 }
 
-impl WindowEventKind {
-  const fn of(kind: sys::EventKind) -> Self {
-    match kind {
-      sys::EVENT_RESIZED => WindowEventKind::Resized,
-      sys::EVENT_FOCUSED => WindowEventKind::Focused,
-      sys::EVENT_BLURRED => WindowEventKind::Blurred,
-      sys::EVENT_CLOSED => WindowEventKind::Closed,
-      sys::EVENT_SHOWN => WindowEventKind::Shown,
-      sys::EVENT_HIDDEN => WindowEventKind::Hidden,
-      sys::EVENT_READY => WindowEventKind::Ready,
-      sys::EVENT_CLOSE => WindowEventKind::Close,
-      sys::EVENT_TITLE => WindowEventKind::Title,
-      sys::EVENT_UNRESPONSIVE => WindowEventKind::Unresponsive,
-      _ => WindowEventKind::Moved,
-    }
-  }
-
+abi_li!(
   /// The kind, as the ABI names it in the mask of `window_on`.
-  #[must_use]
-  pub const fn abi(self) -> sys::EventKind {
-    match self {
-      WindowEventKind::Moved => sys::EVENT_MOVED,
-      WindowEventKind::Resized => sys::EVENT_RESIZED,
-      WindowEventKind::Focused => sys::EVENT_FOCUSED,
-      WindowEventKind::Blurred => sys::EVENT_BLURRED,
-      WindowEventKind::Closed => sys::EVENT_CLOSED,
-      WindowEventKind::Shown => sys::EVENT_SHOWN,
-      WindowEventKind::Hidden => sys::EVENT_HIDDEN,
-      WindowEventKind::Ready => sys::EVENT_READY,
-      WindowEventKind::Close => sys::EVENT_CLOSE,
-      WindowEventKind::Title => sys::EVENT_TITLE,
-      WindowEventKind::Unresponsive => sys::EVENT_UNRESPONSIVE,
-    }
-  }
-}
-
-// The kinds of `window_on`, as the mask of the call.
-pub use web0_plugin_sys::{
-  EVENT_ALL, EVENT_BLURRED, EVENT_CLOSE, EVENT_CLOSED, EVENT_FOCUSED, EVENT_HIDDEN, EVENT_MOVED,
-  EVENT_READY, EVENT_RESIZED, EVENT_SHOWN, EVENT_TITLE, EVENT_UNRESPONSIVE,
-};
+  WindowEventKind,
+  sys::EventKind,
+  [
+    sys::EVENT_MOVED => Moved,
+    sys::EVENT_RESIZED => Resized,
+    sys::EVENT_FOCUSED => Focused,
+    sys::EVENT_BLURRED => Blurred,
+    sys::EVENT_CLOSED => Closed,
+    sys::EVENT_SHOWN => Shown,
+    sys::EVENT_HIDDEN => Hidden,
+    sys::EVENT_READY => Ready,
+    sys::EVENT_CLOSE => Close,
+    sys::EVENT_TITLE => Title,
+    sys::EVENT_UNRESPONSIVE => Unresponsive,
+  ]
+);
 
 /// One event of a window, on the thread of the context that subscribed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -614,7 +671,7 @@ pub struct WindowEvent {
   /// What happened.
   pub kind: WindowEventKind,
   /// The window it happened to.
-  pub window_id: i64,
+  pub window_id: WindowId,
   /// The generation of the window, which tells it from one that took its id.
   pub generation: u32,
   /// The state of the window at the moment of the event.
@@ -624,8 +681,8 @@ pub struct WindowEvent {
 impl WindowEvent {
   fn of(raw: &sys::Event) -> Self {
     Self {
-      kind: WindowEventKind::of(raw.kind),
-      window_id: raw.window_id,
+      kind: WindowEventKind::of(raw.kind).unwrap_or(WindowEventKind::Moved),
+      window_id: WindowId::from_raw(raw.window_id),
       generation: raw.generation,
       state: WindowState::of(&raw.state),
     }
@@ -636,16 +693,51 @@ impl WindowEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Subscription(pub u64);
 
-/// The id of a window of the client.
-pub type WindowId = i64;
+/// The id of a window of the client. The field is private, so a plugin names a
+/// window with a [`Window`] and never reads an integer of the ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WindowId(i64);
+
+impl WindowId {
+  /// The id of a window, from the integer of the ABI: a host, or a test of the
+  /// SDK, reads one there.
+  #[doc(hidden)]
+  #[must_use]
+  pub const fn from_raw(id: i64) -> Self {
+    Self(id)
+  }
+
+  /// The integer of the ABI that names the window.
+  pub(crate) const fn to_raw(self) -> i64 {
+    self.0
+  }
+}
+
+impl JsType for WindowId {
+  const TAG: sys::Tag = sys::TAG_I64;
+  const NAME: &'static str = "number";
+}
+
+impl<'scope> FromJs<'scope> for WindowId {
+  unsafe fn from_slot(env: &Env<'scope>, slot: &sys::Slot) -> Result<Self, JsError> {
+    // SAFETY: the caller passes a slot of the call.
+    unsafe { i64::from_slot(env, slot) }.map(Self)
+  }
+}
+
+impl ToJs for WindowId {
+  unsafe fn to_slot(&self, env: &Env<'_>) -> Result<sys::Slot, JsError> {
+    // SAFETY: the env is the one of the call the slot is read in.
+    unsafe { self.0.to_slot(env) }
+  }
+}
 
 /// What a window call or a UI task failed with. The message and the code of
 /// the host ride along where it gave them; the text of the kind is the one of
 /// this SDK where it did not.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
   /// The caller may not do this with the window.
-  #[error("{message}")]
   NotAllowed {
     /// What the host said, or the text of this kind.
     message: String,
@@ -654,7 +746,6 @@ pub enum HostError {
   },
   /// The caller has no window: its frame is gone, or more than one window
   /// could be the one of its origin.
-  #[error("{message}")]
   NoWindow {
     /// What the host said, or the text of this kind.
     message: String,
@@ -662,7 +753,6 @@ pub enum HostError {
     code: i32,
   },
   /// The platform cannot do it, or not at runtime.
-  #[error("{message}")]
   Unsupported {
     /// What the host said, or the text of this kind.
     message: String,
@@ -670,7 +760,6 @@ pub enum HostError {
     code: i32,
   },
   /// The value is not in a state the call takes: the client is shutting down.
-  #[error("{message}")]
   State {
     /// What the host said, or the text of this kind.
     message: String,
@@ -678,7 +767,6 @@ pub enum HostError {
     code: i32,
   },
   /// The call or the resource is closed.
-  #[error("{message}")]
   Closed {
     /// What the host said, or the text of this kind.
     message: String,
@@ -687,7 +775,6 @@ pub enum HostError {
   },
   /// The plugin and this client do not share an ABI: a pre-0x00010006 host
   /// has no window group in its table.
-  #[error("{message}")]
   Abi {
     /// What the host said, or the text of this kind.
     message: String,
@@ -695,7 +782,6 @@ pub enum HostError {
     code: i32,
   },
   /// The args of the call are malformed.
-  #[error("{message}")]
   Arg {
     /// What the host said, or the text of this kind.
     message: String,
@@ -703,10 +789,8 @@ pub enum HostError {
     code: i32,
   },
   /// The call is not done yet: the next poll reads it again.
-  #[error("the call is not done yet")]
   Pending,
   /// The host answered a status this SDK does not know.
-  #[error("the host answered status {status}: {message}")]
   Status {
     /// The status of the host.
     status: sys::Status,
@@ -717,13 +801,16 @@ pub enum HostError {
   },
 }
 
-const NOT_ALLOWED_TEXT: &str = "the caller may not do this with the window";
-const NO_WINDOW_TEXT: &str = "no window is the one of the caller";
+// The text of each status, as the host writes it (embed/plugin/status.h): a
+// refusal of the host that carries no message of its own reads the same on
+// both sides.
+const NOT_ALLOWED_TEXT: &str = "the call was refused";
+const NO_WINDOW_TEXT: &str = "there is no such window";
 const UNSUPPORTED_TEXT: &str = "the platform cannot do that";
-const STATE_TEXT: &str = "the value is not in a state the call takes";
-const CLOSED_TEXT: &str = "the call is closed";
+const STATE_TEXT: &str = "the call is not possible now";
+const CLOSED_TEXT: &str = "the resource is closed";
 const ABI_TEXT: &str = "the plugin and this client do not share an ABI";
-const ARG_TEXT: &str = "the call is malformed";
+const ARG_TEXT: &str = "the plugin was given an argument it does not take";
 
 impl HostError {
   /// The text of the host, or the one of this kind where it gave none.
@@ -736,7 +823,7 @@ impl HostError {
   }
 
   /// ABI mismatch inside this SDK: no host call is behind it.
-  fn abi() -> Self {
+  pub(crate) fn abi() -> Self {
     Self::Abi {
       message: ABI_TEXT.to_owned(),
       code: 0,
@@ -751,39 +838,42 @@ impl HostError {
     }
   }
 
-  fn of(status: sys::Status, code: i32, message: String) -> Option<Self> {
+  /// The one mapping of a status of the host: `OK` answers `Ok(())`, and every
+  /// other status answers the error of its kind.
+  #[doc(hidden)]
+  pub fn of(status: sys::Status, code: i32, message: String) -> Result<(), Self> {
     match status {
-      sys::OK => None,
-      sys::ERR_NOT_ALLOWED => Some(Self::NotAllowed {
+      sys::OK => Ok(()),
+      sys::ERR_NOT_ALLOWED => Err(Self::NotAllowed {
         message: Self::text(message, NOT_ALLOWED_TEXT),
         code,
       }),
-      sys::ERR_NO_WINDOW => Some(Self::NoWindow {
+      sys::ERR_NO_WINDOW => Err(Self::NoWindow {
         message: Self::text(message, NO_WINDOW_TEXT),
         code,
       }),
-      sys::ERR_UNSUPPORTED => Some(Self::Unsupported {
+      sys::ERR_UNSUPPORTED => Err(Self::Unsupported {
         message: Self::text(message, UNSUPPORTED_TEXT),
         code,
       }),
-      sys::ERR_STATE => Some(Self::State {
+      sys::ERR_STATE => Err(Self::State {
         message: Self::text(message, STATE_TEXT),
         code,
       }),
-      sys::ERR_CLOSED => Some(Self::Closed {
+      sys::ERR_CLOSED => Err(Self::Closed {
         message: Self::text(message, CLOSED_TEXT),
         code,
       }),
-      sys::ERR_ABI => Some(Self::Abi {
+      sys::ERR_ABI => Err(Self::Abi {
         message: Self::text(message, ABI_TEXT),
         code,
       }),
-      sys::ERR_ARG => Some(Self::Arg {
+      sys::ERR_ARG => Err(Self::Arg {
         message: Self::text(message, ARG_TEXT),
         code,
       }),
-      sys::PENDING => Some(Self::Pending),
-      other => Some(Self::Status {
+      sys::PENDING => Err(Self::Pending),
+      other => Err(Self::Status {
         status: other,
         message,
         code,
@@ -791,13 +881,22 @@ impl HostError {
     }
   }
 
-  fn of_status(status: sys::Status) -> Option<Self> {
+  fn of_status(status: sys::Status) -> Result<(), Self> {
     Self::of(status, 0, String::new())
+  }
+
+  /// The error of a status a call path reads as a refusal, where `OK` is no
+  /// answer of that path.
+  pub(crate) fn failed(status: sys::Status) -> Self {
+    match Self::of(status, 0, String::new()) {
+      Err(error) => error,
+      Ok(()) => Self::state(),
+    }
   }
 
   /// The answer of a `call_take`, with the message and the code the host
   /// wrote into the slot.
-  fn of_result(result: &sys::CallResult) -> Option<Self> {
+  fn of_result(result: &sys::CallResult) -> Result<(), Self> {
     let message = if result.message.data.is_null() || result.message.len == 0 {
       String::new()
     } else {
@@ -826,6 +925,28 @@ impl HostError {
   }
 }
 
+impl fmt::Display for HostError {
+  fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Pending => out.write_str("the call is not done yet"),
+      Self::Status {
+        status, message, ..
+      } => {
+        write!(out, "the host answered status {status}: {message}")
+      }
+      Self::NotAllowed { message, .. }
+      | Self::NoWindow { message, .. }
+      | Self::Unsupported { message, .. }
+      | Self::State { message, .. }
+      | Self::Closed { message, .. }
+      | Self::Abi { message, .. }
+      | Self::Arg { message, .. } => out.write_str(message),
+    }
+  }
+}
+
+impl Error for HostError {}
+
 impl From<HostError> for JsError {
   fn from(error: HostError) -> Self {
     let mut js = JsError::error(error.to_string());
@@ -849,7 +970,7 @@ impl CallAnswer for () {
 
 impl CallAnswer for WindowId {
   fn answer(result: &sys::CallResult) -> Self {
-    result.window_id
+    WindowId::from_raw(result.window_id)
   }
 }
 
@@ -883,6 +1004,27 @@ pub struct WindowChange {
   /// capability next to `win:write`, and a caller that lacks either has the
   /// whole call refused.
   pub shape: Option<Shape>,
+}
+
+/// The fields of one `window_set` call, as the ABI takes them.
+struct SetArgs {
+  bounds: Option<sys::Rect>,
+  title: Option<sys::Str>,
+  bits: u32,
+  have: u32,
+}
+
+impl WindowChange {
+  /// The fields the change names, in the shape of the ABI: the one place where
+  /// a change becomes a `window_set`.
+  fn to_op(&self) -> SetArgs {
+    SetArgs {
+      bounds: self.bounds.map(Rect::to_sys),
+      title: self.title.as_deref().map(str_of),
+      bits: self.shape.map_or(0, |shape| shape.bits),
+      have: self.shape.map_or(0, |shape| shape.have),
+    }
+  }
 }
 
 /// One window operation, with the values it takes: the first poll hands it to
@@ -932,35 +1074,60 @@ impl Op {
           create(env, &caller, &options.to_sys(), &call, &mut token)
         }
         Op::Close(id) => window_entry(host, END_WINDOW_CLOSE, |host| host.window_close)?(
-          env, &caller, *id, &call, &mut token,
+          env,
+          &caller,
+          id.to_raw(),
+          &call,
+          &mut token,
         ),
         Op::Show(id) => window_entry(host, END_WINDOW_SHOW, |host| host.window_show)?(
-          env, &caller, *id, &call, &mut token,
+          env,
+          &caller,
+          id.to_raw(),
+          &call,
+          &mut token,
         ),
         Op::Hide(id) => window_entry(host, END_WINDOW_HIDE, |host| host.window_hide)?(
-          env, &caller, *id, &call, &mut token,
+          env,
+          &caller,
+          id.to_raw(),
+          &call,
+          &mut token,
         ),
         Op::BoundsGet(id) => {
           window_entry(host, END_WINDOW_BOUNDS_GET, |host| host.window_bounds_get)?(
-            env, &caller, *id, &call, &mut token,
+            env,
+            &caller,
+            id.to_raw(),
+            &call,
+            &mut token,
           )
         }
         Op::BoundsSet(id, bounds) => {
-          let bounds = sys::Rect {
-            x: bounds.x,
-            y: bounds.y,
-            width: bounds.width,
-            height: bounds.height,
-          };
           window_entry(host, END_WINDOW_BOUNDS_SET, |host| host.window_bounds_set)?(
-            env, &caller, *id, &bounds, &call, &mut token,
+            env,
+            &caller,
+            id.to_raw(),
+            &bounds.to_sys(),
+            &call,
+            &mut token,
           )
         }
         Op::Move(id, x, y) => window_entry(host, END_WINDOW_MOVE, |host| host.window_move)?(
-          env, &caller, *id, *x, *y, &call, &mut token,
+          env,
+          &caller,
+          id.to_raw(),
+          *x,
+          *y,
+          &call,
+          &mut token,
         ),
         Op::Drag(id) => window_entry(host, END_WINDOW_DRAG, |host| host.window_drag)?(
-          env, &caller, *id, &call, &mut token,
+          env,
+          &caller,
+          id.to_raw(),
+          &call,
+          &mut token,
         ),
         Op::IgnoreMouse(id, ignore, forward) => {
           window_entry(host, END_WINDOW_IGNORE_MOUSE, |host| {
@@ -968,7 +1135,7 @@ impl Op {
           })?(
             env,
             &caller,
-            *id,
+            id.to_raw(),
             i32::from(*ignore),
             i32::from(*forward),
             &call,
@@ -977,71 +1144,86 @@ impl Op {
         }
         Op::ShapeSet(id, shape) => {
           window_entry(host, END_WINDOW_SHAPE_SET, |host| host.window_shape_set)?(
-            env, &caller, *id, shape.bits, shape.have, &call, &mut token,
+            env,
+            &caller,
+            id.to_raw(),
+            shape.bits,
+            shape.have,
+            &call,
+            &mut token,
           )
         }
         Op::TitleGet(id) => {
           window_entry(host, END_WINDOW_TITLE_GET, |host| host.window_title_get)?(
-            env, &caller, *id, &call, &mut token,
+            env,
+            &caller,
+            id.to_raw(),
+            &call,
+            &mut token,
           )
         }
         Op::TitleSet(id, title) => {
-          let text = sys::Str {
-            data: title.as_ptr().cast(),
-            len: title.len(),
-          };
           window_entry(host, END_WINDOW_TITLE_SET, |host| host.window_title_set)?(
-            env, &caller, *id, text, &call, &mut token,
+            env,
+            &caller,
+            id.to_raw(),
+            str_of(title),
+            &call,
+            &mut token,
           )
         }
         Op::Focus(id) => window_entry(host, END_WINDOW_FOCUS, |host| host.window_focus)?(
-          env, &caller, *id, &call, &mut token,
+          env,
+          &caller,
+          id.to_raw(),
+          &call,
+          &mut token,
         ),
         Op::Minimize(id) => window_entry(host, END_WINDOW_MINIMIZE, |host| host.window_minimize)?(
-          env, &caller, *id, &call, &mut token,
+          env,
+          &caller,
+          id.to_raw(),
+          &call,
+          &mut token,
         ),
         Op::Maximize(id) => window_entry(host, END_WINDOW_MAXIMIZE, |host| host.window_maximize)?(
-          env, &caller, *id, &call, &mut token,
+          env,
+          &caller,
+          id.to_raw(),
+          &call,
+          &mut token,
         ),
         Op::Restore(id) => window_entry(host, END_WINDOW_RESTORE, |host| host.window_restore)?(
-          env, &caller, *id, &call, &mut token,
+          env,
+          &caller,
+          id.to_raw(),
+          &call,
+          &mut token,
         ),
         Op::Set(id, change) => {
-          let bounds = change.bounds.map(|rect| sys::Rect {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-          });
-          let title = change.title.as_ref().map(|text| sys::Str {
-            data: text.as_ptr().cast(),
-            len: text.len(),
-          });
-          let (bits, have) = change
-            .shape
-            .map_or((0, 0), |shape| (shape.bits, shape.have));
+          let set = change.to_op();
           window_entry(host, END_WINDOW_SET, |host| host.window_set)?(
             env,
             &caller,
-            *id,
-            bounds
+            id.to_raw(),
+            set
+              .bounds
               .as_ref()
               .map_or(ptr::null(), |rect| rect as *const sys::Rect),
-            title
+            set
+              .title
               .as_ref()
               .map_or(ptr::null(), |text| text as *const sys::Str),
-            bits,
-            have,
+            set.bits,
+            set.have,
             &call,
             &mut token,
           )
         }
       }
     };
-    match HostError::of_status(status) {
-      None => Ok(token),
-      Some(error) => Err(error),
-    }
+    HostError::of_status(status)?;
+    Ok(token)
   }
 }
 
@@ -1126,20 +1308,15 @@ impl<T: CallAnswer> Future for Call<T> {
         this.done = true;
         wake::remove(this.ctx);
         match HostError::of_result(&result) {
-          None => Poll::Ready(Ok(T::answer(&result))),
-          Some(error) => Poll::Ready(Err(error)),
+          Ok(()) => Poll::Ready(Ok(T::answer(&result))),
+          Err(error) => Poll::Ready(Err(error)),
         }
       }
       other => {
         this.done = true;
         wake::remove(this.ctx);
-        Poll::Ready(Err(HostError::of_status(other).unwrap_or(
-          HostError::Status {
-            status: other,
-            message: String::new(),
-            code: 0,
-          },
-        )))
+        // A status other than OK names an error: OK is the branch above.
+        Poll::Ready(Err(HostError::failed(other)))
       }
     }
   }
@@ -1273,12 +1450,12 @@ where
     if let Some(f) = this.f.take() {
       let Some(env) = call_env() else {
         this.done = true;
-        return Poll::Ready(Err(JsError::error("the context is gone")));
+        return Poll::Ready(Err(JsError::from(HostError::state())));
       };
       this.env = env;
       let Some(host) = host_table() else {
         this.done = true;
-        return Poll::Ready(Err(JsError::error("the host is gone")));
+        return Poll::Ready(Err(JsError::from(HostError::state())));
       };
       let post = match window_entry(host, END_UI_POST, |host| host.ui_post) {
         Ok(post) => post,
@@ -1318,7 +1495,7 @@ where
       // SAFETY: the env is the one of the poll, the caller and the task live
       // for the call, and the token is local.
       let status = unsafe { post(env, &caller, &task, &call, &mut token) };
-      if let Some(error) = HostError::of_status(status) {
+      if let Err(error) = HostError::of_status(status) {
         // The host did not take the task: the block is the one of the plugin
         // still, and the closure goes with it.
         this.done = true;
@@ -1358,21 +1535,14 @@ where
         match lock_or_poison(out).take() {
           Some(Ok(value)) => Poll::Ready(Ok(value)),
           Some(Err(error)) => Poll::Ready(Err(error)),
-          None => Poll::Ready(Err(JsError::from(
-            HostError::of_result(&result).unwrap_or_else(HostError::state),
-          ))),
+          None => Poll::Ready(Err(JsError::from(HostError::failed(result.status)))),
         }
       }
       other => {
         this.done = true;
         wake::remove(this.ctx);
-        Poll::Ready(Err(JsError::from(HostError::of_status(other).unwrap_or(
-          HostError::Status {
-            status: other,
-            message: String::new(),
-            code: 0,
-          },
-        ))))
+        // A status other than OK names an error: OK is the branch above.
+        Poll::Ready(Err(JsError::from(HostError::failed(other))))
       }
     }
   }
@@ -1410,18 +1580,12 @@ impl<F, R> Drop for RunOnUi<F, R> {
 /// A window is no borrow of the call that made it: every operation reads the
 /// env of the poll under way, so a window survives the `.await` of a function
 /// that took no [`Env`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
   id: WindowId,
 }
 
 impl Window {
-  /// The id of the window.
-  #[must_use]
-  pub const fn id(self) -> WindowId {
-    self.id
-  }
-
   /// Shows the window.
   pub fn show(self) -> Call<()> {
     Call::new(Op::Show(self.id))
@@ -1506,65 +1670,27 @@ impl Window {
   /// Subscribes the context to the events of the window. The subscription
   /// answers at once; the events come on the thread of the context, and a
   /// refusal leaves the callback to hear nothing.
-  pub fn on<F>(self, kind_mask: u32, cb: F) -> Result<Subscription, JsError>
+  ///
+  /// The env is a parameter, so the compiler refuses a subscription made
+  /// outside a call of the plugin.
+  pub fn on<F>(self, env: &Env<'_>, kind_mask: u32, cb: F) -> Result<Subscription, JsError>
   where
     F: FnMut(&WindowEvent) + 'static,
   {
-    with_env(|env| env.subscribe(self.id, kind_mask, cb))
-      .unwrap_or_else(|| Err(JsError::from(HostError::state())))
+    env.subscribe(self.id, kind_mask, cb)
   }
 
-  /// Stops the events of a subscription.
-  pub fn off(self, subscription: Subscription) {
-    let _ = with_env(|env| env.unsubscribe(subscription));
+  /// Stops the events of a subscription, and answers the refusal of the host
+  /// where it makes none.
+  pub fn off(self, env: &Env<'_>, subscription: Subscription) -> Result<(), JsError> {
+    env.unsubscribe(subscription)
   }
-}
-
-/// The identity the host filled for the context of the call under way: the main
-/// script speaks for the application, a frame for the window it is the page of,
-/// and a worker for the window of its origin.
-///
-/// # Errors
-///
-/// The host of this ABI has no identity, or answers one this SDK refuses.
-pub fn caller() -> Result<Caller, JsError> {
-  with_env(|env| env.caller()).unwrap_or_else(|| Err(JsError::from(HostError::state())))
-}
-
-/// What the platform of this build can do with a window. A cached snapshot: the
-/// UI thread checks again.
-///
-/// # Errors
-///
-/// The host of this ABI has no capability snapshot.
-pub fn capabilities() -> Result<WindowCapabilities, JsError> {
-  with_env(|env| env.capabilities()).unwrap_or_else(|| Err(JsError::from(HostError::state())))
-}
-
-/// Makes a window. The UI thread checks the identity and the capability of the
-/// caller again: a window gets no more than the caller holds.
-pub fn create_window(options: WindowOptions) -> Call<WindowId> {
-  Call::new(Op::Create(options))
-}
-
-/// The window `id`, as the plugin names it.
-pub const fn window(id: WindowId) -> Window {
-  Window { id }
-}
-
-/// Runs `f` on the UI thread, where there is no V8 and no host call, and answers
-/// its result here once it ran. The closure and the result are `Send`: no value
-/// of the isolate goes with them.
-pub fn run_on_ui<F, R>(f: F) -> RunOnUi<F, R>
-where
-  F: FnOnce() -> R + Send + 'static,
-  R: Send + 'static,
-{
-  RunOnUi::new(f)
 }
 
 impl<'scope> Env<'scope> {
-  /// The identity of this context.
+  /// The identity the host filled for this context: the main script speaks for
+  /// the application, a frame for the window it is the page of, and a worker
+  /// for the window of its origin.
   ///
   /// # Errors
   ///
@@ -1573,51 +1699,52 @@ impl<'scope> Env<'scope> {
     caller_raw(self.raw()).map_err(JsError::from)
   }
 
-  /// What the platform of this build can do with a window.
+  /// What the platform of this build can do with a window. A cached snapshot:
+  /// the UI thread checks again.
   ///
   /// # Errors
   ///
   /// The host of this ABI has no capability snapshot.
   pub fn capabilities(&self) -> Result<WindowCapabilities, JsError> {
-    let Some(host) = host_table() else {
-      return Err(JsError::from(HostError::state()));
-    };
+    let host = host_table().ok_or_else(|| JsError::from(HostError::state()))?;
     let cap = window_entry(host, END_WINDOW_CAP, |host| host.window_cap).map_err(JsError::from)?;
     let mut bits = 0;
     // SAFETY: the env is the one of the call, and the bits are local.
     let status = unsafe { cap(self.raw(), &mut bits) };
-    match HostError::of_status(status) {
-      None => Ok(WindowCapabilities::of(bits)),
-      Some(error) => Err(JsError::from(error)),
-    }
+    HostError::of_status(status).map_err(JsError::from)?;
+    Ok(WindowCapabilities::of(bits))
   }
 
-  /// Makes a window.
-  pub fn create_window(&self, options: WindowOptions) -> Call<WindowId> {
-    create_window(options)
+  /// Makes a window. The UI thread checks the identity and the capability of
+  /// the caller again: a window gets no more than the caller holds.
+  ///
+  /// The call reads the env of the poll that starts it, so an async function,
+  /// which cannot hold an [`Env`], makes a window as a synchronous entry does.
+  pub fn create_window(options: WindowOptions) -> Call<WindowId> {
+    Call::new(Op::Create(options))
   }
 
   /// The window `id`, as the plugin names it.
-  pub fn window(&self, id: WindowId) -> Window {
-    window(id)
+  pub const fn window(id: WindowId) -> Window {
+    Window { id }
   }
 
-  /// Runs `f` on the UI thread, and answers its result here once it ran.
-  pub fn run_on_ui<F, R>(&self, f: F) -> RunOnUi<F, R>
+  /// Runs `f` on the UI thread, where there is no V8 and no host call, and
+  /// answers its result here once it ran. The closure and the result are
+  /// `Send`: no value of the isolate goes with them.
+  pub fn run_on_ui<F, R>(f: F) -> RunOnUi<F, R>
   where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
   {
-    run_on_ui(f)
+    RunOnUi::new(f)
   }
 
   fn subscribe<F>(&self, id: WindowId, kind_mask: u32, cb: F) -> Result<Subscription, JsError>
   where
     F: FnMut(&WindowEvent) + 'static,
   {
-    let Some(host) = host_table() else {
-      return Err(JsError::from(HostError::state()));
-    };
+    let host = host_table().ok_or_else(|| JsError::from(HostError::state()))?;
     let on = window_entry(host, END_WINDOW_ON, |host| host.window_on).map_err(JsError::from)?;
     let caller = caller_raw(self.raw())?;
     let raw_caller = caller.to_sys();
@@ -1629,7 +1756,7 @@ impl<'scope> Env<'scope> {
       on(
         self.raw(),
         &raw_caller,
-        id,
+        id.to_raw(),
         kind_mask,
         Some(event_cb::<F>),
         data.cast::<c_void>(),
@@ -1639,7 +1766,7 @@ impl<'scope> Env<'scope> {
         ptr::null_mut(),
       )
     };
-    if let Some(error) = HostError::of_status(status) {
+    if let Err(error) = HostError::of_status(status) {
       // The host did not take the callback block: it is the one of the plugin
       // still.
       // SAFETY: the block came from `Box::into_raw` just above.
@@ -1649,33 +1776,18 @@ impl<'scope> Env<'scope> {
     Ok(Subscription(subscription))
   }
 
-  fn unsubscribe(&self, subscription: Subscription) {
+  fn unsubscribe(&self, subscription: Subscription) -> Result<(), JsError> {
     if subscription.0 == 0 {
-      return;
+      return Ok(());
     }
-    let Some(host) = host_table() else {
-      return;
-    };
-    let Ok(off) = window_entry(host, END_WINDOW_OFF, |host| host.window_off) else {
-      return;
-    };
-    let caller = match caller_raw(self.raw()) {
-      Ok(caller) => caller,
-      Err(_) => return,
-    };
+    let host = host_table().ok_or_else(|| JsError::from(HostError::state()))?;
+    let off = window_entry(host, END_WINDOW_OFF, |host| host.window_off).map_err(JsError::from)?;
+    let caller = caller_raw(self.raw())?;
     let raw_caller = caller.to_sys();
     // SAFETY: the env is the one of the call, and the caller lives for it.
-    unsafe { off(self.raw(), &raw_caller, subscription.0) };
+    let status = unsafe { off(self.raw(), &raw_caller, subscription.0) };
+    HostError::of_status(status).map_err(JsError::from)
   }
-}
-
-/// Runs `f` with the env of the call under way, where there is one.
-fn with_env<R>(f: impl FnOnce(Env<'static>) -> R) -> Option<R> {
-  let raw = call_env()?;
-  let host = host_table()?;
-  // SAFETY: the env of the call under way, and the table of its host, live as
-  // long as the call.
-  Some(f(unsafe { Env::from_raw(raw, host) }))
 }
 
 /// The callback of a subscription: it runs on the thread of the context, in
@@ -1872,16 +1984,10 @@ fn caller_raw(env: *mut sys::Env) -> Result<Caller, HostError> {
   };
   // SAFETY: the env is the one of the call, and the struct is local.
   let status = unsafe { get(env, &mut raw) };
-  match HostError::of_status(status) {
-    None
-      if raw.kind == sys::CALLER_HOST
-        || raw.kind == sys::CALLER_PAGE
-        || raw.kind == sys::CALLER_WORKER =>
-    {
-      Ok(Caller::of(&raw))
-    }
+  HostError::of_status(status)?;
+  match CallerKind::of(raw.kind) {
+    Some(_) => Ok(Caller::of(&raw)),
     None => Err(HostError::abi()),
-    Some(error) => Err(error),
   }
 }
 
@@ -1917,13 +2023,10 @@ impl fmt::Display for Caller {
     write!(
       out,
       "{:?} of {} (window {}, context {})",
-      self.kind, self.origin, self.window_id, self.context
+      self.kind,
+      self.origin,
+      self.window_id.to_raw(),
+      self.context
     )
   }
 }
-
-/// The bits of the shape of a window.
-pub use web0_plugin_sys::{
-  SHAPE_ACCEPT_EVENTS, SHAPE_DECORATED, SHAPE_FOCUSABLE, SHAPE_FORWARD_MOUSE, SHAPE_FRAMELESS,
-  SHAPE_FULLSCREEN, SHAPE_ON_TOP, SHAPE_RESIZABLE, SHAPE_TRANSPARENT,
-};
