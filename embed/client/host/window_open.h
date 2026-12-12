@@ -10,7 +10,7 @@
 
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/size.h"
-#include "web0/client/cap.h"
+#include "web0/plugin/cap.h"
 #include "web0/client/window_kind.h"
 #include "web0/include/web0_plugin.h"
 

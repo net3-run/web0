@@ -4,7 +4,7 @@
 
 | 编号 | 主题 | 前置依赖 |
 |---|---|---|
-| 1701 | [词表、状态码、事件与形状单表化](../../ing/17_arch_refactor/1701_table_single_source.md) | 无 |
+| 1701 | [词表、状态码、事件与形状单表化](../../done/17_arch_refactor/1701_table_single_source.md) | 无 |
 | 1702 | [WindowOp 单一 DTO 与 open 选项链统一](./1702_window_op_dto.md) | 1701 |
 | 1703 | [主脚本复用 PluginContext::BindBuiltin，删 HostWindow 双实现](./1703_builtin_binding.md) | 1701, 1702 |
 | 1704 | [分层归位与 grant 桥](./1704_layer_and_grant.md) | 1701, 1702 |

@@ -15,6 +15,7 @@
 #ifndef WEB0_PLUGIN_BUILTIN_H_
 #define WEB0_PLUGIN_BUILTIN_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -25,6 +26,7 @@
 #include "base/containers/span.h"
 
 #include "web0/include/web0_plugin.h"
+#include "web0/plugin/cap.h"
 
 namespace web0 {
 
@@ -48,35 +50,43 @@ inline constexpr uint32_t kBuiltinPlatformAll =
 // The platform of this build.
 BuiltinPlatform BuiltinPlatformOfBuild();
 
-// The bits of the capability vocabulary (web0_cap.h), whose order is stable:
-// `win:read`, `win:write`, `win:shape`, `win:create`, `win:others`, ...
-// The names are the authority; the bits are the ones the grant of a window
-// carries. `off` unsubscribes, which asks for `win:read` alone: writing a
-// window is no part of it.
-inline constexpr uint32_t kCapWinRead = 1u << 0;
-inline constexpr uint32_t kCapWinWrite = 1u << 1;
-inline constexpr uint32_t kCapWinShape = 1u << 2;
-inline constexpr uint32_t kCapWinCreate = 1u << 3;
-// `msg:host` (1602): talk to the startup script. The bit is the one
-// `Cap::MsgHost` of the vocabulary in Rust carries; the table below crops the
-// message functions of `web0:window` with it (1303).
-inline constexpr uint32_t kCapMsgHost = 1u << 5;
-
 enum class BuiltinModuleId : uint32_t {
   kWindow,
   kApp,
 };
 
+// The bit of a capability no caller holds, for a table entry whose name the
+// vocabulary dropped: the export is never cropped in, and a typo of the table
+// is no grant to everyone.
+inline constexpr uint32_t kCapUnresolved = 0xffffffffu;
+
 // One export of a builtin module: the name a page imports, the capability it
-// needs (0 for a constant that needs none), the contexts that see it, and the
-// platforms it is served on, within the ones of its module. A module of both
-// platforms keeps a name of one of them, as `load` of `web0:app` is kept to
-// the mobile build (1001).
+// needs (an empty name for a constant that needs none), the contexts that see
+// it, and the platforms it is served on, within the ones of its module. A
+// module of both platforms keeps a name of one of them. The bit of the
+// capability is parsed from the Rust vocabulary on the first crop and kept
+// here: the grant compares bits, never names.
 struct BuiltinExport {
   std::string_view name;
-  uint32_t cap = 0;
+  const char* cap = "";
   uint32_t caller = kCallerMain;
   uint32_t platform = kBuiltinPlatformAll;
+
+  uint32_t CapBit() const {
+    if (!cap || cap[0] == '\0') {
+      return 0;
+    }
+    uint32_t bit = cap_bit.load(std::memory_order_relaxed);
+    if (bit == kCapUnresolved) {
+      bit = CapOfName(cap).value_or(kCapUnresolved);
+      cap_bit.store(bit, std::memory_order_relaxed);
+    }
+    return bit;
+  }
+
+  // The bit of `cap`, once the vocabulary resolved it; kCapUnresolved until
+  // the first crop, and for a name the vocabulary does not have.
+  mutable std::atomic<uint32_t> cap_bit{kCapUnresolved};
 };
 
 // A constant of `web0:window` (1303): the name a caller imports, and the

@@ -66,6 +66,9 @@ rust_static_library("cap") {
     # The host test checks the bits the builtin table names against the
     # vocabulary itself (1603).
     ":web0_plugin_host_test",
+    # The V8 host test links the table of `cap.h`, whose names the Rust
+    # vocabulary resolves.
+    ":web0_plugin_v8_test",
     # The host test binds a plugin of the capability vocabulary (1609).
     ":web0_host_test",
   ]
@@ -192,6 +195,7 @@ if (is_mac) {
     ]
     check_includes = false
     deps = [
+      ":cap",
       ":plugin_context",
       ":plugin_host",
       "//base",
@@ -214,7 +218,6 @@ if (is_mac) {
   # plugins through `loadPlugin` alone, and never through a rule of `allow`.
   test("web0_host_test") {
     sources = [
-      "client/cap.cc",
       "client/config.cc",
       "client/host/module_loader.cc",
       "client/host/runtime.cc",
@@ -264,6 +267,8 @@ source_set("plugin_host") {
     "plugin/builtin.h",
     "plugin/callback.cc",
     "plugin/callback.h",
+    "plugin/cap.h",
+    "plugin/event_kind.h",
     "plugin/fast_call.cc",
     "plugin/fast_call.h",
     "plugin/handle.cc",
@@ -274,6 +279,9 @@ source_set("plugin_host") {
     "plugin/plugin_env.h",
     "plugin/plugin_host.cc",
     "plugin/plugin_host.h",
+    "plugin/status.h",
+    "plugin/v8_util.h",
+    "plugin/window_shape.h",
   ]
   public_deps = [ "//base" ]
   deps = [
@@ -284,7 +292,7 @@ source_set("plugin_host") {
 
 # The plugin side of a JS context (0302-0308): one compilation, which the
 # client and the V8 host test (0310) both link. Its implementation calls the
-# policy and the config of the client (`web0/client/cap.h`, `config.h`,
+# policy and the config of the client (`web0/plugin/cap.h`, `config.h`,
 # `policy.h`, `security.h`): the client links the real answers, and
 # web0_plugin_v8_test links test_policy.cc instead (0310 二.1). The headers
 # of the answers belong to `:web0_client`, which depends on this target in
@@ -359,8 +367,6 @@ source_set("web0_client") {
     "client/browser_client.h",
     "client/browser_main_parts.cc",
     "client/browser_main_parts.h",
-    "client/cap.cc",
-    "client/cap.h",
     "client/clipboard.cc",
     "client/clipboard.h",
     "client/config.cc",

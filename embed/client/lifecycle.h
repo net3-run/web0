@@ -16,6 +16,7 @@
 #include "base/no_destructor.h"
 #include "base/synchronization/lock.h"
 #include "base/task/sequenced_task_runner.h"
+#include "web0/plugin/event_kind.h"
 
 // The application lifecycle of the startup script (1604): what keeps the app
 // alive without a window, what a pending ask of the script may answer, and
@@ -84,28 +85,8 @@ class PendingAsk {
   State state_ = State::kPending;
 };
 
-// The kinds of the app events of the startup script (1604). The vocabulary is
-// closed: an `on` with a name outside it throws.
-enum class AppEventKind : uint32_t {
-  kBeforeQuit = 0,      // an exit began; the script may block it for a while
-  kWindowAllClosed = 1, // the last window is gone
-  kNewWindow = 2,       // a page asked for a window; the script may open one
-  kUnresponsive = 3,    // the page of a window stopped answering
-  kError = 4,           // an uncaught error of the startup script itself
-};
-
-inline constexpr uint32_t kAppEventCount = 5;
-inline constexpr uint32_t kAppEventAll = (1u << kAppEventCount) - 1;
-
-inline constexpr uint32_t AppEventBit(AppEventKind kind) {
-  return 1u << static_cast<uint32_t>(kind);
-}
-
-// The kind `name` names, where the vocabulary of `on` has it.
-std::optional<AppEventKind> AppEventOfName(std::string_view name);
-
-// The name of `kind`, for a message about it.
-std::string_view AppEventName(AppEventKind kind);
+// The kinds of the app events of the startup script (1604): the one table of
+// `event_kind.h`, closed: an `on` with a name outside it throws.
 
 // What one app event carries. The fields a kind does not name stay at their
 // zero.

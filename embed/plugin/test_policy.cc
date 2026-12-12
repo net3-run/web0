@@ -6,12 +6,10 @@
 
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "base/no_destructor.h"
 #include "url/gurl.h"
 #include "url/origin.h"
-#include "web0/client/cap.h"
 #include "web0/client/config.h"
 #include "web0/client/policy.h"
 #include "web0/client/security.h"
@@ -32,28 +30,6 @@ bool IsModuleAllowed(const url::Origin& origin,
 // The origin of the test is the one trusted source of the process.
 bool IsTrustedOrigin(const url::Origin& origin) {
   return origin.Serialize() == "app://localhost";
-}
-
-// The capability vocabulary of the test: the test binds no builtin module, so
-// the sets below stand for the whole and for the page default, and a name the
-// page asks for is refused, as an unknown name is.
-CapSet AllCap() {
-  return 0xffffffffu;
-}
-
-CapSet AppPageCap() {
-  return kNoCap;
-}
-
-bool ParseCapLi(const std::vector<std::string>& name_li,
-                CapSet* cap,
-                std::string* error) {
-  if (name_li.empty()) {
-    *cap = kNoCap;
-    return true;
-  }
-  *error = "the test hands no capability names out";
-  return false;
 }
 
 // The config of the test: no startup script, no arguments, no site, and the

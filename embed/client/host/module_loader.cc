@@ -14,7 +14,7 @@
 #include "v8/include/v8-primitive.h"
 #include "v8/include/v8-promise.h"
 #include "v8/include/v8-script.h"
-#include "web0/client/cap.h"
+#include "web0/plugin/cap.h"
 #include "web0/client/host/runtime.h"
 #include "web0/client/site.h"
 #include "web0/include/web0_site.h"

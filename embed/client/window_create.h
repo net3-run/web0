@@ -6,7 +6,7 @@
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
-#include "web0/client/cap.h"
+#include "web0/plugin/cap.h"
 #include "web0/include/web0_plugin.h"
 #include "web0/client/window_kind.h"
 #include "web0/platform/native_window.h"
@@ -26,8 +26,6 @@ GURL WindowUrlOf(const std::string& text, WindowTrust trust);
 // or a worker holds what its window holds. The fields behind `nav` came with
 // 1303, and both callers of the check fill them: the startup script reads
 // them out of an object of its own, a page out of the options of the ABI.
-// The bits of WEB0_PL_WINCAP_* a platform table of capabilities answers to.
-uint32_t CapBitsOf(const WindowCapabilities& cap);
 
 struct WindowCreateAsk {
   GURL url;

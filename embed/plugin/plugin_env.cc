@@ -40,6 +40,7 @@
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"
+#include "web0/plugin/status.h"
 #include "web0/plugin/v8_util.h"
 
 namespace web0 {
@@ -557,7 +558,8 @@ void ClosureCall(const v8::FunctionCallbackInfo<v8::Value>& info) {
   }
   v8::Local<v8::Value> value;
   if (!ValueFromSlot(self->env(), ret).ToLocal(&value)) {
-    ThrowPlain(isolate, "the plugin returned a value this card does not take");
+    web0::ThrowError(isolate,
+                     "the plugin returned a value this card does not take");
     return;
   }
   info.GetReturnValue().Set(value);
@@ -1603,7 +1605,7 @@ web0_pl_status_t ValueCall(web0_pl_env_t env,
     // V8 answered no value and threw nothing: the call failed, and the plugin
     // hears of it as an exception of the page. The throw is made here, past the
     // catch, so it reaches the call of the plugin.
-    ThrowPlain(isolate, "the call of the function failed");
+    web0::ThrowError(isolate, "the call of the function failed");
     return WEB0_PL_THROW;
   }
   // Undefined and null are the empty slot of an answer.

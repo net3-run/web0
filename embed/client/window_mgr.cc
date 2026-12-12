@@ -22,40 +22,6 @@ namespace web0 {
 
 namespace {
 
-// The name of an action in the log of a refusal.
-std::string_view NameOf(WindowAction action) {
-  switch (action) {
-    case WindowAction::kRead:
-      return "read";
-    case WindowAction::kWrite:
-      return "write";
-    case WindowAction::kShape:
-      return "shape";
-    case WindowAction::kCreate:
-      return "create";
-    case WindowAction::kOthers:
-      return "others";
-  }
-}
-
-// The capability an action asks for: a table of the vocabulary, and no value
-// for a name the vocabulary dropped, which no caller treats as a grant.
-const std::optional<CapSet>& CapOf(WindowAction action) {
-  const CapTable& table = CapOfNames();
-  switch (action) {
-    case WindowAction::kRead:
-      return table.read;
-    case WindowAction::kWrite:
-      return table.write;
-    case WindowAction::kShape:
-      return table.shape;
-    case WindowAction::kCreate:
-      return table.create;
-    case WindowAction::kOthers:
-      return table.others;
-  }
-}
-
 // Whether the platform can make the window `opt` asks for. A shape it cannot
 // make is refused, never quietly dropped (1301).
 bool ShapeSupported(const WindowCapabilities& capabilities,
@@ -97,15 +63,29 @@ NativeWindowOptions OrdinaryShape(WindowTrust trust, NativeWindowOptions opt) {
   return opt;
 }
 
-// The kind of the manager an event of the native window is.
+// The kind of the manager an event of the native window is (1302). The two
+// enumerations are one list of four, in the same order: the switch and the
+// assertions say so, where a cast would only assume it.
 WindowEventKind KindOf(NativeWindowEvent event) {
-  constexpr WindowEventKind kKindLi[] = {
-      WindowEventKind::kMoved,
-      WindowEventKind::kResized,
-      WindowEventKind::kFocused,
-      WindowEventKind::kBlurred,
-  };
-  return UNSAFE_BUFFERS(kKindLi[static_cast<size_t>(event)]);
+  static_assert(static_cast<int>(NativeWindowEvent::kMoved) ==
+                    static_cast<int>(WindowEventKind::kMoved) &&
+                static_cast<int>(NativeWindowEvent::kResized) ==
+                    static_cast<int>(WindowEventKind::kResized) &&
+                static_cast<int>(NativeWindowEvent::kFocused) ==
+                    static_cast<int>(WindowEventKind::kFocused) &&
+                static_cast<int>(NativeWindowEvent::kBlurred) ==
+                    static_cast<int>(WindowEventKind::kBlurred),
+                "the native events and the kinds of the manager disagree");
+  switch (event) {
+    case NativeWindowEvent::kMoved:
+      return WindowEventKind::kMoved;
+    case NativeWindowEvent::kResized:
+      return WindowEventKind::kResized;
+    case NativeWindowEvent::kFocused:
+      return WindowEventKind::kFocused;
+    case NativeWindowEvent::kBlurred:
+      return WindowEventKind::kBlurred;
+  }
 }
 
 }  // namespace
@@ -631,7 +611,7 @@ bool WindowManager::Allow(const WindowCaller& caller,
     // The vocabulary is a closed set of the build: a name it dropped is a
     // missing grant, never a zero a `HasCap` would read as everything.
     LOG(ERROR) << "web0: the capability vocabulary has no name for the "
-               << NameOf(action) << " of a window";
+               << ActionName(action) << " of a window";
     return false;
   }
   bool allowed = false;
@@ -648,7 +628,7 @@ bool WindowManager::Allow(const WindowCaller& caller,
   }
   if (!allowed) {
     LOG(WARNING) << "web0: " << caller.origin.Serialize() << " (window "
-                 << caller.window_id << ") may not " << NameOf(action)
+                 << caller.window_id << ") may not " << ActionName(action)
                  << " the window " << target << "; " << CapNameLi(*need)
                  << " is missing";
   }

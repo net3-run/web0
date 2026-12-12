@@ -63,8 +63,8 @@ v8::Local<v8::Value> BuiltinWindowHandle(v8::Isolate* isolate,
                                          v8::Local<v8::Context> context,
                                          int64_t window_id,
                                          uint32_t generation);
-// The window an argument names: the id of the private slot of a handle, or,
-// for a plain number or an object with an `id`, that value. 0 for no value.
+// The window an argument names: the id of the private slot of a handle, or a
+// plain number. 0 for no value.
 int64_t BuiltinWindowIdOf(v8::Local<v8::Context> context,
                           v8::Local<v8::Value> value);
 // The capabilities of the platform, as a frozen object of the snapshot the
@@ -285,7 +285,6 @@ class PluginContext {
   static void MsgCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
   bool Prepare(const Plugin& plugin, std::string_view name);
   void Throw(std::string_view text);
-  void ThrowType(std::string_view text);
   // Refuses the arguments of a call with a TypeError. The code of an argument
   // may have thrown on its way here: that exception stays the one the page
   // sees, and nothing is thrown over it.

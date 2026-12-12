@@ -5,13 +5,14 @@
 
 #include "base/strings/utf_string_conversions.h"
 #include "url/origin.h"
-#include "web0/client/cap.h"
+#include "web0/plugin/cap.h"
 #include "web0/client/config.h"
 #include "web0/client/security.h"
 #include "web0/client/site.h"
 #include "web0/client/window.h"
 #include "web0/client/window_mgr.h"
 #include "web0/plugin/host_service.h"
+#include "web0/plugin/window_shape.h"
 
 namespace web0 {
 
@@ -21,47 +22,6 @@ namespace {
 // policy merely trusts for permissions is no overlay on what is below (1602).
 bool IsPrivileged(const NativeWindowOptions& opt) {
   return opt.frameless || opt.transparent || opt.on_top || opt.fullscreen;
-}
-
-// The shape of a window the ask names, over the defaults of the config: the
-// preset of the ask, and the switches the caller wrote over it. The
-// decoration has two spellings, and the one the caller wrote last wins, so
-// decorated is applied after frameless.
-NativeWindowOptions ShapeOf(uint32_t shape,
-                            uint32_t shape_have,
-                            NativeWindowOptions opt) {
-  const auto wrote = [shape_have](uint32_t bit) {
-    return (shape_have & bit) != 0;
-  };
-  const auto set = [shape](uint32_t bit) { return (shape & bit) != 0; };
-  if (wrote(WEB0_PL_SHAPE_FRAMELESS)) {
-    opt.frameless = set(WEB0_PL_SHAPE_FRAMELESS);
-  }
-  if (wrote(WEB0_PL_SHAPE_DECORATED)) {
-    opt.frameless = !set(WEB0_PL_SHAPE_DECORATED);
-  }
-  if (wrote(WEB0_PL_SHAPE_TRANSPARENT)) {
-    opt.transparent = set(WEB0_PL_SHAPE_TRANSPARENT);
-  }
-  if (wrote(WEB0_PL_SHAPE_ON_TOP)) {
-    opt.on_top = set(WEB0_PL_SHAPE_ON_TOP);
-  }
-  if (wrote(WEB0_PL_SHAPE_FULLSCREEN)) {
-    opt.fullscreen = set(WEB0_PL_SHAPE_FULLSCREEN);
-  }
-  if (wrote(WEB0_PL_SHAPE_RESIZABLE)) {
-    opt.resizable = set(WEB0_PL_SHAPE_RESIZABLE);
-  }
-  if (wrote(WEB0_PL_SHAPE_ACCEPT_EVENTS)) {
-    opt.accept_events = set(WEB0_PL_SHAPE_ACCEPT_EVENTS);
-  }
-  if (wrote(WEB0_PL_SHAPE_FORWARD_MOUSE)) {
-    opt.forward_mouse = set(WEB0_PL_SHAPE_FORWARD_MOUSE);
-  }
-  if (wrote(WEB0_PL_SHAPE_FOCUSABLE)) {
-    opt.focusable = set(WEB0_PL_SHAPE_FOCUSABLE);
-  }
-  return opt;
 }
 
 }  // namespace
@@ -77,28 +37,6 @@ GURL WindowUrlOf(const std::string& text, WindowTrust trust) {
     return GURL();
   }
   return url;
-}
-
-uint32_t CapBitsOf(const WindowCapabilities& cap) {
-  uint32_t bits = 0;
-  const auto give = [&bits](bool on, uint32_t bit) {
-    if (on) {
-      bits |= bit;
-    }
-  };
-  give(cap.multi_window, WEB0_PL_WINCAP_MULTI_WINDOW);
-  give(cap.frameless, WEB0_PL_WINCAP_FRAMELESS);
-  give(cap.transparent, WEB0_PL_WINCAP_TRANSPARENT);
-  give(cap.on_top, WEB0_PL_WINCAP_ON_TOP);
-  give(cap.skip_taskbar, WEB0_PL_WINCAP_SKIP_TASKBAR);
-  give(cap.ignore_mouse, WEB0_PL_WINCAP_IGNORE_MOUSE);
-  give(cap.forward_mouse, WEB0_PL_WINCAP_FORWARD_MOUSE);
-  give(cap.move, WEB0_PL_WINCAP_MOVE);
-  give(cap.drag, WEB0_PL_WINCAP_DRAG);
-  give(cap.tray, WEB0_PL_WINCAP_TRAY);
-  give(cap.show_hide, WEB0_PL_WINCAP_SHOW_HIDE);
-  give(cap.live_shape, WEB0_PL_WINCAP_LIVE_SHAPE);
-  return bits;
 }
 
 Window* CreateWindowChecked(WindowManager* manager,
@@ -137,17 +75,6 @@ Window* CreateWindowChecked(WindowManager* manager,
     *error = "the mode of the window is not one the client names";
     return nullptr;
   }
-  // The decoration has two spellings, and both at once that disagree are no
-  // ask: the caller wrote a shape it did not mean (1303).
-  constexpr uint32_t kDecoration =
-      WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_DECORATED;
-  if ((ask.shape_have & kDecoration) == kDecoration &&
-      ((ask.shape & WEB0_PL_SHAPE_FRAMELESS) != 0) ==
-          ((ask.shape & WEB0_PL_SHAPE_DECORATED) != 0)) {
-    *status = WEB0_PL_ERR_ARG;
-    *error = "frameless and decorated disagree in one ask";
-    return nullptr;
-  }
   const uint32_t shape =
       (preset_shape & ~ask.shape_have) | (ask.shape & ask.shape_have);
   const uint32_t shape_have = preset_have | ask.shape_have;
@@ -182,7 +109,8 @@ Window* CreateWindowChecked(WindowManager* manager,
   // the native layer counts the windows that are out and moves the whole
   // application with them.
   const bool skip_taskbar = ask.skip_taskbar || preset_skip_taskbar;
-  *status = SkipTaskbarStatus(CapBitsOf(manager->capabilities()), skip_taskbar);
+  const uint32_t cap_bits = PlatformCapBits(manager->capabilities());
+  *status = SkipTaskbarStatus(cap_bits, skip_taskbar);
   if (*status != WEB0_PL_OK) {
     *error =
         "the platform cannot keep a window out of the task bar "
@@ -192,8 +120,7 @@ Window* CreateWindowChecked(WindowManager* manager,
   opt.skip_taskbar = skip_taskbar;
   // The bits a window comes up with are ones this ABI names, and ones the
   // platform can make.
-  *status = ShapeBitsStatus(CapBitsOf(manager->capabilities()), shape, shape_have,
-                            /*runtime=*/false);
+  *status = ShapeBitsStatus(cap_bits, shape, shape_have, /*runtime=*/false);
   if (*status != WEB0_PL_OK) {
     *error = *status == WEB0_PL_ERR_ARG
                  ? "the window asks for a switch the client does not name"

@@ -387,7 +387,7 @@ void Window::SetContentsBounds(content::WebContents* /* source */,
   // without asking `CanUseWindowingControls`: the capability is checked
   // again, and the size is kept in the range of the window, so that a page
   // cannot make it unbounded (1602). The origin is the page's to name.
-  if (!PageMayAct(contents_->GetPrimaryMainFrame(), CapOfNames().write)) {
+  if (!PageMayAct(contents_->GetPrimaryMainFrame(), CapOf(WindowAction::kWrite))) {
     return;
   }
   gfx::Rect clamped = bounds;
@@ -427,7 +427,7 @@ bool Window::CanUseWindowingControls(
   // far as `win:write` reaches; the page of a web window has no window
   // capability at all (1602). Only the top document of a trusted origin
   // speaks for the window; a frame inside it does not.
-  return PageMayAct(requesting_frame, CapOfNames().write);
+  return PageMayAct(requesting_frame, CapOf(WindowAction::kWrite));
 }
 
 bool Window::PageMayAct(content::RenderFrameHost* frame,
@@ -709,7 +709,7 @@ void Window::EnterFullscreenModeForTab(
   // Fullscreen is a shape, and the page asks for it outside the shapes of
   // `open` and `shapeSet`: the same rule holds here. A web window never goes
   // fullscreen, and a frame inside the page cannot ask for it (1602).
-  if (!PageMayAct(requesting_frame, CapOfNames().shape)) {
+  if (!PageMayAct(requesting_frame, CapOf(WindowAction::kShape))) {
     LOG(WARNING) << "web0: the page may not put its window fullscreen";
     return;
   }

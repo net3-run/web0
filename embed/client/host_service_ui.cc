@@ -18,7 +18,7 @@
 #include "content/public/browser/web_contents.h"
 #include "url/gurl.h"
 #include "url/origin.h"
-#include "web0/client/cap.h"
+#include "web0/plugin/cap.h"
 #include "web0/client/config.h"
 #include "web0/client/window.h"
 #include "web0/client/window_create.h"
@@ -28,28 +28,12 @@ namespace web0 {
 
 namespace {
 
-// What the ABI calls the state of a window.
-int32_t ShowOf(NativeWindowState state) {
-  switch (state) {
-    case NativeWindowState::kNormal:
-      return WEB0_PL_SHOW_NORMAL;
-    case NativeWindowState::kMinimized:
-      return WEB0_PL_SHOW_MINIMIZED;
-    case NativeWindowState::kMaximized:
-      return WEB0_PL_SHOW_MAXIMIZED;
-    case NativeWindowState::kFullscreen:
-      return WEB0_PL_SHOW_FULLSCREEN;
-  }
-  NOTREACHED();
-  return WEB0_PL_SHOW_NORMAL;
-}
-
 // The bits of the ABI state, from a snapshot of the manager.
 HostWindowState ToHostState(const WindowState& state) {
   HostWindowState out;
   out.bounds = HostRect{state.bounds.x(), state.bounds.y(),
                         state.bounds.width(), state.bounds.height()};
-  out.show = ShowOf(state.show);
+  out.show = AbiOfState(state.show);
   out.on_top = state.on_top ? 1 : 0;
   out.focused = state.focused ? 1 : 0;
   return out;
@@ -132,7 +116,7 @@ void HostServiceUi::Start() {
   content::RenderFrameHost::AllowInjectingJavaScript();
   alive_.store(true, std::memory_order_release);
   // The snapshot a plugin reads at once: the UI thread checks again.
-  cap_bits_ = CapBitsOf(manager_->capabilities());
+  cap_bits_ = PlatformCapBits(manager_->capabilities());
   HostService::Get().PublishCapabilities(cap_bits_);
   HostService::Get().SetUi(this);
 }
@@ -295,7 +279,8 @@ void HostServiceUi::SendMessage(int64_t window_id,
   // JSON: a script of JavaScript is the only way into a page from the UI
   // thread. The receiver answers nothing, so the call carries no callback.
   // A window without `msg:host` has no `__web0Msg` to run.
-  if ((window->cap() & kCapMsgHost) == 0) {
+  static const std::optional<CapSet> msg_host = CapOfName("msg:host");
+  if (!msg_host || !HasCap(window->cap(), *msg_host)) {
     LOG(WARNING) << "web0: the window " << window_id
                  << " has no msg:host for a message of the startup script";
     return;
@@ -335,9 +320,9 @@ HostResult HostServiceUi::Create(const WindowOp& op) const {
   if (!manager_->Allow(who, WindowAction::kCreate, who.window_id)) {
     return ErrorOf(WEB0_PL_ERR_NOT_ALLOWED);
   }
-  if ((op.trust != WEB0_PL_TRUST_APP && op.trust != WEB0_PL_TRUST_WEB) ||
-      (op.nav != WEB0_PL_NAV_EXTERNAL && op.nav != WEB0_PL_NAV_DENY &&
-       op.nav != WEB0_PL_NAV_ALLOW)) {
+  const std::optional<WindowTrust> trust = TrustOfAbi(op.trust);
+  const std::optional<NavPolicy> nav = NavOfAbi(op.nav);
+  if (!trust || !nav) {
     return ErrorOf(WEB0_PL_ERR_ARG);
   }
   // The parent is the window the caller is the page of, or one it may act on:
@@ -355,22 +340,15 @@ HostResult HostServiceUi::Create(const WindowOp& op) const {
   // One ask, one check: the same core the startup script goes through, with
   // the preset and the switches of the ABI options of the ask (1303).
   WindowCreateAsk ask;
-  ask.url = WindowUrlOf(op.url, op.trust == WEB0_PL_TRUST_WEB
-                                     ? WindowTrust::kWeb
-                                     : WindowTrust::kApp);
+  ask.url = WindowUrlOf(op.url, *trust);
   if (!ask.url.is_valid()) {
-    return ErrorOf(WEB0_PL_ERR_ARG,
-                   op.trust == WEB0_PL_TRUST_WEB
-                       ? "a web window wants an absolute url"
-                       : "the url of the window is not valid");
+    return ErrorOf(WEB0_PL_ERR_ARG, *trust == WindowTrust::kWeb
+                                        ? "a web window wants an absolute url"
+                                        : "the url of the window is not valid");
   }
-  ask.trust = op.trust == WEB0_PL_TRUST_WEB ? WindowTrust::kWeb
-                                            : WindowTrust::kApp;
+  ask.trust = *trust;
   ask.cap = static_cast<CapSet>(op.cap);
-  ask.nav = op.nav == WEB0_PL_NAV_ALLOW
-                ? NavPolicy::kAllow
-                : (op.nav == WEB0_PL_NAV_DENY ? NavPolicy::kDeny
-                                              : NavPolicy::kExternal);
+  ask.nav = *nav;
   ask.caller_cap = caller_cap;
   ask.caller_is_host = who.is_host;
   ask.mode = op.mode;
@@ -638,41 +616,9 @@ void HostServiceUi::OnWindowEvent(const WindowEventInfo& event) {
   if (!alive_.load(std::memory_order_acquire)) {
     return;
   }
-  int32_t kind = WEB0_PL_EVENT_MOVED;
-  switch (event.kind) {
-    case WindowEventKind::kMoved:
-      kind = WEB0_PL_EVENT_MOVED;
-      break;
-    case WindowEventKind::kResized:
-      kind = WEB0_PL_EVENT_RESIZED;
-      break;
-    case WindowEventKind::kFocused:
-      kind = WEB0_PL_EVENT_FOCUSED;
-      break;
-    case WindowEventKind::kBlurred:
-      kind = WEB0_PL_EVENT_BLURRED;
-      break;
-    case WindowEventKind::kShown:
-      kind = WEB0_PL_EVENT_SHOWN;
-      break;
-    case WindowEventKind::kHidden:
-      kind = WEB0_PL_EVENT_HIDDEN;
-      break;
-    // The events of 1303: the first document ready, the title, the page
-    // that stopped answering.
-    case WindowEventKind::kReady:
-      kind = WEB0_PL_EVENT_READY;
-      break;
-    case WindowEventKind::kTitle:
-      kind = WEB0_PL_EVENT_TITLE;
-      break;
-    case WindowEventKind::kUnresponsive:
-      kind = WEB0_PL_EVENT_UNRESPONSIVE;
-      break;
-  }
-  HostService::Get().WindowEvent(event.window.id, event.window.generation, kind,
-                                 ToHostState(event.state),
-                                 base::UTF16ToUTF8(event.title));
+  HostService::Get().WindowEvent(
+      event.window.id, event.window.generation, AbiEventOf(event.kind),
+      ToHostState(event.state), base::UTF16ToUTF8(event.title));
 }
 
 void HostServiceUi::OnWindowClosed(const WindowHandle& window) {

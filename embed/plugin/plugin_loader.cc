@@ -33,7 +33,7 @@
 #include "services/network/public/mojom/url_loader.mojom.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "url/gurl.h"
-#include "web0/client/cap.h"
+#include "web0/plugin/cap.h"
 #include "web0/client/policy.h"
 #include "web0/client/security.h"
 #include "web0/plugin/builtin.h"

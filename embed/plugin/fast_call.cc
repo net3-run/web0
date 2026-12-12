@@ -11,6 +11,7 @@
 #include "v8/include/v8-fast-api-calls.h"
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"
+#include "web0/plugin/status.h"
 #include "web0/plugin/v8_util.h"
 
 namespace web0 {
@@ -111,7 +112,7 @@ web0_pl_env_t FastEnvOf(void* isolate) {
     // from, so the host throws on the isolate of the call: Turboshaft reads
     // the exception slot and propagates it, without a second call of the
     // function and without the zero of the entry reaching the page.
-    ThrowPlain(v8_isolate, "the plugin context is gone");
+    ThrowError(v8_isolate, "the plugin context is gone");
     return nullptr;
   }
   return self->env();

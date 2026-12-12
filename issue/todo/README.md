@@ -34,7 +34,7 @@
 | P14 | [应用脚手架、SVG 图标裁剪与跨 5 端 CLI](./14_app_scaffold_cli/README.md) | 8 | 4 | 0 | 4 | 0 |
 | P15 | [参考应用、离屏渲染与 AI 自动化](./15_demo_offscreen_automation/README.md) | 7 | 3 | 0 | 4 | 0 |
 | P16 | [主脚本、内置模块与能力模型](./16_main_script_capability/README.md) | 10 | 0 | 0 | 10 | 0 |
-| P17 | [架构收口：单表、单一 DTO 与分层归位](./17_arch_refactor/README.md) | 9 | 7 | 1 | 1 | 0 |
+| P17 | [架构收口：单表、单一 DTO 与分层归位](./17_arch_refactor/README.md) | 9 | 7 | 0 | 2 | 0 |
 <!-- plan:phase end -->
 
 ## 卡片格式与编号

@@ -27,13 +27,17 @@
 #include "v8/include/v8-object.h"
 #include "v8/include/v8-primitive.h"
 #include "v8/include/v8-value-serializer.h"
-#include "web0/client/cap.h"
+#include "web0/platform/native_window.h"
+#include "web0/plugin/cap.h"
 #include "web0/client/config.h"
 #include "web0/client/policy.h"
 #include "web0/client/security.h"
+#include "web0/plugin/event_kind.h"
 #include "web0/plugin/plugin_env.h"
 #include "web0/plugin/plugin_host.h"
+#include "web0/plugin/status.h"
 #include "web0/plugin/v8_util.h"
+#include "web0/plugin/window_shape.h"
 
 namespace web0 {
 
@@ -130,64 +134,6 @@ uint32_t CallerBitsOf(CallerKind kind) {
   return 0;
 }
 
-// The `name` property of an error the host makes for a refused call.
-const char* BuiltinErrorName(web0_pl_status_t status) {
-  switch (status) {
-    case WEB0_PL_ERR_NOT_ALLOWED:
-    case WEB0_PL_ERR_ARG:
-    case WEB0_PL_ERR_BORROW:
-      return "NotAllowed";
-    case WEB0_PL_ERR_NO_WINDOW:
-    case WEB0_PL_ERR_CLOSED:
-      return "NoWindow";
-    case WEB0_PL_ERR_UNSUPPORTED:
-    case WEB0_PL_ERR_ABI:
-      return "Unsupported";
-    case WEB0_PL_ERR_STATE:
-      return "StateError";
-    default:
-      return "Error";
-  }
-}
-
-// What the error of a refused call says: the window and the reason the UI
-// thread gave. The name goes into the message alone where it is one: an error
-// of the default kind already reads "Error".
-std::string BuiltinErrorText(web0_pl_status_t status,
-                             const HostResult& result) {
-  const char* name = BuiltinErrorName(status);
-  std::string text;
-  if (std::string_view(name) != "Error") {
-    text.append(name);
-    text.append(": ");
-  }
-  text.append(result.message.empty() ? "the call was refused" : result.message);
-  if (result.window_id != 0) {
-    text.append(" (window ");
-    text.append(std::to_string(result.window_id));
-    text.append(")");
-  }
-  return text;
-}
-
-v8::Local<v8::Value> NamedError(v8::Isolate* isolate,
-                                v8::Local<v8::Context> context,
-                                std::string_view name,
-                                std::string_view text) {
-  v8::Local<v8::Value> error =
-      v8::Exception::Error(StringOf(isolate, text));
-  error.As<v8::Object>()
-      ->Set(context, StringOf(isolate, "name"), StringOf(isolate, name))
-      .Check();
-  return error;
-}
-
-// A UTF-8 string of `text`, as a value of JS.
-v8::MaybeLocal<v8::String> Utf8(v8::Isolate* isolate, std::string_view text) {
-  return v8::String::NewFromUtf8(isolate, text.data(),
-                                 v8::NewStringType::kNormal, text.size());
-}
-
 // The ask of `open` of a page (1603): the URL, the content size, and the
 // capabilities of the new window, never more than the caller holds.
 bool OpenOptionsOf(v8::Isolate* isolate,
@@ -216,8 +162,6 @@ bool OpenOptionsOf(v8::Isolate* isolate,
   // An application page gets the capabilities of the app unless the page
   // grants a set of its own, and never more than the caller holds.
   op->cap = AppPageCap() & caller_grant;
-  op->trust = WEB0_PL_TRUST_APP;
-  op->nav = WEB0_PL_NAV_EXTERNAL;
   const auto number = [&](const char* name, int32_t* out) {
     v8::Local<v8::Value> value;
     if (!options->Get(context, StringOf(isolate, name)).ToLocal(&value)) {
@@ -359,24 +303,6 @@ void WakeWaker(uint64_t ctx) {
   AsyncTable::Wake(ctx);
 }
 
-// The text of a rejection the host makes for a poll that is no value.
-std::string_view StatusText(web0_pl_status_t status) {
-  switch (status) {
-    case WEB0_PL_THROW:
-      return "the plugin threw";
-    case WEB0_PL_ERR_CLOSED:
-      return "the resource is closed";
-    case WEB0_PL_ERR_BORROW:
-      return "the resource is borrowed";
-    case WEB0_PL_ERR_ABI:
-      return "the plugin and this client do not share an ABI";
-    case WEB0_PL_ERR_ARG:
-      return "the plugin was given an argument it does not take";
-    default:
-      return "the plugin failed";
-  }
-}
-
 // Settles `resolver` with the value or the exception of a poll, and answers
 // whether V8 took it. Settling runs no microtask, as ScriptPromiseResolver
 // does: the checkpoint of a wake task comes after it, and a call settles the
@@ -403,8 +329,7 @@ bool SettleResolver(v8::Isolate* isolate,
     if (try_catch.HasCaught()) {
       try_catch.ReThrow();
     } else {
-      isolate->ThrowException(
-          v8::Exception::Error(StringOf(isolate, "the promise did not settle")));
+      ThrowError(isolate, "the promise did not settle");
     }
   }
   return false;
@@ -418,8 +343,7 @@ class MsgCloneDelegate final : public v8::ValueSerializer::Delegate {
  public:
   void ThrowDataCloneError(v8::Local<v8::String> message) override {
     v8::Isolate* isolate = v8::Isolate::GetCurrent();
-    isolate->ThrowException(
-        v8::Exception::TypeError(v8::Local<v8::String>(message)));
+    ThrowType(isolate, v8::Local<v8::String>(message));
   }
 };
 
@@ -516,24 +440,11 @@ v8::Local<v8::Value> BuiltinWindowHandle(v8::Isolate* isolate,
   return object;
 }
 
-// The window a handle names: the id of the private slot, or, for a plain
-// number or an object with an `id` (the handles of an older page), that
-// value. 0 for no value, which is the window the context speaks for.
+// The window a handle names: the id of the private slot of the handle, or a
+// plain number. 0 for no value, which is the window the context speaks for.
 int64_t BuiltinWindowIdOf(v8::Local<v8::Context> context,
                           v8::Local<v8::Value> value) {
   v8::Isolate* isolate = v8::Isolate::GetCurrent();
-  if (value->IsObject()) {
-    v8::Local<v8::Private> id_key =
-        v8::Private::ForApi(isolate, StringOf(isolate, kWinIdSlot));
-    v8::Local<v8::Value> id;
-    if (value.As<v8::Object>()
-            ->GetPrivate(context, id_key)
-            .ToLocal(&id) &&
-        id->IsNumber()) {
-      int64_t number = 0;
-      return id->IntegerValue(context).To(&number) ? number : 0;
-    }
-  }
   if (value->IsNumber()) {
     int64_t id = 0;
     return value->IntegerValue(context).To(&id) ? id : 0;
@@ -541,10 +452,10 @@ int64_t BuiltinWindowIdOf(v8::Local<v8::Context> context,
   if (!value->IsObject()) {
     return 0;
   }
+  v8::Local<v8::Private> id_key =
+      v8::Private::ForApi(isolate, StringOf(isolate, kWinIdSlot));
   v8::Local<v8::Value> id;
-  if (!value.As<v8::Object>()
-           ->Get(context, StringOf(isolate, "id"))
-           .ToLocal(&id) ||
+  if (!value.As<v8::Object>()->GetPrivate(context, id_key).ToLocal(&id) ||
       !id->IsNumber()) {
     return 0;
   }
@@ -555,27 +466,10 @@ int64_t BuiltinWindowIdOf(v8::Local<v8::Context> context,
 v8::Local<v8::Value> BuiltinPlatformCap(v8::Isolate* isolate,
                                       v8::Local<v8::Context> context,
                                       uint32_t bits) {
-  constexpr struct {
-    const char* name;
-    uint32_t bit;
-  } kCapKeyLi[] = {
-      {"multi_window", WEB0_PL_WINCAP_MULTI_WINDOW},
-      {"frameless", WEB0_PL_WINCAP_FRAMELESS},
-      {"transparent", WEB0_PL_WINCAP_TRANSPARENT},
-      {"on_top", WEB0_PL_WINCAP_ON_TOP},
-      {"skip_taskbar", WEB0_PL_WINCAP_SKIP_TASKBAR},
-      {"ignore_mouse", WEB0_PL_WINCAP_IGNORE_MOUSE},
-      {"forward_mouse", WEB0_PL_WINCAP_FORWARD_MOUSE},
-      {"move", WEB0_PL_WINCAP_MOVE},
-      {"drag", WEB0_PL_WINCAP_DRAG},
-      {"tray", WEB0_PL_WINCAP_TRAY},
-      {"live_shape", WEB0_PL_WINCAP_LIVE_SHAPE},
-      {"show_hide", WEB0_PL_WINCAP_SHOW_HIDE},
-  };
   v8::Local<v8::Object> object = v8::Object::New(isolate);
-  for (const auto& key : kCapKeyLi) {
-    object->Set(context, StringOf(isolate, key.name),
-                v8::Boolean::New(isolate, (bits & key.bit) != 0))
+  for (const PlatformCap& cap : PlatformCapLi()) {
+    object->Set(context, StringOf(isolate, cap.name),
+                v8::Boolean::New(isolate, (bits & cap.bit) != 0))
         .Check();
   }
   object->SetIntegrityLevel(context, v8::IntegrityLevel::kFrozen).Check();
@@ -586,21 +480,6 @@ v8::Local<v8::Value> BuiltinPlatformCap(v8::Isolate* isolate,
 // and a bit of `shape_have`, so a switch left out stays what it was.
 // `skip_taskbar` is no shape bit of the ABI: it is a switch of `open` alone,
 // and the shape of a window that is already there does not carry it (1303).
-constexpr struct {
-  const char* name;
-  uint32_t bit;
-} kShapeKeyLi[] = {
-    {"frameless", WEB0_PL_SHAPE_FRAMELESS},
-    {"transparent", WEB0_PL_SHAPE_TRANSPARENT},
-    {"on_top", WEB0_PL_SHAPE_ON_TOP},
-    {"fullscreen", WEB0_PL_SHAPE_FULLSCREEN},
-    {"resizable", WEB0_PL_SHAPE_RESIZABLE},
-    {"decorated", WEB0_PL_SHAPE_DECORATED},
-    {"accept_events", WEB0_PL_SHAPE_ACCEPT_EVENTS},
-    {"forward_mouse", WEB0_PL_SHAPE_FORWARD_MOUSE},
-    {"focusable", WEB0_PL_SHAPE_FOCUSABLE},
-};
-
 bool BuiltinShapeOf(v8::Isolate* isolate,
              v8::Local<v8::Context> context,
              v8::Local<v8::Value> value,
@@ -612,7 +491,7 @@ bool BuiltinShapeOf(v8::Isolate* isolate,
   v8::Local<v8::Object> object = value.As<v8::Object>();
   *shape = 0;
   *shape_have = 0;
-  for (const auto& key : kShapeKeyLi) {
+  for (const ShapeKey& key : ShapeKeyLi()) {
     v8::Local<v8::Value> flag;
     if (!object->Get(context, StringOf(isolate, key.name)).ToLocal(&flag)) {
       return false;
@@ -628,16 +507,7 @@ bool BuiltinShapeOf(v8::Isolate* isolate,
       *shape |= key.bit;
     }
   }
-  // The decoration has two spellings, and both at once that disagree are no
-  // ask: the caller wrote a shape it did not mean (1303).
-  constexpr uint32_t kDecoration =
-      WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_DECORATED;
-  if ((*shape_have & kDecoration) == kDecoration &&
-      ((*shape & WEB0_PL_SHAPE_FRAMELESS) != 0) ==
-          ((*shape & WEB0_PL_SHAPE_DECORATED) != 0)) {
-    return false;
-  }
-  return true;
+  return !ShapeDecorationContradicts(*shape, *shape_have);
 }
 
 
@@ -684,24 +554,6 @@ bool BuiltinIntArg(v8::Local<v8::Context> context,
   return at < info.Length() && info[at]->Int32Value(context).To(out);
 }
 
-// The kinds of events an `on` names, and their mask of the ABI.
-constexpr struct {
-  const char* name;
-  int32_t kind;
-} kEventKeyLi[] = {
-    {"moved", WEB0_PL_EVENT_MOVED},
-    {"resized", WEB0_PL_EVENT_RESIZED},
-    {"focused", WEB0_PL_EVENT_FOCUSED},
-    {"blurred", WEB0_PL_EVENT_BLURRED},
-    {"closed", WEB0_PL_EVENT_CLOSED},
-    {"shown", WEB0_PL_EVENT_SHOWN},
-    {"hidden", WEB0_PL_EVENT_HIDDEN},
-    {"ready", WEB0_PL_EVENT_READY},
-    {"close", WEB0_PL_EVENT_CLOSE},
-    {"title", WEB0_PL_EVENT_TITLE},
-    {"unresponsive", WEB0_PL_EVENT_UNRESPONSIVE},
-};
-
 // The kinds of events an `on` names: the mask of the ABI, or the names of the
 // kinds in an array. The pages and the startup script share it (1303).
 bool BuiltinEventMaskOf(v8::Isolate* isolate,
@@ -731,13 +583,11 @@ bool BuiltinEventMaskOf(v8::Isolate* isolate,
       return false;
     }
     const std::string_view name_text(*text, text.length());
-    const auto found = std::find_if(
-        std::begin(kEventKeyLi), std::end(kEventKeyLi),
-        [name_text](const auto& entry) { return name_text == entry.name; });
-    if (found == std::end(kEventKeyLi)) {
+    const uint32_t bit = EventMaskOfName(name_text);
+    if (bit == 0) {
       return false;
     }
-    bits |= 1u << found->kind;
+    bits |= bit;
   }
   *mask = bits;
   return true;
@@ -952,7 +802,8 @@ bool PluginContext::Install() {
   if (context_.IsEmpty()) {
     return false;
   }
-  const bool msg = (BuiltinGrant() & kCapMsgHost) == kCapMsgHost;
+  static const std::optional<CapSet> msg_host = CapOfName("msg:host");
+  const bool msg = msg_host && HasCap(BuiltinGrant(), *msg_host);
   if (!msg && !AnyAllowed() && !AnyBuiltin()) {
     return false;
   }
@@ -1276,7 +1127,7 @@ v8::MaybeLocal<v8::Object> PluginContext::BindBuiltin(
   // and `cap` need no capability, so they are never in this count (1303).
   size_t call_count = 0;
   for (const BuiltinExport* entry : export_li) {
-    if (entry->cap != 0) {
+    if (entry->CapBit() != 0) {
       ++call_count;
     }
   }
@@ -1291,7 +1142,7 @@ v8::MaybeLocal<v8::Object> PluginContext::BindBuiltin(
       // A constant of the window module (1303), the frozen snapshot of the
       // capabilities of the platform, or a window function of the page that
       // starts a call of 1302 and answers a Promise of it.
-      if (entry->cap == 0) {
+      if (entry->CapBit() == 0) {
         if (entry->name == "cap") {
           value = BuiltinPlatformCap(isolate_, context,
                                    HostService::Get().Capabilities());
@@ -1321,11 +1172,10 @@ v8::MaybeLocal<v8::Object> PluginContext::BindBuiltin(
         v8::Local<v8::Array> array = v8::Array::New(isolate_);
         const std::vector<std::string>& arg_li = GetConfig().arg_li;
         for (size_t at = 0; at < arg_li.size(); ++at) {
-          v8::Local<v8::String> text;
-          if (!Utf8(isolate_, arg_li[at]).ToLocal(&text)) {
-            return v8::MaybeLocal<v8::Object>();
-          }
-          array->Set(context, static_cast<uint32_t>(at), text).Check();
+          array
+              ->Set(context, static_cast<uint32_t>(at),
+                    StringOf(isolate_, arg_li[at]))
+              .Check();
         }
         array->SetIntegrityLevel(context, v8::IntegrityLevel::kFrozen).Check();
         value = array;
@@ -1343,11 +1193,7 @@ v8::MaybeLocal<v8::Object> PluginContext::BindBuiltin(
           Throw("NotAllowed: the page has no " + name);
           return v8::MaybeLocal<v8::Object>();
         }
-        v8::Local<v8::String> string;
-        if (!Utf8(isolate_, text).ToLocal(&string)) {
-          return v8::MaybeLocal<v8::Object>();
-        }
-        value = string;
+        value = StringOf(isolate_, text);
       }
     }
     if (object
@@ -1388,12 +1234,9 @@ void PluginContext::StartBuiltinCall(
   const web0_pl_status_t status =
       HostService::Get().StartOp(host_id_, std::move(op), &call, &token);
   if (status != WEB0_PL_OK) {
-    const HostResult empty;
-    SettleResolver(
-        isolate_, context, resolver,
-        NamedError(isolate_, context, BuiltinErrorName(status),
-                   BuiltinErrorText(status, empty)),
-        /*resolved=*/false, /*rethrow=*/false);
+    SettleResolver(isolate_, context, resolver,
+                   StatusError(isolate_, context, status),
+                   /*resolved=*/false, /*rethrow=*/false);
     info.GetReturnValue().Set(promise);
     return;
   }
@@ -1422,10 +1265,7 @@ void PluginContext::SettleBuiltinCall(BuiltinCallEntry& call,
         break;
       }
       case BuiltinResult::kTitle:
-        outcome = Utf8(isolate_, result.message).IsEmpty()
-                      ? v8::Local<v8::Value>(v8::Undefined(isolate_))
-                      : v8::Local<v8::Value>(
-                            Utf8(isolate_, result.message).ToLocalChecked());
+        outcome = StringOf(isolate_, result.message);
         break;
       case BuiltinResult::kVoid:
         outcome = v8::Undefined(isolate_);
@@ -1442,8 +1282,8 @@ void PluginContext::SettleBuiltinCall(BuiltinCallEntry& call,
   } else {
     const web0_pl_status_t code =
         status == WEB0_PL_OK ? result.status : status;
-    outcome = NamedError(isolate_, context, BuiltinErrorName(code),
-                         BuiltinErrorText(code, result));
+    outcome = StatusError(isolate_, context, code, result.message,
+                          result.window_id);
   }
   if (!SettleResolver(isolate_, context, resolver, outcome, resolved,
                       /*rethrow=*/false)) {
@@ -1666,8 +1506,7 @@ void PluginContext::BuiltinCall(
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
   PluginContext* self = ContextOf(context);
   if (!self || self->is_closed()) {
-    isolate->ThrowException(
-        v8::Exception::Error(StringOf(isolate, "the plugin context is gone")));
+    ThrowError(isolate, "the plugin context is gone");
     return;
   }
   auto* entry = static_cast<const BuiltinExport*>(
@@ -1797,8 +1636,9 @@ void PluginContext::BuiltinCall(
       self->Refuse("the switches of set are booleans");
       return;
     }
+    const std::optional<CapSet>& shape_cap = CapOf(WindowAction::kShape);
     if (op.shape_have != 0 &&
-        (self->BuiltinGrant() & kCapWinShape) != kCapWinShape) {
+        (!shape_cap || !HasCap(self->BuiltinGrant(), *shape_cap))) {
       self->ThrowNamed("NotAllowed",
                        "set with a switch of the shape wants win:shape");
       return;
@@ -1878,7 +1718,7 @@ void PluginContext::BuiltinCall(
       event->self = nullptr;
       event->fn.Reset();
       delete event;
-      self->Throw(BuiltinErrorText(status, HostResult()));
+      ThrowError(isolate, StatusMessage(status, {}));
       return;
     }
     self->builtin_event_li_.insert(event);
@@ -1974,17 +1814,11 @@ void PluginContext::BuiltinCall(
 }
 
 void PluginContext::Throw(std::string_view text) {
-  isolate_->ThrowException(v8::Exception::Error(StringOf(isolate_, text)));
-}
-
-void PluginContext::ThrowType(std::string_view text) {
-  isolate_->ThrowException(v8::Exception::TypeError(StringOf(isolate_, text)));
+  ThrowError(isolate_, text);
 }
 
 void PluginContext::Refuse(std::string_view text) {
-  if (!isolate_->HasPendingException()) {
-    ThrowType(text);
-  }
+  RefuseIfNoPending(isolate_, text);
 }
 
 void PluginContext::ThrowNamed(std::string_view name, std::string_view text) {
@@ -1999,13 +1833,11 @@ void PluginContext::BindCallback(
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
   PluginContext* self = ContextOf(context);
   if (!self || self->is_closed()) {
-    isolate->ThrowException(
-        v8::Exception::Error(StringOf(isolate, "the plugin context is gone")));
+    ThrowError(isolate, "the plugin context is gone");
     return;
   }
   if (info.Length() < 1 || !info[0]->IsString()) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "wants the name of a plugin")));
+    ThrowType(isolate, "wants the name of a plugin");
     return;
   }
   v8::String::Utf8Value name(isolate, info[0]);
@@ -2026,8 +1858,7 @@ void PluginContext::CallCallback(
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
   PluginContext* self = ContextOf(context);
   if (!self || self->is_closed()) {
-    isolate->ThrowException(
-        v8::Exception::Error(StringOf(isolate, "the plugin context is gone")));
+    ThrowError(isolate, "the plugin context is gone");
     return;
   }
   auto* fn =
@@ -2046,8 +1877,7 @@ void PluginContext::MethodCallback(
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
   PluginContext* self = ContextOf(context);
   if (!self || self->is_closed()) {
-    isolate->ThrowException(
-        v8::Exception::Error(StringOf(isolate, "the plugin context is gone")));
+    ThrowError(isolate, "the plugin context is gone");
     return;
   }
   auto* fn =
@@ -2131,7 +1961,7 @@ void PluginContext::RunEntry(
     }
   }
   if (!type_error.empty()) {
-    ThrowType(type_error);
+    ThrowType(isolate, type_error);
     return;
   }
   if (ThrowStatus(isolate, status, "the resource is closed")) {
@@ -2331,11 +2161,11 @@ bool PluginContext::SettleFuture(uint64_t id,
     if (ValueFromSlot(&env_, ret).ToLocal(&outcome)) {
       resolved = true;
     } else {
-      outcome = v8::Exception::Error(StringOf(
-          isolate_, "the plugin returned a value this card does not take"));
+      outcome = ErrorOf(isolate_,
+                        "the plugin returned a value this card does not take");
     }
   } else {
-    outcome = v8::Exception::Error(StringOf(isolate_, StatusText(status)));
+    outcome = ErrorOf(isolate_, StatusText(status));
   }
   const bool settled =
       SettleResolver(isolate_, context, resolver, outcome, resolved, rethrow);
@@ -2361,8 +2191,7 @@ bool PluginContext::RejectFuture(uint64_t id,
   v8::Local<v8::Promise::Resolver> resolver = at->second.Get(isolate_);
   const bool settled = SettleResolver(
       isolate_, context, resolver,
-      v8::Exception::Error(StringOf(isolate_, text)), /*resolved=*/false,
-      rethrow);
+      ErrorOf(isolate_, text), /*resolved=*/false, rethrow);
   at->second.Reset();
   resolver_li_.erase(at);
   async_.Settle(id);

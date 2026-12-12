@@ -18,57 +18,57 @@ namespace {
 // (1303). A name of no capability is a constant the module carries, and a
 // capability a grant does not hold hides the functions around it.
 constexpr BuiltinExport kWindowExportLi[] = {
-    {"open", kCapWinCreate, kCallerMain | kCallerPage | kCallerWorker},
-    {"close", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
-    {"show", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
-    {"hide", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
-    {"move", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
-    {"drag", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
-    {"bounds", kCapWinRead, kCallerMain | kCallerPage | kCallerWorker},
-    {"boundsSet", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
-    {"shapeSet", kCapWinShape, kCallerMain | kCallerPage | kCallerWorker},
-    {"on", kCapWinRead, kCallerMain | kCallerPage | kCallerWorker},
-    {"off", kCapWinRead, kCallerMain | kCallerPage | kCallerWorker},
+    {"open", "win:create", kCallerMain | kCallerPage | kCallerWorker},
+    {"close", "win:write", kCallerMain | kCallerPage | kCallerWorker},
+    {"show", "win:write", kCallerMain | kCallerPage | kCallerWorker},
+    {"hide", "win:write", kCallerMain | kCallerPage | kCallerWorker},
+    {"move", "win:write", kCallerMain | kCallerPage | kCallerWorker},
+    {"drag", "win:write", kCallerMain | kCallerPage | kCallerWorker},
+    {"bounds", "win:read", kCallerMain | kCallerPage | kCallerWorker},
+    {"boundsSet", "win:write", kCallerMain | kCallerPage | kCallerWorker},
+    {"shapeSet", "win:shape", kCallerMain | kCallerPage | kCallerWorker},
+    {"on", "win:read", kCallerMain | kCallerPage | kCallerWorker},
+    {"off", "win:read", kCallerMain | kCallerPage | kCallerWorker},
     // A worker has no window of its own: `self` belongs to a page.
-    {"self", kCapWinRead, kCallerPage},
+    {"self", "win:read", kCallerPage},
     // The primitives of 1303. `title` reads with `win:read` and writes with
     // `win:write`, where the write of a text is refused to a caller that
     // holds the read alone. `set` is `win:write`, and its shape switches ask
     // for `win:shape` next to it, where it names one.
-    {"title", kCapWinRead, kCallerMain | kCallerPage | kCallerWorker},
-    {"minimize", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
-    {"maximize", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
-    {"restore", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
-    {"focus", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
-    {"set", kCapWinWrite, kCallerMain | kCallerPage | kCallerWorker},
+    {"title", "win:read", kCallerMain | kCallerPage | kCallerWorker},
+    {"minimize", "win:write", kCallerMain | kCallerPage | kCallerWorker},
+    {"maximize", "win:write", kCallerMain | kCallerPage | kCallerWorker},
+    {"restore", "win:write", kCallerMain | kCallerPage | kCallerWorker},
+    {"focus", "win:write", kCallerMain | kCallerPage | kCallerWorker},
+    {"set", "win:write", kCallerMain | kCallerPage | kCallerWorker},
     // The capabilities of the platform, a frozen snapshot of them. A caller
     // that sees any function of the module sees this one.
-    {"cap", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"cap", "", kCallerMain | kCallerPage | kCallerWorker},
     // The constants of 1303: the presets of the shape, the kinds of a window,
     // and the ways a navigation goes. Numbers, never strings, and the same
     // numbers the ABI carries. A constant needs no capability: the value is
     // the one the module itself is about, not the window's to give.
-    {"MODE_NORMAL", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"MODE_FRAMELESS", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"MODE_TRANSPARENT", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"MODE_TOOL", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"MODE_PET", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"MODE_FULLSCREEN", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"TRUST_APP", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"TRUST_WEB", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"NAV_EXTERNAL", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"NAV_DENY", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"NAV_ALLOW", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"MODE_NORMAL", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"MODE_FRAMELESS", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"MODE_TRANSPARENT", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"MODE_TOOL", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"MODE_PET", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"MODE_FULLSCREEN", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"TRUST_APP", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"TRUST_WEB", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"NAV_EXTERNAL", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"NAV_DENY", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"NAV_ALLOW", "", kCallerMain | kCallerPage | kCallerWorker},
     // The message channel with the startup script (1303). A page or a worker
     // that holds `msg:host` sees both names; the startup script talks over
     // the module of the host instead, where `send` and `onHostMsg` live.
     // `off` below answers the ids of `onMsg` too.
-    {"onMsg", kCapMsgHost, kCallerPage | kCallerWorker},
-    {"postHost", kCapMsgHost, kCallerPage | kCallerWorker},
+    {"onMsg", "msg:host", kCallerPage | kCallerWorker},
+    {"postHost", "msg:host", kCallerPage | kCallerWorker},
     // The other half of the channel (1303): the startup script sends to a
     // window and hears the windows that post. The pages never see these.
-    {"send", kCapMsgHost, kCallerMain},
-    {"onHostMsg", kCapMsgHost, kCallerMain},
+    {"send", "msg:host", kCallerMain},
+    {"onHostMsg", "msg:host", kCallerMain},
 };
 
 // The value of a constant of `web0:window`, by its name. The table of the
@@ -99,7 +99,7 @@ constexpr bool ConstantsMatchExports() {
         found = &entry;
       }
     }
-    if (count != 1 || !found || found->cap != 0 ||
+    if (count != 1 || !found || found->cap[0] != '\0' ||
         found->caller != (kCallerMain | kCallerPage | kCallerWorker)) {
       return false;
     }
@@ -111,26 +111,22 @@ static_assert(ConstantsMatchExports());
 // The exports of `web0:app` (1603). The startup script keeps the calls of
 // 1606; a page and a worker read the constants alone.
 constexpr BuiltinExport kAppExportLi[] = {
-    {"arg_li", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"app_dir", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"exe_dir", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"name", 0, kCallerMain | kCallerPage | kCallerWorker},
-    {"version", 0, kCallerMain | kCallerPage | kCallerWorker},
+    {"arg_li", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"app_dir", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"exe_dir", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"name", "", kCallerMain | kCallerPage | kCallerWorker},
+    {"version", "", kCallerMain | kCallerPage | kCallerWorker},
     // The lifecycle of the application (1604): keep-alive, exit and the app
     // events. The main script alone, however the grant of a window reads: a
     // page holds `app:lifecycle` in vain.
-    {"keepAlive", 0, kCallerMain},
-    {"exit", 0, kCallerMain},
-    {"on", 0, kCallerMain},
-    {"off", 0, kCallerMain},
+    {"keepAlive", "", kCallerMain},
+    {"exit", "", kCallerMain},
+    {"on", "", kCallerMain},
+    {"off", "", kCallerMain},
     // The calls of the startup script: a page never reaches the modules or
     // the policy.
-    {"loadPlugin", 0, kCallerMain},
-    {"allow", 0, kCallerMain},
-    // The one view of a mobile build (1001): the startup script names the page
-    // it loads, since a mobile build has no `web0:window` to open one. A
-    // desktop build has windows and never serves the name.
-    {"load", 0, kCallerMain, static_cast<uint32_t>(BuiltinPlatform::kMobile)},
+    {"loadPlugin", "", kCallerMain},
+    {"allow", "", kCallerMain},
 };
 
 constexpr BuiltinModule kBuiltinModuleLi[] = {
@@ -269,7 +265,8 @@ std::vector<const BuiltinExport*> CropBuiltin(const BuiltinModule& module,
     if ((entry.caller & caller) == 0) {
       continue;
     }
-    if (entry.cap != 0 && (grant & entry.cap) != entry.cap) {
+    const uint32_t need = entry.CapBit();
+    if (need != 0 && (grant & need) != need) {
       continue;
     }
     export_li.push_back(&entry);

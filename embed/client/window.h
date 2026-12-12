@@ -10,9 +10,10 @@
 #include "content/public/browser/web_contents_observer.h"
 #include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
-#include "web0/client/cap.h"
+#include "web0/plugin/cap.h"
 #include "web0/client/file_dialog.h"
 #include "web0/client/window_kind.h"
+#include "web0/plugin/event_kind.h"
 #include "web0/include/web0_plugin.h"
 #include "web0/platform/native_window.h"
 

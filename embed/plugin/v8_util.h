@@ -9,13 +9,14 @@
 #include <string>
 #include <string_view>
 
-#include "v8/include/v8-exception.h"
+#include "v8/include/v8-function-callback.h"
 #include "v8/include/v8-isolate.h"
 #include "v8/include/v8-primitive.h"
-#include "web0/include/web0_plugin.h"
+#include "web0/plugin/status.h"
 
-// The string and exception helpers the plugin side of the client shares
-// (0311). They are inline: a header alone, no object of their own.
+// The text and number readers the plugin side of the client shares (0311).
+// Every error of the layer is in status.h; nothing here throws but
+// `SafeSubscriptionId`, whose refusal is the one of a reader.
 namespace web0 {
 
 // The bytes of a text cross as a length the V8 API takes as an int: a longer
@@ -38,19 +39,23 @@ inline v8::Local<v8::String> StringOf(v8::Isolate* isolate,
       .ToLocalChecked();
 }
 
-inline bool ThrowPlain(v8::Isolate* isolate, std::string_view text) {
-  isolate->ThrowException(v8::Exception::Error(StringOf(isolate, text)));
-  return false;
+// The text of a V8 value, empty where it is not a string.
+inline std::string TextOf(v8::Isolate* isolate, v8::Local<v8::Value> value) {
+  v8::String::Utf8Value text(isolate, value);
+  return std::string(TextOf(*text, text.length()));
 }
 
-inline bool ThrowType(v8::Isolate* isolate, std::string_view text) {
-  isolate->ThrowException(v8::Exception::TypeError(StringOf(isolate, text)));
-  return false;
-}
-
-inline bool ThrowRange(v8::Isolate* isolate, std::string_view text) {
-  isolate->ThrowException(v8::Exception::RangeError(StringOf(isolate, text)));
-  return false;
+// The text of the arguments of a call, as one line.
+inline std::string TextOf(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  v8::Isolate* isolate = info.GetIsolate();
+  std::string text;
+  for (int at = 0; at < info.Length(); ++at) {
+    if (at != 0) {
+      text += ' ';
+    }
+    text += TextOf(isolate, info[at]);
+  }
+  return text;
 }
 
 // The id of a subscription an `off` names: a number, finite, integral, in the
@@ -59,8 +64,7 @@ inline bool ThrowRange(v8::Isolate* isolate, std::string_view text) {
 inline bool SafeSubscriptionId(v8::Isolate* isolate,
                                v8::Local<v8::Value> value,
                                uint64_t* out) {
-  constexpr double kMaxId =
-      static_cast<double>((uint64_t{1} << 53) - 1);
+  constexpr double kMaxId = static_cast<double>((uint64_t{1} << 53) - 1);
   if (!value->IsNumber()) {
     return ThrowType(isolate, "off takes the id of a subscription");
   }
@@ -88,32 +92,6 @@ inline bool NumberField(v8::Local<v8::Value> value, int32_t* out) {
   }
   *out = static_cast<int32_t>(number);
   return true;
-}
-
-// The exception a status of an entry means, thrown on the isolate of its
-// call; false for OK, and true where an exception went out. `closed` names
-// what the closed value of the call is: the closure of a function, or the
-// resource of an entry.
-inline bool ThrowStatus(v8::Isolate* isolate,
-                        web0_pl_status_t status,
-                        std::string_view closed) {
-  switch (status) {
-    case WEB0_PL_OK:
-      return false;
-    case WEB0_PL_THROW:
-      return ThrowPlain(isolate, "the plugin threw");
-    case WEB0_PL_ERR_CLOSED:
-      return ThrowType(isolate, closed);
-    case WEB0_PL_ERR_BORROW:
-      return ThrowType(isolate, "the resource is borrowed");
-    case WEB0_PL_ERR_ABI:
-      return ThrowPlain(isolate, "the plugin and this client do not share an ABI");
-    case WEB0_PL_ERR_ARG:
-      return ThrowType(isolate,
-                       "the plugin was given an argument it does not take");
-    default:
-      return ThrowPlain(isolate, "the plugin failed: " + std::to_string(status));
-  }
 }
 
 }  // namespace web0

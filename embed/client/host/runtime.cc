@@ -28,13 +28,16 @@
 #include "v8/include/v8-primitive.h"
 #include "v8/include/v8-promise.h"
 #include "v8/include/v8-script.h"
-#include "web0/client/cap.h"
+#include "web0/plugin/cap.h"
 #include "web0/client/config.h"
 #include "web0/client/host/module_loader.h"
 #include "web0/client/site.h"
+#include "web0/client/window_kind.h"
 #include "web0/plugin/builtin.h"
+#include "web0/plugin/event_kind.h"
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_context.h"
+#include "web0/plugin/status.h"
 #include "web0/plugin/v8_util.h"
 
 namespace web0::host {
@@ -44,25 +47,6 @@ namespace {
 // The words the call sites of the runtime share.
 constexpr char kScriptGone[] = "the startup script is gone";
 constexpr char kNoSuchExport[] = "the module of the client has no such export";
-
-// The text of a V8 value, empty where it is not a string.
-std::string TextOf(v8::Isolate* isolate, v8::Local<v8::Value> value) {
-  v8::String::Utf8Value text(isolate, value);
-  return std::string(web0::TextOf(*text, text.length()));
-}
-
-// The text of the arguments of console.log, as one line.
-std::string TextOf(const v8::FunctionCallbackInfo<v8::Value>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  std::string text;
-  for (int i = 0; i < info.Length(); ++i) {
-    if (i != 0) {
-      text += ' ';
-    }
-    text += TextOf(isolate, info[i]);
-  }
-  return text;
-}
 
 // The data of the answer and the prevent of an ask: the id rides as the
 // offset above kAppIdBase, for the external pointer of V8 holds a canonical
@@ -76,26 +60,6 @@ uint64_t AskOf(v8::Local<v8::Data> data) {
              data.As<v8::External>()->Value(
                  v8::kExternalPointerTypeTagDefault)) +
          kAppIdBase;
-}
-
-// Throws an Error of `text` under the name `name`, the shape a page reads of
-// a StateError and a NoWindow.
-void ThrowNamed(v8::Isolate* isolate,
-                v8::Local<v8::Context> context,
-                std::string_view name,
-                std::string_view text) {
-  v8::Local<v8::Value> error =
-      v8::Exception::Error(StringOf(isolate, text));
-  error.As<v8::Object>()
-      ->Set(context, StringOf(isolate, "name"), StringOf(isolate, name))
-      .Check();
-  isolate->ThrowException(error);
-}
-
-// Throws the error of a call of `web0:app` that came after the first window:
-// the name, the plugins and the rules of the app are before it.
-void ThrowStateError(v8::Isolate* isolate, v8::Local<v8::Context> context) {
-  ThrowNamed(isolate, context, "StateError", "the first window is there");
 }
 
 // The text of an error, with the file and the line where it was made.
@@ -351,27 +315,6 @@ void AfterTask(v8::Isolate* isolate) {
 void WakeHostWindow(uint64_t context);
 void DrainHostWindow(std::shared_ptr<HostWindow> win);
 
-// The text of a rejection the host makes for a window call, as the pages
-// read it (1603).
-const char* WindowErrorName(web0_pl_status_t status) {
-  switch (status) {
-    case WEB0_PL_ERR_NOT_ALLOWED:
-    case WEB0_PL_ERR_ARG:
-    case WEB0_PL_ERR_BORROW:
-      return "NotAllowed";
-    case WEB0_PL_ERR_NO_WINDOW:
-    case WEB0_PL_ERR_CLOSED:
-      return "NoWindow";
-    case WEB0_PL_ERR_UNSUPPORTED:
-    case WEB0_PL_ERR_ABI:
-      return "Unsupported";
-    case WEB0_PL_ERR_STATE:
-      return "StateError";
-    default:
-      return "Error";
-  }
-}
-
 // The entry of one window function of the module: the name the export
 // carries decides the operation, the argument the window. The process has
 // one runtime (1601), whose caller of the service the calls run through.
@@ -385,14 +328,12 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
   }
   const std::string_view name = entry->name;
   if (HostWindowLi().empty()) {
-    isolate->ThrowException(v8::Exception::Error(
-        StringOf(isolate, kScriptGone)));
+    ThrowError(isolate, kScriptGone);
     return;
   }
   std::shared_ptr<HostWindow> win = HostWindowLi().begin()->second;
   if (!win->alive->load(std::memory_order_acquire)) {
-    isolate->ThrowException(v8::Exception::Error(
-        StringOf(isolate, kScriptGone)));
+    ThrowError(isolate, kScriptGone);
     return;
   }
   web0::WindowOp op;
@@ -404,8 +345,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
                        : 0;
     if (info.Length() > 1 && !info[1]->IsUndefined() && !info[1]->IsNull()) {
       if (!info[1]->IsString()) {
-        isolate->ThrowException(v8::Exception::TypeError(
-            StringOf(isolate, "title takes a string")));
+        ThrowType(isolate, "title takes a string");
         return;
       }
       op.kind = web0::WindowOpKind::kTitleSet;
@@ -436,8 +376,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     // what the window has. The startup script holds every capability, so the
     // shape switches are always in its range; the UI thread checks again.
     if (info.Length() < 2 || !info[1]->IsObject()) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "set takes the window and an object of changes")));
+      ThrowType(isolate, "set takes the window and an object of changes");
       return;
     }
     v8::Local<v8::Object> changes = info[1].As<v8::Object>();
@@ -462,8 +401,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
         !edge(web0::kEdgeWidth, "width", &op.bounds.width) ||
         !edge(web0::kEdgeHeight, "height", &op.bounds.height)) {
       if (!isolate->HasPendingException()) {
-        isolate->ThrowException(v8::Exception::TypeError(
-            StringOf(isolate, "the bounds of set are numbers")));
+        ThrowType(isolate, "the bounds of set are numbers");
       }
       return;
     }
@@ -474,8 +412,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     }
     if (!title->IsUndefined() && !title->IsNull()) {
       if (!title->IsString()) {
-        isolate->ThrowException(v8::Exception::TypeError(
-            StringOf(isolate, "the title of set is a string")));
+        ThrowType(isolate, "the title of set is a string");
         return;
       }
       op.title = TextOf(isolate, title);
@@ -484,8 +421,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     if (!web0::BuiltinShapeOf(isolate, context, changes, &op.shape,
                               &op.shape_have)) {
       if (!isolate->HasPendingException()) {
-        isolate->ThrowException(v8::Exception::TypeError(
-            StringOf(isolate, "the switches of set are booleans")));
+        ThrowType(isolate, "the switches of set are booleans");
       }
       return;
     }
@@ -513,8 +449,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     int32_t y = 0;
     if (!web0::BuiltinIntArg(context, info, 0, &x) ||
         !web0::BuiltinIntArg(context, info, 1, &y)) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "move takes x and y")));
+      ThrowType(isolate, "move takes x and y");
       return;
     }
     op.kind = web0::WindowOpKind::kMove;
@@ -524,8 +459,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
   } else if (name == "boundsSet") {
     // `boundsSet(rect, win)`, the rectangle first, the window last (1302).
     if (info.Length() < 1 || !info[0]->IsObject()) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "boundsSet takes a rectangle")));
+      ThrowType(isolate, "boundsSet takes a rectangle");
       return;
     }
     v8::Local<v8::Object> rect = info[0].As<v8::Object>();
@@ -544,8 +478,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
         !number("width", &op.bounds.width) ||
         !number("height", &op.bounds.height)) {
       if (!isolate->HasPendingException()) {
-        isolate->ThrowException(v8::Exception::TypeError(
-            StringOf(isolate, "boundsSet wants x, y, width and height")));
+        ThrowType(isolate, "boundsSet wants x, y, width and height");
       }
       return;
     }
@@ -559,8 +492,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     if (info.Length() < 1 ||
         !web0::BuiltinShapeOf(isolate, context, info[0], &op.shape,
                               &op.shape_have)) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "shapeSet takes an object of switches")));
+      ThrowType(isolate, "shapeSet takes an object of switches");
       return;
     }
     op.kind = web0::WindowOpKind::kShapeSet;
@@ -572,8 +504,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     uint32_t mask = 0;
     if (info.Length() < 2 || !info[1]->IsFunction() ||
         !web0::BuiltinEventMaskOf(isolate, context, info[0], &mask)) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "on takes the kinds of events and a function")));
+      ThrowType(isolate, "on takes the kinds of events and a function");
       return;
     }
     const int64_t window_id = web0::BuiltinWindowIdArg(context, info, 2);
@@ -585,8 +516,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     // The startup script has no window of its own: an `on` that names none
     // watches a window id that never comes, so it is refused here (1303).
     if (window_id == 0) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "on takes the window it watches")));
+      ThrowType(isolate, "on takes the window it watches");
       return;
     }
     auto* event = new HostWindowEvent();
@@ -601,8 +531,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     if (status != WEB0_PL_OK) {
       event->fn.Reset();
       delete event;
-      isolate->ThrowException(v8::Exception::Error(StringOf(
-          isolate, WindowErrorName(status))));
+      ThrowError(isolate, StatusName(status));
       return;
     }
     info.GetReturnValue().Set(
@@ -631,20 +560,17 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     // structured clone of V8, and a message that named no value carries no
     // bytes, which the page reads as undefined.
     if (info.Length() < 2 || !info[1]->IsString()) {
-      isolate->ThrowException(v8::Exception::TypeError(StringOf(
-          isolate, "send takes the window and the name of a channel")));
+      ThrowType(isolate, "send takes the window and the name of a channel");
       return;
     }
     v8::String::Utf8Value channel(isolate, info[1]);
     if (!*channel) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "send takes a shorter channel")));
+      ThrowType(isolate, "send takes a shorter channel");
       return;
     }
     if (static_cast<size_t>(channel.length()) > web0::kHostMessageByteMax) {
-      isolate->ThrowException(v8::Exception::RangeError(StringOf(
-          isolate, "send takes a channel of at most " +
-                       std::to_string(web0::kHostMessageByteMax) + " bytes")));
+      ThrowRange(isolate, "send takes a channel of at most " +
+                       std::to_string(web0::kHostMessageByteMax) + " bytes");
       return;
     }
     const int64_t window_id = web0::BuiltinWindowIdOf(context, info[0]);
@@ -666,9 +592,8 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
       }
     }
     if (bytes.size() > web0::kHostMessageByteMax) {
-      isolate->ThrowException(v8::Exception::RangeError(StringOf(
-          isolate, "send takes a value of at most " +
-                       std::to_string(web0::kHostMessageByteMax) + " bytes")));
+      ThrowRange(isolate, "send takes a value of at most " +
+                       std::to_string(web0::kHostMessageByteMax) + " bytes");
       return;
     }
     // A window that is gone drops the message on the UI thread: a send is
@@ -690,8 +615,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     // service, so one `off` answers this and a window subscription alike.
     std::vector<std::string> channel_li;
     if (info.Length() < 2 || !info[1]->IsFunction()) {
-      isolate->ThrowException(v8::Exception::TypeError(StringOf(
-          isolate, "onHostMsg takes the names of the channels and a function")));
+      ThrowType(isolate, "onHostMsg takes the names of the channels and a function");
       return;
     }
     if (!web0::ChannelNamesOf(isolate, context, info[0], &channel_li)) {
@@ -699,8 +623,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
       if (isolate->HasPendingException()) {
         return;
       }
-      isolate->ThrowException(v8::Exception::TypeError(StringOf(
-          isolate, "onHostMsg takes the names of the channels and a function")));
+      ThrowType(isolate, "onHostMsg takes the names of the channels and a function");
       return;
     }
     const uint64_t subscription = web0::HostService::AllocId();
@@ -711,8 +634,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
         v8::Number::New(isolate, static_cast<double>(subscription)));
     return;
   } else {
-    isolate->ThrowException(v8::Exception::Error(
-        StringOf(isolate, "the module of the client has no such export")));
+    ThrowError(isolate, "the module of the client has no such export");
     return;
   }
   // A getter of an argument threw on the way here: the script sees its
@@ -736,9 +658,7 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
                                        &token);
   if (status != WEB0_PL_OK) {
     // The service refused the call at once: the promise hears it here.
-    resolver->Reject(context, v8::Exception::Error(StringOf(
-                                  isolate, WindowErrorName(status))))
-        .Check();
+    resolver->Reject(context, StatusError(isolate, context, status)).Check();
     info.GetReturnValue().Set(promise);
     return;
   }
@@ -831,27 +751,8 @@ void DrainHostWindow(std::shared_ptr<HostWindow> win) {
     } else {
       const web0_pl_status_t code =
           status == WEB0_PL_OK ? result.status : status;
-      const std::string text =
-          std::string(WindowErrorName(code)) + ": the call was refused" +
-          (result.window_id != 0
-               ? " (window " + std::to_string(result.window_id) + ")"
-               : std::string());
-      v8::Local<v8::Value> error =
-          v8::Exception::Error(
-              v8::String::NewFromUtf8(win->isolate, text.c_str(),
-                                      v8::NewStringType::kNormal)
-                  .ToLocalChecked());
-      error.As<v8::Object>()
-          ->Set(context,
-                v8::String::NewFromUtf8(win->isolate, "name",
-                                        v8::NewStringType::kNormal)
-                    .ToLocalChecked(),
-                v8::String::NewFromUtf8(
-                    win->isolate, WindowErrorName(code),
-                    v8::NewStringType::kNormal)
-                    .ToLocalChecked())
-          .Check();
-      outcome = error;
+      outcome = StatusError(win->isolate, context, code, result.message,
+                            result.window_id);
     }
     if (resolved) {
       resolver->Resolve(context, outcome).IsJust();
@@ -1284,8 +1185,8 @@ void Runtime::DeliverAppEvent(void* dispatch,
     case AppEventKind::kError: {
       // An Error of the runtime's own, carrying the message and the stack of
       // the one the script let escape (1604).
-      v8::Local<v8::Value> error = v8::Exception::Error(text_value(
-          payload.text.empty() ? "an uncaught error" : payload.text));
+      v8::Local<v8::Value> error = ErrorOf(
+          text_value(payload.text.empty() ? "an uncaught error" : payload.text));
       if (!payload.name.empty()) {
         error.As<v8::Object>()
             ->Set(context, StringOf(isolate, "stack"), text_value(payload.name))
@@ -1448,8 +1349,7 @@ int Runtime::AddTimer(const v8::FunctionCallbackInfo<v8::Value>& info,
   }
   v8::Local<v8::Context> context = isolate_->GetCurrentContext();
   if (info.Length() < 1 || !info[0]->IsFunction()) {
-    isolate_->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate_, "wants a function as the first argument")));
+    ThrowType(isolate_, "wants a function as the first argument");
     return 0;
   }
   int32_t delay = 0;
@@ -1577,8 +1477,7 @@ void Runtime::ClearInterval(const v8::FunctionCallbackInfo<v8::Value>& info) {
 void Runtime::QueueMicrotask(const v8::FunctionCallbackInfo<v8::Value>& info) {
   Runtime* self = Self(info);
   if (info.Length() < 1 || !info[0]->IsFunction()) {
-    self->isolate_->ThrowException(
-        v8::Exception::TypeError(StringOf(self->isolate_, "wants a function")));
+    ThrowType(self->isolate_, "wants a function");
     return;
   }
   self->isolate_->GetCurrentContext()->GetMicrotaskQueue()->EnqueueMicrotask(
@@ -1593,21 +1492,18 @@ void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
   v8::Isolate* isolate = info.GetIsolate();
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
   if (!self->services_.open_window) {
-    isolate->ThrowException(
-        v8::Exception::Error(StringOf(isolate, "the platform has no windows")));
+    ThrowError(isolate, "the platform has no windows");
     return;
   }
   if (info.Length() < 1 || !info[0]->IsObject()) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "open takes an object")));
+    ThrowType(isolate, "open takes an object");
     return;
   }
   v8::Local<v8::Object> options = info[0].As<v8::Object>();
   v8::Local<v8::Value> url;
   if (!options->Get(context, StringOf(isolate, "url")).ToLocal(&url) ||
       !url->IsString()) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "open wants a url of the page")));
+    ThrowType(isolate, "open wants a url of the page");
     return;
   }
   OpenWindowOptions ask;
@@ -1652,8 +1548,7 @@ bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
   }
   if (!url->IsUndefined() && !url->IsNull()) {
     if (!url->IsString()) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "url is a string")));
+      ThrowType(isolate, "url is a string");
       return false;
     }
     ask->url = TextOf(isolate, url);
@@ -1677,8 +1572,7 @@ bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
   int width = 0;
   int height = 0;
   if (!number("width", &width) || !number("height", &height)) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "width and height are numbers")));
+    ThrowType(isolate, "width and height are numbers");
     return false;
   }
   if (width != 0 || height != 0) {
@@ -1694,8 +1588,7 @@ bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
   uint32_t shape = 0;
   uint32_t shape_have = 0;
   if (!web0::BuiltinShapeOf(isolate, context, options, &shape, &shape_have)) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "a window switch is a boolean")));
+    ThrowType(isolate, "a window switch is a boolean");
     return false;
   }
   ask->shape = shape;
@@ -1708,32 +1601,20 @@ bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
     return false;
   }
   if (!trust->IsUndefined() && !trust->IsNull()) {
+    std::optional<WindowTrust> kind;
     if (trust->IsNumber()) {
       int32_t value = 0;
-      if (!trust->Int32Value(context).To(&value) ||
-          (value != WEB0_PL_TRUST_APP && value != WEB0_PL_TRUST_WEB)) {
-        isolate->ThrowException(v8::Exception::TypeError(
-            StringOf(isolate, "trust is TRUST_APP or TRUST_WEB")));
-        return false;
+      if (trust->Int32Value(context).To(&value)) {
+        kind = TrustOfAbi(value);
       }
-      ask->trust = value == WEB0_PL_TRUST_WEB ? WindowTrust::kWeb
-                                              : WindowTrust::kApp;
     } else if (trust->IsString()) {
-      const std::string name = TextOf(isolate, trust);
-      if (name == "app") {
-        ask->trust = WindowTrust::kApp;
-      } else if (name == "web") {
-        ask->trust = WindowTrust::kWeb;
-      } else {
-        isolate->ThrowException(v8::Exception::TypeError(
-            StringOf(isolate, "trust is TRUST_APP or TRUST_WEB")));
-        return false;
-      }
-    } else {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "trust is TRUST_APP or TRUST_WEB")));
+      kind = TrustOfName(TextOf(isolate, trust));
+    }
+    if (!kind) {
+      ThrowType(isolate, "trust is TRUST_APP or TRUST_WEB");
       return false;
     }
+    ask->trust = *kind;
   }
   // Where a top level navigation that leaves the trusted origins goes.
   v8::Local<v8::Value> nav;
@@ -1741,37 +1622,20 @@ bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
     return false;
   }
   if (!nav->IsUndefined() && !nav->IsNull()) {
+    std::optional<NavPolicy> policy;
     if (nav->IsNumber()) {
       int32_t value = 0;
-      if (!nav->Int32Value(context).To(&value) ||
-          (value != WEB0_PL_NAV_EXTERNAL && value != WEB0_PL_NAV_DENY &&
-           value != WEB0_PL_NAV_ALLOW)) {
-        isolate->ThrowException(v8::Exception::TypeError(
-            StringOf(isolate, "nav is NAV_EXTERNAL, NAV_DENY or NAV_ALLOW")));
-        return false;
+      if (nav->Int32Value(context).To(&value)) {
+        policy = NavOfAbi(value);
       }
-      ask->nav = value == WEB0_PL_NAV_ALLOW
-                     ? NavPolicy::kAllow
-                     : (value == WEB0_PL_NAV_DENY ? NavPolicy::kDeny
-                                                  : NavPolicy::kExternal);
     } else if (nav->IsString()) {
-      const std::string name = TextOf(isolate, nav);
-      if (name == "external") {
-        ask->nav = NavPolicy::kExternal;
-      } else if (name == "deny") {
-        ask->nav = NavPolicy::kDeny;
-      } else if (name == "allow") {
-        ask->nav = NavPolicy::kAllow;
-      } else {
-        isolate->ThrowException(v8::Exception::TypeError(
-            StringOf(isolate, "nav is NAV_EXTERNAL, NAV_DENY or NAV_ALLOW")));
-        return false;
-      }
-    } else {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "nav is NAV_EXTERNAL, NAV_DENY or NAV_ALLOW")));
+      policy = NavOfName(TextOf(isolate, nav));
+    }
+    if (!policy) {
+      ThrowType(isolate, "nav is NAV_EXTERNAL, NAV_DENY or NAV_ALLOW");
       return false;
     }
+    ask->nav = *policy;
   }
   // The rest of the options of 1303: the preset, the least and most size,
   // the position, the title, the color under the page, and the parent.
@@ -1787,8 +1651,7 @@ bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
   };
   if (!number32("mode", &ask->mode) || !number32("background", &background) ||
       !number32("show", &show)) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "the options of a window are numbers")));
+    ThrowType(isolate, "the options of a window are numbers");
     return false;
   }
   if (number32("min_width", &min_w) && number32("min_height", &min_h) &&
@@ -1796,8 +1659,7 @@ bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
     ask->min_size = gfx::Size(min_w, min_h);
     ask->max_size = gfx::Size(max_w, max_h);
   } else {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "the sizes of a window are numbers")));
+    ThrowType(isolate, "the sizes of a window are numbers");
     return false;
   }
   v8::Local<v8::Value> x_value;
@@ -1835,8 +1697,7 @@ bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
   if (options->Get(context, StringOf(isolate, "title")).ToLocal(&title_value)) {
     if (!title_value->IsUndefined() && !title_value->IsNull()) {
       if (!title_value->IsString()) {
-        isolate->ThrowException(v8::Exception::TypeError(
-            StringOf(isolate, "title is a string")));
+        ThrowType(isolate, "title is a string");
         return false;
       }
       const std::string text = TextOf(isolate, title_value);
@@ -1862,8 +1723,7 @@ bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
   }
   if (!cap->IsUndefined() && !cap->IsNull()) {
     if (!cap->IsArray()) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "cap_li is an array of capability names")));
+      ThrowType(isolate, "cap_li is an array of capability names");
       return false;
     }
     v8::Local<v8::Array> cap_li = cap.As<v8::Array>();
@@ -1875,8 +1735,7 @@ bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
         return false;
       }
       if (!name->IsString()) {
-        isolate->ThrowException(v8::Exception::TypeError(
-            StringOf(isolate, "cap_li is an array of capability names")));
+        ThrowType(isolate, "cap_li is an array of capability names");
         return false;
       }
       name_li.push_back(TextOf(isolate, name));
@@ -1923,7 +1782,7 @@ v8::MaybeLocal<v8::Value> Runtime::MakeBuiltinExport(
     // calls through, from this thread (1302).
     if (const BuiltinModule* builtin = FindBuiltin("window")) {
       for (const BuiltinExport& entry : builtin->export_li) {
-        if (entry.name != name || entry.cap == 0) {
+        if (entry.name != name || entry.CapBit() == 0) {
           continue;
         }
         v8::Local<v8::Function> function;
@@ -1937,8 +1796,7 @@ v8::MaybeLocal<v8::Value> Runtime::MakeBuiltinExport(
         return function;
       }
     }
-    isolate_->ThrowException(v8::Exception::Error(
-        StringOf(isolate_, kNoSuchExport)));
+    ThrowError(isolate_, kNoSuchExport);
     return v8::MaybeLocal<v8::Value>();
   }
   if (module == "app") {
@@ -1977,8 +1835,7 @@ v8::MaybeLocal<v8::Value> Runtime::MakeBuiltinExport(
     } else if (name == "version") {
       text = ClientVersion();
     } else {
-      isolate_->ThrowException(v8::Exception::Error(
-          StringOf(isolate_, kNoSuchExport)));
+      ThrowError(isolate_, kNoSuchExport);
       return v8::MaybeLocal<v8::Value>();
     }
     v8::Local<v8::String> value;
@@ -1989,8 +1846,7 @@ v8::MaybeLocal<v8::Value> Runtime::MakeBuiltinExport(
     }
     return value;
   }
-  isolate_->ThrowException(v8::Exception::Error(
-      StringOf(isolate_, kNoSuchExport)));
+  ThrowError(isolate_, kNoSuchExport);
   return v8::MaybeLocal<v8::Value>();
 }
 
@@ -2025,12 +1881,12 @@ void Runtime::AppName(const v8::FunctionCallbackInfo<v8::Value>& info) {
   }
   v8::Isolate* isolate = info.GetIsolate();
   if (info.Length() < 1 || !info[0]->IsString()) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "name takes a string")));
+    ThrowType(isolate, "name takes a string");
     return;
   }
   if (HasWindow()) {
-    ThrowStateError(isolate, isolate->GetCurrentContext());
+    ThrowNamed(isolate, isolate->GetCurrentContext(), "StateError",
+               "the first window is there");
     return;
   }
   const std::string name = TextOf(isolate, info[0]);
@@ -2047,12 +1903,12 @@ void Runtime::AppLoadPlugin(const v8::FunctionCallbackInfo<v8::Value>& info) {
   v8::Isolate* isolate = info.GetIsolate();
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
   if (info.Length() < 1 || !info[0]->IsArray()) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "loadPlugin takes an array of names")));
+    ThrowType(isolate, "loadPlugin takes an array of names");
     return;
   }
   if (HasWindow()) {
-    ThrowStateError(isolate, context);
+    ThrowNamed(isolate, context, "StateError",
+             "the first window is there");
     return;
   }
   // The table of the plugins does not move once a module bound a function of
@@ -2069,8 +1925,7 @@ void Runtime::AppLoadPlugin(const v8::FunctionCallbackInfo<v8::Value>& info) {
   for (uint32_t at = 0; at < ask->Length(); ++at) {
     v8::Local<v8::Value> value;
     if (!ask->Get(context, at).ToLocal(&value) || !value->IsString()) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "a plugin name is a string")));
+      ThrowType(isolate, "a plugin name is a string");
       return;
     }
     name_li.push_back(TextOf(isolate, value));
@@ -2107,12 +1962,12 @@ void Runtime::AppAllow(const v8::FunctionCallbackInfo<v8::Value>& info) {
   v8::Isolate* isolate = info.GetIsolate();
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
   if (info.Length() < 2 || !info[0]->IsString() || !info[1]->IsArray()) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "allow takes an origin and an array of names")));
+    ThrowType(isolate, "allow takes an origin and an array of names");
     return;
   }
   if (HasWindow()) {
-    ThrowStateError(isolate, context);
+    ThrowNamed(isolate, context, "StateError",
+             "the first window is there");
     return;
   }
   const std::string origin = TextOf(isolate, info[0]);
@@ -2122,16 +1977,14 @@ void Runtime::AppAllow(const v8::FunctionCallbackInfo<v8::Value>& info) {
   for (uint32_t at = 0; at < ask->Length(); ++at) {
     v8::Local<v8::Value> value;
     if (!ask->Get(context, at).ToLocal(&value) || !value->IsString()) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "a name of allow is a string")));
+      ThrowType(isolate, "a name of allow is a string");
       return;
     }
     name_li.push_back(TextOf(isolate, value));
   }
   std::string error;
   if (!AddPolicyRule(origin, name_li, &error)) {
-    isolate->ThrowException(
-        v8::Exception::Error(StringOf(isolate, error.c_str())));
+    ThrowError(isolate, error);
   }
 }
 
@@ -2144,8 +1997,7 @@ void Runtime::AppKeepAlive(const v8::FunctionCallbackInfo<v8::Value>& info) {
   v8::Isolate* isolate = info.GetIsolate();
   bool on = false;
   if (info.Length() < 1 || !info[0]->IsBoolean()) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "keepAlive takes a boolean")));
+    ThrowType(isolate, "keepAlive takes a boolean");
     return;
   }
   on = info[0]->BooleanValue(isolate);
@@ -2187,8 +2039,7 @@ void Runtime::AppOn(const v8::FunctionCallbackInfo<v8::Value>& info) {
   v8::Isolate* isolate = info.GetIsolate();
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
   if (info.Length() < 2 || !info[1]->IsFunction()) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "on takes the names of the events and a function")));
+    ThrowType(isolate, "on takes the names of the events and a function");
     return;
   }
   // One name, or an array of them, as the `on` of `web0:window` takes the
@@ -2222,15 +2073,13 @@ void Runtime::AppOn(const v8::FunctionCallbackInfo<v8::Value>& info) {
     }
   }
   if (!names_ok) {
-    isolate->ThrowException(v8::Exception::TypeError(StringOf(
-        isolate, "on takes the names of the app events and a function")));
+    ThrowType(isolate, "on takes the names of the app events and a function");
     return;
   }
   // An empty list names no event: the subscription would watch nothing, and
   // the script would hear of it as a hub that is gone (1604).
   if (mask == 0) {
-    isolate->ThrowException(v8::Exception::TypeError(
-        StringOf(isolate, "on takes at least one app event")));
+    ThrowType(isolate, "on takes at least one app event");
     return;
   }
   auto* event = new HostAppEvent();
@@ -2243,8 +2092,7 @@ void Runtime::AppOn(const v8::FunctionCallbackInfo<v8::Value>& info) {
   if (subscription == 0) {
     event->fn.Reset();
     delete event;
-    isolate->ThrowException(v8::Exception::Error(
-        StringOf(isolate, kScriptGone)));
+    ThrowError(isolate, kScriptGone);
     return;
   }
   info.GetReturnValue().Set(
@@ -2281,8 +2129,7 @@ void Runtime::AppNewWindowAnswer(
   bool open = false;
   if (info.Length() > 0 && !info[0]->IsNull() && !info[0]->IsUndefined()) {
     if (!info[0]->IsObject()) {
-      isolate->ThrowException(v8::Exception::TypeError(
-          StringOf(isolate, "answer takes the options of open, or null")));
+      ThrowType(isolate, "answer takes the options of open, or null");
       return;
     }
     // The options of `open`, read here where the isolate is: the UI thread
@@ -2364,9 +2211,7 @@ void Runtime::SettlePromise(
   if (error.empty()) {
     resolver->Resolve(context, value_of(isolate_, context)).Check();
   } else {
-    resolver
-        ->Reject(context, v8::Exception::Error(StringOf(isolate_, error)))
-        .Check();
+    resolver->Reject(context, ErrorOf(isolate_, error)).Check();
   }
   promise_li.erase(at);
   if (!terminate_requested_.load()) {

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -20,6 +19,7 @@
 #include "base/synchronization/lock.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
+#include "web0/plugin/event_kind.h"
 #include "web0/plugin/process_id.h"
 
 namespace web0 {
@@ -43,44 +43,6 @@ web0_pl_waker_t WakerOf(const web0_pl_call_t* call) {
     return web0_pl_waker_t{};
   }
   return call->waker;
-}
-
-// The kinds of the events of this ABI: moved, resized, focused, blurred,
-// closed, shown, hidden, and the ready, close, title and unresponsive ones
-// of 1303. The count follows the bits of the ABI, never a number of its own.
-constexpr int kEventKindCount =
-    std::bit_width(static_cast<uint32_t>(WEB0_PL_EVENT_ALL));
-
-// The event of a window for a kind of the ABI, 0 where the kind is unknown.
-uint32_t KindBit(int32_t kind) {
-  return kind >= 0 && kind < kEventKindCount
-             ? (1u << kind) & WEB0_PL_EVENT_ALL
-             : 0;
-}
-
-// The mergeable channel of one kind of event (1605): the events of a channel
-// replace each other while one task is in flight, so a callback hears the
-// latest state and no stale one. -1 for a sequential kind: every event of one
-// goes out in its own task, in order.
-int ChannelOfKind(int32_t kind) {
-  switch (kind) {
-    case WEB0_PL_EVENT_MOVED:
-      return 0;
-    case WEB0_PL_EVENT_RESIZED:
-      return 1;
-    // Focus and blur are the one state of the keyboard: the latest wins.
-    case WEB0_PL_EVENT_FOCUSED:
-    case WEB0_PL_EVENT_BLURRED:
-      return 2;
-    // So are the shown and the hidden of a window.
-    case WEB0_PL_EVENT_SHOWN:
-    case WEB0_PL_EVENT_HIDDEN:
-      return 3;
-    case WEB0_PL_EVENT_TITLE:
-      return 4;
-    default:
-      return -1;
-  }
 }
 
 // The order of the event tasks the service posts (1605): the cap of a runtime
@@ -118,126 +80,6 @@ bool ResultStructOkay(const web0_pl_result_t* result) {
   return result->struct_size >= WEB0_PL_FIELD_END(web0_pl_result_t, status) &&
          WEB0_PL_ABI_MAJOR(result->abi_version) ==
              WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION);
-}
-
-bool ShapeBitsKnown(uint32_t shape, uint32_t shape_have) {
-  return ((shape | shape_have) & ~kShapeAll) == 0;
-}
-
-web0_pl_status_t ShapeBitsStatus(uint32_t cap_bits,
-                                 uint32_t shape,
-                                 uint32_t shape_have,
-                                 bool runtime) {
-  if (!ShapeBitsKnown(shape, shape_have)) {
-    return WEB0_PL_ERR_ARG;
-  }
-  if (shape_have == 0) {
-    return WEB0_PL_OK;
-  }
-  if (runtime && (cap_bits & WEB0_PL_WINCAP_LIVE_SHAPE) == 0) {
-    return WEB0_PL_ERR_UNSUPPORTED;
-  }
-  // The capability of one bit: the decoration has two spellings, and the
-  // mouse has the bits of the platform it changes.
-  const auto supported = [cap_bits](uint32_t bit) {
-    switch (bit) {
-      case WEB0_PL_SHAPE_FRAMELESS:
-      case WEB0_PL_SHAPE_DECORATED:
-        return (cap_bits & WEB0_PL_WINCAP_FRAMELESS) != 0;
-      case WEB0_PL_SHAPE_TRANSPARENT:
-        return (cap_bits & WEB0_PL_WINCAP_TRANSPARENT) != 0;
-      case WEB0_PL_SHAPE_ON_TOP:
-        return (cap_bits & WEB0_PL_WINCAP_ON_TOP) != 0;
-      case WEB0_PL_SHAPE_ACCEPT_EVENTS:
-        return (cap_bits & WEB0_PL_WINCAP_IGNORE_MOUSE) != 0;
-      case WEB0_PL_SHAPE_FORWARD_MOUSE:
-        return (cap_bits & WEB0_PL_WINCAP_FORWARD_MOUSE) != 0;
-      case WEB0_PL_SHAPE_RESIZABLE:
-      case WEB0_PL_SHAPE_FULLSCREEN:
-      case WEB0_PL_SHAPE_FOCUSABLE:
-        return true;
-      default:
-        return false;
-    }
-  };
-  for (uint32_t bit = 1; bit <= WEB0_PL_SHAPE_FOCUSABLE; bit <<= 1) {
-    if ((shape_have & bit) != 0 && !supported(bit)) {
-      return WEB0_PL_ERR_UNSUPPORTED;
-    }
-  }
-  return WEB0_PL_OK;
-}
-
-web0_pl_status_t ExpandWindowMode(int32_t mode,
-                                  uint32_t* shape,
-                                  uint32_t* shape_have,
-                                  bool* skip_taskbar) {
-  *shape = 0;
-  *shape_have = 0;
-  *skip_taskbar = false;
-  switch (mode) {
-    case WEB0_PL_MODE_NORMAL:
-      return WEB0_PL_OK;
-    case WEB0_PL_MODE_FRAMELESS:
-      *shape = WEB0_PL_SHAPE_FRAMELESS;
-      *shape_have = WEB0_PL_SHAPE_FRAMELESS;
-      return WEB0_PL_OK;
-    case WEB0_PL_MODE_TRANSPARENT:
-      *shape = WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_TRANSPARENT;
-      *shape_have = *shape;
-      return WEB0_PL_OK;
-    case WEB0_PL_MODE_TOOL:
-    case WEB0_PL_MODE_PET:
-      *shape = WEB0_PL_SHAPE_FRAMELESS |
-               (mode == WEB0_PL_MODE_PET ? WEB0_PL_SHAPE_TRANSPARENT : 0) |
-               WEB0_PL_SHAPE_ON_TOP;
-      *shape_have = *shape;
-      // The presets of the tools and the pets are out of the task bar, which
-      // is a capability of the platform of its own (1304 gives the ones that
-      // have it).
-      *skip_taskbar = true;
-      return WEB0_PL_OK;
-    case WEB0_PL_MODE_FULLSCREEN:
-      *shape = WEB0_PL_SHAPE_FULLSCREEN;
-      *shape_have = WEB0_PL_SHAPE_FULLSCREEN;
-      return WEB0_PL_OK;
-    default:
-      return WEB0_PL_ERR_ARG;
-  }
-}
-
-web0_pl_status_t SkipTaskbarStatus(uint32_t cap_bits, bool skip_taskbar) {
-  if (!skip_taskbar || (cap_bits & WEB0_PL_WINCAP_SKIP_TASKBAR) != 0) {
-    return WEB0_PL_OK;
-  }
-  return WEB0_PL_ERR_UNSUPPORTED;
-}
-
-// The capability an operation asks for (1602, 1303).
-WindowAction WindowActionOf(WindowOpKind kind) {
-  switch (kind) {
-    case WindowOpKind::kCreate:
-      return WindowAction::kCreate;
-    case WindowOpKind::kBoundsGet:
-    case WindowOpKind::kTitleGet:
-      return WindowAction::kRead;
-    case WindowOpKind::kIgnoreMouse:
-    case WindowOpKind::kShapeSet:
-      return WindowAction::kShape;
-    case WindowOpKind::kClose:
-    case WindowOpKind::kShow:
-    case WindowOpKind::kHide:
-    case WindowOpKind::kBoundsSet:
-    case WindowOpKind::kMove:
-    case WindowOpKind::kDrag:
-    case WindowOpKind::kTitleSet:
-    case WindowOpKind::kFocus:
-    case WindowOpKind::kMinimize:
-    case WindowOpKind::kMaximize:
-    case WindowOpKind::kRestore:
-    case WindowOpKind::kSet:
-      return WindowAction::kWrite;
-  }
 }
 
 bool WindowOpWantsShape(const WindowOp& op) {

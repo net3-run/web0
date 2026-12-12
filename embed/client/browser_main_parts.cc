@@ -17,7 +17,7 @@
 #include "url/gurl.h"
 #include "url/origin.h"
 #include "url/url_constants.h"
-#include "web0/client/cap.h"
+#include "web0/plugin/cap.h"
 #include "web0/client/clipboard.h"
 #include "web0/client/config.h"
 #include "web0/client/security.h"

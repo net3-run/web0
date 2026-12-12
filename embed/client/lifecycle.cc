@@ -4,24 +4,6 @@
 
 namespace web0 {
 
-namespace {
-
-// The closed vocabulary of `on` of `web0:app` (1604), with the kind each name
-// carries. An unknown name is a TypeError at the call, never a silent
-// subscription to nothing.
-constexpr struct {
-  std::string_view name;
-  AppEventKind kind;
-} kAppEventNameLi[] = {
-    {"before_quit", AppEventKind::kBeforeQuit},
-    {"window_all_closed", AppEventKind::kWindowAllClosed},
-    {"new_window", AppEventKind::kNewWindow},
-    {"unresponsive", AppEventKind::kUnresponsive},
-    {"error", AppEventKind::kError},
-};
-
-}  // namespace
-
 void KeepAlive::Add(KeepAliveSource source) {
   bits_ |= static_cast<uint32_t>(source);
 }
@@ -51,24 +33,6 @@ bool PendingAsk::Timeout() {
   }
   state_ = State::kTimedOut;
   return true;
-}
-
-std::optional<AppEventKind> AppEventOfName(std::string_view name) {
-  for (const auto& entry : kAppEventNameLi) {
-    if (entry.name == name) {
-      return entry.kind;
-    }
-  }
-  return std::nullopt;
-}
-
-std::string_view AppEventName(AppEventKind kind) {
-  for (const auto& entry : kAppEventNameLi) {
-    if (entry.kind == kind) {
-      return entry.name;
-    }
-  }
-  return std::string_view();
 }
 
 AppEvents::AppEvents() = default;

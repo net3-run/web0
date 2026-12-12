@@ -4,8 +4,11 @@
 // channels of the callbacks of the page run on the sequence of theirs (0308).
 #include <algorithm>
 #include <atomic>
+#include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -21,18 +24,30 @@
 #include "base/time/time.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "v8/include/v8-fast-api-calls.h"
+#include "web0/client/lifecycle.h"
+#include "web0/client/window_kind.h"
 #include "web0/client/window_write.h"
 #include "web0/include/web0_cap.h"
 #include "web0/plugin/async_task.h"
 #include "web0/plugin/builtin.h"
 #include "web0/plugin/callback.h"
+#include "web0/plugin/event_kind.h"
 #include "web0/plugin/fast_call.h"
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"
+#include "web0/plugin/window_shape.h"
+#include "web0/platform/native_window.h"
 
 namespace web0 {
 namespace {
+
+// The bits the table of `cap.h` names: the Rust vocabulary resolves them.
+const uint32_t kCapWinRead = *CapOfName("win:read");
+const uint32_t kCapWinWrite = *CapOfName("win:write");
+const uint32_t kCapWinShape = *CapOfName("win:shape");
+const uint32_t kCapWinCreate = *CapOfName("win:create");
+const uint32_t kCapMsgHost = *CapOfName("msg:host");
 
 // The drops of the futures of a test, as the plugin of one frees them.
 int g_drops = 0;
@@ -2013,64 +2028,57 @@ TEST(PluginBuiltin, TheTableNamesTheModulesAndTheirExports) {
   // the page alone, and needs `win:read`.
   const BuiltinExport* open = ExportOf(*window, "open");
   ASSERT_NE(open, nullptr);
-  EXPECT_EQ(open->cap, kCapWinCreate);
+  EXPECT_EQ(open->CapBit(), kCapWinCreate);
   EXPECT_EQ(open->caller, kCallerMain | kCallerPage | kCallerWorker);
   const BuiltinExport* self = ExportOf(*window, "self");
   ASSERT_NE(self, nullptr);
-  EXPECT_EQ(self->cap, kCapWinRead);
+  EXPECT_EQ(self->CapBit(), kCapWinRead);
   EXPECT_EQ(self->caller, kCallerPage);
   const BuiltinExport* bounds = ExportOf(*window, "bounds");
   ASSERT_NE(bounds, nullptr);
-  EXPECT_EQ(bounds->cap, kCapWinRead);
+  EXPECT_EQ(bounds->CapBit(), kCapWinRead);
   // The channel of the messages of the startup script (1303): a page or a
   // worker of `msg:host` sees `onMsg` and `postHost`; the startup script
   // sees the other half, `send` and `onHostMsg`, and never the pair of a
   // page.
   const BuiltinExport* on_msg = ExportOf(*window, "onMsg");
   ASSERT_NE(on_msg, nullptr);
-  EXPECT_EQ(on_msg->cap, kCapMsgHost);
+  EXPECT_EQ(on_msg->CapBit(), kCapMsgHost);
   EXPECT_EQ(on_msg->caller, kCallerPage | kCallerWorker);
   const BuiltinExport* post_host = ExportOf(*window, "postHost");
   ASSERT_NE(post_host, nullptr);
-  EXPECT_EQ(post_host->cap, kCapMsgHost);
+  EXPECT_EQ(post_host->CapBit(), kCapMsgHost);
   EXPECT_EQ(post_host->caller, kCallerPage | kCallerWorker);
   const BuiltinExport* send = ExportOf(*window, "send");
   ASSERT_NE(send, nullptr);
-  EXPECT_EQ(send->cap, kCapMsgHost);
+  EXPECT_EQ(send->CapBit(), kCapMsgHost);
   EXPECT_EQ(send->caller, kCallerMain);
   const BuiltinExport* on_host_msg = ExportOf(*window, "onHostMsg");
   ASSERT_NE(on_host_msg, nullptr);
-  EXPECT_EQ(on_host_msg->cap, kCapMsgHost);
+  EXPECT_EQ(on_host_msg->CapBit(), kCapMsgHost);
   EXPECT_EQ(on_host_msg->caller, kCallerMain);
   // The life cycle of 1604 lives in the module of the app, and `ready` of a
   // later round, is not an export of the window module: the startup script
-  // talks over the module of the host (1303). The `load` of a mobile build
-  // (1001) is no call of a window either.
+  // talks over the module of the host (1303). `web0:app.load` is no export
+  // either: 1001 brings it back with its binding (1603).
   for (const char* name : {"ready", "keepAlive", "exit", "load"}) {
     EXPECT_EQ(ExportOf(*window, name), nullptr) << name;
   }
   for (const char* name : {"ready", "send", "onHostMsg"}) {
     EXPECT_EQ(ExportOf(*app, name), nullptr) << name;
   }
-  // The `load` of a mobile build (1001): the startup script names the page of
-  // the one view, needs no capability of a window, and a desktop build has
-  // windows instead.
-  const BuiltinExport* load = ExportOf(*app, "load");
-  ASSERT_NE(load, nullptr);
-  EXPECT_EQ(load->cap, 0u);
-  EXPECT_EQ(load->caller, kCallerMain);
-  EXPECT_EQ(load->platform, static_cast<uint32_t>(BuiltinPlatform::kMobile));
+  EXPECT_EQ(ExportOf(*app, "load"), nullptr);
   // The primitives of 1303 are here, with the capabilities they ask for.
-  EXPECT_EQ(ExportOf(*window, "title")->cap, kCapWinRead);
-  EXPECT_EQ(ExportOf(*window, "set")->cap, kCapWinWrite);
-  EXPECT_EQ(ExportOf(*window, "focus")->cap, kCapWinWrite);
+  EXPECT_EQ(ExportOf(*window, "title")->CapBit(), kCapWinRead);
+  EXPECT_EQ(ExportOf(*window, "set")->CapBit(), kCapWinWrite);
+  EXPECT_EQ(ExportOf(*window, "focus")->CapBit(), kCapWinWrite);
 
   // The startup script keeps the calls of 1606; a page reads constants.
   EXPECT_EQ(ExportOf(*app, "loadPlugin")->caller, kCallerMain);
   EXPECT_EQ(ExportOf(*app, "allow")->caller, kCallerMain);
   EXPECT_EQ(ExportOf(*app, "name")->caller,
             kCallerMain | kCallerPage | kCallerWorker);
-  EXPECT_EQ(ExportOf(*app, "arg_li")->cap, 0u);
+  EXPECT_EQ(ExportOf(*app, "arg_li")->CapBit(), 0u);
 
   EXPECT_TRUE(IsBuiltinName("window"));
   EXPECT_TRUE(IsBuiltinName("app"));
@@ -2112,18 +2120,217 @@ TEST(PluginBuiltin, ALibraryNamedWindowIsSkipped) {
   EXPECT_NE(PluginHost::Get().Find("example"), nullptr);
 }
 
-TEST(PluginBuiltin, TheCapabilityBitsAreTheVocabulary) {
-  // The bits the table holds are the ones `web0_cap.h` answers for the names:
-  // the vocabulary in Rust stays the authority.
-  const auto bit = [](std::string_view name) {
+TEST(PluginTable, TheCapabilityNamesAreTheVocabulary) {
+  // The table of `cap.h` and the Rust vocabulary are one list of names and
+  // bits: every name round trips, and the set of the table is the set of the
+  // crate.
+  const auto rust_bit = [](std::string_view name) {
     return web0_cap_of_name(web0_cap_text_t{name.data(), name.size()});
   };
-  EXPECT_EQ(bit("win:read"), static_cast<int32_t>(kCapWinRead));
-  EXPECT_EQ(bit("win:write"), static_cast<int32_t>(kCapWinWrite));
-  EXPECT_EQ(bit("win:shape"), static_cast<int32_t>(kCapWinShape));
-  EXPECT_EQ(bit("win:create"), static_cast<int32_t>(kCapWinCreate));
-  // The channel of the messages of the startup script (1303).
-  EXPECT_EQ(bit("msg:host"), static_cast<int32_t>(kCapMsgHost));
+  uint32_t all = 0;
+  for (const CapEntry& cap : CapNameLi()) {
+    EXPECT_EQ(rust_bit(cap.name), static_cast<int32_t>(cap.bit)) << cap.name;
+    const web0_cap_text_t name = web0_cap_name(cap.bit);
+    ASSERT_NE(name.at, nullptr) << cap.name;
+    EXPECT_EQ(cap.name, std::string_view(name.at, name.len));
+    EXPECT_EQ(CapOfName(cap.name), cap.bit) << cap.name;
+    EXPECT_EQ(CapName(cap.bit), cap.name) << cap.name;
+    EXPECT_EQ((all & cap.bit), 0u) << cap.name;
+    all |= cap.bit;
+  }
+  EXPECT_EQ(all, AllCap());
+  EXPECT_EQ(all, web0_cap_all());
+  EXPECT_EQ(AppPageCap(), kCapWinRead | kCapWinWrite);
+  EXPECT_FALSE(CapOfName("win:none").has_value());
+  EXPECT_FALSE(CapOfName("").has_value());
+  EXPECT_EQ(CapName(1u << 30), std::string_view());
+  EXPECT_EQ(CapNameLi(kCapWinRead | kCapWinWrite), "win:read win:write");
+  EXPECT_EQ(CapNameLi(kNoCap), "");
+}
+
+TEST(PluginTable, TheShapeNamesAreTheAbi) {
+  // One table of the switches: names, bits and the capability of the platform
+  // each one asks for.
+  uint32_t all = 0;
+  for (const ShapeKey& key : ShapeKeyLi()) {
+    EXPECT_EQ(ShapeKeyOfName(key.name), &key) << key.name;
+    EXPECT_EQ((key.bit & (key.bit - 1)), 0u) << key.name;
+    EXPECT_EQ((all & key.bit), 0u) << key.name;
+    all |= key.bit;
+    EXPECT_TRUE(ShapeBitsKnown(key.bit, key.bit)) << key.name;
+    EXPECT_EQ(ShapeBitsStatus(0xffffffffu, key.bit, key.bit, /*runtime=*/true),
+              WEB0_PL_OK)
+        << key.name;
+  }
+  EXPECT_EQ(all, kShapeAll);
+  EXPECT_EQ(kShapeAll, WEB0_PL_SHAPE_FOCUSABLE | (WEB0_PL_SHAPE_FOCUSABLE - 1));
+  EXPECT_FALSE(ShapeKeyOfName("nope"));
+  EXPECT_FALSE(ShapeBitsKnown(1u << 30, 0));
+  EXPECT_EQ(ShapeBitsStatus(0, 0, 0, /*runtime=*/true), WEB0_PL_OK);
+  // A shape the platform cannot make is refused, and so is one that needs the
+  // live shape of a window that is already there.
+  EXPECT_EQ(ShapeBitsStatus(0, WEB0_PL_SHAPE_TRANSPARENT,
+                            WEB0_PL_SHAPE_TRANSPARENT, /*runtime=*/false),
+            WEB0_PL_ERR_UNSUPPORTED);
+  EXPECT_EQ(ShapeBitsStatus(0, WEB0_PL_SHAPE_RESIZABLE,
+                            WEB0_PL_SHAPE_RESIZABLE, /*runtime=*/true),
+            WEB0_PL_ERR_UNSUPPORTED);
+  EXPECT_EQ(ShapeBitsStatus(WEB0_PL_WINCAP_FRAMELESS | WEB0_PL_WINCAP_LIVE_SHAPE,
+                            WEB0_PL_SHAPE_FRAMELESS,
+                            WEB0_PL_SHAPE_FRAMELESS, /*runtime=*/true),
+            WEB0_PL_OK);
+  EXPECT_TRUE(ShapeDecorationContradicts(
+      WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_DECORATED,
+      WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_DECORATED));
+  EXPECT_FALSE(ShapeDecorationContradicts(WEB0_PL_SHAPE_FRAMELESS,
+                                          WEB0_PL_SHAPE_FRAMELESS));
+
+  uint32_t shape = 0;
+  uint32_t shape_have = 0;
+  bool skip_taskbar = false;
+  EXPECT_EQ(ExpandWindowMode(WEB0_PL_MODE_TOOL, &shape, &shape_have,
+                             &skip_taskbar),
+            WEB0_PL_OK);
+  EXPECT_EQ(shape, WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_ON_TOP);
+  EXPECT_EQ(shape_have, shape);
+  EXPECT_TRUE(skip_taskbar);
+  EXPECT_EQ(ExpandWindowMode(WEB0_PL_MODE_FULLSCREEN, &shape, &shape_have,
+                             &skip_taskbar),
+            WEB0_PL_OK);
+  EXPECT_EQ(shape, WEB0_PL_SHAPE_FULLSCREEN);
+  EXPECT_FALSE(skip_taskbar);
+  EXPECT_EQ(ExpandWindowMode(99, &shape, &shape_have, &skip_taskbar),
+            WEB0_PL_ERR_ARG);
+  EXPECT_EQ(SkipTaskbarStatus(0, true), WEB0_PL_ERR_UNSUPPORTED);
+  EXPECT_EQ(SkipTaskbarStatus(WEB0_PL_WINCAP_SKIP_TASKBAR, true), WEB0_PL_OK);
+  EXPECT_EQ(SkipTaskbarStatus(0, false), WEB0_PL_OK);
+}
+
+TEST(PluginTable, TheEventNamesAreTheAbi) {
+  // One table of the events: the names of the JavaScript side, the kinds of
+  // the ABI and the merge channels of the service.
+  ASSERT_EQ(std::size(kEventKindLi), static_cast<size_t>(kEventKindCount));
+  uint32_t all = 0;
+  int32_t at = 0;
+  for (const EventKind& event : kEventKindLi) {
+    EXPECT_EQ(event.kind, at++) << event.name;
+    EXPECT_EQ(EventMaskOfName(event.name), 1u << event.kind) << event.name;
+    EXPECT_EQ(EventNameOfKind(event.kind), event.name) << event.name;
+    EXPECT_EQ(KindBit(event.kind), 1u << event.kind) << event.name;
+    EXPECT_EQ(event.merge, event.channel >= 0) << event.name;
+    EXPECT_EQ(ChannelOfKind(event.kind),
+              event.merge ? event.channel : kEventChannelSequential)
+        << event.name;
+    EXPECT_EQ(EventKindOfName(event.name), event.kind) << event.name;
+    all |= 1u << event.kind;
+  }
+  EXPECT_EQ(all, WEB0_PL_EVENT_ALL);
+  EXPECT_EQ(EventMaskOfName("nope"), 0u);
+  EXPECT_EQ(EventNameOfKind(99), std::string_view());
+  EXPECT_EQ(KindBit(99), 0u);
+  EXPECT_EQ(KindBit(-1), 0u);
+  EXPECT_EQ(ChannelOfKind(99), kEventChannelSequential);
+  EXPECT_FALSE(WindowEventKindOf(WEB0_PL_EVENT_CLOSE).has_value());
+  EXPECT_FALSE(WindowEventKindOf(99).has_value());
+
+  const WindowEventKind kind_li[] = {
+      WindowEventKind::kMoved,      WindowEventKind::kResized,
+      WindowEventKind::kFocused,    WindowEventKind::kBlurred,
+      WindowEventKind::kShown,      WindowEventKind::kHidden,
+      WindowEventKind::kReady,      WindowEventKind::kTitle,
+      WindowEventKind::kUnresponsive,
+  };
+  for (WindowEventKind kind : kind_li) {
+    const int32_t abi = AbiEventOf(kind);
+    const std::optional<WindowEventKind> back = WindowEventKindOf(abi);
+    ASSERT_TRUE(back.has_value()) << abi;
+    EXPECT_EQ(*back, kind);
+  }
+
+  uint32_t app_all = 0;
+  for (const AppEventEntry& event : AppEventNameLi()) {
+    EXPECT_EQ(AppEventOfName(event.name), event.kind) << event.name;
+    EXPECT_EQ(AppEventName(event.kind), event.name) << event.name;
+    EXPECT_EQ((app_all & AppEventBit(event.kind)), 0u) << event.name;
+    app_all |= AppEventBit(event.kind);
+  }
+  EXPECT_EQ(app_all, kAppEventAll);
+  EXPECT_FALSE(AppEventOfName("quit").has_value());
+  EXPECT_FALSE(AppEventOfName("").has_value());
+}
+
+TEST(PluginTable, TheWindowKindsAreTheAbi) {
+  for (const WindowTrustEntry& entry : WindowTrustLi()) {
+    EXPECT_EQ(TrustOfAbi(entry.abi), entry.trust) << entry.name;
+    EXPECT_EQ(TrustOfName(entry.name), entry.trust) << entry.name;
+    EXPECT_EQ(AbiOfTrust(entry.trust), entry.abi) << entry.name;
+    EXPECT_STREQ(TrustName(entry.trust), entry.name);
+  }
+  EXPECT_FALSE(TrustOfAbi(99).has_value());
+  EXPECT_FALSE(TrustOfName("nope").has_value());
+  for (const NavPolicyEntry& entry : NavPolicyLi()) {
+    EXPECT_EQ(NavOfAbi(entry.abi), entry.nav) << entry.name;
+    EXPECT_EQ(NavOfName(entry.name), entry.nav) << entry.name;
+    EXPECT_EQ(AbiOfNav(entry.nav), entry.abi) << entry.name;
+    EXPECT_STREQ(NavName(entry.nav), entry.name);
+  }
+  EXPECT_FALSE(NavOfAbi(99).has_value());
+  EXPECT_FALSE(NavOfName("nope").has_value());
+  for (const NativeWindowStateEntry& entry : NativeWindowStateLi()) {
+    EXPECT_EQ(StateOfAbi(entry.abi), entry.state);
+    EXPECT_EQ(AbiOfState(entry.state), entry.abi);
+  }
+  EXPECT_FALSE(StateOfAbi(99).has_value());
+}
+
+TEST(PluginTable, ThePlatformCapabilityBitsAreTheAbi) {
+  WindowCapabilities none;
+  for (const PlatformCap& entry : PlatformCapLi()) {
+    none.*entry.member = false;
+  }
+  EXPECT_EQ(PlatformCapBits(none), 0u);
+  uint32_t all = 0;
+  for (const PlatformCap& entry : PlatformCapLi()) {
+    WindowCapabilities one = none;
+    one.*entry.member = true;
+    EXPECT_EQ(PlatformCapBits(one), entry.bit) << entry.name;
+    EXPECT_EQ((all & entry.bit), 0u) << entry.name;
+    all |= entry.bit;
+  }
+  EXPECT_EQ(all, (1u << 12) - 1);
+}
+
+TEST(PluginBuiltin, EveryExportHasABinding) {
+  // A name of the table that no binding reaches is a module the page imports
+  // and cannot call: `web0:app.load` was one before 1001.
+  const auto has = [](std::initializer_list<std::string_view> name_li,
+                      std::string_view name) {
+    return std::find(name_li.begin(), name_li.end(), name) != name_li.end();
+  };
+  const BuiltinModule* window = FindBuiltin("window");
+  ASSERT_NE(window, nullptr);
+  for (const BuiltinExport& entry : window->export_li) {
+    if (entry.CapBit() == 0) {
+      EXPECT_TRUE(entry.name == "cap" ||
+                  FindWindowConstant(entry.name) != nullptr)
+          << entry.name;
+    } else {
+      EXPECT_TRUE(has({"open", "close", "show", "hide", "move", "drag",
+                       "bounds", "boundsSet", "shapeSet", "on", "off", "self",
+                       "title", "minimize", "maximize", "restore", "focus",
+                       "set", "onMsg", "postHost", "send", "onHostMsg"},
+                      entry.name))
+          << entry.name;
+    }
+  }
+  const BuiltinModule* app = FindBuiltin("app");
+  ASSERT_NE(app, nullptr);
+  for (const BuiltinExport& entry : app->export_li) {
+    EXPECT_TRUE(has({"arg_li", "app_dir", "exe_dir", "name", "version",
+                     "keepAlive", "exit", "on", "off", "loadPlugin", "allow"},
+                    entry.name))
+        << entry.name;
+  }
 }
 
 TEST(PluginBuiltin, OneUrlRuleForBothLoaders) {
@@ -2201,7 +2408,7 @@ TEST(PluginBuiltin, TheGrantCropsTheExports) {
   EXPECT_TRUE(HasExport(none, "cap"));
   EXPECT_TRUE(HasExport(none, "MODE_PET"));
   for (const BuiltinExport* entry : none) {
-    EXPECT_EQ(entry->cap, 0u);
+    EXPECT_EQ(entry->CapBit(), 0u);
   }
   const BuiltinModule* app = FindBuiltin("app");
   ASSERT_NE(app, nullptr);
@@ -2334,48 +2541,6 @@ TEST(PluginBuiltin, AMobileBuildHasNoWindow) {
   ASSERT_NE(app, nullptr);
   EXPECT_FALSE(BuiltinSource(*app, kCallerPage, 0, BuiltinPlatform::kMobile)
                    .empty());
-}
-
-TEST(PluginBuiltin, ALoadIsTheMobileStartupScriptsAlone) {
-  // One table serves both platforms; the platform of an export, never a
-  // separate table, is what keeps `load` out of the desktop build (1001).
-  const BuiltinModule* app = FindBuiltin("app", BuiltinPlatform::kMobile);
-  ASSERT_NE(app, nullptr);
-  EXPECT_EQ(FindBuiltin("app", BuiltinPlatform::kDesktop), app);
-
-  // The startup script of a mobile build sees `load`: the one view has no
-  // `open` of a window to name its page.
-  const std::vector<const BuiltinExport*> mobile_main =
-      CropBuiltin(*app, kCallerMain, 0, BuiltinPlatform::kMobile);
-  EXPECT_TRUE(HasExport(mobile_main, "load"));
-  const std::string mobile_source =
-      BuiltinSource(*app, kCallerMain, 0, BuiltinPlatform::kMobile);
-  EXPECT_NE(mobile_source.find("export const load = __web0_m.load;"),
-            std::string::npos);
-  // A page and a worker never see the name, and neither does their source.
-  EXPECT_FALSE(HasExport(
-      CropBuiltin(*app, kCallerPage, 0, BuiltinPlatform::kMobile), "load"));
-  EXPECT_FALSE(HasExport(
-      CropBuiltin(*app, kCallerWorker, 0, BuiltinPlatform::kMobile), "load"));
-  EXPECT_EQ(BuiltinSource(*app, kCallerPage, 0, BuiltinPlatform::kMobile)
-                .find("export const load ="),
-            std::string::npos);
-  EXPECT_EQ(BuiltinSource(*app, kCallerWorker, 0, BuiltinPlatform::kMobile)
-                .find("export const load ="),
-            std::string::npos);
-
-  // A desktop build has windows and no `load`, whatever the grant: the name
-  // is not in the crop of the startup script, and no source exports it.
-  const BuiltinModule* desktop = FindBuiltin("app", BuiltinPlatform::kDesktop);
-  ASSERT_NE(desktop, nullptr);
-  EXPECT_FALSE(HasExport(
-      CropBuiltin(*desktop, kCallerMain, kCapWinRead | kCapWinWrite,
-                  BuiltinPlatform::kDesktop),
-      "load"));
-  EXPECT_EQ(BuiltinSource(*desktop, kCallerMain, kCapWinRead,
-                          BuiltinPlatform::kDesktop)
-                .find("export const load ="),
-            std::string::npos);
 }
 
 TEST(PluginBuiltin, AGrantIsMissingUntilTheUiPublishesIt) {

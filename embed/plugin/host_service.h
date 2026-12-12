@@ -16,6 +16,9 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "web0/include/web0_plugin.h"
+#include "web0/plugin/cap.h"
+#include "web0/plugin/event_kind.h"
+#include "web0/plugin/window_shape.h"
 
 // The service behind the window group of the plugin ABI (1302).
 //
@@ -35,40 +38,6 @@ namespace web0 {
 bool CallerStructOkay(const web0_pl_caller_t* caller);
 bool CallStructOkay(const web0_pl_call_t* call);
 bool ResultStructOkay(const web0_pl_result_t* result);
-
-// Every shape bit this ABI names.
-inline constexpr uint32_t kShapeAll =
-    WEB0_PL_SHAPE_FRAMELESS | WEB0_PL_SHAPE_TRANSPARENT | WEB0_PL_SHAPE_ON_TOP |
-    WEB0_PL_SHAPE_FULLSCREEN | WEB0_PL_SHAPE_RESIZABLE |
-    WEB0_PL_SHAPE_DECORATED | WEB0_PL_SHAPE_ACCEPT_EVENTS |
-    WEB0_PL_SHAPE_FORWARD_MOUSE | WEB0_PL_SHAPE_FOCUSABLE;
-
-// Whether every shape bit `shape` and `shape_have` name is one of this ABI:
-// false for a bit it does not name, which is ERR_ARG and never a quiet drop.
-bool ShapeBitsKnown(uint32_t shape, uint32_t shape_have);
-
-// The status of a shape of a window of `cap_bits` (the bits of
-// WEB0_PL_WINCAP_*): OK, ERR_ARG for a bit the ABI does not name, or
-// ERR_UNSUPPORTED for one the platform cannot make. `runtime` also needs the
-// platform to change the shape of a window that is already there.
-web0_pl_status_t ShapeBitsStatus(uint32_t cap_bits,
-                                 uint32_t shape,
-                                 uint32_t shape_have,
-                                 bool runtime);
-
-// The presets of `open` (1303): the bits a preset asks for, and the one
-// switch of the presets that has no shape bit of its own. A `mode` the ABI
-// does not name is ERR_ARG. The caller wrote its switches over the preset in
-// `shape` and `shape_have`.
-web0_pl_status_t ExpandWindowMode(int32_t mode,
-                                  uint32_t* shape,
-                                  uint32_t* shape_have,
-                                  bool* skip_taskbar);
-
-// The status of a shape of a window that wants to be out of the task bar:
-// ERR_UNSUPPORTED where the platform has no task bar to stay out of (1304
-// gives the platforms that can).
-web0_pl_status_t SkipTaskbarStatus(uint32_t cap_bits, bool skip_taskbar);
 
 // What a caller is, as `web0_pl_caller_kind_t` names it.
 enum class CallerKind : int32_t {
@@ -120,51 +89,14 @@ struct HostResult {
   std::string message;
 };
 
-// What a source may do with a window: the capability model of 1602, as the
-// operations of the plugin calls and the window manager name it. The
-// identity of a caller comes from the host, never from the arguments of the
-// JS; the manager checks the capability before anything touches a window.
-enum class WindowAction {
-  kRead,
-  kWrite,
-  kShape,
-  kCreate,
-  kOthers,
-};
-
-// What one window operation asks the UI thread for.
-enum class WindowOpKind {
-  kCreate,
-  kClose,
-  kShow,
-  kHide,
-  kBoundsGet,
-  kBoundsSet,
-  kMove,
-  kDrag,
-  kIgnoreMouse,
-  kShapeSet,
-  // The operations of 1303.
-  kTitleGet,
-  kTitleSet,
-  kFocus,
-  kMinimize,
-  kMaximize,
-  kRestore,
-  // One round trip that changes what it names.
-  kSet,
-};
-
-// The edges of a rectangle a `kSet` names (1303): one bit per side, so the
-// sides the call did not write keep what the window has.
+// What a `kSet` names of a rectangle (1303): one bit per side, so the sides
+// the call did not write keep what the window has.
 inline constexpr uint32_t kEdgeX = 1u << 0;
 inline constexpr uint32_t kEdgeY = 1u << 1;
 inline constexpr uint32_t kEdgeWidth = 1u << 2;
 inline constexpr uint32_t kEdgeHeight = 1u << 3;
 inline constexpr uint32_t kEdgeAll = kEdgeX | kEdgeY | kEdgeWidth | kEdgeHeight;
 
-// The capability an operation asks for (1602, 1303).
-WindowAction WindowActionOf(WindowOpKind kind);
 // Whether the operation names a shape next to its own capability: a `kSet`
 // with shape bits wants `win:shape` next to `win:write`, and a caller that
 // lacks either has the whole call refused (1303).
@@ -461,9 +393,8 @@ class HostService {
  private:
   // The mergeable channels of the events (1605): the kinds of one channel
   // replace each other while one task is in flight, so a callback hears the
-  // latest state and no stale one. `focused` and `blurred` are one channel,
-  // `shown` and `hidden` another; the sequential kinds have no channel.
-  static constexpr int kEventChannelCount = 5;
+  // latest state and no stale one. The table of `event_kind.h` names them.
+  static constexpr int kEventChannelCount = EventChannelCount();
 
   // The task of `ui_post`, shared with the UI thread: the arbitration of who
   // frees the block is one compare-and-swap of `state`.

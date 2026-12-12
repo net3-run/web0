@@ -2,15 +2,19 @@
 #define WEB0_PLATFORM_NATIVE_WINDOW_H_
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
+#include "base/containers/span.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/gfx/native_ui_types.h"
 #include "url/gurl.h"
+#include "web0/include/web0_plugin.h"
 
 namespace input {
 struct NativeWebKeyboardEvent;
@@ -139,6 +143,50 @@ struct WindowCapabilities {
 // The capabilities of the platform this build runs on.
 WindowCapabilities PlatformWindowCapabilities();
 
+// The name the JavaScript side writes of one capability, the member of
+// `WindowCapabilities` it answers, and the bit of WEB0_PL_WINCAP_* it carries.
+struct PlatformCap {
+  const char* name;
+  bool WindowCapabilities::*member;
+  uint32_t bit;
+};
+
+inline constexpr PlatformCap kPlatformCapLi[] = {
+    {"multi_window", &WindowCapabilities::multi_window,
+     WEB0_PL_WINCAP_MULTI_WINDOW},
+    {"frameless", &WindowCapabilities::frameless, WEB0_PL_WINCAP_FRAMELESS},
+    {"transparent", &WindowCapabilities::transparent,
+     WEB0_PL_WINCAP_TRANSPARENT},
+    {"on_top", &WindowCapabilities::on_top, WEB0_PL_WINCAP_ON_TOP},
+    {"skip_taskbar", &WindowCapabilities::skip_taskbar,
+     WEB0_PL_WINCAP_SKIP_TASKBAR},
+    {"ignore_mouse", &WindowCapabilities::ignore_mouse,
+     WEB0_PL_WINCAP_IGNORE_MOUSE},
+    {"forward_mouse", &WindowCapabilities::forward_mouse,
+     WEB0_PL_WINCAP_FORWARD_MOUSE},
+    {"move", &WindowCapabilities::move, WEB0_PL_WINCAP_MOVE},
+    {"drag", &WindowCapabilities::drag, WEB0_PL_WINCAP_DRAG},
+    {"tray", &WindowCapabilities::tray, WEB0_PL_WINCAP_TRAY},
+    {"show_hide", &WindowCapabilities::show_hide, WEB0_PL_WINCAP_SHOW_HIDE},
+    {"live_shape", &WindowCapabilities::live_shape,
+     WEB0_PL_WINCAP_LIVE_SHAPE},
+};
+
+inline base::span<const PlatformCap> PlatformCapLi() {
+  return kPlatformCapLi;
+}
+
+// The bits of WEB0_PL_WINCAP_* the platform can do.
+inline uint32_t PlatformCapBits(const WindowCapabilities& cap) {
+  uint32_t bits = 0;
+  for (const PlatformCap& entry : kPlatformCapLi) {
+    if (cap.*entry.member) {
+      bits |= entry.bit;
+    }
+  }
+  return bits;
+}
+
 // One taker more for an application out of the task bar, and one less. The
 // policy of the application is a switch of the process on macOS: any window
 // of `skip_taskbar` makes the whole client `NSApplicationActivationPolicy`
@@ -156,6 +204,40 @@ enum class NativeWindowState {
   kMaximized,
   kFullscreen,
 };
+
+struct NativeWindowStateEntry {
+  int32_t abi;
+  NativeWindowState state;
+};
+
+inline constexpr NativeWindowStateEntry kNativeWindowStateLi[] = {
+    {WEB0_PL_SHOW_NORMAL, NativeWindowState::kNormal},
+    {WEB0_PL_SHOW_MINIMIZED, NativeWindowState::kMinimized},
+    {WEB0_PL_SHOW_MAXIMIZED, NativeWindowState::kMaximized},
+    {WEB0_PL_SHOW_FULLSCREEN, NativeWindowState::kFullscreen},
+};
+
+inline base::span<const NativeWindowStateEntry> NativeWindowStateLi() {
+  return kNativeWindowStateLi;
+}
+
+inline std::optional<NativeWindowState> StateOfAbi(int32_t abi) {
+  for (const NativeWindowStateEntry& entry : kNativeWindowStateLi) {
+    if (entry.abi == abi) {
+      return entry.state;
+    }
+  }
+  return std::nullopt;
+}
+
+inline int32_t AbiOfState(NativeWindowState state) {
+  for (const NativeWindowStateEntry& entry : kNativeWindowStateLi) {
+    if (entry.state == state) {
+      return entry.abi;
+    }
+  }
+  return WEB0_PL_SHOW_NORMAL;
+}
 
 // What the window tells about itself as it happens.
 enum class NativeWindowEvent {
