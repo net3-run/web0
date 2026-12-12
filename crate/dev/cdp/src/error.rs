@@ -4,19 +4,23 @@ use thiserror::Error;
 
 pub type Result<T> = StdResult<T, Error>;
 
-/// The exit code of the binary on a wrong use of it.
+/// The exit code of the binary on a wrong use of it, or a script it cannot read.
 pub const EXIT_USAGE: i32 = 2;
 
 /// The exit code of the binary when nothing answers where the debugger is.
 pub const EXIT_CONNECT: i32 = 3;
 
-/// The exit code of the binary when the page threw.
-pub const EXIT_THROW: i32 = 4;
+/// The exit code of the binary when a step of a script failed, or the page
+/// threw.
+pub const EXIT_FAIL: i32 = 4;
 
 #[derive(Debug, Error)]
 pub enum Error {
   #[error("usage: {0}")]
   Usage(Box<str>),
+  /// The script of a visual test, or its reading.
+  #[error("script: {0}")]
+  Spec(Box<str>),
   /// Nothing answers where the debugger should be.
   #[error("cannot connect: {0}")]
   Connect(Box<str>),
@@ -31,6 +35,8 @@ pub enum Error {
   Utf8(#[from] FromUtf8Error),
   #[error(transparent)]
   Base64(#[from] base64::DecodeError),
+  #[error(transparent)]
+  Png(#[from] image::ImageError),
   /// The debugger refused a command, with the `error` of its reply.
   #[error("{method} is refused: {message}")]
   Refused { method: Box<str>, message: Box<str> },
@@ -44,13 +50,13 @@ pub enum Error {
 }
 
 impl Error {
-  /// The exit code of the binary: a wrong use, nothing to connect to, a page
-  /// that threw. Everything else is 1.
+  /// The exit code of the binary: a wrong use or a broken script, nothing to
+  /// connect to, a step that failed. Everything else is 1.
   pub fn code(&self) -> i32 {
     match self {
-      Self::Usage(_) => EXIT_USAGE,
+      Self::Usage(_) | Self::Spec(_) => EXIT_USAGE,
       Self::Connect(_) => EXIT_CONNECT,
-      Self::Throw(_) => EXIT_THROW,
+      Self::Throw(_) => EXIT_FAIL,
       _ => 1,
     }
   }

@@ -188,6 +188,14 @@ impl Client {
       )
       .map(|_| ())
   }
+
+  /// Text where the page has the focus, as a person types it: the input
+  /// events of an editing element follow.
+  pub fn insert_text(&mut self, target: &Target, text: &str) -> Result<()> {
+    self
+      .send(Some(target), "Input.insertText", json!({ "text": text }))
+      .map(|_| ())
+  }
 }
 
 /// What an evaluation threw: the exception when the page tells it, the word

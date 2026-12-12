@@ -24,7 +24,7 @@ use sonic_rs::{JsonValueTrait, Value, json};
 use web0_cdp::{
   Error,
   conn::{Client, Endpoint, Target, target_li_http},
-  error::{EXIT_CONNECT, EXIT_THROW, EXIT_USAGE},
+  error::{EXIT_CONNECT, EXIT_FAIL, EXIT_USAGE},
   socket::{self, Msg},
 };
 
@@ -120,7 +120,7 @@ fn a_throw_is_an_error_of_its_own() {
     text.starts_with("ReferenceError: nope is not defined"),
     "{text}"
   );
-  assert_eq!(error.code(), EXIT_THROW);
+  assert_eq!(error.code(), EXIT_FAIL);
 }
 
 #[cfg(unix)]
@@ -231,7 +231,7 @@ fn the_binary_comes_out_with_what_went_wrong() {
   );
   // A throw is 4, with what the page threw on the standard error.
   let out = bin(&["--port", &port, "eval", "nope.x"]);
-  assert_eq!(out.status.code(), Some(EXIT_THROW));
+  assert_eq!(out.status.code(), Some(EXIT_FAIL));
   assert!(String::from_utf8_lossy(&out.stderr).contains("the page threw: ReferenceError"));
   // A screenshot is a PNG in the file that was named.
   let dir = env::temp_dir().join(format!("web0-cdp-test-bin-{}", process::id()));
