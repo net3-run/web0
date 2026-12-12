@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
 #include "third_party/blink/public/common/permissions/permission_utils.h"
 #include "web0/client/config.h"
 #include "web0/include/web0_policy.h"
@@ -195,8 +196,8 @@ bool IsModuleAllowed(const url::Origin& origin,
                      std::string_view module,
                      bool fenced) {
   const std::shared_ptr<const Policy> policy = PolicySnapshot();
-  return policy && policy->Allows(origin, fenced,
-                                  std::string(kModule) + std::string(module));
+  return policy &&
+         policy->Allows(origin, fenced, absl::StrCat(kModule, module));
 }
 
 }  // namespace web0

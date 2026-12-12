@@ -1,9 +1,12 @@
 #include "web0/client/host/module_loader.h"
 
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
 #include "base/memory/ref_counted_memory.h"
 #include "v8/include/v8-container.h"
 #include "v8/include/v8-context.h"
@@ -69,6 +72,16 @@ ModuleLoader* LoaderOf(v8::Local<v8::Context> context) {
 // What a dynamic import waits on: the promise that settles with the
 // namespace of the module, and the module it belongs to.
 struct ModuleLoader::ImportState {
+  ImportState(ModuleLoader* loader,
+              std::string key,
+              v8::Isolate* isolate,
+              v8::Local<v8::Promise::Resolver> resolver,
+              v8::Local<v8::Module> module)
+      : loader(loader),
+        key(std::move(key)),
+        resolver(isolate, resolver),
+        module(isolate, module) {}
+
   ModuleLoader* loader;
   std::string key;
   v8::Global<v8::Promise::Resolver> resolver;
@@ -92,13 +105,7 @@ ModuleLoader::~ModuleLoader() = default;
 void ModuleLoader::Reset() {
   // Only from Runtime::Stop, after the entry and every import finished: no
   // microtask runs past this call, so the closures of the pending imports
-  // never read a state freed here.
-  for (ImportState* state : pending_) {
-    state->resolver.Reset();
-    state->module.Reset();
-    delete state;
-  }
-  pending_.clear();
+  // never read a state freed here. Dropping a state resets its globals.
   evaluating_.clear();
   if (!context_.IsEmpty()) {
     context_.Get(isolate_)->SetAlignedPointerInEmbedderDataV2(
@@ -109,9 +116,8 @@ void ModuleLoader::Reset() {
 }
 
 void ModuleLoader::Forget(ImportState* state) {
-  std::erase(pending_, state);
+  // Erasing the entry frees `state`; the lookup of its key is over before.
   evaluating_.erase(state->key);
-  delete state;
 }
 
 v8::MaybeLocal<v8::Module> ModuleLoader::Load(const GURL& url) {
@@ -123,10 +129,10 @@ v8::MaybeLocal<v8::Module> ModuleLoader::Load(const GURL& url) {
           "not a module of app://localhost: " + url.possibly_invalid_spec());
     return v8::MaybeLocal<v8::Module>();
   }
-  const std::string key = url.spec();
+  std::string key = url.spec();
   auto at = cache_.find(key);
   if (at != cache_.end()) {
-    return at->second.Get(isolate_);
+    return at->second.module.Get(isolate_);
   }
 
   SiteAnswer answer = site_->Read(url.path(), 0, 0, false);
@@ -154,7 +160,8 @@ v8::MaybeLocal<v8::Module> ModuleLoader::Load(const GURL& url) {
   if (!v8::ScriptCompiler::CompileModule(isolate_, &text).ToLocal(&module)) {
     return v8::MaybeLocal<v8::Module>();
   }
-  cache_.emplace(key, v8::Global<v8::Module>(isolate_, module));
+  cache_.emplace(std::move(key),
+                 Entry{v8::Global<v8::Module>(isolate_, module)});
   return module;
 }
 
@@ -172,10 +179,10 @@ v8::MaybeLocal<v8::Module> ModuleLoader::LoadBuiltin(const GURL& url) {
     return LoadPluginModule(name);
   }
   // `web0://window/` and `web0:window` are the same module: one cache key.
-  const std::string key = std::string(kBuiltinPrefix) + name;
+  std::string key = absl::StrCat(kBuiltinPrefix, name);
   const auto at = cache_.find(key);
   if (at != cache_.end()) {
-    return at->second.Get(isolate_);
+    return at->second.module.Get(isolate_);
   }
   // The startup script is the host: its context crops the module with every
   // capability, and the export list is the one its bind answers with (1703).
@@ -184,16 +191,18 @@ v8::MaybeLocal<v8::Module> ModuleLoader::LoadBuiltin(const GURL& url) {
        runtime_->plugin_context()->ExportsOf(*builtin)) {
     export_name_li.push_back(StringOf(isolate_, entry->name));
   }
-  return SyntheticModuleOf(key, std::move(export_name_li));
+  return SyntheticModuleOf(std::move(key), std::move(export_name_li), builtin);
 }
 
 v8::MaybeLocal<v8::Module> ModuleLoader::SyntheticModuleOf(
-    std::string_view key,
-    std::vector<v8::Local<v8::String>> export_name_li) {
+    std::string key,
+    std::vector<v8::Local<v8::String>> export_name_li,
+    const BuiltinModule* builtin) {
   v8::Local<v8::Module> module = v8::Module::CreateSyntheticModule(
       isolate_, StringOf(isolate_, key), export_name_li,
       &ModuleLoader::EvaluateSynthetic);
-  cache_.emplace(std::string(key), v8::Global<v8::Module>(isolate_, module));
+  cache_.emplace(std::move(key),
+                 Entry{v8::Global<v8::Module>(isolate_, module), builtin});
   return module;
 }
 
@@ -206,14 +215,16 @@ v8::MaybeLocal<v8::Promise> ModuleLoader::EvaluateSynthetic(
     Throw(isolate, "the module loader is gone");
     return v8::MaybeLocal<v8::Promise>();
   }
-  // The resource name is the canonical key: `web0:<name>`. The dispatch is by
-  // the whole name, never by a substring.
-  const std::string key = TextOf(isolate, module->GetResourceName());
-  if (!key.starts_with(kBuiltinPrefix)) {
-    Throw(isolate, "not a module of the client: " + key);
+  // The resource name is the canonical key, `web0:<name>`: the entry the
+  // loader cached with the module is what its exports bind to.
+  v8::String::Utf8Value key_text(isolate, module->GetResourceName());
+  const std::string_view key = web0::TextOf(*key_text, key_text.length());
+  const auto at = self->cache_.find(key);
+  if (at == self->cache_.end()) {
+    Throw(isolate, absl::StrCat("not a module of the client: ", key));
     return v8::MaybeLocal<v8::Promise>();
   }
-  const std::string name = key.substr(kBuiltinPrefix.size());
+  const Entry& module_entry = at->second;
   PluginContext* plugin_context = self->runtime_->plugin_context();
   const auto set = [&](std::string_view export_name,
                        v8::Local<v8::Value> value) {
@@ -222,11 +233,10 @@ v8::MaybeLocal<v8::Promise> ModuleLoader::EvaluateSynthetic(
                                    value)
         .IsJust();
   };
-  if (const BuiltinModule* builtin =
-          FindBuiltin(name, BuiltinPlatformOfBuild())) {
+  if (module_entry.builtin) {
     const std::vector<const BuiltinExport*>& export_li =
-        plugin_context->ExportsOf(*builtin);
-    if (builtin->id == BuiltinModuleId::kApp) {
+        plugin_context->ExportsOf(*module_entry.builtin);
+    if (module_entry.builtin->id == BuiltinModuleId::kApp) {
       // `web0:app` is the host: its functions and constants come from the
       // runtime, not from the object of a page (1603).
       for (const BuiltinExport* entry : export_li) {
@@ -241,7 +251,8 @@ v8::MaybeLocal<v8::Promise> ModuleLoader::EvaluateSynthetic(
       // The object `__web0Bind` answers with, from the same `BindBuiltin` a
       // page imports: one crop, one set of values (1703).
       v8::Local<v8::Object> object;
-      if (!plugin_context->BindBuiltin(*builtin).ToLocal(&object)) {
+      if (!plugin_context->BindBuiltin(*module_entry.builtin)
+               .ToLocal(&object)) {
         return v8::MaybeLocal<v8::Promise>();
       }
       for (const BuiltinExport* entry : export_li) {
@@ -254,9 +265,12 @@ v8::MaybeLocal<v8::Promise> ModuleLoader::EvaluateSynthetic(
       }
     }
   } else {
+    // A plugin module binds by name: the table of the plugins grows from
+    // `loadPlugin` until one of its modules binds (1609).
+    const std::string_view name = key.substr(kBuiltinPrefix.size());
     const Plugin* plugin = PluginHost::Get().Find(name);
     if (!plugin) {
-      Throw(isolate, "no plugin is loaded as " + name);
+      Throw(isolate, absl::StrCat("no plugin is loaded as ", name));
       return v8::MaybeLocal<v8::Promise>();
     }
     v8::Local<v8::Object> object;
@@ -289,11 +303,11 @@ v8::MaybeLocal<v8::Module> ModuleLoader::LoadPluginModule(
   // still running, is no module of the client.
   switch (runtime_->PluginStateOf(name)) {
     case Runtime::PluginState::kLoading:
-      Throw(isolate_, "the plugins are loading still: " + std::string(name));
+      Throw(isolate_, absl::StrCat("the plugins are loading still: ", name));
       return v8::MaybeLocal<v8::Module>();
     case Runtime::PluginState::kNone:
-      Throw(isolate_, "the startup script did not load the plugin " +
-                          std::string(name));
+      Throw(isolate_,
+            absl::StrCat("the startup script did not load the plugin ", name));
       return v8::MaybeLocal<v8::Module>();
     case Runtime::PluginState::kLoaded:
       break;
@@ -303,10 +317,10 @@ v8::MaybeLocal<v8::Module> ModuleLoader::LoadPluginModule(
     Throw(isolate_, "no plugin is loaded as " + std::string(name));
     return v8::MaybeLocal<v8::Module>();
   }
-  const std::string key = std::string(kBuiltinPrefix) + std::string(name);
+  std::string key = absl::StrCat(kBuiltinPrefix, name);
   const auto at = cache_.find(key);
   if (at != cache_.end()) {
-    return at->second.Get(isolate_);
+    return at->second.module.Get(isolate_);
   }
   std::vector<v8::Local<v8::String>> export_name_li;
   for (const PluginFunction& fn : plugin->fn_li) {
@@ -314,30 +328,30 @@ v8::MaybeLocal<v8::Module> ModuleLoader::LoadPluginModule(
       export_name_li.push_back(StringOf(isolate_, fn.name));
     }
   }
-  return SyntheticModuleOf(key, std::move(export_name_li));
+  return SyntheticModuleOf(std::move(key), std::move(export_name_li), nullptr);
 }
 
-v8::MaybeLocal<v8::String> ModuleLoader::ResolveUrl(
-    v8::Local<v8::Context> context,
-    v8::Local<v8::Value> referrer,
-    v8::Local<v8::String> specifier) {
+std::optional<GURL> ModuleLoader::ResolveUrl(v8::Local<v8::Value> referrer,
+                                             v8::Local<v8::String> specifier) {
   v8::Isolate* isolate = v8::Isolate::GetCurrent();
-  const std::string from = TextOf(isolate, referrer);
-  const std::string spec = TextOf(isolate, specifier);
+  v8::String::Utf8Value spec_text(isolate, specifier);
+  const std::string_view spec = web0::TextOf(*spec_text, spec_text.length());
   // A module the client brings has no site: its URL stands as it is.
   if (spec.starts_with(kBuiltinPrefix)) {
-    return StringOf(isolate, spec);
+    return GURL(spec);
   }
+  v8::String::Utf8Value from_text(isolate, referrer);
+  const std::string_view from = web0::TextOf(*from_text, from_text.length());
   if (from.empty()) {
-    Throw(isolate, "a module with no URL imported " + spec);
-    return v8::MaybeLocal<v8::String>();
+    Throw(isolate, absl::StrCat("a module with no URL imported ", spec));
+    return std::nullopt;
   }
   const GURL url = GURL(from).Resolve(spec);
   if (!Site::IsOrigin(url::Origin::Create(url))) {
-    Throw(isolate, "a module outside app://localhost: " + spec);
-    return v8::MaybeLocal<v8::String>();
+    Throw(isolate, absl::StrCat("a module outside app://localhost: ", spec));
+    return std::nullopt;
   }
-  return StringOf(isolate, url.spec());
+  return url;
 }
 
 v8::MaybeLocal<v8::Module> ModuleLoader::Resolve(
@@ -350,12 +364,12 @@ v8::MaybeLocal<v8::Module> ModuleLoader::Resolve(
     Throw(v8::Isolate::GetCurrent(), "the module loader is gone");
     return v8::MaybeLocal<v8::Module>();
   }
-  v8::Local<v8::String> url;
-  if (!ResolveUrl(context, referrer->GetResourceName(), specifier)
-           .ToLocal(&url)) {
+  const std::optional<GURL> url =
+      ResolveUrl(referrer->GetResourceName(), specifier);
+  if (!url) {
     return v8::MaybeLocal<v8::Module>();
   }
-  return self->Load(GURL(TextOf(v8::Isolate::GetCurrent(), url)));
+  return self->Load(*url);
 }
 
 v8::MaybeLocal<v8::Promise> ModuleLoader::Import(
@@ -373,14 +387,14 @@ v8::MaybeLocal<v8::Promise> ModuleLoader::Import(
     return Rejected(context, "the module loader is gone");
   }
   v8::TryCatch try_catch(isolate);
-  v8::Local<v8::String> url;
-  if (!ResolveUrl(context, resource_name, specifier).ToLocal(&url)) {
+  const std::optional<GURL> url = ResolveUrl(resource_name, specifier);
+  if (!url) {
     const std::string why = TextOf(isolate, try_catch.Exception());
     try_catch.Reset();
     return Rejected(context, why);
   }
   v8::Local<v8::Promise> promise;
-  if (!self->ImportAt(GURL(TextOf(isolate, url))).ToLocal(&promise)) {
+  if (!self->ImportAt(*url).ToLocal(&promise)) {
     const std::string why = try_catch.HasCaught()
                                 ? TextOf(isolate, try_catch.Exception())
                                 : "the module did not load";
@@ -422,7 +436,7 @@ v8::MaybeLocal<v8::Promise> ModuleLoader::ImportAt(const GURL& url) {
 }
 
 v8::MaybeLocal<v8::Promise> ModuleLoader::Evaluate(v8::Local<v8::Module> module) {
-  const std::string key = TextOf(isolate_, module->GetResourceName());
+  std::string key = TextOf(isolate_, module->GetResourceName());
   // The loader evaluates a module once: a module that is still evaluating
   // answers the promise every importer waits on.
   if (const auto at = evaluating_.find(key); at != evaluating_.end()) {
@@ -450,19 +464,15 @@ v8::MaybeLocal<v8::Promise> ModuleLoader::Evaluate(v8::Local<v8::Module> module)
   if (!v8::Promise::Resolver::New(context).ToLocal(&resolver)) {
     return v8::MaybeLocal<v8::Promise>();
   }
-  auto* state = new ImportState{
-      this,
-      key,
-      v8::Global<v8::Promise::Resolver>(isolate_, resolver),
-      v8::Global<v8::Module>(isolate_, module),
-  };
-  pending_.push_back(state);
+  auto state = std::make_unique<ImportState>(this, std::move(key), isolate_,
+                                             resolver, module);
+  ImportState* raw = state.get();
   // Registered before Evaluate: a module that imports itself while its body
   // runs finds the promise, and no second Evaluate starts.
-  evaluating_.emplace(key, state);
+  evaluating_.emplace(raw->key, std::move(state));
   v8::Local<v8::Promise> evaluated;
   if (!module->Evaluate(context).ToLocal(&evaluated)) {
-    Forget(state);
+    Forget(raw);
     return v8::MaybeLocal<v8::Promise>();
   }
   auto on_ok = v8::Function::New(
@@ -479,7 +489,7 @@ v8::MaybeLocal<v8::Promise> ModuleLoader::Evaluate(v8::Local<v8::Module> module)
             .IsNothing();
         state->loader->Forget(state);
       },
-      v8::External::New(isolate_, state, v8::kExternalPointerTypeTagDefault));
+      v8::External::New(isolate_, raw, v8::kExternalPointerTypeTagDefault));
   auto on_err = v8::Function::New(
       context,
       [](const v8::FunctionCallbackInfo<v8::Value>& info) {
@@ -491,12 +501,14 @@ v8::MaybeLocal<v8::Promise> ModuleLoader::Evaluate(v8::Local<v8::Module> module)
         state->resolver.Get(isolate)->Reject(context, info[0]).IsNothing();
         state->loader->Forget(state);
       },
-      v8::External::New(isolate_, state, v8::kExternalPointerTypeTagDefault));
+      v8::External::New(isolate_, raw, v8::kExternalPointerTypeTagDefault));
   if (on_ok.IsEmpty() || on_err.IsEmpty() ||
       evaluated->Then(context, on_ok.ToLocalChecked(), on_err.ToLocalChecked())
           .IsEmpty()) {
-    Forget(state);
-    Throw(isolate_, "the import promise could not be chained: " + key);
+    const std::string why =
+        absl::StrCat("the import promise could not be chained: ", raw->key);
+    Forget(raw);
+    Throw(isolate_, why);
     return v8::MaybeLocal<v8::Promise>();
   }
   return resolver->GetPromise();

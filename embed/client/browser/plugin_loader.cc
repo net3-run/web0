@@ -90,14 +90,15 @@ void PluginLoader::Start(const network::ResourceRequest& request) {
     Refuse(404, "no such module", head);
     return;
   }
+  // One text of the origin for the check and the log.
+  const std::string origin = request.request_initiator->Serialize();
   // A module of the client comes before a plugin of the process (1603). It
   // is not a plugin of the policy: the rule is the trusted origin alone, and
   // the grant of the window crops the exports it brings.
   if (const BuiltinModule* builtin =
           FindBuiltin(module, BuiltinPlatformOfBuild())) {
-    if (!Platform().IsTrustedOrigin(request.request_initiator->Serialize())) {
-      LOG(WARNING) << "web0: the origin "
-                   << request.request_initiator->Serialize()
+    if (!Platform().IsTrustedOrigin(origin)) {
+      LOG(WARNING) << "web0: the origin " << origin
                    << " may not import the module " << module;
       Refuse(403, "not allowed", head);
       return;
@@ -118,10 +119,9 @@ void PluginLoader::Start(const network::ResourceRequest& request) {
               head);
     return;
   }
-  if (!Platform().IsModuleAllowed(request.request_initiator->Serialize(),
-                                  module)) {
+  if (!Platform().IsModuleAllowed(origin, module)) {
     LOG(WARNING) << "web0: the policy denies plugin " << module << " to "
-                 << request.request_initiator->Serialize();
+                 << origin;
     Refuse(403, "not allowed", head);
     return;
   }
