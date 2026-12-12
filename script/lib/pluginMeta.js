@@ -11,15 +11,17 @@ export const // The place of the kind in every record.
   KIND_STRUCT = 4,
   KIND_FIELD = 5,
   KIND_OTHER = 6,
-  // fn: [kind, plugin, name, arg_li, ret, doc, flag_li]
+  // fn: [kind, plugin, rust_name, arg_li, ret, doc, flag_li, js_name]. The
+  // plugin names the Rust name, which the record of `#[export]` carries too, so
+  // a name alone merges with the signature of the same function.
   FN_PLUGIN = 1,
-  FN_NAME = 2,
+  FN_RUST_NAME = 2,
   FN_ARG_LI = 3,
   FN_RET = 4,
   FN_DOC = 5,
   FN_FLAG_LI = 6,
+  FN_JS_NAME = 7,
   // method: [kind, plugin, type, name, receiver, arg_li, ret, doc, flag_li]
-  MT_PLUGIN = 1,
   MT_TYPE = 2,
   MT_NAME = 3,
   MT_RECEIVER = 4,
@@ -28,7 +30,6 @@ export const // The place of the kind in every record.
   MT_DOC = 7,
   MT_FLAG_LI = 8,
   // const: [kind, plugin, name, path, doc]
-  CO_PLUGIN = 1,
   CO_NAME = 2,
   CO_PATH = 3,
   CO_DOC = 4,
@@ -38,11 +39,9 @@ export const // The place of the kind in every record.
   RE_TYPE_NAME = 3,
   RE_DOC = 4,
   // struct: [kind, plugin, type, doc]
-  ST_PLUGIN = 1,
   ST_TYPE = 2,
   ST_DOC = 3,
   // field: [kind, plugin, type, name, js_name, ty, doc]
-  FI_PLUGIN = 1,
   FI_TYPE = 2,
   FI_NAME = 3,
   FI_JS_NAME = 4,
@@ -51,9 +50,10 @@ export const // The place of the kind in every record.
   // One argument of a signature: [name, type].
   ARG_NAME = 0,
   ARG_TY = 1,
-  // The flags of a function: `async`, `fast`.
-  FLAG_ASYNC = 'async',
-  FLAG_FAST = 'fast',
+  // The flags of a function: `async`.
+  FLAG_ASYNC = 'async'
+
+const // The kind of a record by the name of its line.
   KIND_MAP = {
     fn: KIND_FN,
     method: KIND_METHOD,
@@ -61,39 +61,46 @@ export const // The place of the kind in every record.
     resource: KIND_RESOURCE,
     struct: KIND_STRUCT,
     field: KIND_FIELD
+  },
+  // The places of `ch` outside a generic, a tuple and a slice: the `>` that
+  // ends a return arrow closes nothing.
+  sepAtLi = (text, ch) => {
+    const out = []
+    let depth = 0,
+      prev = ''
+    for (let idx = 0; idx < text.length; ++idx) {
+      const c = text[idx]
+      if (depth === 0 && c === ch) out.push(idx)
+      if (c === '<' || c === '(' || c === '[') ++depth
+      else if (
+        (c === '>' || c === ')' || c === ']') &&
+        depth > 0 &&
+        !(c === '>' && prev === '-')
+      )
+        --depth
+      prev = c
+    }
+    return out
   }
 
 export const // Splits `text` on the separators that are not inside a generic, a tuple or
   // a slice, and answers the pieces.
-  textSplit = (text, sep) => {
+  textSplit = (text, ch) => {
+    const at_li = sepAtLi(text, ch)
+    if (at_li.length === 0) return [text]
     const out = []
-    let at = 0,
-      depth = 0
-    for (let idx = 0; idx < text.length; ++idx) {
-      const c = text[idx]
-      if (c === '<' || c === '(' || c === '[') ++depth
-      else if ((c === '>' || c === ')' || c === ']') && depth > 0) --depth
-      else if (c === sep && depth === 0) {
-        out.push(text.slice(at, idx))
-        at = idx + 1
-      }
+    let at = 0
+    for (const idx of at_li) {
+      out.push(text.slice(at, idx))
+      at = idx + 1
     }
     out.push(text.slice(at))
     return out
-  }
-
-const // The index of the first `sep` outside a generic, a tuple or a slice.
-  splitAt = (text, sep) => {
-    let depth = 0
-    for (let idx = 0; idx < text.length; ++idx) {
-      const c = text[idx]
-      if (c === '<' || c === '(' || c === '[') ++depth
-      else if ((c === '>' || c === ')' || c === ']') && depth > 0) --depth
-      else if (c === sep && depth === 0) return idx
-    }
-    return -1
   },
-  flagParse = (text) => (text ? text.split(',').filter(Boolean) : []),
+  // The index of the first such separator, -1 where the text holds none.
+  splitAt = (text, ch) => sepAtLi(text, ch)[0] ?? -1
+
+const flagParse = (text) => (text ? text.split(',').filter(Boolean) : []),
   argLiParse = (text) =>
     text
       ? textSplit(text, ',').map((arg) => {
@@ -117,7 +124,8 @@ const // The index of the first `sep` outside a generic, a tuple or a slice.
           argLiParse(fieldOf(field_li, 3)),
           fieldOf(field_li, 4),
           fieldOf(field_li, 5),
-          flagParse(fieldOf(field_li, 6))
+          flagParse(fieldOf(field_li, 6)),
+          fieldOf(field_li, 7)
         ]
       case KIND_METHOD:
         return [
@@ -186,7 +194,7 @@ const // The index of the first `sep` outside a generic, a tuple or a slice.
     record[RE_TYPE_NAME] === '' && record[RE_DOC] === '',
   // Attaches the records of no plugin to the one plugin of the file, or to the
   // plugin whose name-only record names the same Rust name.
-  attach = (record_li) => {
+  recordAttach = (record_li) => {
     const plugin_li = metaPluginLi(record_li)
     if (plugin_li.length === 1) {
       const only = plugin_li[0]
@@ -196,7 +204,7 @@ const // The index of the first `sep` outside a generic, a tuple or a slice.
     }
     // Several plugins in one file: a record of a path alone names the Rust
     // name, and a complete record of that name is the one to attach. A
-    // function renamed in JS stays unattributed.
+    // function renamed in JS keeps the Rust name, so both records meet here.
     const by_name = new Map()
     for (const record of record_li)
       if (
@@ -204,7 +212,7 @@ const // The index of the first `sep` outside a generic, a tuple or a slice.
         record[FN_PLUGIN] !== '' &&
         fnNameOnly(record)
       ) {
-        const name = record[FN_NAME],
+        const name = record[FN_RUST_NAME],
           at = by_name.get(name)
         if (at === undefined) by_name.set(name, record[FN_PLUGIN])
         else if (at !== record[FN_PLUGIN]) by_name.set(name, '')
@@ -212,7 +220,9 @@ const // The index of the first `sep` outside a generic, a tuple or a slice.
     return record_li.map((record) => {
       if (!unattributed(record)) return record
       const plugin =
-        record[RECORD_KIND] === KIND_FN ? by_name.get(record[FN_NAME]) : ''
+        record[RECORD_KIND] === KIND_FN
+          ? by_name.get(record[FN_RUST_NAME])
+          : ''
       return plugin ? [record[0], plugin, ...record.slice(2)] : record
     })
   },
@@ -222,13 +232,13 @@ const // The index of the first `sep` outside a generic, a tuple or a slice.
     const full = new Set()
     for (const record of record_li) {
       if (record[RECORD_KIND] === KIND_FN && !fnNameOnly(record))
-        full.add('f' + record[FN_PLUGIN] + '\t' + record[FN_NAME])
+        full.add('f' + record[FN_PLUGIN] + '\t' + record[FN_RUST_NAME])
       if (record[RECORD_KIND] === KIND_RESOURCE && !resourceNameOnly(record))
         full.add('r' + record[RE_PLUGIN] + '\t' + record[RE_TYPE])
     }
     return record_li.filter((record) => {
       if (record[RECORD_KIND] === KIND_FN && fnNameOnly(record))
-        return !full.has('f' + record[FN_PLUGIN] + '\t' + record[FN_NAME])
+        return !full.has('f' + record[FN_PLUGIN] + '\t' + record[FN_RUST_NAME])
       if (record[RECORD_KIND] === KIND_RESOURCE && resourceNameOnly(record))
         return !full.has('r' + record[RE_PLUGIN] + '\t' + record[RE_TYPE])
       return true
@@ -236,16 +246,16 @@ const // The index of the first `sep` outside a generic, a tuple or a slice.
   }
 
 export const // Parses the records of one metadata file. A blank line and a comment are no
-  // record.
+  // record, and a line may end the CRLF way.
   metaParse = (text) =>
     text
-      .split('\n')
+      .split(/\r?\n/)
       .filter((line) => line !== '' && !line.startsWith('#'))
       .map(recordParse),
   // Merges the records of a build: duplicates out, the signature of a name in
   // place of the name alone, and the records of no plugin attached to theirs.
   metaMerge = (record_li) =>
-    dedup(mergeNameOnly(dedup(attach(dedup(record_li))))),
+    dedup(mergeNameOnly(dedup(recordAttach(dedup(record_li))))),
   // The plugins a file names, in the order they appear.
   metaPluginLi = (record_li) => [
     ...new Set(

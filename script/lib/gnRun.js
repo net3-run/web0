@@ -6,9 +6,10 @@ import cmdRun from '../../lib/cmd.js'
 import { depotFind } from '../../lib/depot.js'
 import reach from '../../lib/graph.js'
 import { optOf } from '../../lib/arg.js'
+import { tripleLi } from '../../lib/host.js'
 import { OUT_DIR, SRC_DIR, verRead } from '../../lib/path.js'
 import { DEFAULT_FEATURE, FEATURE_LI, FEATURE_MAP } from './featureTable.js'
-import { argsLi, buildKey, targetLi } from './gnArg.js'
+import { argsLi, buildKey } from './gnArg.js'
 
 // One build of one feature set: the `args.gn` of its build directory, and
 // `gn gen` as the first step of the build, which checks the arguments.
@@ -113,7 +114,7 @@ export const ERR_GN = 5, // `gn` failed, or does not declare an argument
   // One build of one feature set. Returns [0, { build_key, text, out_dir }]
   // or an error tuple; `out_dir` is empty for a dry run.
   gnRun = async (target_triple, name_li, opt_li = []) => {
-    const target_li = targetLi(target_triple)
+    const target_li = tripleLi(target_triple)
     if (!target_li) return [ERR_TARGET, target_triple]
     const active_set = reach(name_li, FEATURE_MAP),
       entry_li = FEATURE_LI.filter((entry) => active_set.has(entry.feature)),

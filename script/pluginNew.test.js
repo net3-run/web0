@@ -1,10 +1,12 @@
 import { existsSync } from 'node:fs'
-import { readFile, readdir } from 'node:fs/promises'
+import { readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test } from 'bun:test'
+import read from '@1-/read'
 import cmdRun from '../lib/cmd.js'
 import { ROOT } from '../lib/path.js'
 import { scriptRun, testOf } from '../lib/test.js'
+import { pluginMake } from './lib/pluginNew.js'
 
 const tmp = testOf('/tmp/web0-plugin-new-'),
   // `pluginNew` makes the directory of the name in the working directory:
@@ -29,7 +31,11 @@ test('a name makes the project of the template', async () => {
   expect(cargo).toContain('[workspace]')
   expect(cargo).toContain('crate-type = ["cdylib", "rlib"]')
   expect(cargo).toContain('name = "web0_plugin_demo"')
-  expect(cargo).toContain('version = "0.1.0"')
+  // The version of the SDK is the one of the workspace.
+  const version = /\[workspace\.package\][^[]*?version\s*=\s*"([^"]+)"/.exec(
+    await read(join(ROOT, 'Cargo.toml'))
+  )[1]
+  expect(cargo).toContain('version = "' + version + '"')
   expect(cargo).toContain(
     'web0_plugin = { path = "' + join(ROOT, 'crate/sdk/plugin') + '" }'
   )
@@ -50,7 +56,23 @@ test('a bad name and a name of the client fail without a file', async () => {
   expect((await run(base, '9x'))[0]).toBe(1)
   expect((await run(base, 'window'))[0]).toBe(1)
   expect((await run(base, 'app'))[0]).toBe(1)
+  expect((await run(base, 'tray'))[0]).toBe(1)
   expect(await readdir(base)).toEqual([])
+})
+
+test('the name is checked where the project is made', async () => {
+  const base = await tmp()
+  expect((await pluginMake('Demo', join(base, 'Demo'), false))[0]).toBe(1)
+  expect((await pluginMake('tray', join(base, 'tray'), false))[0]).toBe(1)
+})
+
+test('an existing file is an argument error, not an I/O one', async () => {
+  const base = await tmp()
+  await writeFile(join(base, 'demo'), 'x')
+  const [code, out] = await run(base, 'demo')
+  expect(code).toBe(1)
+  expect(out).toContain('not a directory')
+  expect((await pluginMake('demo', join(base, 'demo'), false))[0]).toBe(1)
 })
 
 test('a second run fails on the directory, --force overrides', async () => {

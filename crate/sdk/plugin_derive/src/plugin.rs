@@ -12,6 +12,7 @@ use syn::{
 };
 
 use crate::{
+  fast::fast_sig,
   meta, resource,
   sig::{self, FnSpec, MethodSpec},
 };
@@ -262,7 +263,9 @@ pub fn expand(attr: PluginAttr, item: ItemMod) -> syn::Result<TokenStream> {
         ));
       }
       export_name_li.push((spec.js_name.clone(), spec.ident.span()));
-      meta::fn_record(&name, &spec, export.fast)?;
+      // The flags are the ones of the record `#[export]` writes for the same
+      // function, so the builder drops one of the two.
+      meta::fn_record(&name, &spec, export.fast || fast_sig(&spec).is_ok())?;
       desc_li.push(desc);
     }
     desc_li
@@ -271,7 +274,9 @@ pub fn expand(attr: PluginAttr, item: ItemMod) -> syn::Result<TokenStream> {
       .collect::<Vec<_>>()
   } else {
     // `math::add` is the function; its descriptor, made by `#[export]`, is
-    // beside it.
+    // beside it. The record names the Rust function alone: the record of the
+    // `#[export]` names the same Rust name with the signature and the name of
+    // the page, and the builder merges the two.
     for path in &fn_li {
       let Some(last) = path.segments.last() else {
         return Err(Error::new_spanned(path, "a path names a function"));

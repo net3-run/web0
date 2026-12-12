@@ -14,8 +14,9 @@ import {
   FN_ARG_LI,
   FN_DOC,
   FN_FLAG_LI,
-  FN_NAME,
+  FN_JS_NAME,
   FN_RET,
+  FN_RUST_NAME,
   KIND_CONST,
   KIND_FIELD,
   KIND_FN,
@@ -33,6 +34,7 @@ import {
   RE_TYPE,
   ST_DOC,
   ST_TYPE,
+  splitAt,
   textSplit
 } from './pluginMeta.js'
 
@@ -55,19 +57,7 @@ export const // The scalar widths and their JS type.
   // The type split into its head and the arguments of its generic, where it
   // has one.
   tySplit = (text) => {
-    let at = -1,
-      depth = 0
-    for (let idx = 0; idx < text.length; ++idx) {
-      const c = text[idx]
-      if (c === '<') {
-        if (depth === 0) {
-          at = idx
-          break
-        }
-        ++depth
-      } else if (c === '(' || c === '[') ++depth
-      else if ((c === '>' || c === ')' || c === ']') && depth > 0) --depth
-    }
+    const at = splitAt(text, '<')
     if (at < 0) return [text, []]
     const inner = text.slice(at + 1, text.endsWith('>') ? -1 : undefined)
     return [text.slice(0, at), textSplit(inner, ',')]
@@ -127,6 +117,8 @@ export const // The scalar widths and their JS type.
       case 'Env':
         return '*'
       case 'JsFunction':
+      case 'JsFn':
+      case 'JsChannel':
         return 'Function'
       case 'Vec':
         return inner === '' ? '*' : arrayOf(tyJs(inner))
@@ -193,12 +185,20 @@ export const // The scalar widths and their JS type.
     const ty = tyJs(ret)
     return ['@returns {' + (async ? 'Promise<' + ty + '>' : ty) + '}']
   },
-  // The signature of a method inside the `@typedef` of its resource.
+  // The signature of a method inside the `@typedef` of its resource, the rest
+  // of the arguments last.
   methodTypeText = (ret, flag_li, arg_li) => {
-    const ret_ty = ret === '' ? 'void' : tyJs(ret)
+    const ret_ty = ret === '' ? 'void' : tyJs(ret),
+      last = arg_li.length - 1
     return (
       'function(' +
-      arg_li.map((arg) => tyJs(arg[ARG_TY])).join(', ') +
+      arg_li
+        .map(
+          (arg, at) =>
+            (at === last && restCheck(arg[ARG_TY]) ? '...' : '') +
+            tyJs(arg[ARG_TY])
+        )
+        .join(', ') +
       '): ' +
       (flag_li.includes(FLAG_ASYNC) ? 'Promise<' + ret_ty + '>' : ret_ty)
     )
@@ -208,7 +208,7 @@ export const // The scalar widths and their JS type.
     const arg_li = record[FN_ARG_LI],
       flag_li = record[FN_FLAG_LI],
       doc = record[FN_DOC],
-      name = record[FN_NAME],
+      name = record[FN_JS_NAME] || record[FN_RUST_NAME],
       name_only = arg_li.length === 0 && record[FN_RET] === '',
       line_li = [
         ...(doc ? [docEscape(doc)] : []),
@@ -271,9 +271,8 @@ export const // The scalar widths and their JS type.
           field[FI_JS_NAME] +
           (field[FI_DOC] ? ' - ' + docEscape(field[FI_DOC]) : '')
       )
-    ])
-
-export const // The text of `web0.<plugin>.js`: every function, constant, resource and
+    ]),
+  // The text of `web0.<plugin>.js`: every function, constant, resource and
   // struct of the records of the plugin.
   docText = (record_li, plugin, module) => {
     const fn_li = [],
@@ -285,7 +284,7 @@ export const // The text of `web0.<plugin>.js`: every function, constant, resour
     for (const record of record_li)
       switch (record[RECORD_KIND]) {
         case KIND_FN:
-          if (record[FN_NAME]) fn_li.push(record)
+          if (record[FN_RUST_NAME]) fn_li.push(record)
           break
         case KIND_CONST:
           const_li.push(record)

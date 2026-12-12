@@ -63,9 +63,10 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
   let name = &spec.ident;
   let js_name = &spec.js_name;
   // The signature of a function named by `fn_li` is only known here: the
-  // record carries no plugin, and the builder attaches it to the one of the
-  // list. A function inside `#[plugin]` writes its record twice, and the
-  // builder drops the duplicate.
+  // record carries the Rust name and no plugin, and the builder attaches it to
+  // the plugin whose name-only record names the same function. A function
+  // inside `#[plugin]` writes its record twice, and the builder drops the
+  // duplicate.
   meta::fn_record("", &spec, attr.fast || fast_plan.is_some())?;
   let js_name_lit = LitStr::new(js_name, Span::call_site());
   let desc = sig::desc_ident(name);

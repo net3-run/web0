@@ -42,22 +42,26 @@ fn append(path: &Path, line: &str) -> io::Result<()> {
   writeln!(file, "{line}")
 }
 
-/// The record of a function with its signature: `fn`, the plugin, the name,
-/// `name:type` pairs, the return type, the docs and the flags.
+/// The record of a function with its signature: `fn`, the plugin, the Rust
+/// name, `name:type` pairs, the return type, the docs, the flags and the name
+/// the page imports.
 pub fn fn_record(plugin: &str, spec: &FnSpec, fast: bool) -> syn::Result<()> {
   emit(&fn_line(plugin, spec, fast))
 }
 
-/// The line of a function, without writing it.
+/// The line of a function, without writing it. The Rust name leads the record,
+/// so a name-only record of a path merges with this one; the name of the page
+/// follows the flags, where it may differ from the Rust one.
 fn fn_line(plugin: &str, spec: &FnSpec, fast: bool) -> String {
   format!(
-    "fn\t{}\t{}\t{}\t{}\t{}\t{}",
+    "fn\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
     escape(plugin),
-    escape(&spec.js_name),
+    escape(&sig::js_ident(&spec.ident)),
     escape(&args_text(spec)),
     escape(&sig::type_text(&spec.ret)),
     escape(&spec.docs),
-    flags_text(spec, fast)
+    flags_text(spec, fast),
+    escape(&spec.js_name)
   )
 }
 
@@ -84,14 +88,14 @@ fn flags_text(spec: &FnSpec, fast: bool) -> String {
 }
 
 /// The record of a function named by a path, whose signature the macro of the
-/// list does not see: the name alone, for a complete record to fill.
+/// list does not see: the Rust name alone, for a complete record to fill.
 pub fn fn_name_record(plugin: &str, name: &str) -> syn::Result<()> {
   emit(&fn_name_line(plugin, name))
 }
 
 /// The name-only line of a function.
 fn fn_name_line(plugin: &str, name: &str) -> String {
-  format!("fn\t{}\t{}\t\t\t\t", escape(plugin), escape(name))
+  format!("fn\t{}\t{}\t\t\t\t\t", escape(plugin), escape(name))
 }
 
 /// The record of a method of a resource: `method`, the plugin, the type, the
@@ -239,7 +243,29 @@ mod test {
     };
     assert_eq!(
       fn_of(item, false),
-      "fn\tmath\tadd\ta:u32,b:u32\tu32\tAdds two numbers.\t"
+      "fn\tmath\tadd\ta:u32,b:u32\tu32\tAdds two numbers.\t\tadd"
+    );
+  }
+
+  #[test]
+  fn a_function_record_carries_the_name_of_the_page() {
+    let item: syn::ItemFn = syn::parse_quote! {
+      /// Counts.
+      fn count(n: u32) -> u32 {
+        n
+      }
+    };
+    let spec = FnSpec::parse(
+      &item,
+      &ExportAttr {
+        js_name: Some("total".to_owned()),
+        ..ExportAttr::default()
+      },
+    )
+    .expect("the signature");
+    assert_eq!(
+      fn_line("math", &spec, false),
+      "fn\tmath\tcount\tn:u32\tu32\tCounts.\t\ttotal"
     );
   }
 
@@ -253,19 +279,22 @@ mod test {
     };
     assert_eq!(
       fn_of(item, false),
-      "fn\tmath\tlater\tms:u32\tu32\tWaits.\tasync"
+      "fn\tmath\tlater\tms:u32\tu32\tWaits.\tasync\tlater"
     );
     let item: syn::ItemFn = syn::parse_quote! {
       fn add(a: u32, b: u32) -> u32 {
         a + b
       }
     };
-    assert_eq!(fn_of(item, true), "fn\tmath\tadd\ta:u32,b:u32\tu32\t\tfast");
+    assert_eq!(
+      fn_of(item, true),
+      "fn\tmath\tadd\ta:u32,b:u32\tu32\t\tfast\tadd"
+    );
   }
 
   #[test]
   fn a_name_only_function_record_has_empty_fields() {
-    assert_eq!(fn_name_line("math", "add"), "fn\tmath\tadd\t\t\t\t");
+    assert_eq!(fn_name_line("math", "add"), "fn\tmath\tadd\t\t\t\t\t");
   }
 
   #[test]

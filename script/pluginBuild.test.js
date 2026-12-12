@@ -1,7 +1,9 @@
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { expect, test } from 'bun:test'
-import { testOf, scriptRun } from '../lib/test.js'
+import { scriptRun, testOf } from '../lib/test.js'
+import { docText, tyJs, tySplit } from './lib/pluginDoc.js'
 import {
   CO_NAME,
   CO_PATH,
@@ -10,8 +12,9 @@ import {
   FN_ARG_LI,
   FN_DOC,
   FN_FLAG_LI,
-  FN_NAME,
+  FN_JS_NAME,
   FN_RET,
+  FN_RUST_NAME,
   KIND_FIELD,
   KIND_FN,
   KIND_METHOD,
@@ -30,25 +33,34 @@ import {
   metaParse,
   metaPlugin,
   metaPluginLi,
+  splitAt,
   textSplit
 } from './lib/pluginMeta.js'
-import { docText, tyJs, tySplit } from './lib/pluginDoc.js'
 import {
-  buildLoop,
-  pluginDirOf,
-  artName,
-  cargoArgv,
-  planOf,
-  targetOs,
-  watchIgnore,
+  OPT_CLIENT,
   OPT_MANIFEST,
   OPT_OUT,
   OPT_TARGET,
+  OPT_WATCH,
   PLAN_MANIFEST,
   PLAN_OUT,
   PLAN_RELEASE,
-  PLAN_TARGET
-} from './pluginBuild.js'
+  PLAN_SRC,
+  PLAN_TARGET,
+  PLAN_TOUCHED,
+  artName,
+  artOs,
+  cargoArgv,
+  planOf,
+  pluginDirOf
+} from './lib/pluginBuild.js'
+import {
+  LOOP_STOP,
+  LOOP_TRIGGER,
+  buildLoop,
+  watchIgnore,
+  watchRun
+} from './lib/pluginWatch.js'
 
 const tmp = testOf('/tmp/web0-plugin-build-'),
   // A project the stub of cargo builds: a manifest and one source file.
@@ -61,64 +73,138 @@ const tmp = testOf('/tmp/web0-plugin-build-'),
       '[package]\nname = "web0_plugin_demo"\nversion = "0.1.0"\n'
     )
     await writeFile(join(dir, 'src', 'lib.rs'), '// the plugin\n')
-    return { base, dir }
+    return [base, dir]
   },
-  // A `cargo` on PATH: it writes the metadata of `mode` and the artifact of
-  // the manifest, and records its arguments.
-  stubMake = async (base, mode) => {
+  // A `cargo` on PATH: it writes the metadata of `mode` and the artifact, and
+  // records its arguments. A build of `fresh` answers nothing while the
+  // sources are no newer than the artifact, as cargo does.
+  stubMake = async (base, mode, lib = 'web0_plugin_demo', os = 'mac') => {
     const bin = join(base, 'bin'),
       cargo = join(bin, 'cargo')
-    await mkdir(bin)
+    await mkdir(bin, { recursive: true })
     await writeFile(
       cargo,
       [
         '#!/bin/sh',
         'B="' + base + '"',
         'MODE="' + mode + '"',
+        'LIB="' + lib + '"',
+        'OS="' + os + '"',
         'CMD="$1"',
         'echo "$*" >> "$B/argv"',
         '[ -f "$WEB0_META_OUT" ] && echo yes >> "$B/existed"',
         'echo "$WEB0_META_OUT" > "$B/meta_path"',
         'M=""',
         'T=""',
+        'PROF="debug"',
         'while [ $# -gt 0 ]; do',
         '  case "$1" in',
         '    --manifest-path) M="$2"; shift 2 ;;',
         '    --target) T="$2"; shift 2 ;;',
+        '    --release) PROF="release"; shift ;;',
         '    *) shift ;;',
         '  esac',
         'done',
+        'SRC=$(dirname "$M")/src/lib.rs',
+        'NORM=$(printf %s "$LIB" | tr "-" "_")',
+        'case "$OS" in',
+        '  win) FILE="$NORM.dll" ;;',
+        '  mac) FILE="lib$NORM.dylib" ;;',
+        '  *) FILE="lib$NORM.so" ;;',
+        'esac',
         'if [ "$CMD" = "metadata" ]; then',
-        '  D="$B/target/debug"',
-        '  [ -n "$T" ] && D="$B/target/$T/debug"',
-        '  printf \'{"target_directory":"%s/target","packages":[{"targets":[{"kind":["cdylib"],"name":"web0_plugin_demo"}]}]}\\n\' "$B"',
-        '  mkdir -p "$D"; echo fake > "$D/libweb0_plugin_demo.dylib"',
+        '  P=$(cat "$B/profile" 2>/dev/null || echo debug)',
+        '  D="$B/target/$P"',
+        '  printf \'{"target_directory":"%s/target","packages":[{"manifest_path":"%s","targets":[{"kind":["cdylib"],"name":"%s"}]}]}\\n\' "$B" "$M" "$LIB"',
+        '  [ "$MODE" = "nofile" ] && exit 0',
+        '  mkdir -p "$D"; echo fake > "$D/$FILE"',
         '  exit 0',
         'fi',
+        'echo "$PROF" > "$B/profile"',
+        '[ "$MODE" = "slow" ] && sleep 0.3',
         '[ "$MODE" = "fail" ] && exit 3',
         '[ "$MODE" = "nometa" ] && exit 0',
-        'printf \'fn\\tdemo\\tadd\\ta:u32,b:u32\\tu32\\tAdds two numbers.\\t\\nfn\\tdemo\\tlater\\tms:u32\\tu32\\tWaits.\\tasync\\nresource\\tdemo\\tCounter\\t\\t\\nresource\\t\\tCounter\\tCounter\\tA counter.\\nmethod\\tdemo\\tCounter\\tcount\\t&self\\t\\tu32\\tReads the count.\\t\\nconst\\tdemo\\tMODE\\tdemo::MODE\\t\\nstruct\\t\\tPoint\\tA point.\\nfield\\t\\tPoint\\tx\\tx\\tf64\\tThe x.\\n\' > "$WEB0_META_OUT"',
+        'if [ "$MODE" = "fresh" ] && [ -f "$B/compiled" ] && [ -z "$(find "$SRC" -newer "$B/compiled" -print 2>/dev/null)" ]; then exit 0; fi',
+        'if [ "$MODE" = "noplugin" ]; then',
+        '  printf \'struct\\t\\tPoint\\tA point.\\nfield\\t\\tPoint\\tx\\tx\\tf64\\tThe x.\\n\' > "$WEB0_META_OUT"',
+        '  exit 0',
+        'fi',
+        'if [ "$MODE" = "twoplugin" ]; then',
+        '  printf \'fn\\tone\\tadd\\ta:u32\\tu32\\tAdds.\\t\\tadd\\nfn\\ttwo\\tsub\\ta:u32\\tu32\\tSubtracts.\\t\\tsub\\n\' > "$WEB0_META_OUT"',
+        '  exit 0',
+        'fi',
+        'printf \'fn\\tdemo\\tadd\\ta:u32,b:u32\\tu32\\tAdds two numbers.\\t\\tadd\\nfn\\tdemo\\tlater\\tms:u32\\tu32\\tWaits.\\tasync\\tlater\\nresource\\tdemo\\tCounter\\t\\t\\nresource\\t\\tCounter\\tCounter\\tA counter.\\nmethod\\tdemo\\tCounter\\tcount\\t&self\\t\\tu32\\tReads the count.\\t\\nconst\\tdemo\\tMODE\\tdemo::MODE\\t\\nstruct\\t\\tPoint\\tA point.\\nfield\\t\\tPoint\\tx\\tx\\tf64\\tThe x.\\n\' > "$WEB0_META_OUT"',
         '[ "$MODE" = "noart" ] && exit 0',
+        '[ "$MODE" = "nofile" ] && exit 0',
         'mkdir -p "$B/target"',
         'echo fake > "$B/target/libweb0_demo.dylib"',
         'printf \'{"reason":"compiler-artifact","manifest_path":"%s","target":{"kind":["cdylib"]},"filenames":["%s"]}\\n\' "$M" "$B/target/libweb0_demo.dylib"',
+        '[ "$MODE" = "fresh" ] && touch "$B/compiled"',
         'exit 0',
         ''
       ].join('\n')
     )
     await chmod(cargo, 0o755)
     process.env.PATH = bin + ':/usr/bin:/bin'
-    return cargo
   },
   run = (...arg_li) => scriptRun('script/pluginBuild.js', ...arg_li),
   ARG_TARGET = ['--target', 'aarch64-apple-darwin'],
-  textOf = (path) => readFile(path, 'utf8')
+  textOf = (path) => readFile(path, 'utf8'),
+  // The cargo calls a stub recorded, 0 before the first one.
+  argvN = async (base) => {
+    const text = await textOf(join(base, 'argv')).catch(() => '')
+    return text === '' ? 0 : text.trim().split('\n').length
+  },
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  waitFor = async (check) => {
+    for (let n = 0; n < 200; ++n) {
+      if (await check()) return
+      await sleep(10)
+    }
+    throw new Error('the wait did not settle')
+  },
+  // A watcher of no file system: the test calls the callbacks itself.
+  watchFake = () => {
+    const on_change_li = [],
+      closed_li = []
+    return [
+      (path, _is_recursive, on_change) => {
+        on_change_li.push(on_change)
+        return { close: () => closed_li.push(path) }
+      },
+      on_change_li,
+      closed_li
+    ]
+  },
+  // A client of no process: [the pair of the watch, the starts, the stops].
+  clientFake = () => {
+    const start_li = [],
+      stop_li = [],
+      start = (cmd) => {
+        const proc = { cmd }
+        start_li.push(proc)
+        return proc
+      },
+      stop = async (proc) => stop_li.push(proc)
+    return [[start, stop], start_li, stop_li]
+  },
+  watchPlan = async (dir) => {
+    const [code, plan] = planOf([
+      [OPT_MANIFEST, dir],
+      [OPT_TARGET, 'aarch64-apple-darwin'],
+      [OPT_WATCH, true],
+      [OPT_CLIENT, 'client']
+    ])
+    expect(code).toBe(0)
+    return plan
+  }
 
 const META = [
-  'fn\tdemo\tadd\ta:u32,b:u32\tu32\tAdds two numbers.\t',
-  'fn\tdemo\tswap\tp:(u32,String)\t(u32,String)\t\t',
-  'fn\tdemo\tlater\tms:u32\tu32\tWaits.\tasync',
+  'fn\tdemo\tadd\ta:u32,b:u32\tu32\tAdds two numbers.\t\tadd',
+  'fn\tdemo\tswap\tp:(u32,String)\t(u32,String)\t\t\tswap',
+  'fn\tdemo\tlater\tms:u32\tu32\tWaits.\tasync\tlater',
   'method\tdemo\tCounter\tcount\t&self\t\tu32\tReads the count.\t',
+  'method\tdemo\tCounter\tsend\t&self\tmsg:&str,rest:Rest<Value>\t()\tSends.\t',
   'resource\tdemo\tCounter\t\t',
   'resource\t\tCounter\tCounter\tA counter.',
   'const\tdemo\tMODE\tdemo::MODE\t',
@@ -127,10 +213,11 @@ const META = [
 ].join('\n')
 
 test('a record parses into the fields of its kind', () => {
-  const [fn, swap, later, method, resource, full, constant, struct, field] =
+  const [fn, swap, later, method, send, resource, full, constant, struct, field] =
     metaParse(META)
   expect(fn[RECORD_KIND]).toBe(KIND_FN)
-  expect(fn[FN_NAME]).toBe('add')
+  expect(fn[FN_RUST_NAME]).toBe('add')
+  expect(fn[FN_JS_NAME]).toBe('add')
   expect(fn[FN_ARG_LI]).toEqual([
     ['a', 'u32'],
     ['b', 'u32']
@@ -140,13 +227,17 @@ test('a record parses into the fields of its kind', () => {
   expect(fn[FN_FLAG_LI]).toEqual([])
   expect(swap[FN_ARG_LI]).toEqual([['p', '(u32,String)']])
   expect(swap[FN_RET]).toBe('(u32,String)')
-  expect(later[FN_NAME]).toBe('later')
+  expect(later[FN_RUST_NAME]).toBe('later')
   expect(later[FN_FLAG_LI]).toEqual(['async'])
   expect(method[RECORD_KIND]).toBe(KIND_METHOD)
   expect(method[MT_TYPE]).toBe('Counter')
   expect(method[MT_NAME]).toBe('count')
   expect(method[MT_RECEIVER]).toBe('&self')
   expect(method[MT_ARG_LI]).toEqual([])
+  expect(send[MT_ARG_LI]).toEqual([
+    ['msg', '&str'],
+    ['rest', 'Rest<Value>']
+  ])
   expect(resource[RECORD_KIND]).toBe(KIND_RESOURCE)
   expect(resource[RE_TYPE]).toBe('Counter')
   expect(resource[RE_TYPE_NAME]).toBe('')
@@ -171,11 +262,20 @@ test('an unknown kind and a short line pass through', () => {
   expect(record_li[1][FN_ARG_LI]).toEqual([])
   expect(record_li[1][FN_RET]).toBe('')
   expect(record_li[1][FN_FLAG_LI]).toEqual([])
+  expect(record_li[1][FN_JS_NAME]).toBe('')
+})
+
+test('a line that ends the CRLF way keeps its flags', () => {
+  const [record] = metaParse(
+    'fn\tdemo\twait\tms:u32\tu32\tWaits.\tasync\twait\r\n'
+  )
+  expect(record[FN_FLAG_LI]).toEqual(['async'])
+  expect(record[FN_JS_NAME]).toBe('wait')
 })
 
 test('arguments split on the commas of the signature alone', () => {
   const [record] = metaParse(
-    'fn\tdemo\tf\ta:Vec<(u32,u32)>,b:Option<&str>,c:std::vec::Vec<u8>,d:&mut Counter\t()\t\t'
+    'fn\tdemo\tf\ta:Vec<(u32,u32)>,b:Option<&str>,c:std::vec::Vec<u8>,d:&mut Counter\t()\t\t\tf'
   )
   expect(record[FN_ARG_LI]).toEqual([
     ['a', 'Vec<(u32,u32)>'],
@@ -186,13 +286,28 @@ test('arguments split on the commas of the signature alone', () => {
   expect(textSplit('a<b,c>,d', ',')).toEqual(['a<b,c>', 'd'])
 })
 
+test('the arrow of a return type closes no generic', () => {
+  expect(textSplit('Result<fn() -> u8, E>', ',')).toEqual([
+    'Result<fn() -> u8, E>'
+  ])
+  expect(textSplit('fn() -> u8, E', ',')).toEqual(['fn() -> u8', ' E'])
+  expect(splitAt('Result<fn() -> u8, E>', ',')).toBe(-1)
+  expect(splitAt('fn() -> u8, E', ',')).toBe(10)
+  expect(tySplit('Result<fn() -> u8, E>')).toEqual([
+    'Result',
+    ['fn() -> u8', ' E']
+  ])
+  const [record] = metaParse('fn\tdemo\tf\ta:Result<fn() -> u8, E>\t()\t\t\tf')
+  expect(record[FN_ARG_LI]).toEqual([['a', 'Result<fn() -> u8, E>']])
+})
+
 test('a name alone merges with its signature once', () => {
   const record_li = metaMerge(
     metaParse(
       [
-        'fn\tdemo\tadd\t\t\t\t',
-        'fn\t\tadd\ta:u32,b:u32\tu32\tAdds.\t',
-        'fn\tdemo\tadd\ta:u32,b:u32\tu32\tAdds.\t',
+        'fn\tdemo\tadd\t\t\t\t\t',
+        'fn\t\tadd\ta:u32,b:u32\tu32\tAdds.\t\tadd',
+        'fn\tdemo\tadd\ta:u32,b:u32\tu32\tAdds.\t\tadd',
         'dup\tdemo\tx\ty',
         'dup\tdemo\tx\ty'
       ].join('\n')
@@ -209,12 +324,31 @@ test('a name alone merges with its signature once', () => {
   ).toBe(1)
 })
 
+test('a name alone merges with the signature of a function renamed in JS', () => {
+  const record_li = metaMerge(
+    metaParse(
+      [
+        'fn\tdemo\tgreet\t\t\t\t\t',
+        'fn\t\tgreet\tname:&str\tString\tGreets.\t\thello'
+      ].join('\n')
+    )
+  )
+  expect(record_li.length).toBe(1)
+  expect(record_li[0][FN_RUST_NAME]).toBe('greet')
+  expect(record_li[0][FN_JS_NAME]).toBe('hello')
+  expect(record_li[0][FN_DOC]).toBe('Greets.')
+  const text = docText(metaPlugin(record_li, 'demo'), 'demo', 'demo')
+  expect(text).toContain('export function hello(name) {}')
+  expect(text).not.toContain('export function greet')
+})
+
 test('the records of no plugin join the one plugin of the file', () => {
   const record_li = metaMerge(metaParse(META)),
     plugin_li = metaPluginLi(record_li)
   expect(plugin_li).toEqual(['demo'])
   const fn = metaPlugin(record_li, 'demo').find(
-    (record) => record[RECORD_KIND] === KIND_FN && record[FN_NAME] === 'add'
+    (record) =>
+      record[RECORD_KIND] === KIND_FN && record[FN_RUST_NAME] === 'add'
   )
   expect(fn[FN_ARG_LI].length).toBe(2)
   const resource = metaPlugin(record_li, 'demo').find(
@@ -228,20 +362,22 @@ test('with several plugins a name alone finds its plugin by name', () => {
   const record_li = metaMerge(
     metaParse(
       [
-        'fn\tone\tadd\t\t\t\t',
-        'fn\ttwo\tsub\t\t\t\t',
-        'fn\t\tadd\ta:u32\tu32\tAdds.\t',
-        'fn\t\tother\t\t\t\t'
+        'fn\tone\tadd\t\t\t\t\t',
+        'fn\ttwo\tsub\t\t\t\t\t',
+        'fn\t\tadd\ta:u32\tu32\tAdds.\t\tadd',
+        'fn\t\tother\t\t\t\t\tother'
       ].join('\n')
     )
   )
   const fn = record_li.find(
-    (record) => record[RECORD_KIND] === KIND_FN && record[FN_NAME] === 'add'
+    (record) =>
+      record[RECORD_KIND] === KIND_FN && record[FN_RUST_NAME] === 'add'
   )
   expect(fn[1]).toBe('one')
   expect(fn[FN_ARG_LI]).toEqual([['a', 'u32']])
   const other = record_li.find(
-    (record) => record[RECORD_KIND] === KIND_FN && record[FN_NAME] === 'other'
+    (record) =>
+      record[RECORD_KIND] === KIND_FN && record[FN_RUST_NAME] === 'other'
   )
   expect(other[1]).toBe('')
 })
@@ -255,6 +391,7 @@ test('a Rust type maps to the type of the page', () => {
     ['f64', 'number'],
     ['String', 'string'],
     ['&str', 'string'],
+    ["&'a str", 'string'],
     ['std::string::String', 'string'],
     ['Vec<u32>', 'number[]'],
     ['Vec<(u32,u32)>', '[number, number][]'],
@@ -269,9 +406,12 @@ test('a Rust type maps to the type of the page', () => {
     ['Own<Counter>', 'Counter'],
     ['Take<Counter>', 'Counter'],
     ['Ref<Counter>', 'Counter'],
+    ["Ref<'a, Counter>", 'Counter'],
     ['RefMut<Counter>', 'Counter'],
     ['Js<Value>', '*'],
     ["JsFunction<'_>", 'Function'],
+    ['JsFn', 'Function'],
+    ['JsChannel', 'Function'],
     ['Value', '*'],
     ['Rest<Value>', '*'],
     ['&Counter', 'Counter'],
@@ -294,6 +434,9 @@ test('the JSDoc stub of a plugin names its functions and types', () => {
     '@property {function(): number} count - Reads the count.'
   )
   expect(text).toContain(
+    '@property {function(string, ...*): void} send - Sends.'
+  )
+  expect(text).toContain(
     '@param {number} a\n * @param {number} b\n * @returns {number}'
   )
   expect(text).toContain('export async function later(ms) {}')
@@ -308,9 +451,9 @@ test('a doc that closes a comment is escaped, a rest takes the tail', () => {
   const record_li = metaMerge(
     metaParse(
       [
-        'fn\tdemo\tlog\tmsg:&str,rest:Rest<Value>\t()\tEnds */ here.\t',
-        'fn\tdemo\tnone\t\t\t\t',
-        'fn\tdemo\tquiet\t\tnope\t\t'
+        'fn\tdemo\tlog\tmsg:&str,rest:Rest<Value>\t()\tEnds */ here.\t\tlog',
+        'fn\tdemo\tnone\t\t\t\t\t',
+        'fn\tdemo\tquiet\t\tnope\t\t\tquiet'
       ].join('\n')
     )
   )
@@ -328,14 +471,20 @@ test('the artifact is named as PluginHost::PathOf looks for it', () => {
   expect(artName('demo', 'linux')).toBe('libweb0_demo.so')
   expect(artName('demo', 'android')).toBe('libweb0_demo.so')
   expect(artName('demo', 'win')).toBe('web0_demo.dll')
-  expect(targetOs('aarch64-apple-darwin')).toBe('mac')
-  expect(targetOs('aarch64-apple-ios-sim')).toBe('mac')
-  expect(targetOs('x86_64-unknown-linux-gnu')).toBe('linux')
-  expect(targetOs('aarch64-linux-android')).toBe('android')
-  expect(targetOs('x86_64-pc-windows-msvc')).toBe('win')
+  expect(artOs('aarch64-apple-darwin')).toBe('mac')
+  expect(artOs('aarch64-apple-ios-sim')).toBe('mac')
+  expect(artOs('x86_64-unknown-linux-gnu')).toBe('linux')
+  expect(artOs('aarch64-linux-android')).toBe('android')
+  expect(artOs('x86_64-pc-windows-msvc')).toBe('win')
+  expect(artOs('wasm32-unknown-unknown')).toBe('')
   expect(pluginDirOf('/out', 'demo')).toBe('/out/plugin/demo')
   // An output that is already the directory of the plugin stays it.
   expect(pluginDirOf('/out/plugin/demo', 'demo')).toBe('/out/plugin/demo')
+  // A directory named `plugin` above a module of the same name is no plugin
+  // directory: the segments alone decide.
+  expect(pluginDirOf('/out/my-plugin/demo', 'demo')).toBe(
+    '/out/my-plugin/demo/plugin/demo'
+  )
 })
 
 test('the command line of cargo carries the target and the profile', () => {
@@ -365,7 +514,7 @@ test('the command line of cargo carries the target and the profile', () => {
 })
 
 test('a build copies the library and writes the JSDoc', async () => {
-  const { base, dir } = await projMake()
+  const [base, dir] = await projMake()
   await stubMake(base, 'ok')
   const [code, out] = await run('--manifest-path', dir, ...ARG_TARGET)
   expect(code).toBe(0)
@@ -379,16 +528,17 @@ test('a build copies the library and writes the JSDoc', async () => {
   expect(await textOf(join(base, 'argv'))).toContain('--message-format=json')
 })
 
-test('the metadata file is absolute', async () => {
-  const { base, dir } = await projMake()
+test('the metadata file is absolute and its directory is removed after use', async () => {
+  const [base, dir] = await projMake()
   await stubMake(base, 'ok')
   await run('--manifest-path', dir, ...ARG_TARGET)
   const meta_path = (await textOf(join(base, 'meta_path'))).trim()
   expect(isAbsolute(meta_path)).toBe(true)
+  expect(existsSync(dirname(meta_path))).toBe(false)
 })
 
 test('a dry run prints the command line and runs no cargo', async () => {
-  const { base, dir } = await projMake()
+  const [base, dir] = await projMake()
   await stubMake(base, 'ok')
   const [code, out] = await run(
     '--manifest-path',
@@ -410,29 +560,54 @@ test('a dry run prints the command line and runs no cargo', async () => {
 })
 
 test('a failing cargo is its exit code and its text', async () => {
-  const { base, dir } = await projMake()
+  const [base, dir] = await projMake()
   await stubMake(base, 'fail')
   const [code, out] = await run('--manifest-path', dir, ...ARG_TARGET)
   expect(code).toBe(3)
   expect(out).toContain('cargo exited with 3')
 })
 
+test('cargo on no PATH is a build failure, not a crash', async () => {
+  const [base, dir] = await projMake()
+  await mkdir(join(base, 'empty'))
+  process.env.PATH = join(base, 'empty')
+  const [code, out] = await run('--manifest-path', dir, ...ARG_TARGET)
+  expect(code).toBe(3)
+  expect(out).toContain('cargo')
+})
+
 test('no record of a macro is a metadata failure, after a touch', async () => {
-  const { base, dir } = await projMake()
+  const [base, dir] = await projMake()
   await stubMake(base, 'nometa')
   const before = (await stat(join(dir, 'src', 'lib.rs'))).mtimeMs
   const [code, out] = await run('--manifest-path', dir, ...ARG_TARGET)
   expect(code).toBe(4)
   expect(out).toContain('the macros wrote no record')
   // Cargo ran again with the sources touched.
-  expect((await textOf(join(base, 'argv'))).trim().split('\n').length).toBe(2)
-  expect(
-    (await stat(join(dir, 'src', 'lib.rs'))).mtimeMs
-  ).toBeGreaterThanOrEqual(before)
+  expect(await argvN(base)).toBe(2)
+  expect((await stat(join(dir, 'src', 'lib.rs'))).mtimeMs).toBeGreaterThanOrEqual(
+    before
+  )
+})
+
+test('metadata that names no plugin is a metadata failure', async () => {
+  const [base, dir] = await projMake()
+  await stubMake(base, 'noplugin')
+  const [code, out] = await run('--manifest-path', dir, ...ARG_TARGET)
+  expect(code).toBe(4)
+  expect(out).toContain('the metadata names no plugin')
+})
+
+test('metadata that names two plugins is a metadata failure', async () => {
+  const [base, dir] = await projMake()
+  await stubMake(base, 'twoplugin')
+  const [code, out] = await run('--manifest-path', dir, ...ARG_TARGET)
+  expect(code).toBe(4)
+  expect(out).toContain('the metadata names one, two: one crate holds one plugin')
 })
 
 test('a build without a compiler-artifact line falls back to cargo metadata', async () => {
-  const { base, dir } = await projMake()
+  const [base, dir] = await projMake()
   await stubMake(base, 'noart')
   const [code, out] = await run('--manifest-path', dir, ...ARG_TARGET)
   expect(code).toBe(0)
@@ -442,26 +617,66 @@ test('a build without a compiler-artifact line falls back to cargo metadata', as
   expect(
     await textOf(join(dir, 'out', 'plugin', 'demo', 'libweb0_demo.dylib'))
   ).toBe('fake\n')
+  expect(await textOf(join(base, 'argv'))).toContain(
+    'metadata --no-deps --format-version 1 --manifest-path ' +
+      join(dir, 'Cargo.toml')
+  )
 })
 
-test('a build without the library is an artifact failure', async () => {
-  const { base, dir } = await projMake()
-  await stubMake(base, 'noart')
-  // No artifact in the target directory either: the stub of the metadata
-  // names a file that is not there.
+test('the fallback finds a release build of a hyphenated package', async () => {
+  const [base, dir] = await projMake()
+  await stubMake(base, 'noart', 'web0-plugin-demo', 'mac')
   const [code, out] = await run(
     '--manifest-path',
     dir,
-    '--target',
-    'aarch64-apple-darwin',
+    ...ARG_TARGET,
     '--release'
   )
+  expect(code).toBe(0)
+  expect(out).toContain(
+    'artifact: ' + join(dir, 'out', 'plugin', 'demo', 'libweb0_demo.dylib')
+  )
+})
+
+test('the fallback names the library of Windows without lib', async () => {
+  const [base, dir] = await projMake()
+  await stubMake(base, 'noart', 'web0-plugin-demo', 'win')
+  const [code] = await run(
+    '--manifest-path',
+    dir,
+    '--target',
+    'x86_64-pc-windows-msvc'
+  )
+  expect(code).toBe(0)
+  expect(
+    await textOf(join(dir, 'out', 'plugin', 'demo', 'web0_demo.dll'))
+  ).toBe('fake\n')
+})
+
+test('a build without the library is an artifact failure', async () => {
+  const [base, dir] = await projMake()
+  await stubMake(base, 'nofile')
+  const [code, out] = await run('--manifest-path', dir, ...ARG_TARGET)
   expect(code).toBe(5)
   expect(out).toContain('no cdylib')
 })
 
+test('a build that cannot write its JSDoc is an I/O failure', async () => {
+  const [base, dir] = await projMake()
+  await stubMake(base, 'ok')
+  await writeFile(join(dir, 'block'), 'x')
+  const [code] = await run(
+    '--manifest-path',
+    dir,
+    '--js-doc',
+    join(dir, 'block', 'web0.demo.js'),
+    ...ARG_TARGET
+  )
+  expect(code).toBe(6)
+})
+
 test('--module renames the library and the module of the page', async () => {
-  const { base, dir } = await projMake()
+  const [base, dir] = await projMake()
   await stubMake(base, 'ok')
   const [code] = await run(
     '--manifest-path',
@@ -479,7 +694,7 @@ test('--module renames the library and the module of the page', async () => {
 })
 
 test('--no-copy writes the JSDoc alone', async () => {
-  const { base, dir } = await projMake()
+  const [base, dir] = await projMake()
   await stubMake(base, 'ok')
   const [code] = await run('--manifest-path', dir, ...ARG_TARGET, '--no-copy')
   expect(code).toBe(0)
@@ -493,10 +708,12 @@ test('--no-copy writes the JSDoc alone', async () => {
 })
 
 test('the options before a build are checked', async () => {
-  const { base, dir } = await projMake()
+  const [base, dir] = await projMake()
   await stubMake(base, 'ok')
   expect((await run('--manifest-path', dir, '--target', 'nope'))[0]).toBe(2)
+  expect((await run('--manifest-path', dir, '--target', ''))[0]).toBe(2)
   expect((await run('--manifest-path', dir, '--module', 'Window'))[0]).toBe(1)
+  expect((await run('--manifest-path', dir, '--client', 'x'))[0]).toBe(1)
   expect((await run('--manifest-path', dir, '--bogus'))[0]).toBe(1)
   expect((await run('--manifest-path', join(base, 'nope')))[0]).toBe(1)
 })
@@ -521,15 +738,17 @@ test('a debounce runs once, and once more for a build in flight', async () => {
     ],
     run_li = []
   let release = null
-  const [trigger] = buildLoop(
-    () =>
-      new Promise((resolve) => {
-        run_li.push(resolve)
-        release = resolve
-      }),
-    150,
-    timer
-  )
+  const loop = buildLoop(
+      () =>
+        new Promise((resolve) => {
+          run_li.push(resolve)
+          release = resolve
+        }),
+      150,
+      timer
+    ),
+    trigger = loop[LOOP_TRIGGER],
+    stop = loop[LOOP_STOP]
   trigger()
   trigger()
   // The second trigger resets the one timer: nothing runs before it fires.
@@ -545,10 +764,84 @@ test('a debounce runs once, and once more for a build in flight', async () => {
   await new Promise((resolve) => setTimeout(resolve, 0))
   expect(run_li.length).toBe(2)
   release()
+  stop()
+})
+
+test('a watch rebuilds on a change and restarts the client', async () => {
+  const [base, dir] = await projMake()
+  await stubMake(base, 'ok')
+  const plan = await watchPlan(dir),
+    [watch_of, on_change_li, closed_li] = watchFake(),
+    [[start, stop], start_li, stop_li] = clientFake(),
+    run_p = watchRun(plan, watch_of, [start, stop])
+  await waitFor(() => start_li.length === 1)
+  on_change_li[0]('lib.rs')
+  await waitFor(() => start_li.length === 2)
+  expect(stop_li).toEqual([null, start_li[0]])
+  process.emit('SIGINT')
+  await run_p
+  // The signal stops the client of the last build.
+  expect(stop_li.at(-1)).toBe(start_li[1])
+  expect(closed_li).toEqual([plan[PLAN_SRC], plan[PLAN_MANIFEST]])
+})
+
+test('a build the signal interrupts starts no client', async () => {
+  const [base, dir] = await projMake()
+  await stubMake(base, 'slow')
+  const plan = await watchPlan(dir),
+    [watch_of, , closed_li] = watchFake(),
+    [[start, stop], start_li, stop_li] = clientFake(),
+    run_p = watchRun(plan, watch_of, [start, stop])
+  await sleep(60)
+  process.emit('SIGINT')
+  await run_p
+  expect(start_li).toEqual([])
+  expect(stop_li.every((proc) => proc === null)).toBe(true)
+  expect(closed_li.length).toBe(2)
+})
+
+test('the touch of a build does not build again', async () => {
+  const [base, dir] = await projMake()
+  await stubMake(base, 'fresh')
+  // A build of the crate that leaves the artifact newer than the sources: the
+  // watch touches them to make cargo write the records again.
+  expect((await run('--manifest-path', dir, ...ARG_TARGET))[0]).toBe(0)
+  const plan = await watchPlan(dir),
+    [watch_of, on_change_li] = watchFake(),
+    [[start, stop], start_li] = clientFake(),
+    run_p = watchRun(plan, watch_of, [start, stop])
+  await waitFor(() => start_li.length === 1)
+  expect(plan[PLAN_TOUCHED]).toBeGreaterThan(0)
+  const count = await argvN(base)
+  // The event of the touch itself changes nothing.
+  on_change_li[0]('lib.rs')
+  await sleep(400)
+  expect(await argvN(base)).toBe(count)
+  process.emit('SIGINT')
+  await run_p
+})
+
+test('a plugin without records does not build in a loop', async () => {
+  const [base, dir] = await projMake()
+  await stubMake(base, 'nometa')
+  const plan = await watchPlan(dir),
+    [watch_of, on_change_li] = watchFake(),
+    [[start, stop], start_li] = clientFake(),
+    run_p = watchRun(plan, watch_of, [start, stop])
+  // The build touched the sources and ran cargo once more.
+  await waitFor(async () => (await argvN(base)) === 2)
+  expect(plan[PLAN_TOUCHED]).toBeGreaterThan(0)
+  const count = await argvN(base)
+  on_change_li[0]('lib.rs')
+  await sleep(400)
+  expect(await argvN(base)).toBe(count)
+  expect(start_li).toEqual([])
+  process.emit('SIGINT')
+  await run_p
 })
 
 test('the plan of a build resolves the paths of the manifest', async () => {
-  const { dir } = await projMake(),
+  const [, dir] = await projMake(),
     [code, plan] = planOf([
       [OPT_MANIFEST, dir],
       [OPT_OUT, join(dir, 'out')],

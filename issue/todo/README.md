@@ -19,7 +19,7 @@
 |---|---|---|---|---|---|---|
 | P01 | [骨架、同步与工具台](./01_repo_pipeline/README.md) | 8 | 0 | 0 | 3 | 5 |
 | P02 | [macOS 客户端内核](./02_embed_core_mac/README.md) | 9 | 0 | 0 | 9 | 0 |
-| P03 | [插件 C ABI 与 Rust SDK](./03_plugin_abi/README.md) | 12 | 1 | 0 | 11 | 0 |
+| P03 | [插件 C ABI 与 Rust SDK](./03_plugin_abi/README.md) | 12 | 0 | 0 | 12 | 0 |
 | P04 | [Tier A 原生 GN 裁剪与资源内嵌](./04_trim_tier_a/README.md) | 5 | 5 | 0 | 0 | 0 |
 | P05 | [V8 分层裁剪与 Graphite + Dawn](./05_modern_v8_gpu/README.md) | 4 | 4 | 0 | 0 | 0 |
 | P06 | [Tier B 特征补丁原子裁剪](./06_trim_tier_b_img_blink/README.md) | 11 | 11 | 0 | 0 | 0 |

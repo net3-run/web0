@@ -33,7 +33,7 @@ export const ERR_TOOL = 6, // the tree carries no ninja: it is not synced
     return out
   },
   // The ninja targets of a build: the client, then the ones named. Not the
-  // `targetLi` of gnArg.js, which splits a target triple.
+  // `tripleLi` of lib/host.js, which splits a target triple.
   ninjaTargetLi = (opt_li) => [
     ...DEFAULT_TARGET_LI,
     ...optLiOf(opt_li, OPT_TARGET_LI).flatMap((value) => value.split(','))

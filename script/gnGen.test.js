@@ -5,6 +5,7 @@ import read from '@1-/read'
 import { argParse } from '../lib/arg.js'
 import reach from '../lib/graph.js'
 import { scriptRun, testOf } from '../lib/test.js'
+import { tripleLi } from '../lib/host.js'
 import { ROOT } from '../lib/path.js'
 import {
   FEATURE_LI,
@@ -16,13 +17,7 @@ import {
   TIER_C
 } from './lib/featureTable.js'
 import { BASE_LI, PURGE_LI } from './lib/baseGn.js'
-import {
-  argsLi,
-  buildKey,
-  flagGniText,
-  gniText,
-  targetLi
-} from './lib/gnArg.js'
+import { argsLi, buildKey, flagGniText, gniText } from './lib/gnArg.js'
 
 const tmpMake = testOf('/tmp/web0-gn-'),
   VER = '161.0.8207.0',
@@ -36,7 +31,7 @@ const tmpMake = testOf('/tmp/web0-gn-'),
   activeOf = (name_li) => reach(name_li, FEATURE_MAP),
   // The lines of `args.gn` after the baseline.
   linesOf = (name_li, triple = MAC) => {
-    const [head_li, ...rest_li] = argsLi(targetLi(triple), activeOf(name_li))
+    const [head_li, ...rest_li] = argsLi(tripleLi(triple), activeOf(name_li))
     return rest_li
   },
   // `gnGen.js` on the command line, with the Chromium tag of the vectors.
@@ -144,17 +139,17 @@ test('the preset expansion and the implication closure follow the table', () => 
 
 test('a Rust target triple maps to the GN target', () => {
   expect([
-    targetLi('aarch64-apple-darwin'),
-    targetLi('x86_64-apple-darwin'),
-    targetLi('x86_64-unknown-linux-gnu'),
-    targetLi('aarch64-unknown-linux-gnu'),
-    targetLi('x86_64-pc-windows-msvc'),
-    targetLi('aarch64-pc-windows-msvc'),
-    targetLi('aarch64-linux-android'),
-    targetLi('x86_64-linux-android'),
-    targetLi('aarch64-apple-ios'),
-    targetLi('aarch64-apple-ios-sim'),
-    targetLi('x86_64-apple-ios')
+    tripleLi('aarch64-apple-darwin'),
+    tripleLi('x86_64-apple-darwin'),
+    tripleLi('x86_64-unknown-linux-gnu'),
+    tripleLi('aarch64-unknown-linux-gnu'),
+    tripleLi('x86_64-pc-windows-msvc'),
+    tripleLi('aarch64-pc-windows-msvc'),
+    tripleLi('aarch64-linux-android'),
+    tripleLi('x86_64-linux-android'),
+    tripleLi('aarch64-apple-ios'),
+    tripleLi('aarch64-apple-ios-sim'),
+    tripleLi('x86_64-apple-ios')
   ]).toEqual([
     ['mac', 'arm64'],
     ['mac', 'x64'],
@@ -168,7 +163,7 @@ test('a Rust target triple maps to the GN target', () => {
     ['ios', 'arm64'],
     ['ios', 'x64']
   ])
-  expect([targetLi('mips-elf'), targetLi('armv7-linux-androideabi')]).toEqual([
+  expect([tripleLi('mips-elf'), tripleLi('armv7-linux-androideabi')]).toEqual([
     null,
     null
   ])
@@ -176,7 +171,7 @@ test('a Rust target triple maps to the GN target', () => {
 
 test('args.gn carries the baseline, the target and every feature argument', () => {
   const [head_li, ...rest_li] = argsLi(
-    targetLi(MAC),
+    tripleLi(MAC),
     activeOf(['preset-minimal', 'svg', 'wasm'])
   )
   expect(head_li).toEqual([
@@ -308,7 +303,7 @@ test('an argument follows its shape in the table', async () => {
     ],
     run = (name_li, triple = MAC) => {
       const [head_li, ...rest_li] = argsLi(
-        targetLi(triple),
+        tripleLi(triple),
         reach(name_li, new Map()),
         feature_li,
         []
@@ -361,7 +356,7 @@ test('an argument follows its shape in the table', async () => {
   )
   // A link rule leaves an argument out on a platform it names.
   const link_li = argsLi(
-    targetLi(MAC),
+    tripleLi(MAC),
     new Set(['plain', 'preset', 'wasm']),
     feature_li,
     [
@@ -408,7 +403,7 @@ test('a patch tier names the module that carries its switch', () => {
 
 test('args.gn snapshots of the five platforms', () => {
   const snap = (triple) =>
-    JSON.stringify(argsLi(targetLi(triple), activeOf(['preset-standard'])))
+    JSON.stringify(argsLi(tripleLi(triple), activeOf(['preset-standard'])))
   for (const triple of [
     'aarch64-apple-darwin',
     'x86_64-unknown-linux-gnu',
@@ -529,13 +524,13 @@ test('every args.gn carries the baseline and the purge, never a removed switch',
     'aarch64-apple-ios'
   ])
     for (const name_li of [[], ['preset-full'], ['preset-minimal', 'jit']]) {
-      const line_li = argsLi(targetLi(triple), activeOf(name_li)).flat()
+      const line_li = argsLi(tripleLi(triple), activeOf(name_li)).flat()
       expect(line_li.slice(1, 1 + BASE_LI.length)).toEqual(
         BASE_LI.map(([name, value]) => name + ' = ' + value)
       )
       PURGE_LI.forEach(([name, value, os_li]) =>
         expect(hasLine(line_li, name + ' = ' + value)).toBe(
-          os_li ? os_li.includes(targetLi(triple)[0]) : true
+          os_li ? os_li.includes(tripleLi(triple)[0]) : true
         )
       )
       gone_li.forEach((name) =>
