@@ -5,6 +5,8 @@
 use std::{
   iter::once,
   path::{Path, PathBuf},
+  sync::atomic::{AtomicUsize, Ordering},
+  thread,
 };
 
 use image::Rgba;
@@ -175,6 +177,53 @@ fn fresh(cache: &Cache, set: Set, dir: &Path, key: &str) -> bool {
   cache.fresh(set.tag(), key, &set.file_li(dir))
 }
 
+/// The pixels below which spawning the threads costs more than it saves.
+const PAR_MIN: u64 = 1 << 16;
+
+/// The pixels of an icon of `side`.
+fn square(side: u32) -> u64 {
+  u64::from(side) * u64::from(side)
+}
+
+/// `work` over `item_li`, the results in the order of the items, on the cores.
+/// `pixel` is the work of the whole set in pixels: a set below `PAR_MIN` stays
+/// on the calling thread, and so does one whose items fit one thread.
+fn par_map<T: Send, U: Sync>(item_li: &[U], pixel: u64, work: impl Fn(&U) -> T + Sync) -> Vec<T> {
+  let thread_n = thread::available_parallelism()
+    .map_or(1, |cpu| cpu.get())
+    .min(item_li.len());
+  if thread_n < 2 || pixel < PAR_MIN {
+    return item_li.iter().map(work).collect();
+  }
+  // One item at a time: the sides of a set grow, so the thread that finished
+  // a small one goes on with a large one.
+  let next = AtomicUsize::new(0);
+  let mut out = thread::scope(|scope| {
+    let handle_li = (0..thread_n)
+      .map(|_| {
+        let (next, item_li, work) = (&next, item_li, &work);
+        scope.spawn(move || {
+          let mut out = Vec::new();
+          loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = item_li.get(at) else {
+              break;
+            };
+            out.push((at, work(item)));
+          }
+          out
+        })
+      })
+      .collect::<Vec<_>>();
+    handle_li
+      .into_iter()
+      .flat_map(|handle| handle.join().expect("a render thread"))
+      .collect::<Vec<_>>()
+  });
+  out.sort_unstable_by_key(|(at, _)| *at);
+  out.into_iter().map(|(_, value)| value).collect()
+}
+
 /// The `.icns` of macOS: a header and a block per shot, each a PNG, the
 /// Retina blocks repeating the PNG of the block at the same side.
 pub fn mac(dir: impl AsRef<Path>, logo: &Logo, look: Look) -> Result<PathBuf> {
@@ -184,10 +233,12 @@ pub fn mac(dir: impl AsRef<Path>, logo: &Logo, look: Look) -> Result<PathBuf> {
   if fresh(&cache, Set::Mac, dir, &key) {
     return Ok(dir.join("AppIcon.icns"));
   }
-  let mut png_li = Vec::with_capacity(MAC_BLOCK_LI.len());
-  for (_, side) in MAC_BLOCK_LI {
-    png_li.push(png(&logo.render(look, side, false)?)?);
-  }
+  let pixel = MAC_BLOCK_LI.iter().map(|(_, side)| square(*side)).sum();
+  let png_li = par_map(&MAC_BLOCK_LI, pixel, |(_, side)| -> Result<Vec<u8>> {
+    png(&logo.render(look, *side, false)?)
+  })
+  .into_iter()
+  .collect::<Result<Vec<_>>>()?;
   let mut block_li = Vec::with_capacity(MAC_BLOCK_LI.len() + MAC_RETINA_LI.len());
   for ((kind, _), data) in MAC_BLOCK_LI.iter().zip(&png_li) {
     block_li.push((*kind, data.as_slice()));
@@ -216,16 +267,18 @@ pub fn win(dir: impl AsRef<Path>, logo: &Logo, look: Look) -> Result<PathBuf> {
   if fresh(&cache, Set::Win, dir, &key) {
     return Ok(dir.join("AppIcon.ico"));
   }
-  let mut frame_li = Vec::with_capacity(WIN_SIDE_LI.len());
-  for side in WIN_SIDE_LI {
-    let img = logo.render(look, side, false)?;
-    let data = if side < WIN_PNG_MIN {
+  let pixel = WIN_SIDE_LI.iter().map(|side| square(*side)).sum();
+  let frame_li = par_map(&WIN_SIDE_LI, pixel, |side| -> Result<(u32, Vec<u8>)> {
+    let img = logo.render(look, *side, false)?;
+    let data = if *side < WIN_PNG_MIN {
       dib(&img)
     } else {
       png(&img)?
     };
-    frame_li.push((side, data));
-  }
+    Ok((*side, data))
+  })
+  .into_iter()
+  .collect::<Result<Vec<_>>>()?;
   let path = write(dir, "AppIcon.ico", &ico(&frame_li))?;
   cache.keep(Set::Win.tag(), &key)?;
   Ok(path)
@@ -246,13 +299,14 @@ pub fn linux(dir: impl AsRef<Path>, logo: &Logo, look: Look, svg_text: &str) -> 
   if fresh(&cache, Set::Linux, dir, &key) {
     return Ok(dir.join("hicolor"));
   }
-  for side in LINUX_SIDE_LI {
-    let img = logo.render(look, side, false)?;
-    write(
-      dir,
-      &format!("hicolor/{side}x{side}/apps/web0.png"),
-      &png(&img)?,
-    )?;
+  let pixel = LINUX_SIDE_LI.iter().map(|side| square(*side)).sum();
+  let png_li = par_map(&LINUX_SIDE_LI, pixel, |side| -> Result<(u32, Vec<u8>)> {
+    Ok((*side, png(&logo.render(look, *side, false)?)?))
+  })
+  .into_iter()
+  .collect::<Result<Vec<_>>>()?;
+  for (side, data) in png_li {
+    write(dir, &format!("hicolor/{side}x{side}/apps/web0.png"), &data)?;
   }
   write(dir, "hicolor/scalable/apps/web0.svg", svg_text.as_bytes())?;
   cache.keep(Set::Linux.tag(), &key)?;
@@ -283,18 +337,35 @@ pub fn android(dir: impl AsRef<Path>, logo: &Logo, look: Look) -> Result<PathBuf
     radius: 1.0,
     ..look
   };
-  for (density, side, fore_side) in ANDROID_SHOT_LI {
-    let folder = format!("mipmap-{density}");
-    let img = logo.render(look, side, false)?;
-    write(dir, &format!("{folder}/ic_launcher.png"), &png(&img)?)?;
-    let img = logo.render(round, side, false)?;
-    write(dir, &format!("{folder}/ic_launcher_round.png"), &png(&img)?)?;
-    let img = logo.render(adaptive, fore_side, false)?;
-    write(
-      dir,
-      &format!("{folder}/ic_launcher_foreground.png"),
-      &png(&img)?,
-    )?;
+  let pixel = ANDROID_SHOT_LI
+    .iter()
+    .map(|(_, side, fore)| 2 * square(*side) + square(*fore))
+    .sum();
+  let shot_li = ANDROID_SHOT_LI
+    .iter()
+    .flat_map(|(density, side, fore)| {
+      [
+        (*density, ANDROID_PNG_LI[0], look, *side),
+        (*density, ANDROID_PNG_LI[1], round, *side),
+        (*density, ANDROID_PNG_LI[2], adaptive, *fore),
+      ]
+    })
+    .collect::<Vec<_>>();
+  let file_li = par_map(
+    &shot_li,
+    pixel,
+    |(density, name, look, side)| -> Result<(String, &'static str, Vec<u8>)> {
+      Ok((
+        format!("mipmap-{density}"),
+        *name,
+        png(&logo.render(*look, *side, false)?)?,
+      ))
+    },
+  )
+  .into_iter()
+  .collect::<Result<Vec<_>>>()?;
+  for (folder, name, data) in file_li {
+    write(dir, &format!("{folder}/{name}"), &data)?;
   }
   // Android wants the colour of the background layer as a resource.
   let [r, g, b, _] = look.bg.unwrap_or(WHITE).0;
@@ -329,9 +400,18 @@ pub fn ios(dir: impl AsRef<Path>, logo: &Logo, look: Look) -> Result<PathBuf> {
     radius: 0.0,
     ..look
   };
-  for (name, side) in IOS_FILE_LI {
-    let img = logo.render(ios_look, side, true)?;
-    write(dir, &format!("{name}.png"), &png_rgb(&img)?)?;
+  let pixel = IOS_FILE_LI.iter().map(|(_, side)| square(*side)).sum();
+  let file_li = par_map(
+    &IOS_FILE_LI,
+    pixel,
+    |(name, side)| -> Result<(&'static str, Vec<u8>)> {
+      Ok((*name, png_rgb(&logo.render(ios_look, *side, true)?)?))
+    },
+  )
+  .into_iter()
+  .collect::<Result<Vec<_>>>()?;
+  for (name, data) in file_li {
+    write(dir, &format!("{name}.png"), &data)?;
   }
   let entry_li = IOS_SLOT_LI
     .iter()
@@ -352,4 +432,23 @@ pub fn ios(dir: impl AsRef<Path>, logo: &Logo, look: Look) -> Result<PathBuf> {
   )?;
   cache.keep(Set::Ios.tag(), &key)?;
   Ok(dir.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn par_map_is_the_serial_map_in_the_order_of_the_items() {
+    let item_li = (0..17u32).collect::<Vec<_>>();
+    let want = item_li.iter().map(|side| square(*side)).collect::<Vec<_>>();
+    // The cores, the calling thread of a set below the threshold, and a set
+    // of one item, which has no second thread to fill.
+    assert_eq!(par_map(&item_li, u64::MAX, |side| square(*side)), want);
+    assert_eq!(par_map(&item_li, 0, |side| square(*side)), want);
+    assert_eq!(
+      par_map(&item_li[..1], u64::MAX, |side| square(*side)),
+      vec![0]
+    );
+  }
 }

@@ -8,7 +8,7 @@ use std::{
   process,
 };
 
-use image::{Rgba, RgbaImage};
+use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage, codecs::png::PngEncoder};
 use web0_icon::{
   Error, Logo, Look,
   platform::{self, LINUX_SIDE_LI, WIN_SIDE_LI},
@@ -138,6 +138,25 @@ fn rgba(path: &Path) -> RgbaImage {
 fn is(pixel: &[u8; 4], color: Rgba<u8>) {
   for (got, want) in pixel.iter().zip(color.0) {
     assert!(got.abs_diff(want) <= 48, "{pixel:?} is not {:?}", color.0);
+  }
+}
+
+#[test]
+fn a_linux_set_is_the_sizes_rendered_one_by_one() {
+  let dir = tmp("linux-serial");
+  let logo = logo();
+  let look = look();
+  platform::linux(&dir, &logo, look, LOGO).expect("a theme");
+  for side in LINUX_SIDE_LI {
+    let img = logo.render(look, side, false).expect("a size");
+    let mut want = Vec::new();
+    PngEncoder::new(&mut want)
+      .write_image(img.as_raw(), side, side, ExtendedColorType::Rgba8)
+      .expect("a PNG");
+    assert_eq!(
+      fs::read(dir.join(format!("hicolor/{side}x{side}/apps/web0.png"))).expect("the file"),
+      want
+    );
   }
 }
 
