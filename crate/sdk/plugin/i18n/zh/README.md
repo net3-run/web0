@@ -263,7 +263,7 @@ mod api {
 - `Own::new(value)` 让 JS 拥有值，包装对象在返回值过界时建立；函数里要先用到这个对象（比如给它挂回调）时写 `env.own(value)`，当场建立。
 - `&T` 是共享借用，`&mut T` 是独占借用，借用都在本次调用内有效。同一调用里再借一次冲突的值报 `TypeError`，不是未定义行为。
 - `Take<T>` 显式收回：包装对象当场关闭，值回到 Rust 并在作用域结束时释放，窗口、文件、连接因此不用等回收。已经收回的句柄再传进来报 `TypeError`。收回之后包装对象对插件不再是可用的资源，所以 `Take<T>` 上没有 `value()`。
-- 句柄是上下文的 id，不是某一次调用的值字：值可以存在插件的槽里，下一次调用照样能凭句柄要回对象。`Own::value(env)`、`Js::value(env)`、`Ref::value(env)` 与 `RefMut::value(env)` 都要传当前这次调用的 `env`。
+- 句柄是上下文的 id，不是某一次调用的值字：值可以存在插件的槽里，下一次调用照样能凭句柄要回对象。`Own::value(env)` 与 `Js::value(env)` 都要传当前这次调用的 `env`。借用只活在本次调用内，`Ref::value()` 与 `RefMut::value()` 不带参数，直接给出这次调用的包装对象，不经句柄。
 - `#[resource(external_size = path::to::f)]` 报出值持有的堆外字节，V8 据此更早触发回收；一个值最多报 1 TeiB，超出的由宿主拒绝，值留在插件手里。`#[resource(type_name = "...")]` 改错误消息里的类型名。
 - `env.keep(&value)` 得到强句柄 `Js<T>`，跨调用留住一个 JS 值；`env.weak_ref(&value)` 得到 `WeakJs<T>`，只观察、不阻止回收，值没了就读到 `None`。两者都标着 `!Send`，只能在上下文的线程上用。
 - `env.attach(obj, key, &value)` 与 `env.attached::<T>(obj, key, ...)` 读写 V8 的私有槽：JS 枚举不到也读不到。句柄把回调存在自己的私有槽里，“句柄 → 回调 → 句柄”的环就整个留在 V8 堆里，回收器一次收掉，Rust 侧不需要 `Trace`。

@@ -14,7 +14,7 @@ use web0_plugin_sys as sys;
 
 use crate::{
   convert::{FromJs, JsType, ToJs},
-  env::{Env, Value, call_env, host_table},
+  env::{Env, Value, call_env, host_table, value_slot},
   error::JsError,
 };
 
@@ -44,11 +44,11 @@ pub trait Resource: Sized {
 /// value crosses, and V8 drops the value once the last reference of the object
 /// goes.
 ///
-/// A function answers with `Own::new(value)`; the wrapper is made on the way out,
-/// unless [`Env::own`] made it earlier in the call, which a function that attaches
-/// the callbacks of the value to it does. The handle of the value is no word of
-/// one call: a value kept in a slot of the plugin may be read in any call of its
-/// context, and [`Own::value`] asks for the wrapper of the call it runs in.
+/// A function answers with `Own::new(value)` and the host makes the wrapper on
+/// the way out: the value names no handle of the context in between. A function
+/// that attaches the callbacks of the value to it calls [`Env::own`] earlier in
+/// the call, which keeps a handle: [`Own::value`] asks for the wrapper of the
+/// call it runs in.
 pub struct Own<T: Resource> {
   // The box, until the host takes it.
   ptr: Cell<*mut T>,
@@ -76,7 +76,8 @@ impl<T: Resource> Own<T> {
     }
   }
 
-  /// The wrapper object, as a value of this call.
+  /// The wrapper object, as a value of this call. A value of [`Env::own`] names
+  /// it; one of [`Own::new`] makes it when it crosses, so it holds none here.
   pub fn value<'scope>(&self, env: &Env<'scope>) -> Result<Value<'scope>, JsError> {
     let handle = self.handle.get();
     if handle == 0 {
@@ -134,14 +135,10 @@ impl<T: Resource> ToJs for Own<T> {
     }
     // SAFETY: the env is the one of the call.
     match unsafe { env.own_new::<T>(ptr, bytes) } {
-      Ok(word) => {
-        let handle = env.keep_word(word)?;
-        self.handle.set(handle);
-        Ok(sys::Slot {
-          tag: sys::TAG_VALUE,
-          u: sys::SlotU { val: word },
-        })
-      }
+      // The wrapper is a value of this call: the slot carries it as it came,
+      // and no handle of the context outlives it. `Env::own` keeps a handle for
+      // a value the call reads again.
+      Ok(word) => Ok(value_slot(word)),
       Err(error) => {
         // The host did not take the box: the value is the one of the plugin.
         self.ptr.set(ptr);
@@ -224,14 +221,14 @@ impl<'scope, T: Resource> FromJs<'scope> for Take<T> {
 /// never leave the call.
 pub struct Ref<'scope, T: Resource> {
   ptr: *const T,
-  // The wrapper of the value, as a handle of the context: the guard may live in
-  // a slot of the plugin, and the call that reads it asks for the object again.
-  wrapper: Js<T>,
+  // The wrapper of the value as the word of the call that lent it: the borrow
+  // lives inside that call, and no handle of the context is made for it.
+  wrapper: Value<'scope>,
   _scope: PhantomData<&'scope T>,
 }
 
 impl<'scope, T: Resource> Ref<'scope, T> {
-  pub(crate) const fn new(ptr: *mut c_void, wrapper: Js<T>) -> Self {
+  pub(crate) const fn new(ptr: *mut c_void, wrapper: Value<'scope>) -> Self {
     Self {
       ptr: ptr.cast::<T>(),
       wrapper,
@@ -241,8 +238,8 @@ impl<'scope, T: Resource> Ref<'scope, T> {
 
   /// The wrapper object of the value, as a value of this call: the private slots
   /// of it are the ones the call reads and writes.
-  pub fn value<'call>(&self, env: &Env<'call>) -> Result<Value<'call>, JsError> {
-    self.wrapper.value(env)
+  pub const fn value(&self) -> Value<'scope> {
+    self.wrapper
   }
 }
 
@@ -265,14 +262,14 @@ impl<T: Resource> JsType for Ref<'_, T> {
 /// take the value again is refused with a TypeError, not two aliases of it.
 pub struct RefMut<'scope, T: Resource> {
   ptr: *mut T,
-  // The wrapper of the value, as a handle of the context: the guard may live in
-  // a slot of the plugin, and the call that reads it asks for the object again.
-  wrapper: Js<T>,
+  // The wrapper of the value as the word of the call that lent it: the borrow
+  // lives inside that call, and no handle of the context is made for it.
+  wrapper: Value<'scope>,
   _scope: PhantomData<&'scope mut T>,
 }
 
 impl<'scope, T: Resource> RefMut<'scope, T> {
-  pub(crate) const fn new(ptr: *mut c_void, wrapper: Js<T>) -> Self {
+  pub(crate) const fn new(ptr: *mut c_void, wrapper: Value<'scope>) -> Self {
     Self {
       ptr: ptr.cast::<T>(),
       wrapper,
@@ -282,8 +279,8 @@ impl<'scope, T: Resource> RefMut<'scope, T> {
 
   /// The wrapper object of the value, as a value of this call: the private slots
   /// of it are the ones the call reads and writes.
-  pub fn value<'call>(&self, env: &Env<'call>) -> Result<Value<'call>, JsError> {
-    self.wrapper.value(env)
+  pub const fn value(&self) -> Value<'scope> {
+    self.wrapper
   }
 }
 

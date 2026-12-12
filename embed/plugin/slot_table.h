@@ -40,7 +40,9 @@ class SlotTable {
     bool live = false;
   };
 
-  SlotTable() = default;
+  SlotTable() : SlotTable(base::RandUint64()) {}
+  // A table seeded by a test that names the sequence of its generations.
+  explicit SlotTable(uint64_t seed) : rng_state_(seed) {}
   SlotTable(const SlotTable&) = delete;
   SlotTable& operator=(const SlotTable&) = delete;
 
@@ -122,9 +124,10 @@ class SlotTable {
         return 0;
       }
       auto fresh = std::make_unique<Entry>();
-      // A generation starts at a random value of the process: a word of
-      // another table, or of an entry that was reused, names no value here.
-      fresh->generation = base::RandUint64() & kGenerationMask;
+      // A generation starts in the sequence of the table, whose seed is a
+      // random value of the process: a word of another table, or of an entry
+      // that was reused, names no value here.
+      fresh->generation = FreshGeneration();
       entry = fresh.get();
       at = entry_li_.size();
       entry_li_.push_back(std::move(fresh));
@@ -193,8 +196,20 @@ class SlotTable {
   }
 
  private:
+  // The next value of the sequence of the table: SplitMix64 over the seed, so
+  // a new slot costs an add and three multiplies, not a system call.
+  uint64_t FreshGeneration() {
+    uint64_t z = (rng_state_ += 0x9E37'7997'F4A7'C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58'476D'1CE4'E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D0'49BB'1331'11EBULL;
+    return (z ^ (z >> 31)) & kGenerationMask;
+  }
+
   std::vector<std::unique_ptr<Entry>> entry_li_;
   std::vector<size_t> free_li_;
+  // The seed comes from the entropy of the process once, and every new slot
+  // takes the generation after the one before it in its own sequence.
+  uint64_t rng_state_;
 };
 
 }  // namespace web0

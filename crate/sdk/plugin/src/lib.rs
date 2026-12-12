@@ -70,9 +70,10 @@
 //!
 //! The handles of a value of JS are ids of its context, not words of one call:
 //! a value kept in a slot of the plugin names its object in any call of the
-//! context, and [`Own::value`], [`Js::value`], [`Ref::value`] and
-//! [`RefMut::value`] answer the object of the call they run in. A
-//! [`Take`] closes the wrapper, so it has no object of its own to name.
+//! context, and [`Own::value`] and [`Js::value`] answer the object of the call
+//! they run in. A [`Ref`] or a [`RefMut`] borrows a value for one call, and its
+//! `value` answers the wrapper of that same call without a handle. A [`Take`]
+//! closes the wrapper, so it has no object of its own to name.
 //!
 //! ```no_run
 //! use web0_plugin::{Own, Take, export, plugin};

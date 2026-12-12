@@ -70,6 +70,33 @@ TEST(SlotTable, ASlotThatComesBackCarriesAnotherGeneration) {
   EXPECT_FALSE(table.Take(first, &value));
 }
 
+TEST(SlotTable, TheGenerationsOfATableComeFromItsSeed) {
+  using TokenTable = SlotTable<int, 2>;
+  // A table seeded the same way names the same generations: a new slot costs
+  // the sequence of the table, not a call of the entropy of the process.
+  TokenTable first(7);
+  TokenTable second(7);
+  const uint64_t a = first.Add(1);
+  const uint64_t b = second.Add(1);
+  ASSERT_NE(a, 0u);
+  ASSERT_NE(b, 0u);
+  EXPECT_EQ(TokenTable::GenerationOf(a), TokenTable::GenerationOf(b));
+  EXPECT_EQ(TokenTable::GenerationOf(first.Add(2)),
+            TokenTable::GenerationOf(second.Add(2)));
+  // Another seed names another sequence.
+  TokenTable other(8);
+  EXPECT_NE(TokenTable::GenerationOf(a),
+            TokenTable::GenerationOf(other.Add(1)));
+  // A slot that comes back moves on in its own sequence, and the word before
+  // it names no value.
+  ASSERT_TRUE(first.Release(a));
+  const uint64_t again = first.Add(3);
+  EXPECT_EQ(TokenTable::SlotOf(again), TokenTable::SlotOf(a));
+  EXPECT_EQ(TokenTable::GenerationOf(again),
+            TokenTable::NextGeneration(TokenTable::GenerationOf(a)));
+  EXPECT_EQ(first.Get(a), nullptr);
+}
+
 TEST(SlotTable, ClearDropsEveryLiveValueOnce) {
   SlotTable<int, 2> table;
   ASSERT_NE(table.Add(1), 0u);

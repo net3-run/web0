@@ -293,12 +293,8 @@ impl<'scope> Env<'scope> {
     // SAFETY: the env is the one of the call, and the box goes to the host,
     // which drops it with the drop of the type once JS is done with it.
     match unsafe { self.own_new::<T>(boxed, bytes) } {
-      Ok(word) => match self.keep_word(word) {
-        Ok(handle) => Ok(Own::from_handle(handle)),
-        // The host holds the box, and its wrapper with it: the value is the one
-        // of the context until the context goes.
-        Err(error) => Err(error),
-      },
+      // The call reads the wrapper again, so it keeps a handle of the context.
+      Ok(word) => Ok(Own::from_handle(self.keep_word(word)?)),
       Err(error) => {
         // SAFETY: the host did not take the box, which came from `Box::into_raw`.
         unsafe { drop(Box::from_raw(boxed)) };
@@ -843,7 +839,7 @@ impl<'scope> ArgLi<'scope> {
     at: usize,
     name: &str,
     exclusive: bool,
-  ) -> Result<(*mut c_void, Js<T>), JsError> {
+  ) -> Result<(*mut c_void, Value<'scope>), JsError> {
     let Some(slot) = self.slot_at(at) else {
       return Err(self.missing(name));
     };
@@ -860,14 +856,10 @@ impl<'scope> ArgLi<'scope> {
       .env
       .borrow_slot::<T>(slot, exclusive)
       .map_err(|error| self.at(error, name))?;
-    // The wrapper is kept for the call: the guard names it with a handle, which
-    // is good in any call of the context, not with a word of this one.
-    let wrapper = self
-      .env
-      .keep_slot(slot, /* weak= */ false)
-      .map(Js::from_handle)
-      .map_err(|error| self.at(error, name))?;
-    Ok((out, wrapper))
+    // The wrapper is the word the host put in the slot: the guard lives no
+    // longer than the call, so it names the object without keeping it.
+    // SAFETY: a TAG_RES slot holds the word of the wrapper of the call.
+    Ok((out, Value::from_word(unsafe { slot.u.val })))
   }
 
   fn slot_at(&self, at: usize) -> Option<&'scope sys::Slot> {

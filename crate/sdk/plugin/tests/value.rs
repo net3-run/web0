@@ -344,6 +344,19 @@ mod api {
     first.size + second.size
   }
 
+  /// A JS function that borrows its only argument and writes `n` to the private
+  /// slot `key_name` of the wrapper, as a function that attaches the callbacks
+  /// of a value does to the object of its borrow.
+  #[export]
+  pub fn make_probe(env: &Env, key_name: String, n: u32) -> Result<JsFn, JsError> {
+    env.create_function(move |env, arg| {
+      let meter = arg.borrow::<Meter>(0, "meter")?;
+      let key = env.key(&key_name);
+      env.attach(meter.value(), key, &n)?;
+      Ok(n)
+    })
+  }
+
   /// A slab that reports its bytes.
   #[export]
   pub fn make_slab(len: u32) -> Own<Slab> {
@@ -1130,6 +1143,34 @@ fn meter_for(size: u32) -> raw::Value {
   unsafe { ret.u.val }
 }
 
+/// The generations of the handles the host keeps: a call that keeps no value
+/// leaves every one of them as it was, and a call that keeps one and gives it
+/// back moves the generation of its slot on.
+fn handle_mark() -> (usize, Vec<u32>) {
+  let state = lock_state();
+  (
+    state.handle_li.len(),
+    state
+      .handle_li
+      .iter()
+      .map(|entry| entry.generation)
+      .collect(),
+  )
+}
+
+fn assert_no_handle(mark: (usize, Vec<u32>)) {
+  let state = lock_state();
+  assert_eq!(state.handle_li.len(), mark.0, "the call made a handle");
+  assert!(
+    state
+      .handle_li
+      .iter()
+      .map(|entry| entry.generation)
+      .eq(mark.1),
+    "the call made a handle and gave it back"
+  );
+}
+
 /// A slab JS owns.
 fn slab_for(len: u32) -> raw::Value {
   register();
@@ -1441,6 +1482,7 @@ fn the_plugin_fills_its_table_and_registers_its_functions() {
       "meter_size",
       "sum_two",
       "twice",
+      "make_probe",
       "make_slab",
       "take_slab",
       "meter_with_cb",
@@ -1979,6 +2021,51 @@ fn a_shared_borrow_reads_the_value_and_an_exclusive_one_is_refused() {
   assert_eq!(
     other.message,
     "meter_size: the argument \"meter\" wants Meter, got another resource"
+  );
+}
+
+#[test]
+fn a_borrow_and_an_owned_value_make_no_handle() {
+  let _serial = serial();
+  register();
+
+  // A value that crosses as the answer of an entry names no handle of the
+  // context: the wrapper is a word of the call.
+  let mark = handle_mark();
+  let word = meter_for(8);
+  assert_no_handle(mark);
+  let at = res_at(word);
+
+  // A method that borrows the value keeps no handle for it either.
+  let mark = handle_mark();
+  let (status, ret) = call(&api::__WEB0_FN_METER_SIZE, &[res_slot(word)]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  assert_eq!((ret.tag, unsafe { ret.u.u32 }), (raw::TAG_U32, 8));
+  assert_no_handle(mark);
+
+  // The wrapper a borrow names is the object the call took: a private slot
+  // written through it belongs to the resource of the argument.
+  let key = key_of("on");
+  let (status, ret) = call(&api::__WEB0_FN_MAKE_PROBE, &[str_slot("on"), u32_slot(5)]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  let Some(Value::Fn(fn_at)) = value_of(unsafe { ret.u.val }) else {
+    panic!("the answer is a function");
+  };
+  let (data, probe) = {
+    let state = lock_state();
+    let closure = state.closure_li[fn_at].as_ref().expect("the closure");
+    (closure.data, closure.call)
+  };
+  let mark = handle_mark();
+  let arg = res_slot(word);
+  let mut answer = none_slot();
+  let status = unsafe { probe(env(), data as *mut c_void, &arg, 1, &mut answer) };
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  assert_eq!((answer.tag, unsafe { answer.u.u32 }), (raw::TAG_U32, 5));
+  assert_no_handle(mark);
+  assert_eq!(
+    lock_state().private_li.get(&((1, at), key)),
+    Some(&Value::U32(5))
   );
 }
 
