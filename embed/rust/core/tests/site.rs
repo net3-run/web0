@@ -4,6 +4,7 @@
 use std::{
   env::temp_dir,
   fs,
+  io::Read,
   path::PathBuf,
   process::id,
   ptr::{null, null_mut},
@@ -13,7 +14,7 @@ use std::{
 #[cfg(unix)]
 use std::{os::unix::fs::symlink, path::Path};
 
-use web0_core::{Answer, Site, SiteError};
+use web0_core::{Answer, Range, Site, SiteError};
 
 /// A number of its own for each site of a test: the tests run side by side.
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -46,7 +47,7 @@ impl TempSite {
   }
 
   fn read(&self, path: &str) -> Answer {
-    self.site.read(path)
+    self.site.read(path, Range::default(), false)
   }
 
   /// The text of a file the site serves, or the answer that it is not one.
@@ -279,6 +280,122 @@ fn the_type_of_a_file_is_the_one_of_its_extension() {
   );
 }
 
+#[test]
+fn a_head_names_the_size_and_reads_nothing() {
+  let text = "0123456789".repeat(30 * 1024);
+  let site = TempSite::new(&[("big.bin", &text)]);
+  match site.site.read("/big.bin", Range::default(), true) {
+    Answer::File {
+      size,
+      len,
+      bytes,
+      file,
+      ..
+    } => {
+      assert_eq!(size, text.len() as u64);
+      assert_eq!(len, 0);
+      assert!(bytes.is_empty());
+      assert!(file.is_none());
+    }
+    _ => panic!("`/big.bin` is a file"),
+  }
+}
+
+#[test]
+fn a_range_is_the_bytes_it_names() {
+  let site = TempSite::new(&[("data.bin", "0123456789")]);
+  let bytes = |range| match site.site.read("/data.bin", range, false) {
+    Answer::File {
+      size,
+      len,
+      bytes,
+      file,
+      ..
+    } => {
+      assert_eq!(size, 10);
+      assert!(file.is_none());
+      assert_eq!(len as usize, bytes.len());
+      bytes
+    }
+    _ => panic!("`/data.bin` is a file"),
+  };
+  assert_eq!(bytes(Range { offset: 2, len: 5 }), b"23456".to_vec());
+  assert_eq!(bytes(Range { offset: 7, len: 0 }), b"789".to_vec());
+  // An end past the file stops at its end.
+  assert_eq!(
+    bytes(Range {
+      offset: 7,
+      len: 100
+    }),
+    b"789".to_vec()
+  );
+  // A start past the file has no body, and still names its size.
+  assert!(bytes(Range { offset: 20, len: 5 }).is_empty());
+}
+
+#[test]
+fn a_short_body_is_the_bytes_and_a_long_one_the_file() {
+  let short = TempSite::new(&[("small.txt", "hello")]);
+  match short.site.read("/small.txt", Range::default(), false) {
+    Answer::File {
+      size,
+      len,
+      bytes,
+      file,
+      ..
+    } => {
+      assert_eq!((size, len), (5, 5));
+      assert_eq!(bytes, b"hello");
+      assert!(file.is_none());
+    }
+    _ => panic!("`/small.txt` is a file"),
+  }
+
+  let text = "x".repeat(300 * 1024);
+  let long = TempSite::new(&[("big.bin", &text)]);
+  match long.site.read("/big.bin", Range::default(), false) {
+    Answer::File {
+      size,
+      len,
+      bytes,
+      file,
+      ..
+    } => {
+      assert_eq!(size, text.len() as u64);
+      assert_eq!(len, size);
+      assert!(bytes.is_empty());
+      let mut file = file.expect("the open file of a long body");
+      let mut head = [0u8; 4];
+      file.read_exact(&mut head).expect("the start of the file");
+      assert_eq!(&head, b"xxxx");
+    }
+    _ => panic!("`/big.bin` is a file"),
+  }
+  // A long range is the file too, and says how much of it the body holds.
+  match long.site.read(
+    "/big.bin",
+    Range {
+      offset: 1000,
+      len: 0,
+    },
+    false,
+  ) {
+    Answer::File {
+      size,
+      len,
+      bytes,
+      file,
+      ..
+    } => {
+      assert_eq!(size, text.len() as u64);
+      assert_eq!(len, size - 1000);
+      assert!(bytes.is_empty());
+      assert!(file.is_some());
+    }
+    _ => panic!("`/big.bin` is a file"),
+  }
+}
+
 /// The C interface, as the client declares it: the layout is the contract.
 mod c {
   use std::ffi::{c_char, c_void};
@@ -297,6 +414,8 @@ mod c {
     pub charset: Text,
     pub at: *mut u8,
     pub len: usize,
+    pub size: u64,
+    pub handle: usize,
     pub why: Text,
     pub denied: i32,
   }
@@ -304,7 +423,13 @@ mod c {
   unsafe extern "C" {
     pub fn web0_site_new(root: Text, error: *mut Text) -> *mut c_void;
     pub fn web0_site_free(handle: *mut c_void);
-    pub fn web0_site_read(handle: *const c_void, path: Text) -> Answer;
+    pub fn web0_site_read(
+      handle: *const c_void,
+      path: Text,
+      offset: u64,
+      len: u64,
+      head: bool,
+    ) -> Answer;
     pub fn web0_site_answer_free(answer: *mut Answer);
   }
 }
@@ -332,7 +457,7 @@ fn the_client_has_the_site_through_the_c_interface() {
   assert!(!handle.is_null());
 
   // The index of the site, as the client reads it.
-  let mut answer = unsafe { c::web0_site_read(handle, text("/")) };
+  let mut answer = unsafe { c::web0_site_read(handle, text("/"), 0, 0, false) };
   assert_eq!(answer.kind, 0);
   assert_eq!(span(answer.mime), "text/html");
   assert_eq!(span(answer.charset), "utf-8");
@@ -344,10 +469,10 @@ fn the_client_has_the_site_through_the_c_interface() {
   unsafe { c::web0_site_answer_free(&mut answer) };
 
   // A directory, and a path the site refuses.
-  let answer = unsafe { c::web0_site_read(handle, text("/sub")) };
+  let answer = unsafe { c::web0_site_read(handle, text("/sub"), 0, 0, false) };
   assert_eq!(answer.kind, 1);
   assert_eq!(answer.at, null_mut());
-  let answer = unsafe { c::web0_site_read(handle, text("/../secret")) };
+  let answer = unsafe { c::web0_site_read(handle, text("/../secret"), 0, 0, false) };
   assert_eq!(answer.kind, 2);
   assert_eq!(answer.denied, 1);
   assert_eq!(span(answer.why), "it goes up from the site");
@@ -360,6 +485,9 @@ fn the_client_has_the_site_through_the_c_interface() {
         at: b"\xff".as_ptr().cast(),
         len: 1,
       },
+      0,
+      0,
+      false,
     )
   };
   assert_eq!(answer.kind, 2);
@@ -376,7 +504,43 @@ fn the_client_has_the_site_through_the_c_interface() {
   assert_eq!(span(error), "it is not there");
 
   // A site that is not open serves nothing.
-  let answer = unsafe { c::web0_site_read(null(), text("/")) };
+  let answer = unsafe { c::web0_site_read(null(), text("/"), 0, 0, false) };
   assert_eq!(answer.kind, 2);
   assert_eq!(answer.denied, 1);
+}
+
+#[test]
+fn the_c_interface_reads_a_range_and_hands_over_a_long_body() {
+  let body = "abcdefghij".repeat(40 * 1024);
+  let site = TempSite::new(&[("big.bin", &body)]);
+  let root = site.root.to_str().expect("the path of a test");
+  let mut error = text("");
+  let handle = unsafe { c::web0_site_new(text(root), &mut error) };
+  assert!(!handle.is_null());
+
+  // A HEAD names the size, and holds no body at all.
+  let head = unsafe { c::web0_site_read(handle, text("/big.bin"), 0, 0, true) };
+  assert_eq!(head.kind, 0);
+  assert_eq!(head.size, body.len() as u64);
+  assert_eq!(head.len, 0);
+  assert_eq!(head.handle, usize::MAX);
+
+  // A range is its bytes, from an answer that names the whole size.
+  let mut range = unsafe { c::web0_site_read(handle, text("/big.bin"), 10, 4, false) };
+  assert_eq!(range.size, body.len() as u64);
+  assert_eq!(range.len, 4);
+  assert_eq!(range.handle, usize::MAX);
+  let bytes = unsafe { from_raw_parts(range.at, range.len) };
+  assert_eq!(bytes, &body.as_bytes()[10..14]);
+  unsafe { c::web0_site_answer_free(&mut range) };
+
+  // A long body is the open file, which the answer free closes.
+  let mut all = unsafe { c::web0_site_read(handle, text("/big.bin"), 0, 0, false) };
+  assert_eq!(all.size, body.len() as u64);
+  assert_eq!(all.len, body.len());
+  assert!(all.at.is_null());
+  assert!(all.handle != usize::MAX);
+  unsafe { c::web0_site_answer_free(&mut all) };
+
+  unsafe { c::web0_site_free(handle) };
 }

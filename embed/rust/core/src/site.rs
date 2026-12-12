@@ -9,7 +9,7 @@
 //! written.
 //!
 //! ```
-//! use web0_core::{Answer, Site};
+//! use web0_core::{Answer, Range, Site};
 //!
 //! let root = std::env::temp_dir().join("web0_site_doc");
 //! std::fs::create_dir_all(root.join("sub")).expect("a directory");
@@ -17,9 +17,9 @@
 //! std::fs::write(root.join("sub").join("index.html"), "<!doctype html>").expect("a file");
 //!
 //! let site = Site::new(&root)?;
-//! assert!(matches!(site.read("/"), Answer::File { mime: "text/html", .. }));
-//! assert!(matches!(site.read("/sub"), Answer::Dir));
-//! assert!(matches!(site.read("/../secret"), Answer::Missing { denied: true, .. }));
+//! assert!(matches!(site.read("/", Range::default(), false), Answer::File { mime: "text/html", .. }));
+//! assert!(matches!(site.read("/sub", Range::default(), false), Answer::Dir));
+//! assert!(matches!(site.read("/../secret", Range::default(), false), Answer::Missing { denied: true, .. }));
 //! # std::fs::remove_dir_all(&root).expect("the end of the example");
 //! # Ok::<(), web0_core::SiteError>(())
 //! ```
@@ -27,7 +27,7 @@
 use std::{
   borrow::Cow,
   fs::{self, File},
-  io::{self, Read},
+  io::{self, Read, Seek, SeekFrom},
   path::{Path, PathBuf},
 };
 
@@ -35,6 +35,20 @@ use crate::{error::SiteError, mime};
 
 /// What a directory answers with when the path ends with a slash.
 const INDEX: &str = "index.html";
+
+/// The most of a body the engine keeps in memory: a longer read is answered
+/// with the open file, and the client streams it from there.
+const STREAM_MIN: u64 = 256 * 1024;
+
+/// The bytes of a file a read asks for.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Range {
+  /// Where the body starts.
+  pub offset: u64,
+  /// How many bytes it holds. Zero is the rest of the file: a range with no
+  /// end.
+  pub len: u64,
+}
 
 /// The directory of the pages of an application, and the one rule of what it
 /// serves.
@@ -46,11 +60,19 @@ pub struct Site {
 /// What a path of the site comes to.
 #[derive(Debug)]
 pub enum Answer {
-  /// A file: its type, the encoding where the type has one, and its bytes.
+  /// A file: its type, the encoding where the type has one, its length, and
+  /// the body of the read: bytes in memory, or the open file that holds them.
   File {
     mime: &'static str,
     charset: Option<&'static str>,
+    /// The length of the whole file, wherever the body of the read starts.
+    size: u64,
+    /// The length of the body of the read.
+    len: u64,
     bytes: Vec<u8>,
+    /// The open file the body comes from, where it is too long to hold. The
+    /// file is read from its start: the caller names where the body begins.
+    file: Option<File>,
   },
   /// A directory asked for without the slash that ends it: the answer is a
   /// redirect to the same path with the slash.
@@ -64,7 +86,7 @@ pub enum Answer {
 /// What a path of the site names, with the open file where it is one: the
 /// file system resolved the path once, and the handle is read from there.
 enum Target {
-  File { at: PathBuf, file: File, len: u64 },
+  File { at: PathBuf, file: File, size: u64 },
   Dir,
 }
 
@@ -85,19 +107,55 @@ impl Site {
   }
 
   /// What `path` names, `path` being the encoded path of a URL of the site.
-  pub fn read(&self, path: &str) -> Answer {
+  /// The body is the `range` of the file, a range with no end where `len` is
+  /// zero; a `head` names the size and reads none of the body. A body over
+  /// `STREAM_MIN` is the open file, and the caller reads it from the start of
+  /// the range.
+  pub fn read(&self, path: &str, range: Range, head: bool) -> Answer {
     match self.target(path) {
-      Ok(Target::File { at, mut file, len }) => {
-        let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-        match file.read_to_end(&mut bytes) {
-          Ok(_) => {
-            let (mime, charset) = mime::of(&at);
-            Answer::File {
-              mime,
-              charset,
-              bytes,
-            }
-          }
+      Ok(Target::File { at, mut file, size }) => {
+        let (mime, charset) = mime::of(&at);
+        if head {
+          return Answer::File {
+            mime,
+            charset,
+            size,
+            len: 0,
+            bytes: Vec::new(),
+            file: None,
+          };
+        }
+        // A range past the end has no body: the size tells the client that
+        // the range is not one of the file.
+        let start = range.offset.min(size);
+        let len = if range.len == 0 {
+          size - start
+        } else {
+          range.len.min(size - start)
+        };
+        if len > STREAM_MIN {
+          return Answer::File {
+            mime,
+            charset,
+            size,
+            len,
+            bytes: Vec::new(),
+            file: Some(file),
+          };
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        let read = file
+          .seek(SeekFrom::Start(start))
+          .and_then(|_| file.take(len).read_to_end(&mut bytes));
+        match read {
+          Ok(_) => Answer::File {
+            mime,
+            charset,
+            size,
+            len,
+            bytes,
+            file: None,
+          },
           Err(error) => missing(error),
         }
       }
@@ -121,7 +179,7 @@ impl Site {
       return Ok(Target::File {
         at,
         file,
-        len: meta.len(),
+        size: meta.len(),
       });
     }
     drop(file);
@@ -135,7 +193,7 @@ impl Site {
     Ok(Target::File {
       at: index,
       file,
-      len: meta.len(),
+      size: meta.len(),
     })
   }
 

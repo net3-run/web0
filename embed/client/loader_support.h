@@ -14,6 +14,7 @@
 #include <string_view>
 
 #include "base/containers/span.h"
+#include "base/files/file.h"
 #include "base/memory/ref_counted_memory.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/self_deleting.h"
@@ -105,6 +106,15 @@ class MemoryLoader : public network::mojom::URLLoader {
                  bool head) {
     SendBytes(status, mime, {}, std::move(bytes), head);
   }
+  // Sends a response of `status` and `mime` whose body is `len` bytes of
+  // `file` from `offset` on, plus `extra_headers`. The file is read as the
+  // client reads the pipe, so a body of any length costs one open file.
+  void SendFile(int status,
+                std::string_view mime,
+                std::string_view extra_headers,
+                base::File file,
+                uint64_t offset,
+                uint64_t len);
   // Ends the request with `error`, and nothing of the scheme.
   void Fail(int error);
   bool is_bound() const { return client_.is_bound(); }

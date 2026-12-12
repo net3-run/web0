@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/files/file.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/memory/ref_counted_memory.h"
@@ -37,7 +38,7 @@ namespace web0 {
 namespace {
 
 // `bytes a-b/total`: the range of a file a response brings.
-std::string ContentRangeOf(const net::HttpByteRange& range, size_t total) {
+std::string ContentRangeOf(const net::HttpByteRange& range, uint64_t total) {
   return base::StrCat({"bytes ",
                        base::NumberToString(range.first_byte_position()), "-",
                        base::NumberToString(range.last_byte_position()), "/",
@@ -66,15 +67,20 @@ class SiteLoader final : public MemoryLoader {
   void Start(const network::ResourceRequest& request) override;
 
  private:
-  // What the site said of a path, read on a thread that may block.
+  // What the site said of a path, read on a thread that may block. Nothing
+  // where the range the request asked for is not one the file has.
   struct Read {
-    SiteAnswer answer;
+    std::optional<SiteAnswer> answer;
     net::HttpRequestHeaders headers;
+    // The range the answer is for, where the request asked for one.
+    std::optional<net::HttpByteRange> range;
   };
 
   // The answer of a scheme with no site behind it.
   static SiteAnswer NoSite();
-  static Read ReadOf(std::string path, net::HttpRequestHeaders headers);
+  static Read ReadOf(std::string path,
+                     net::HttpRequestHeaders headers,
+                     bool head);
   void Reply(const GURL& url, bool head, Read read);
   void File(const GURL& url, bool head, Read& read);
   void Directory(const GURL& url);
@@ -121,6 +127,7 @@ SiteAnswer SiteLoader::NoSite() {
   static constexpr std::string_view kWhy = "the site is not open";
   web0_site_answer_t raw = {};
   raw.kind = WEB0_SITE_MISSING;
+  raw.handle = SiteAnswer::kNoHandle;
   raw.why = web0_site_text_t{kWhy.data(), kWhy.size()};
   raw.denied = 1;
   return SiteAnswer(raw);
@@ -128,13 +135,65 @@ SiteAnswer SiteLoader::NoSite() {
 
 // static
 SiteLoader::Read SiteLoader::ReadOf(std::string path,
-                                    net::HttpRequestHeaders headers) {
+                                    net::HttpRequestHeaders headers,
+                                    bool head) {
   const Site* site = GetConfig().site.get();
   if (!site) {
     // The scheme answers, but nothing is behind it: no config named a site.
-    return Read{NoSite(), std::move(headers)};
+    return Read{NoSite(), std::move(headers), std::nullopt};
   }
-  return Read{site->Read(path), std::move(headers)};
+  const std::optional<std::string> header =
+      headers.GetHeader(net::HttpRequestHeaders::kRange);
+  if (!header) {
+    return Read{site->Read(path, 0, 0, head), std::move(headers), std::nullopt};
+  }
+  // One range of a file is all the site serves: a list of them, or one the
+  // parser refuses, is not there to give.
+  std::vector<net::HttpByteRange> range_li;
+  if (!net::HttpUtil::ParseRangeHeader(*header, &range_li) ||
+      range_li.size() != 1 || !range_li.front().IsValid()) {
+    return Read{std::nullopt, std::move(headers), std::nullopt};
+  }
+  net::HttpByteRange range = range_li.front();
+  if (range.HasFirstBytePosition() && range.HasLastBytePosition() && !head) {
+    // A range with both ends is read as asked: the file says where it ends,
+    // and a start past it is a range the file does not have.
+    const uint64_t first = static_cast<uint64_t>(range.first_byte_position());
+    const uint64_t len =
+        static_cast<uint64_t>(range.last_byte_position()) - first + 1;
+    SiteAnswer answer = site->Read(path, first, len, false);
+    if (answer.kind() != WEB0_SITE_FILE) {
+      return Read{std::move(answer), std::move(headers), std::nullopt};
+    }
+    if (first >= answer.size()) {
+      return Read{std::nullopt, std::move(headers), std::nullopt};
+    }
+    const uint64_t last = first + answer.len() - 1;
+    return Read{std::move(answer), std::move(headers),
+                net::HttpByteRange::Bounded(static_cast<int64_t>(first),
+                                            static_cast<int64_t>(last))};
+  }
+  // A suffix, a range with no end, or a head: the size names the bounds, and
+  // the body is only read where the request wants one.
+  SiteAnswer meta = site->Read(path, 0, 0, true);
+  if (meta.kind() != WEB0_SITE_FILE) {
+    return Read{std::move(meta), std::move(headers), std::nullopt};
+  }
+  if (!range.ComputeBounds(static_cast<int64_t>(meta.size())) ||
+      range.last_byte_position() < 0) {
+    return Read{std::nullopt, std::move(headers), std::nullopt};
+  }
+  if (head) {
+    return Read{std::move(meta), std::move(headers), range};
+  }
+  const uint64_t first = static_cast<uint64_t>(range.first_byte_position());
+  const uint64_t len =
+      static_cast<uint64_t>(range.last_byte_position()) - first + 1;
+  SiteAnswer answer = site->Read(path, first, len, false);
+  if (answer.kind() != WEB0_SITE_FILE) {
+    return Read{std::move(answer), std::move(headers), std::nullopt};
+  }
+  return Read{std::move(answer), std::move(headers), range};
 }
 
 void SiteLoader::Start(const network::ResourceRequest& request) {
@@ -151,7 +210,7 @@ void SiteLoader::Start(const network::ResourceRequest& request) {
       {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
        base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
       base::BindOnce(&SiteLoader::ReadOf, std::string(request.url.path()),
-                     request.headers),
+                     request.headers, head),
       base::BindOnce(&SiteLoader::Reply, weak_factory_.GetWeakPtr(),
                      request.url, head));
 }
@@ -185,7 +244,12 @@ void SiteLoader::FollowRedirect(
 }
 
 void SiteLoader::Reply(const GURL& url, bool head, Read read) {
-  switch (read.answer.kind()) {
+  if (!read.answer) {
+    // The range is not one the file has.
+    Fail(net::ERR_REQUEST_RANGE_NOT_SATISFIABLE);
+    return;
+  }
+  switch (read.answer->kind()) {
     case WEB0_SITE_FILE:
       File(url, head, read);
       return;
@@ -200,43 +264,40 @@ void SiteLoader::Reply(const GURL& url, bool head, Read read) {
 }
 
 void SiteLoader::File(const GURL& url, bool head, Read& read) {
-  scoped_refptr<base::RefCountedMemory> bytes = read.answer.TakeBytes();
+  SiteAnswer& answer = *read.answer;
   // The type of the file, with the encoding where the type is text.
   const std::string type =
-      read.answer.charset().empty()
-          ? std::string(read.answer.mime())
+      answer.charset().empty()
+          ? std::string(answer.mime())
           : base::StrCat(
-                {read.answer.mime(), "; charset=", read.answer.charset()});
-
-  // The range the request asked for, where it asked for one. One range of a
-  // file is all the site serves: a list of them, or one past the end, is not
-  // there to give.
-  std::optional<net::HttpByteRange> range;
-  const std::optional<std::string> header =
-      read.headers.GetHeader(net::HttpRequestHeaders::kRange);
-  if (header) {
-    std::vector<net::HttpByteRange> range_li;
-    if (!net::HttpUtil::ParseRangeHeader(*header, &range_li) ||
-        range_li.size() != 1 ||
-        !range_li.front().ComputeBounds(bytes->size())) {
-      Fail(net::ERR_REQUEST_RANGE_NOT_SATISFIABLE);
-      return;
-    }
-    range = range_li.front();
-  }
+                {answer.mime(), "; charset=", answer.charset()});
 
   std::string extra_headers = "Accept-Ranges: bytes\r\n";
+  int status = 200;
   size_t offset = 0;
-  size_t len = bytes->size();
-  if (range) {
-    offset = static_cast<size_t>(range->first_byte_position());
-    len = static_cast<size_t>(range->last_byte_position()) - offset + 1;
+  size_t len = answer.len();
+  if (read.range) {
+    status = 206;
+    offset = static_cast<size_t>(read.range->first_byte_position());
+    len = static_cast<size_t>(read.range->last_byte_position()) - offset + 1;
     base::StrAppend(&extra_headers,
-                    {"Content-Range: ", ContentRangeOf(*range, bytes->size()),
-                     "\r\n"});
+                    {"Content-Range: ",
+                     ContentRangeOf(*read.range, answer.size()), "\r\n"});
+  } else if (head) {
+    // A HEAD names the length of the body a GET would bring.
+    len = static_cast<size_t>(answer.size());
   }
-  SendBytes(range ? 206 : 200, type, extra_headers, std::move(bytes), offset,
-            len, head);
+
+  if (!head) {
+    // A body too long to hold is the file itself: the pipe reads it as the
+    // client reads the response.
+    base::File file = answer.TakeFile();
+    if (file.IsValid()) {
+      SendFile(status, type, extra_headers, std::move(file), offset, len);
+      return;
+    }
+  }
+  SendBytes(status, type, extra_headers, answer.TakeBytes(), 0, len, head);
 }
 
 void SiteLoader::Directory(const GURL& url) {
@@ -264,15 +325,15 @@ void SiteLoader::Directory(const GURL& url) {
 void SiteLoader::Missing(const GURL& url, Read& read) {
   // A path the site refuses is a fault of the page, or of the site that wrote
   // it: the log says which, and the page gets a status either way.
-  if (read.answer.denied()) {
+  if (read.answer->denied()) {
     LOG(WARNING) << "web0: the site refuses " << url.path() << ": "
-                 << read.answer.why();
+                 << read.answer->why();
   } else {
     LOG(INFO) << "web0: the site has no " << url.path() << ": "
-              << read.answer.why();
+              << read.answer->why();
   }
-  const std::string body = base::StrCat({read.answer.why(), "\n"});
-  SendBytes(read.answer.denied() ? 403 : 404, "text/plain; charset=utf-8",
+  const std::string body = base::StrCat({read.answer->why(), "\n"});
+  SendBytes(read.answer->denied() ? 403 : 404, "text/plain; charset=utf-8",
             base::MakeRefCounted<base::RefCountedString>(std::move(body)),
             /*head=*/false);
 }

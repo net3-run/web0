@@ -6,12 +6,14 @@
 #include <utility>
 
 #include "base/byte_size.h"
+#include "base/files/file.h"
 #include "base/functional/callback_helpers.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/time/time.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "mojo/public/cpp/system/data_pipe.h"
+#include "mojo/public/cpp/system/file_data_source.h"
 #include "net/http/http_response_headers.h"
 #include "services/network/public/cpp/parsed_headers.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
@@ -46,6 +48,37 @@ std::string HeadersOf(int status, std::string_view mime, size_t len) {
       &raw, {"Content-Length: ", base::NumberToString(len), "\r\n"});
   return raw;
 }
+
+namespace {
+
+// The response whose headers are `headers`, with `len` the body a GET brings.
+network::mojom::URLResponseHeadPtr ResponseOf(
+    scoped_refptr<net::HttpResponseHeaders> headers,
+    std::string_view mime,
+    size_t len) {
+  auto response = network::mojom::URLResponseHead::New();
+  response->headers = std::move(headers);
+  const size_t semi = mime.find(';');
+  response->mime_type = std::string(mime.substr(0, semi));
+  const size_t charset = mime.find("charset=");
+  if (charset != std::string_view::npos) {
+    response->charset = std::string(mime.substr(charset + 8));
+  }
+  response->parsed_headers =
+      network::PopulateParsedHeaders(response->headers.get(), GURL());
+  const base::Time now = base::Time::Now();
+  const base::TimeTicks ticks = base::TimeTicks::Now();
+  response->request_time = now;
+  response->request_start = ticks;
+  response->response_time = now;
+  response->response_start = ticks;
+  response->load_timing.request_start_time = now;
+  response->load_timing.request_start = ticks;
+  response->content_length = static_cast<int64_t>(len);
+  return response;
+}
+
+}  // namespace
 
 BytesSource::BytesSource(scoped_refptr<base::RefCountedMemory> bytes,
                          size_t offset,
@@ -128,30 +161,44 @@ void MemoryLoader::SendBytes(int status,
                   base::DoNothingWithBoundArgs(std::move(writer)));
   }
 
-  auto response = network::mojom::URLResponseHead::New();
-  response->headers = std::move(headers);
-  const size_t semi = mime.find(';');
-  response->mime_type = std::string(mime.substr(0, semi));
-  const size_t charset = mime.find("charset=");
-  if (charset != std::string_view::npos) {
-    response->charset = std::string(mime.substr(charset + 8));
-  }
-  response->parsed_headers =
-      network::PopulateParsedHeaders(response->headers.get(), GURL());
-  const base::Time now = base::Time::Now();
-  const base::TimeTicks ticks = base::TimeTicks::Now();
-  response->request_time = now;
-  response->request_start = ticks;
-  response->response_time = now;
-  response->response_start = ticks;
-  response->load_timing.request_start_time = now;
-  response->load_timing.request_start = ticks;
-  response->content_length = static_cast<int64_t>(len);
-  client_->OnReceiveResponse(std::move(response), std::move(consumer),
-                             std::nullopt);
+  client_->OnReceiveResponse(ResponseOf(std::move(headers), mime, len),
+                             std::move(consumer), std::nullopt);
 
   // A HEAD brought nothing: the body it did not bring is counted as nothing.
   CompleteBytes(head ? 0 : len);
+}
+
+void MemoryLoader::SendFile(int status,
+                            std::string_view mime,
+                            std::string_view extra_headers,
+                            base::File file,
+                            uint64_t offset,
+                            uint64_t len) {
+  std::string raw_headers = HeadersOf(status, mime, len);
+  raw_headers.append(extra_headers);
+  raw_headers.append("\r\n");
+  scoped_refptr<net::HttpResponseHeaders> headers =
+      net::HttpResponseHeaders::TryToCreate(raw_headers);
+  if (!headers) {
+    Fail(net::ERR_FAILED);
+    return;
+  }
+  mojo::ScopedDataPipeProducerHandle producer;
+  mojo::ScopedDataPipeConsumerHandle consumer;
+  if (mojo::CreateDataPipe(/*capacity_num_bytes=*/0u, producer, consumer) !=
+      MOJO_RESULT_OK) {
+    Fail(net::ERR_INSUFFICIENT_RESOURCES);
+    return;
+  }
+  auto source = std::make_unique<mojo::FileDataSource>(std::move(file));
+  source->SetRange(offset, offset + len);
+  auto writer = std::make_unique<mojo::DataPipeProducer>(std::move(producer));
+  writer->Write(std::move(source),
+                base::DoNothingWithBoundArgs(std::move(writer)));
+
+  client_->OnReceiveResponse(ResponseOf(std::move(headers), mime, len),
+                             std::move(consumer), std::nullopt);
+  CompleteBytes(len);
 }
 
 void MemoryLoader::CompleteBytes(size_t body) {

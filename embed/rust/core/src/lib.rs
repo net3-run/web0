@@ -25,4 +25,4 @@ pub use cap::{Cap, CapSet};
 pub use error::{PolicyError, SiteError, UnknownName, Why};
 pub use origin::Origin;
 pub use policy::{Ask, Policy, Rule};
-pub use site::{Answer, Site};
+pub use site::{Answer, Range, Site};

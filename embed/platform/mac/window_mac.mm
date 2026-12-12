@@ -1,6 +1,7 @@
 #import "web0/platform/mac/window_mac.h"
 
 #import <Cocoa/Cocoa.h>
+#import <dispatch/dispatch.h>
 
 #include <utility>
 
@@ -156,9 +157,22 @@ namespace {
 
 // The height of the first screen. The window server counts the frames of the
 // windows from its top left, and the origin of a screen from its bottom left.
+// The parameter notification is the one thing that changes it: a display
+// added or a resolution set.
 CGFloat ScreenTop() {
-  NSScreen* screen = [NSScreen screens].firstObject;
-  return screen ? NSHeight(screen.frame) : 0;
+  static CGFloat top = 0;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    top = NSHeight([NSScreen screens].firstObject.frame);
+    [NSNotificationCenter.defaultCenter
+        addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification* notification) {
+                  top = NSHeight([NSScreen screens].firstObject.frame);
+                }];
+  });
+  return top;
 }
 
 // The rectangle of a frame or a content area, in the screen points of the
@@ -425,12 +439,27 @@ class WindowMac final : public NativeWindow {
     // What the page sees starts at the top left of the content, and the
     // title bar, where there is one, goes above it.
     const NSRect content = ToWindowServer(bounds);
-    [window_ setFrame:[window_ frameRectForContentRect:content] display:YES];
+    const NSRect frame = [window_ frameRectForContentRect:content];
+    const NSSize current = [window_ contentRectForFrameRect:window_.frame].size;
+    if (bounds.width() == current.width &&
+        bounds.height() == current.height) {
+      // The content keeps its size: the window moves, and AppKit draws
+      // nothing.
+      [window_ setFrameOrigin:frame.origin];
+      return;
+    }
+    [window_ setFrame:frame display:YES];
   }
 
   void MoveTo(const gfx::Point& origin) override {
-    const gfx::Rect content = GetContentBoundsInScreen();
-    SetContentBoundsInScreen(gfx::Rect(origin, content.size()));
+    // A pure move keeps the content's size: the origin alone changes, and
+    // AppKit redraws nothing.
+    const NSSize size = [window_ contentRectForFrameRect:window_.frame].size;
+    const NSRect content = ToWindowServer(gfx::Rect(
+        origin, gfx::Size(static_cast<int>(size.width),
+                          static_cast<int>(size.height))));
+    const NSRect frame = [window_ frameRectForContentRect:content];
+    [window_ setFrameOrigin:frame.origin];
   }
 
   void SetIgnoreMouse(bool ignore, bool forward) override {

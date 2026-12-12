@@ -129,7 +129,7 @@ v8::MaybeLocal<v8::Module> ModuleLoader::Load(const GURL& url) {
     return at->second.Get(isolate_);
   }
 
-  SiteAnswer answer = site_->Read(url.path());
+  SiteAnswer answer = site_->Read(url.path(), 0, 0, false);
   if (answer.kind() != WEB0_SITE_FILE) {
     Throw(isolate_, "cannot read " + key + ": " + std::string(answer.why()));
     return v8::MaybeLocal<v8::Module>();

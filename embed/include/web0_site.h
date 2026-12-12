@@ -1,6 +1,7 @@
 #ifndef WEB0_INCLUDE_WEB0_SITE_H_
 #define WEB0_INCLUDE_WEB0_SITE_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -48,10 +49,16 @@ typedef struct {
   // The type of a file, and the encoding of its text where it has one.
   web0_site_text_t mime;
   web0_site_text_t charset;
-  // The bytes of a file. The caller lets them go with
-  // `web0_site_answer_free`, whether it read them or not.
+  // The body of a file: `len` bytes at `at`, unless `handle` is an open file
+  // that holds them. The caller lets either go with `web0_site_answer_free`.
   uint8_t* at;
   size_t len;
+  // The length of the whole file.
+  uint64_t size;
+  // An open file the body is read from, from its start, or `UINTPTR_MAX`
+  // where `at` holds it. The caller takes it over for
+  // `web0_site_answer_free` not to close it.
+  uintptr_t handle;
   // Why a path is not served. `denied` tells a path the site refused from one
   // that is not there: the first is a fault of the page or of the site, the
   // second is business as usual.
@@ -66,14 +73,20 @@ web0_site_t* web0_site_new(web0_site_text_t root, web0_site_text_t* error);
 // Closes a site. Null is allowed.
 void web0_site_free(web0_site_t* site);
 
-// What `path` names, `path` being the encoded path of a URL of the site. The
-// call may read a file: it belongs on a thread that may block. A site that is
-// not open serves nothing.
+// What `path` names, `path` being the encoded path of a URL of the site, for
+// the range of the file that starts at `offset` and holds `len` bytes: a `len`
+// of zero is the rest of the file. A `head` answers with the size and reads
+// none of the body. The call may read a file: it belongs on a thread that may
+// block. A site that is not open serves nothing.
 web0_site_answer_t web0_site_read(const web0_site_t* site,
-                                  web0_site_text_t path);
+                                  web0_site_text_t path,
+                                  uint64_t offset,
+                                  uint64_t len,
+                                  bool head);
 
-// Lets the bytes of an answer go where it has any. Null is allowed, and so is
-// an answer of nothing: the call is the same for every kind.
+// Lets the body of an answer go where it has any: the bytes, or the open
+// file. Null is allowed, and so is an answer of nothing: the call is the same
+// for every kind.
 void web0_site_answer_free(web0_site_answer_t* answer);
 
 // Lets bytes of the engine go: what `web0_site_answer_t::at` points at, for

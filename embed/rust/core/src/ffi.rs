@@ -3,14 +3,21 @@
 //! wrong one is the caller's crash: the engine trusts nothing else about them
 //! than what the headers say.
 
+#[cfg(unix)]
+use std::os::fd::{FromRawFd, IntoRawFd};
+#[cfg(windows)]
+use std::os::windows::io::{FromRawHandle, IntoRawHandle};
 use std::{
   ffi::{c_char, c_str::CStr},
+  fs::File,
   ptr::{null, null_mut, slice_from_raw_parts_mut},
   slice::{from_raw_parts, from_raw_parts_mut},
   str::from_utf8,
 };
 
-use crate::{Answer, Ask, Cap, CapSet, Origin, Policy, PolicyError, Rule, Site, SiteError, Why};
+use crate::{
+  Answer, Ask, Cap, CapSet, Origin, Policy, PolicyError, Range, Rule, Site, SiteError, Why,
+};
 
 /// A span of UTF-8 text: where it starts and how many bytes it holds.
 #[derive(Clone, Copy)]
@@ -350,6 +357,29 @@ const DIR: i32 = 1;
 /// The kind of an answer that has nothing to give.
 const MISSING: i32 = 2;
 
+/// The handle of an open file, for the client to take over.
+#[cfg(unix)]
+fn handle_of(file: File) -> usize {
+  file.into_raw_fd() as usize
+}
+
+#[cfg(windows)]
+fn handle_of(file: File) -> usize {
+  file.into_raw_handle() as usize
+}
+
+/// The open file a handle names.
+unsafe fn file_of(handle: usize) -> File {
+  #[cfg(unix)]
+  unsafe {
+    File::from_raw_fd(handle as i32)
+  }
+  #[cfg(windows)]
+  unsafe {
+    File::from_raw_handle(handle as _)
+  }
+}
+
 /// The site of the process, for the client to hold.
 #[repr(C)]
 pub struct SiteHandle {
@@ -362,12 +392,23 @@ pub struct AnswerOut {
   kind: i32,
   mime: Text,
   charset: Text,
-  /// The bytes of a file: the caller lets them go with `web0_site_answer_free`.
+  /// The body of a file: the bytes at `at`, unless `handle` is an open file
+  /// that holds them. The caller lets either go with
+  /// `web0_site_answer_free`.
   at: *mut u8,
   len: usize,
+  /// The length of the whole file.
+  size: u64,
+  /// The open file the body is read from, from its start, or `usize::MAX`
+  /// where `at` holds it. The caller takes it over, or `web0_site_answer_free`
+  /// closes it.
+  handle: usize,
   why: Text,
   denied: i32,
 }
+
+/// The handle of an answer whose body is not an open file.
+const NO_HANDLE: usize = usize::MAX;
 
 impl AnswerOut {
   fn of(answer: Answer) -> Self {
@@ -375,16 +416,26 @@ impl AnswerOut {
       Answer::File {
         mime,
         charset,
+        size,
+        len,
         bytes,
+        file,
       } => {
-        let bytes: Box<[u8]> = bytes.into_boxed_slice();
-        let len = bytes.len();
+        let (at, handle) = match file {
+          Some(file) => (null_mut(), handle_of(file)),
+          None => {
+            let bytes: Box<[u8]> = bytes.into_boxed_slice();
+            (Box::into_raw(bytes) as *mut u8, NO_HANDLE)
+          }
+        };
         Self {
           kind: FILE,
           mime: Text::kept(mime),
           charset: charset.map_or_else(Text::none, Text::kept),
-          at: Box::into_raw(bytes) as *mut u8,
-          len,
+          at,
+          len: len as usize,
+          size,
+          handle,
           why: Text::none(),
           denied: 0,
         }
@@ -395,6 +446,8 @@ impl AnswerOut {
         charset: Text::none(),
         at: null_mut(),
         len: 0,
+        size: 0,
+        handle: NO_HANDLE,
         why: Text::none(),
         denied: 0,
       },
@@ -404,6 +457,8 @@ impl AnswerOut {
         charset: Text::none(),
         at: null_mut(),
         len: 0,
+        size: 0,
+        handle: NO_HANDLE,
         why: Text::kept(why),
         denied: i32::from(denied),
       },
@@ -445,15 +500,24 @@ pub unsafe extern "C" fn web0_site_free(handle: *mut SiteHandle) {
   }
 }
 
-/// What the path of a URL of the site comes to. The answer is the caller's:
-/// its bytes are let go of with `web0_site_answer_free`.
+/// What the path of a URL of the site comes to, for the `range` of the file
+/// that starts at `offset` and holds `len` bytes: a `len` of zero is the rest
+/// of the file. A `head` answers with the size and reads none of the body. The
+/// answer is the caller's: its bytes, or its open file, are let go of with
+/// `web0_site_answer_free`.
 ///
 /// # Safety
 ///
 /// `handle` and `path` are null, or what the caller keeps alive for the call,
 /// with the bytes their spans name.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web0_site_read(handle: *const SiteHandle, path: Text) -> AnswerOut {
+pub unsafe extern "C" fn web0_site_read(
+  handle: *const SiteHandle,
+  path: Text,
+  offset: u64,
+  len: u64,
+  head: bool,
+) -> AnswerOut {
   let Some(handle) = (unsafe { handle.as_ref() }) else {
     return AnswerOut::of(Answer::Missing {
       why: "the site is not open",
@@ -466,21 +530,26 @@ pub unsafe extern "C" fn web0_site_read(handle: *const SiteHandle, path: Text) -
       denied: true,
     });
   };
-  AnswerOut::of(handle.site.read(path))
+  AnswerOut::of(handle.site.read(path, Range { offset, len }, head))
 }
 
-/// Lets the bytes of an answer go, where it has any. Null is allowed, and so
-/// is an answer of nothing: the call is the same for every kind.
+/// Lets the body of an answer go, where it has any: the bytes, or the open
+/// file. Null is allowed, and so is an answer of nothing: the call is the same
+/// for every kind.
 ///
 /// # Safety
 ///
-/// `answer` is null, or what `web0_site_read` gave back, its bytes let go of
+/// `answer` is null, or what `web0_site_read` gave back, its body let go of
 /// once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web0_site_answer_free(answer: *mut AnswerOut) {
   let Some(answer) = (unsafe { answer.as_mut() }) else {
     return;
   };
+  if answer.handle != NO_HANDLE {
+    drop(unsafe { file_of(answer.handle) });
+    answer.handle = NO_HANDLE;
+  }
   unsafe { web0_site_bytes_free(answer.at, answer.len) };
   answer.at = null_mut();
 }

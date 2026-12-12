@@ -159,7 +159,10 @@ if (is_mac) {
   # window and the policy of the config are types of the client, and the site
   # and the policy engine are the real answers, so the test links both.
   test("web0_client_test") {
-    sources = [ "client/config_test.cc" ]
+    sources = [
+      "client/config_test.cc",
+      "client/site_test.cc",
+    ]
     # The headers of the client name the options of a window and the
     # vocabulary of the permissions, whose definitions the test does not
     # link: what it includes stands for types only.
