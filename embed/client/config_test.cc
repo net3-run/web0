@@ -47,9 +47,10 @@ class ConfigTest : public testing::Test {
 };
 
 TEST_F(ConfigTest, AnEmptyArgumentIsNotTheValueOfASwitch) {
-  // `--window-size` has no value, and the empty argument is not one.
-  const Config config = Load({"", "--window-size"});
-  EXPECT_EQ(config.error, "`` is not a startup script");
+  // `--test` has no value, and the empty argument is not one.
+  const Config config = Load({"", "--test"});
+  EXPECT_EQ(config.error,
+            "`--test` wants a startup script; `` is not a startup script");
 }
 
 TEST_F(ConfigTest, TheTestSwitchComesBeforeTheStartupScript) {
@@ -73,17 +74,34 @@ TEST_F(ConfigTest, TheLastOfRepeatedSwitchesCounts) {
   EXPECT_TRUE(config.arg_li.empty());
 }
 
-TEST_F(ConfigTest, ASwitchWithoutAValueIsNotAnErrorOfTheConfig) {
-  // `--window-size` with no value keeps the default.
-  const Config sized = Load({"--window-size"});
-  EXPECT_EQ(sized.window.size.width(), kWindowWidth);
-  EXPECT_EQ(sized.window.size.height(), kWindowHeight);
-  // `--test`, on the other hand, wants a script: the next switch is no value.
+TEST_F(ConfigTest, TheWindowSwitchesOfTheClientAreGone) {
   const base::FilePath script = Script("main.js");
-  const Config tested = Load({"--test", "--fullscreen", script.AsUTF8Unsafe()});
-  EXPECT_TRUE(tested.window.fullscreen);
-  EXPECT_FALSE(tested.test);
+  // The three names change no default of a window. `--window-size=640,480`
+  // is a switch of //base with a value, and the script stays the entry.
+  const Config config = Load({"--window-size=640,480", "--frameless",
+                              "--fullscreen", script.AsUTF8Unsafe()});
+  EXPECT_TRUE(config.error.empty());
+  EXPECT_EQ(config.start_script.spec(), "app://localhost/main.js");
+  EXPECT_EQ(config.window.size.width(), kWindowWidth);
+  EXPECT_EQ(config.window.size.height(), kWindowHeight);
+  EXPECT_FALSE(config.window.frameless);
+  EXPECT_FALSE(config.window.fullscreen);
+  // Written with a space, `640,480` is a positional argument of //base on its
+  // own: the client takes no argument off the entry search for it.
+  const Config spaced = Load({"--window-size", script.AsUTF8Unsafe()});
+  EXPECT_TRUE(spaced.error.empty());
+  EXPECT_EQ(spaced.start_script.spec(), "app://localhost/main.js");
+  EXPECT_TRUE(spaced.arg_li.empty());
+}
+
+TEST_F(ConfigTest, ATestSwitchWithoutAValueWantsAScript) {
+  const base::FilePath script = Script("main.js");
+  // `--test` wants a script: the next switch is no value.
+  const Config tested = Load({"--test", "--frameless", script.AsUTF8Unsafe()});
   EXPECT_EQ(tested.error, "`--test` wants a startup script");
+  EXPECT_FALSE(tested.test);
+  EXPECT_EQ(tested.start_script.spec(), "app://localhost/main.js");
+  EXPECT_FALSE(tested.window.frameless);
 }
 
 TEST_F(ConfigTest, AValueThatReadsLikeAnArgumentTakesItsOwnPlace) {

@@ -17,7 +17,6 @@
 #include "base/no_destructor.h"
 #include "base/path_service.h"
 #include "base/synchronization/lock.h"
-#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "build/build_config.h"
 #include "url/gurl.h"
@@ -147,40 +146,6 @@ std::optional<base::FilePath> EntryPath(const std::string& name,
     return std::nullopt;
   }
   return absolute;
-}
-
-// What a window takes in a size: each side at least what a window takes,
-// and at most the most.
-bool IsWindowSize(const gfx::Size& size) {
-  return size.width() >= kWindowMinWidth && size.height() >= kWindowMinHeight &&
-         size.width() <= kWindowMaxWidth && size.height() <= kWindowMaxHeight;
-}
-
-// `1024,768` or `1024x768`, each side within what a window takes. Nothing
-// where it is neither.
-std::optional<gfx::Size> SizeOf(std::string_view text) {
-  const size_t at = text.find_first_of(",x");
-  int width = 0;
-  int height = 0;
-  if (at == std::string_view::npos ||
-      !base::StringToInt(text.substr(0, at), &width) ||
-      !base::StringToInt(text.substr(at + 1), &height)) {
-    return std::nullopt;
-  }
-  const gfx::Size size(width, height);
-  if (!IsWindowSize(size)) {
-    return std::nullopt;
-  }
-  return size;
-}
-
-// What was wrong with the size asked for.
-std::string SizeError(std::string_view what) {
-  return "`" + std::string(what) + "` wants each side at least " +
-         base::NumberToString(kWindowMinWidth) + " by " +
-         base::NumberToString(kWindowMinHeight) + ", and at most " +
-         base::NumberToString(kWindowMaxWidth) + " by " +
-         base::NumberToString(kWindowMaxHeight);
 }
 
 // What the command line spells, as UTF-8: on Windows it spells in UTF-16.
@@ -379,19 +344,6 @@ Config LoadConfig(const base::CommandLine& command_line) {
   if (!RebuildPolicy(rule_li, &policy_error)) {
     Fail(&config, policy_error);
   }
-
-  // The command line over the defaults.
-  const std::optional<std::string> size =
-      TakeSwitch(kSwitchWindowSize, &arg_li);
-  if (size && !size->empty()) {
-    if (const std::optional<gfx::Size> parsed = SizeOf(*size)) {
-      config.window.size = *parsed;
-    } else {
-      Fail(&config, SizeError("--window-size") + ", written `width,height`");
-    }
-  }
-  config.window.fullscreen = command_line.HasSwitch(kSwitchFullscreen);
-  config.window.frameless = command_line.HasSwitch(kSwitchFrameless);
 
   // The entry: the test's, the first argument, or the default `main.js`.
   std::string entry;

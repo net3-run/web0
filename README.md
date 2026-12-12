@@ -173,11 +173,8 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 
 ### 命令行开关
 
-其余开关原样交给 Chromium，下面是客户端自己的。带值的开关有两种写法：`--window-size=1024,768`，或者 `--window-size 1024,768`。
+其余开关原样交给 Chromium，客户端自己只认 `--test`。窗口的尺寸与形态由启动脚本的 `open` 决定：`width`、`height`、`frameless`、`fullscreen`，或 `MODE_*` 预设；命令行没有对应的开关。
 
-- `--window-size`：内容区的宽与高，单位是点，写成 `1024,768` 或 `1024x768`。每边至少 400 与 300，至多 16384。
-- `--frameless`：窗口没有标题栏与边框，页面自己画。⌘W 与 ⌘Q 照样关得掉它。
-- `--fullscreen`：启动就是全屏。
 - `--test`：测试模式，给一个启动脚本。它的 `console` 转到标准输出，页面写到控制台的内容也转到那里，一行一条。文件选择也不弹面板，要弹的内容写进日志，形如 `web0: file chooser, open .png`。
 
 窗口开在当前看不见的空间里（比如前台应用是全屏）时，Chromium 把它当作被遮挡，不出帧。测试模式自己追加 `--disable-backgrounding-occluded-windows` 与 `--disable-renderer-backgrounding`，要截图验证就用它启动；1502 之后走离屏渲染。
@@ -192,7 +189,7 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 
 - `console.log` 一行写成 `host: <内容>`；`--test` 时进标准输出，否则进客户端日志。
 - 入口完成（包括顶层 await）之后，如果没有任何窗口，客户端退出。入口抛错或顶层 await 拒绝时退出码是 1。
-- `open({ url, width, height, frameless, transparent, on_top, fullscreen, trust, nav, cap_li })` 建一个窗口，返回 Promise，建好后得到 `{ id }`；`url` 是相对站点根的路径或一个网址，没写的尺寸与开关取命令行缺省值。`trust` 是 `'app'`（缺省）或 `'web'`，`nav` 是 `'external'`（缺省）、`'deny'` 或 `'allow'`，`cap_li` 是新窗口的能力名单。
+- `open({ url, width, height, frameless, transparent, on_top, fullscreen, trust, nav, cap_li })` 建一个窗口，返回 Promise，建好后得到 `{ id }`；`url` 是相对站点根的路径或一个网址，没写的尺寸与开关取内置缺省值（1024×768，带边框、不全屏）。`trust` 是 `'app'`（缺省）或 `'web'`，`nav` 是 `'external'`（缺省）、`'deny'` 或 `'allow'`，`cap_li` 是新窗口的能力名单。
 - 启动脚本写 `import { name, loadPlugin, arg_li } from 'web0:app'`：`name(text)` 设应用名，`loadPlugin(name_li)` 加载随包插件，`arg_li` 是入口之后的命令行参数（冻结的数组）。`name` 与 `loadPlugin` 只能在建第一个窗口之前调用，之后抛 `StateError`。
 - `allow(origin, name_li)` 追加一条权限与模块导入的规则，只能在建第一个窗口之前调用；写错名字或模式当场抛 `Error`。
 - 启动脚本现在能读 `app://` 下的模块、打日志、用定时器、加载插件、声明规则，并 `import { open } from 'web0:window'` 开窗口。

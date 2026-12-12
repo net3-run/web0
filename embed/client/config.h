@@ -18,10 +18,7 @@ class CommandLine;
 namespace web0 {
 
 // The switches of the client. The rest of the command line goes to //content.
-inline constexpr char kSwitchFrameless[] = "frameless";
-inline constexpr char kSwitchFullscreen[] = "fullscreen";
 inline constexpr char kSwitchTest[] = "test";
-inline constexpr char kSwitchWindowSize[] = "window-size";
 
 // What the client runs, and how. There is no file of the config: the entry is
 // a startup script, and its directory is the site of `app://localhost/`. What
@@ -40,8 +37,8 @@ struct Config {
   // plugin path starts.
   std::unique_ptr<Site> site;
   base::FilePath entry_dir;
-  // The defaults `open` of `web0:window` begins from: the command line switches
-  // over the built-in values.
+  // The defaults `open` of `web0:window` begins from: the built-in values. The
+  // startup script gives each window its own size and shape.
   NativeWindowOptions window;
   // The policy of the process is not here: the rules the startup script
   // declares with `allow` of `web0:app` (1602) live behind the functions
