@@ -13,7 +13,7 @@ use std::{
 };
 
 use image::{Rgba, RgbaImage};
-use sonic_rs::json;
+use sonic_rs::{Value, json};
 use web0_cdp::{
   compare::{self, png},
   launch::{self, App, Launch},
@@ -152,8 +152,8 @@ fn an_expectation_is_typed() {
   assert!(Expect::parse("2").matches(&json!(2)));
   assert!(!Expect::parse("2").matches(&json!("2")));
   assert!(Expect::parse("chrome").matches(&json!("chrome")));
-  assert!(Expect::parse("null").matches(&sonic_rs::Value::new_null()));
-  assert!(!Expect::parse("false").matches(&sonic_rs::Value::new_null()));
+  assert!(Expect::parse("null").matches(&Value::new_null()));
+  assert!(!Expect::parse("false").matches(&Value::new_null()));
 }
 
 #[test]

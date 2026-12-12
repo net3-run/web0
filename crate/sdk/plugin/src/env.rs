@@ -280,6 +280,47 @@ impl<'scope> Env<'scope> {
     }
   }
 
+  /// Reads `out.len()` elements of `arr` from `at` as `T` in one call of the
+  /// host.
+  pub(crate) fn at_batch<T: JsType>(
+    &self,
+    arr: Value<'scope>,
+    at: u32,
+    out: &mut [sys::Slot],
+  ) -> Result<(), JsError> {
+    let Some(arr_get_batch) = self.host.arr_get_batch else {
+      return Err(JsError::error("the host cannot read the elements"));
+    };
+    let len = u32::try_from(out.len()).map_err(|_| JsError::type_error("the array is too long"))?;
+    // SAFETY: the value is of this call, and the slots are local.
+    match unsafe { arr_get_batch(self.raw, arr.word, at, T::TAG, out.as_mut_ptr(), len) } {
+      sys::OK => Ok(()),
+      sys::THROW => Err(JsError::pending()),
+      _ => Err(JsError::type_error("the element wants array")),
+    }
+  }
+
+  /// Writes `slot_li` to the elements of `arr` from `at` in one call of the
+  /// host.
+  pub(crate) fn put_batch(
+    &self,
+    arr: Value<'scope>,
+    at: u32,
+    slot_li: &[sys::Slot],
+  ) -> Result<(), JsError> {
+    let Some(arr_set_batch) = self.host.arr_set_batch else {
+      return Err(JsError::error("the host cannot write the elements"));
+    };
+    let len =
+      u32::try_from(slot_li.len()).map_err(|_| JsError::type_error("the array is too long"))?;
+    // SAFETY: the value and the slots are of this call.
+    match unsafe { arr_set_batch(self.raw, arr.word, at, slot_li.as_ptr(), len) } {
+      sys::OK => Ok(()),
+      sys::THROW => Err(JsError::pending()),
+      _ => Err(JsError::error("the elements cannot be written")),
+    }
+  }
+
   /// Gives `value` to JS now: the wrapper object exists for the rest of the
   /// call, which a function that attaches the callbacks of the value to it needs
   /// before it answers. A function that only answers with the value writes
@@ -468,11 +509,10 @@ impl<'scope> Env<'scope> {
   pub(crate) unsafe fn live(&self) -> Option<Live> {
     let buf_live = self.host.buf_live?;
     let release = self.host.buf_live_release?;
-    let alive = self.host.buf_live_alive?;
     // SAFETY: the env is the one of the call, and the table of the host is the
     // one of its process.
     let raw = unsafe { buf_live(self.raw) };
-    (!raw.is_null()).then(|| unsafe { Live::new(raw, alive, release) })
+    (!raw.is_null()).then(|| unsafe { Live::new(raw, release) })
   }
 
   /// The env as the host named it, for the drop of a value that outlived its

@@ -16,7 +16,7 @@ use std::{
   slice::from_raw_parts,
   sync::{
     Mutex, MutexGuard, OnceLock,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicU32, Ordering},
     mpsc::channel,
   },
   thread::{JoinHandle, spawn},
@@ -67,10 +67,11 @@ pub struct Allocation {
 }
 
 /// The life of the bytes of the context, as the host of the tests keeps it: a
-/// value of the plugin holds a reference, and the close marks it dead.
+/// value of the plugin holds a reference, and the close marks it dead. The two
+/// words are the ones of `web0_pl_buf_live`, which the SDK reads in place.
 pub struct FakeLive {
-  pub refs: AtomicUsize,
-  pub alive: AtomicBool,
+  pub refs: AtomicU32,
+  pub alive: AtomicU32,
 }
 
 /// The value a promise settled with, copied out of the slot of the poll: the
@@ -257,6 +258,9 @@ pub struct State {
   pub abort_calls: usize,
   pub unpin_calls: usize,
   pub buf_new_calls: usize,
+  // The checks of the life of the bytes the SDK made through the table: the
+  // inline read of 2303 makes none.
+  pub live_alive_calls: usize,
   pub refuse_commit: bool,
   // The allocation the test refuses, and the life of the bytes of the context.
   pub refuse_alloc: bool,
@@ -482,21 +486,44 @@ pub unsafe extern "C" fn arr_new(_env: *mut Env, len: u32) -> raw::Value {
 /// The pointers are the ones the ABI hands this entry, and they live
 /// for the call.
 pub unsafe extern "C" fn arr_get(
-  _env: *mut Env,
+  env: *mut Env,
   arr: raw::Value,
   at: u32,
   tag: Tag,
   out: *mut Slot,
 ) -> raw::Status {
-  let out = unsafe { &mut *out };
-  *out = none_slot();
+  unsafe { arr_get_batch(env, arr, at, tag, out, 1) }
+}
+
+/// # Safety
+/// The pointers are the ones the ABI hands this entry, and they live
+/// for the call.
+pub unsafe extern "C" fn arr_get_batch(
+  _env: *mut Env,
+  arr: raw::Value,
+  at: u32,
+  tag: Tag,
+  out: *mut Slot,
+  len: u32,
+) -> raw::Status {
+  if len == 0 {
+    return raw::OK;
+  }
+  if out.is_null() {
+    return raw::ERR_ARG;
+  }
   let Some(Value::Arr(items)) = value_of(arr) else {
     return raw::ERR_ARG;
   };
-  let Some(Some(value)) = items.get(usize::try_from(at).expect("an index")) else {
-    return raw::OK;
-  };
-  to_slot(value, tag, out);
+  let at = usize::try_from(at).expect("an index");
+  let len = usize::try_from(len).expect("a length");
+  for i in 0..len {
+    let slot = unsafe { &mut *out.add(i) };
+    *slot = none_slot();
+    if let Some(Some(value)) = items.get(at + i) {
+      to_slot(value, tag, slot);
+    }
+  }
   raw::OK
 }
 
@@ -504,21 +531,47 @@ pub unsafe extern "C" fn arr_get(
 /// The pointers are the ones the ABI hands this entry, and they live
 /// for the call.
 pub unsafe extern "C" fn arr_set(
-  _env: *mut Env,
+  env: *mut Env,
   arr: raw::Value,
   at: u32,
   value: *const Slot,
 ) -> raw::Status {
-  let value = from_slot(unsafe { &*value });
+  unsafe { arr_set_batch(env, arr, at, value, 1) }
+}
+
+/// # Safety
+/// The pointers are the ones the ABI hands this entry, and they live
+/// for the call.
+pub unsafe extern "C" fn arr_set_batch(
+  _env: *mut Env,
+  arr: raw::Value,
+  at: u32,
+  value_li: *const Slot,
+  len: u32,
+) -> raw::Status {
+  if len == 0 {
+    return raw::OK;
+  }
+  if value_li.is_null() {
+    return raw::ERR_ARG;
+  }
+  let at = usize::try_from(at).expect("an index");
+  let len = usize::try_from(len).expect("a length");
+  // The slots are read outside the state lock: a value of the table locks it.
+  let value_li: Vec<Value> = (0..len)
+    .map(|i| from_slot(unsafe { &*value_li.add(i) }))
+    .collect();
   let mut state = lock_state();
   let Some(Some(Value::Arr(items))) = state.value_li.get_mut(arr.saturating_sub(1)) else {
     return raw::ERR_ARG;
   };
-  let at = usize::try_from(at).expect("an index");
-  if items.len() <= at {
-    items.resize(at + 1, None);
+  let end = at + len;
+  if items.len() < end {
+    items.resize(end, None);
   }
-  items[at] = Some(value);
+  for (i, value) in value_li.into_iter().enumerate() {
+    items[at + i] = Some(value);
+  }
   raw::OK
 }
 
@@ -1531,7 +1584,8 @@ pub unsafe extern "C" fn buf_live_alive(live: *const raw::BufLive) -> i32 {
   // SAFETY: the block is the one `buf_live` handed over, and the flag is read
   // as long as the caller holds a reference.
   let block = unsafe { &*(live as *const FakeLive) };
-  i32::from(block.alive.load(Ordering::SeqCst))
+  lock_state().live_alive_calls += 1;
+  block.alive.load(Ordering::SeqCst) as i32
 }
 
 /// The wake of a future of the plugin (0306): the id of the future waits in the
@@ -2449,6 +2503,8 @@ pub fn install() -> &'static Host {
       arr_new: Some(arr_new),
       arr_get: Some(arr_get),
       arr_set: Some(arr_set),
+      arr_get_batch: Some(arr_get_batch),
+      arr_set_batch: Some(arr_set_batch),
       throw_error: Some(throw_error),
       own_new: Some(own_new),
       own_take: Some(own_take),
@@ -2487,8 +2543,8 @@ pub fn install() -> &'static Host {
       fast_env_of: Some(fast_env_of),
     };
     let live = Box::into_raw(Box::new(FakeLive {
-      refs: AtomicUsize::new(1),
-      alive: AtomicBool::new(true),
+      refs: AtomicU32::new(1),
+      alive: AtomicU32::new(1),
     }));
     lock_state().live = Some(live as usize);
     let host: &'static Host = Box::leak(Box::new(host));
@@ -2553,7 +2609,7 @@ pub fn close_context() {
     // SAFETY: the block is the one `install` made, and the references of the
     // values of the plugin keep it alive.
     let block = unsafe { &*(live as *const FakeLive) };
-    block.alive.store(false, Ordering::SeqCst);
+    block.alive.store(0, Ordering::SeqCst);
   }
   for entry in &mut state.pending_li {
     entry.used = false;
@@ -2569,8 +2625,8 @@ pub fn close_context() {
 /// values of the closed one keep their dead block.
 pub fn reopen_context() {
   let live = Box::into_raw(Box::new(FakeLive {
-    refs: AtomicUsize::new(1),
-    alive: AtomicBool::new(true),
+    refs: AtomicU32::new(1),
+    alive: AtomicU32::new(1),
   }));
   lock_state().live = Some(live as usize);
 }

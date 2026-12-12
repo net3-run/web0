@@ -1778,6 +1778,37 @@ fn an_empty_string_crosses() {
 }
 
 #[test]
+fn a_vec_crosses_in_batches_of_the_host() {
+  let _serial = serial();
+  for n in [0u32, 1, 63, 64, 65, 1024] {
+    // The plugin answers an array: the elements cross in batches of 64.
+    let (status, ret) = call(&api::__WEB0_FN_LIST, &[u32_slot(n)]);
+    assert_eq!(status, raw::OK, "{:?}", thrown());
+    let Some(Value::Arr(items)) = value_of(unsafe { ret.u.val }) else {
+      panic!("the list is an array");
+    };
+    assert_eq!(items.len(), usize::try_from(n).expect("a length"));
+    assert!(
+      items
+        .iter()
+        .enumerate()
+        .all(|(at, value)| matches!(value, Some(Value::U32(v)) if *v as usize == at))
+    );
+    // The array of the host crosses back into a vector, in the same batches.
+    let arr = unsafe { arr_new(env(), n) };
+    for at in 0..n {
+      unsafe {
+        assert_eq!(arr_set(env(), arr, at, &u32_slot(at)), raw::OK);
+      }
+    }
+    let (status, ret) = call(&api::__WEB0_FN_SUM_LIST, &[value_slot(arr)]);
+    assert_eq!(status, raw::OK, "{:?}", thrown());
+    let sum: u32 = (0..n).sum();
+    assert_eq!((ret.tag, unsafe { ret.u.u32 }), (raw::TAG_U32, sum));
+  }
+}
+
+#[test]
 fn an_array_feeds_a_vec() {
   let _serial = serial();
   let arr = unsafe { arr_new(env(), 3) };
@@ -2409,10 +2440,13 @@ fn a_commit_the_host_refuses_leaves_the_bytes_with_the_plugin() {
 #[test]
 fn a_pin_keeps_the_bytes_past_the_call() {
   let _serial = serial();
+  let checks = lock_state().live_alive_calls;
   let at = buffer_of(&[3, 4, 5]);
   let (status, ret) = call(&api::__WEB0_FN_PIN_SUM, &[value_slot(buf_word(at))]);
   assert_eq!(status, raw::OK, "{:?}", thrown());
   assert_eq!((ret.tag, unsafe { ret.u.u64 }), (raw::TAG_U64, 12));
+  // The deref of the pinned bytes read the flag in place: no call of the host.
+  assert_eq!(lock_state().live_alive_calls, checks);
   // The pin went back with the value of the call.
   assert_eq!(pinned_count(), 0);
 }

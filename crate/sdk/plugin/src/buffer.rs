@@ -15,6 +15,7 @@ use core::{
   mem::replace,
   ops::{Deref, DerefMut},
   ptr, slice,
+  sync::atomic::Ordering,
 };
 
 use web0_plugin_sys as sys;
@@ -220,32 +221,24 @@ fn empty_mut<'scope>() -> &'scope mut [u8] {
 /// plugin that outlives its context reads the flag instead of freed memory.
 pub(crate) struct Live {
   raw: *mut sys::BufLive,
-  alive: sys::BufLiveAliveFn,
   release: sys::BufLiveReleaseFn,
 }
 
 impl Live {
   /// # Safety
   ///
-  /// `raw` is a reference the host handed over, and the two calls are the ones
-  /// of its context.
-  pub(crate) const unsafe fn new(
-    raw: *mut sys::BufLive,
-    alive: sys::BufLiveAliveFn,
-    release: sys::BufLiveReleaseFn,
-  ) -> Self {
-    Self {
-      raw,
-      alive,
-      release,
-    }
+  /// `raw` is a reference the host handed over, and `release` is the one of its
+  /// context.
+  pub(crate) const unsafe fn new(raw: *mut sys::BufLive, release: sys::BufLiveReleaseFn) -> Self {
+    Self { raw, release }
   }
 
   /// Whether the context of the bytes still lives.
+  #[inline]
   fn is_alive(&self) -> bool {
     // SAFETY: the reference keeps the block for the life of this value, and the
-    // check is the one of the host.
-    unsafe { (self.alive)(self.raw) != 0 }
+    // flag is the atomic of the host.
+    unsafe { (*self.raw).alive.load(Ordering::Acquire) != 0 }
   }
 }
 
@@ -439,10 +432,8 @@ impl ToJs for OwnedBuf {
       }
       State::Bytes(bytes) => {
         // The value keeps its bytes: a slice the caller took before the value
-        // crossed still points at the memory of the plugin.
-        let _live = unsafe { env.live() }.ok_or_else(|| JsError::error(CONTEXT_GONE))?;
-        // SAFETY: the env is the one of the call, and the host copies the bytes
-        // before it returns.
+        // crossed still points at the memory of the plugin. `buf_new` refuses a
+        // context that is gone, and copies the bytes before it returns.
         match unsafe { env.buf_new(bytes) } {
           Ok(word) => {
             self.given.set(true);

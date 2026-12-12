@@ -422,14 +422,20 @@ web0_pl_status_t ObjSet(web0_pl_env_t env,
   return done.FromJust() ? WEB0_PL_OK : WEB0_PL_ERR_ARG;
 }
 
-web0_pl_status_t ArrGet(web0_pl_env_t env,
-                        web0_pl_value_t arr,
-                        uint32_t at,
-                        web0_pl_tag_t tag,
-                        web0_pl_slot_t* out) {
+web0_pl_status_t ArrGetBatch(web0_pl_env_t env,
+                             web0_pl_value_t arr,
+                             uint32_t at,
+                             web0_pl_tag_t tag,
+                             web0_pl_slot_t* out,
+                             uint32_t len) {
   PluginContext* self = EnvContext(env);
-  if (!self || self->is_closed() || !out || arr == 0) {
+  // The last index of the range must fit a u32, and the array is checked once.
+  if (!self || self->is_closed() || !out || arr == 0 ||
+      (len != 0 && len - 1 > std::numeric_limits<uint32_t>::max() - at)) {
     return WEB0_PL_ERR_ARG;
+  }
+  if (len == 0) {
+    return WEB0_PL_OK;
   }
   v8::Local<v8::Value> array = LocalOfWord(arr);
   if (array.IsEmpty()) {
@@ -442,32 +448,50 @@ web0_pl_status_t ArrGet(web0_pl_env_t env,
     return WEB0_PL_THROW;
   }
   v8::Local<v8::Object> map = array.As<v8::Object>();
-  // A hole and an index past the end are no element of the array.
-  const v8::Maybe<bool> own = map->HasOwnProperty(self->context(), at);
-  if (own.IsNothing()) {
-    return WEB0_PL_THROW;
-  }
-  *out = NoneSlot();
-  if (!own.FromJust()) {
-    return WEB0_PL_OK;
-  }
-  v8::Local<v8::Value> value;
-  if (!map->Get(self->context(), at).ToLocal(&value)) {
-    return WEB0_PL_THROW;
-  }
-  if (!SlotFromValue(env, value, tag, place, out)) {
-    return WEB0_PL_THROW;
+  const v8::Local<v8::Context> context = self->context();
+  for (uint32_t i = 0; i < len; ++i) {
+    const uint32_t index = at + i;
+    const Place element = Place::Element(index);
+    // A hole and an index past the end are no element of the array.
+    const v8::Maybe<bool> own = map->HasOwnProperty(context, index);
+    if (own.IsNothing()) {
+      return WEB0_PL_THROW;
+    }
+    out[i] = NoneSlot();
+    if (!own.FromJust()) {
+      continue;
+    }
+    v8::Local<v8::Value> value;
+    if (!map->Get(context, index).ToLocal(&value)) {
+      return WEB0_PL_THROW;
+    }
+    if (!SlotFromValue(env, value, tag, element, &out[i])) {
+      return WEB0_PL_THROW;
+    }
   }
   return WEB0_PL_OK;
 }
 
-web0_pl_status_t ArrSet(web0_pl_env_t env,
+web0_pl_status_t ArrGet(web0_pl_env_t env,
                         web0_pl_value_t arr,
                         uint32_t at,
-                        const web0_pl_slot_t* value) {
+                        web0_pl_tag_t tag,
+                        web0_pl_slot_t* out) {
+  return ArrGetBatch(env, arr, at, tag, out, 1);
+}
+
+web0_pl_status_t ArrSetBatch(web0_pl_env_t env,
+                             web0_pl_value_t arr,
+                             uint32_t at,
+                             const web0_pl_slot_t* value_li,
+                             uint32_t len) {
   PluginContext* self = EnvContext(env);
-  if (!self || self->is_closed() || !value || arr == 0) {
+  if (!self || self->is_closed() || !value_li || arr == 0 ||
+      (len != 0 && len - 1 > std::numeric_limits<uint32_t>::max() - at)) {
     return WEB0_PL_ERR_ARG;
+  }
+  if (len == 0) {
+    return WEB0_PL_OK;
   }
   v8::Local<v8::Value> array = LocalOfWord(arr);
   if (array.IsEmpty()) {
@@ -479,16 +503,29 @@ web0_pl_status_t ArrSet(web0_pl_env_t env,
               WantText(place.text(), "array", TypeName(array)));
     return WEB0_PL_THROW;
   }
-  v8::Local<v8::Value> js;
-  if (!ValueFromSlot(env, *value).ToLocal(&js)) {
-    return WEB0_PL_ERR_ARG;
+  v8::Local<v8::Object> map = array.As<v8::Object>();
+  const v8::Local<v8::Context> context = self->context();
+  for (uint32_t i = 0; i < len; ++i) {
+    v8::Local<v8::Value> js;
+    if (!ValueFromSlot(env, value_li[i]).ToLocal(&js)) {
+      return WEB0_PL_ERR_ARG;
+    }
+    const v8::Maybe<bool> done = map->CreateDataProperty(context, at + i, js);
+    if (done.IsNothing()) {
+      return WEB0_PL_THROW;
+    }
+    if (!done.FromJust()) {
+      return WEB0_PL_ERR_ARG;
+    }
   }
-  const v8::Maybe<bool> done =
-      array.As<v8::Object>()->CreateDataProperty(self->context(), at, js);
-  if (done.IsNothing()) {
-    return WEB0_PL_THROW;
-  }
-  return done.FromJust() ? WEB0_PL_OK : WEB0_PL_ERR_ARG;
+  return WEB0_PL_OK;
+}
+
+web0_pl_status_t ArrSet(web0_pl_env_t env,
+                        web0_pl_value_t arr,
+                        uint32_t at,
+                        const web0_pl_slot_t* value) {
+  return ArrSetBatch(env, arr, at, value, 1);
 }
 
 void ThrowError(web0_pl_env_t env,
@@ -2009,6 +2046,8 @@ const web0_pl_host_t* PluginHostTable() {
       .arr_new = &ArrNew,
       .arr_get = &ArrGet,
       .arr_set = &ArrSet,
+      .arr_get_batch = &ArrGetBatch,
+      .arr_set_batch = &ArrSetBatch,
       .throw_error = &ThrowError,
       .own_new = &OwnNew,
       .own_take = &OwnTake,

@@ -9,6 +9,7 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
+use tar::{Archive, Builder};
 use web0_cfg::target::Target;
 use web0_engine::{
   EXIT_ARG, EXIT_CACHE, EXIT_FETCH, Engine, Error, FileMeta, Index, Meta, Mode, Origin, Package,
@@ -236,7 +237,7 @@ fn tar_zst(dir: &Path) -> Vec<u8> {
   name_li.sort();
   let mut tar = Vec::new();
   {
-    let mut builder = tar::Builder::new(&mut tar);
+    let mut builder = Builder::new(&mut tar);
     for name in name_li {
       builder
         .append_path_with_name(dir.join(&name), &name)
@@ -388,7 +389,7 @@ fn rejects_a_file_that_does_not_match_its_digest() {
   let tree = Temp::new("fetch_digest_tree");
   let file = fs::File::open(&packed).unwrap();
   let decoder = Decoder::new(file).unwrap();
-  tar::Archive::new(decoder).unpack(tree.path()).unwrap();
+  Archive::new(decoder).unpack(tree.path()).unwrap();
   fs::write(tree.path().join("web0.pak"), b"tampered").unwrap();
   let archive = tar_zst(tree.path());
   let base = serve_package(

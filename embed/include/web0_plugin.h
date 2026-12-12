@@ -32,7 +32,7 @@ extern "C" {
 // `struct_size`. Both sides must agree exactly: the version below, and the
 // `sizeof` of the struct this header declares. There is no shorter table and
 // no older version: a struct of another size answers WEB0_PL_ERR_ABI.
-#define WEB0_PL_ABI_VERSION 0x00010009u
+#define WEB0_PL_ABI_VERSION 0x0001000Au
 
 typedef int32_t web0_pl_status_t;
 enum {
@@ -440,6 +440,24 @@ typedef web0_pl_status_t (*web0_pl_arr_set_t)(web0_pl_env_t env,
                                               web0_pl_value_t arr,
                                               uint32_t at,
                                               const web0_pl_slot_t* value);
+// Reads `len` own elements of `arr` from `at` in one call, one slot of `out`
+// each, with the NONE of `arr_get` past the end, on a hole, on null and on
+// undefined. The array is checked once for the whole range. An `arr` that is
+// not an array throws a TypeError and answers WEB0_PL_THROW.
+typedef web0_pl_status_t (*web0_pl_arr_get_batch_t)(web0_pl_env_t env,
+                                                     web0_pl_value_t arr,
+                                                     uint32_t at,
+                                                     web0_pl_tag_t tag,
+                                                     web0_pl_slot_t* out,
+                                                     uint32_t len);
+// Creates the own data elements of `arr` from `at` in one call, one element per
+// slot of `value_li`. A write the array refuses answers WEB0_PL_ERR_ARG; an
+// `arr` that is not an array throws a TypeError and answers WEB0_PL_THROW.
+typedef web0_pl_status_t (*web0_pl_arr_set_batch_t)(web0_pl_env_t env,
+                                                     web0_pl_value_t arr,
+                                                     uint32_t at,
+                                                     const web0_pl_slot_t* value_li,
+                                                     uint32_t len);
 
 // Throws on the env: `kind` picks the class, an error of a custom kind wears
 // `class_name` as its name, `message` is the text, and a code with `has_code`
@@ -597,6 +615,10 @@ typedef void (*web0_pl_buf_unpin_fn_t)(web0_pl_env_t env,
 // holds a reference: `buf_live` takes one, `buf_live_release` gives it back,
 // and `buf_live_alive` answers 0 once the context closed and freed its stores.
 // The reference outlives the context, so the check is safe after the close.
+//
+// The block is two 32-bit atomics, the reference count then the live flag. A C
+// plugin that checks the life in a tight loop reads the flag in place instead of
+// calling `buf_live_alive`; the SDK does exactly that.
 typedef struct web0_pl_buf_live web0_pl_buf_live_t;
 
 // A reference to the life of the bytes of the context of `env`, 0 where the
@@ -1006,6 +1028,10 @@ struct web0_pl_host_t {
   web0_pl_arr_new_t arr_new;
   web0_pl_arr_get_t arr_get;
   web0_pl_arr_set_t arr_set;
+  // The batch of the elements (2303): one call reads or writes up to `len`
+  // elements, so a `Vec<T>` crosses in batches instead of element by element.
+  web0_pl_arr_get_batch_t arr_get_batch;
+  web0_pl_arr_set_batch_t arr_set_batch;
   web0_pl_throw_t throw_error;
   // The handles (0304).
   web0_pl_own_new_t own_new;

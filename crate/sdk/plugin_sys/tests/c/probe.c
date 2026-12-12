@@ -38,6 +38,8 @@ int main(void) {
       ROW_END(web0_pl_host_t, arr_new),
       ROW_END(web0_pl_host_t, arr_get),
       ROW_END(web0_pl_host_t, arr_set),
+      ROW_END(web0_pl_host_t, arr_get_batch),
+      ROW_END(web0_pl_host_t, arr_set_batch),
       ROW_END(web0_pl_host_t, throw_error),
       ROW_END(web0_pl_host_t, own_new),
       ROW_END(web0_pl_host_t, own_take),

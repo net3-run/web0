@@ -7,11 +7,12 @@ use core::{
   ffi::{c_char, c_void},
   marker::{PhantomData, PhantomPinned},
   mem::size_of,
+  sync::atomic::AtomicU32,
 };
 
 /// The ABI this crate was built against. A table of another value, or one of
 /// another length, is refused with [ERR_ABI].
-pub const ABI_VERSION: u32 = 0x0001_0009;
+pub const ABI_VERSION: u32 = 0x0001_000A;
 
 /// The result of a call across the boundary.
 pub type Status = i32;
@@ -697,6 +698,24 @@ pub type ArrGet =
 /// The host writes one element from a slot.
 pub type ArrSet =
   unsafe extern "C" fn(env: *mut Env, arr: Value, at: u32, value: *const Slot) -> Status;
+/// The host reads `len` elements from `at` in one call, one slot of `out` each.
+pub type ArrGetBatch = unsafe extern "C" fn(
+  env: *mut Env,
+  arr: Value,
+  at: u32,
+  tag: Tag,
+  out: *mut Slot,
+  len: u32,
+) -> Status;
+/// The host writes `len` elements from `at` in one call, one slot of `value_li`
+/// each.
+pub type ArrSetBatch = unsafe extern "C" fn(
+  env: *mut Env,
+  arr: Value,
+  at: u32,
+  value_li: *const Slot,
+  len: u32,
+) -> Status;
 /// The host throws an exception of `kind` on the env; a custom one wears
 /// `class_name` as its name, and a code with `has_code` set as its `code`.
 pub type ThrowError = unsafe extern "C" fn(
@@ -795,11 +814,15 @@ pub type BufPinFn = unsafe extern "C" fn(
 pub type BufUnpinFn = unsafe extern "C" fn(env: *mut Env, pin: BufPin);
 
 /// The life of the bytes of a context, opaque to the plugin: a reference keeps
-/// the flag readable after the context closed and freed its stores.
+/// the flag readable after the context closed and freed its stores. The block
+/// is the two 32-bit atomics of the host, the reference count then the flag the
+/// SDK reads in place; a plugin makes no call of the host to check it.
 #[repr(C)]
 pub struct BufLive {
-  _data: [u8; 0],
-  _marker: PhantomData<(*mut u8, PhantomPinned)>,
+  /// The references of the host and of the values of the plugin.
+  _refs: AtomicU32,
+  /// 1 while the bytes of the context live, 0 once it closed.
+  pub alive: AtomicU32,
 }
 
 /// The host takes a reference to the life of the bytes of the context.
@@ -826,6 +849,9 @@ pub struct Host {
   pub arr_new: Option<ArrNew>,
   pub arr_get: Option<ArrGet>,
   pub arr_set: Option<ArrSet>,
+  /// The batch of the elements (2303), one call per range.
+  pub arr_get_batch: Option<ArrGetBatch>,
+  pub arr_set_batch: Option<ArrSetBatch>,
   pub throw_error: Option<ThrowError>,
   /// The handles, on the thread of the env.
   pub own_new: Option<OwnNew>,
@@ -915,6 +941,8 @@ pub fn host_check(host: &Host) -> Status {
     host.arr_new.is_some(),
     host.arr_get.is_some(),
     host.arr_set.is_some(),
+    host.arr_get_batch.is_some(),
+    host.arr_set_batch.is_some(),
     host.throw_error.is_some(),
     host.own_new.is_some(),
     host.own_take.is_some(),

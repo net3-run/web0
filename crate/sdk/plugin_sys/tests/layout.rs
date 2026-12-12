@@ -129,7 +129,7 @@ thread_local! {
 macro_rules! type_li {
   ($m:ident) => {
     $m! {
-      ("web0_pl_host_t", Host, [abi_version, struct_size, add_fn, add_obj, key_intern, obj_new, obj_get, obj_set, arr_new, arr_get, arr_set, throw_error, own_new, own_take, borrow, attach, attached, keep, kept, drop_keep, weak_ref, weak_get, drop_weak, create_fn, buf_alloc, buf_commit, buf_abort, buf_new, buf_pin, buf_unpin, buf_live, buf_live_release, buf_live_alive, spawn_blocking, caller_get, window_cap, window_op, ui_post, call_take, call_cancel, value_call, channel_new, channel_call, channel_emit, channel_drop, add_method, fast_env_of]),
+      ("web0_pl_host_t", Host, [abi_version, struct_size, add_fn, add_obj, key_intern, obj_new, obj_get, obj_set, arr_new, arr_get, arr_set, arr_get_batch, arr_set_batch, throw_error, own_new, own_take, borrow, attach, attached, keep, kept, drop_keep, weak_ref, weak_get, drop_weak, create_fn, buf_alloc, buf_commit, buf_abort, buf_new, buf_pin, buf_unpin, buf_live, buf_live_release, buf_live_alive, spawn_blocking, caller_get, window_cap, window_op, ui_post, call_take, call_cancel, value_call, channel_new, channel_call, channel_emit, channel_drop, add_method, fast_env_of]),
       ("web0_pl_window_op_t", WindowOp, [abi_version, struct_size, kind, window_id, u]),
       ("web0_pl_fn_desc_t", FnDesc, [abi_version, struct_size, name, arg_tag_li, argc, ret_tag, entry, arg_name_li, fast_entry]),
       ("web0_pl_result_t", CallResult, [abi_version, struct_size, status, code, window_id, generation, cap, subscription, state, message]),
@@ -243,6 +243,27 @@ unsafe extern "C" fn arr_get(
 }
 
 unsafe extern "C" fn arr_set(_env: *mut Env, _arr: Value, _at: u32, _value: *const Slot) -> Status {
+  ERR_ARG
+}
+
+unsafe extern "C" fn arr_get_batch(
+  _env: *mut Env,
+  _arr: Value,
+  _at: u32,
+  _tag: Tag,
+  _out: *mut Slot,
+  _len: u32,
+) -> Status {
+  ERR_ARG
+}
+
+unsafe extern "C" fn arr_set_batch(
+  _env: *mut Env,
+  _arr: Value,
+  _at: u32,
+  _value_li: *const Slot,
+  _len: u32,
+) -> Status {
   ERR_ARG
 }
 
@@ -480,6 +501,8 @@ const fn host(abi_version: u32, struct_size: u32) -> Host {
     arr_new: Some(arr_new),
     arr_get: Some(arr_get),
     arr_set: Some(arr_set),
+    arr_get_batch: Some(arr_get_batch),
+    arr_set_batch: Some(arr_set_batch),
     throw_error: Some(throw_error),
     own_new: Some(own_new),
     own_take: Some(own_take),

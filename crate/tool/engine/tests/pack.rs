@@ -6,6 +6,7 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
+use tar::Archive;
 use web0_cfg::target::Target;
 use web0_engine::{
   EXIT_CACHE, EXIT_REBUILD, Engine, Error, FileMeta, Meta, Mode, Request, cache, pack, rebuild,
@@ -124,7 +125,7 @@ fn packs_and_unpacks_every_file() {
 
   let file = fs::File::open(&packed.archive).unwrap();
   let decoder = Decoder::new(file).unwrap();
-  let mut tar = tar::Archive::new(decoder);
+  let mut tar = Archive::new(decoder);
   let mut name_li = Vec::new();
   for entry in tar.entries().unwrap() {
     let entry = entry.unwrap();
