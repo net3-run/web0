@@ -4,7 +4,7 @@
 
 ## 0. 接手须知
 
-- 仓库在 `/Users/z/git/ui/web0`（原 `blink_webview`），远端 `git@atomgit.com:net3/web0.git`；当前分支 `dev`，写本文时 HEAD `c97e3e1`。本会话的改动已逐卡提交并推送到 `origin/dev`；接手时以 `git log`/`git status` 为准，可能有别的文档进程在改 README。
+- 仓库在 `/Users/z/git/ui/web0`（原 `blink_webview`），远端 `git@atomgit.com:net3/web0.git`；当前分支 `dev`，写本文时 HEAD `4eabcf3`。本会话的改动已逐卡提交并推送到 `origin/dev`；接手时以 `git log`/`git status` 为准，可能有别的文档进程在改 README。
 - 先读 `AGENTS.md`、`issue/index.md`、`issue/todo/README.md`。`issue/` 是设计的唯一来源；卡片状态目录是 `todo`、`ing`、`done`、`reviewed`，`done` 是做完等人审，`reviewed` 才是审查过。
 - `engine/src` 相对上游 tag 只差 19 条补丁（`bun patch.js --check`）；里面的软链是 `engine/src/web0 -> ../../embed`，改 `embed/` 就是改构建输入。
 - 构建键 `161.0.8207.0-aarch64-apple-darwin-9b9d4e316b28`；客户端在 `engine/out/<构建键>/web0.app`，目前只有 macOS 目标。
@@ -18,7 +18,7 @@
 环境与流程的坑，都是踩出来的：
 
 - 构建只跑 `bun script/build.js`（可跟 `web0:web0 web0:web0_plugin_host_test` 这类 ninja 目标）；先干跑看键：`bun script/build.js --dry-run`。多个会话/代理同时构建用 `/tmp/web0_build.lock` 串行，脚本自身不加锁。
-- ninja 只用 `engine/src/third_party/ninja/ninja`；`third_party/depot_tools/ninja` 是包装脚本，会回退到 PATH，两版 `.ninja_log` 格式不同，混用触发全量重编。
+- ninja 只用 `engine/src/third_party/ninja/ninja`；`third_party/depot_tools/ninja` 是包装脚本，会回退到 PATH，两版 `.ninja_log` 格式不同，混用触发全量重编。已有代理误用系统 ninja 重置了 `engine/out` 的 `.ninja_log`，下一次用仓库 ninja 的全量构建约 18k 边，属已知副作用。
 - 构建时不动 `engine/src` 与 `embed/`；客户端在跑时不构建（构建会替换包里的可执行文件）。一次只跑一个客户端，`osascript … quit` 只送其中一个；启动客户端的脚本不要接管道，客户端继承写端，管道要等它退出。每个用例都写收尾，动手前先 `ps -axo pid,command | grep web0.app/Contents/MacOS/web0` 看有没有遗留。
 - 结束客户端：`osascript -e 'tell application id "org.web0.client" to quit'`。它报 -128 是 0202 的有意结果，进程照常退出。界面脚本没有辅助功能权限，点关闭只能人工。
 - 不激活前台，不抓全屏。只看客户端窗口时按窗口号截：用 CGWindowList 按应用名 `web0`、宽度大于 300 点找编号，再 `screencapture -x -l <编号> <文件>`。`toggleFullScreen:` 会激活应用；前台应用全屏时新窗口被当作遮挡，Chromium 节流到不出帧，自动化加 `--disable-backgrounding-occluded-windows --disable-renderer-backgrounding`。
@@ -54,19 +54,19 @@
 
 ## 1. 当前状态
 
-- 最近的按卡提交：`00fe267` 基线、`6e9505b` 1507、`173c8ea` 1306、`d1b052f` 审查成卡、`45b7007` 0311、`11bf811` 0209、`70ab4c4` 0312、`69d0cb6` 快整数测试、`ff1e1c2` 1610、`edf1c0b`/`2b3e057`/`c97e3e1` 1307 归档与计数（`edf1c0b` 是另一个进程代为提交，消息为 `.`）。
+- 最近的按卡提交：`00fe267` 基线、`6e9505b` 1507、`173c8ea` 1306、`d1b052f` 审查成卡、`45b7007` 0311、`11bf811` 0209、`70ab4c4` 0312、`69d0cb6` 快整数测试、`ff1e1c2` 1610、`edf1c0b`/`2b3e057`/`c97e3e1` 1307 归档与计数（`edf1c0b` 是另一个进程代为提交，消息为 `.`）、`d090dc4` sysinfo 回归、`53cd2ac` 文档同步与 todo 重写、`8602d1a` clippy 收口、`a691782` 删除命令行窗口参数、`5d338e8` 1609、`4eabcf3` 托盘所有权修复。
 - 入口只有主脚本 `.js`/`.mjs`；入口目录就是 `app://localhost/` 的根。主脚本的 `web0:window`、`web0:app` 已能 ESM 导入，页面与 worker 的内置模块在 1603 接上；没有全局 `web0`，没有 `client.json`/`--config`/`web0_conf`。
-- 本会话完成：1303 的消息通道两端（页面 `postHost`、主脚本 `send`/`onHostMsg`）；1605 事件按状态通道合并、4096 条在途上限，数字进 `issue/baseline_mac.md` 的「运行期性能（1605）」；1306 桌面宠物 `app/pet`（设置页、拖拽、透传、消息、`keepAlive`，托盘半边被 1609 阻塞）；1304、1604、1605、1303、0307、0310 在 `done`；六张修订卡 0108/0209/0311/0312/1307/1507 全部落地并在 `done`；二批只读审查意见甄别成卡 1610 并落地，新卡 1609 已入列。
-- `issue` 现状：`bun tool/issuePlanCheck.js` 105 卡 0 错误；P02 9/9、P03 12/12 在 `done` 待审，P13 6 张在 `done` + 1306 在 `ing`，P16 9 张在 `done` + 1609 在 `todo`。
-- 测试现状：`./test.sh` 全绿（bun 119 + cargo 260）；0311 删除 `from_error` 导致的 `web0_app_sysinfo` 编译回归已修（`app/sysinfo/src/bind.rs` 两处改为 `JsError::error(error.to_string())` 与 `JsError::from(error)`），改动在当前工作树未提交。三个 issue 校验 0 错误。
+- 本会话完成：1303 的消息通道两端（页面 `postHost`、主脚本 `send`/`onHostMsg`）；1605 事件按状态通道合并、4096 条在途上限，数字进 `issue/baseline_mac.md` 的「运行期性能（1605）」；1306 桌面宠物 `app/pet`（设置页、拖拽、透传、消息、`keepAlive`）；1304、1604、1605、1303、0307、0310、1609 在 `done`；六张修订卡 0108/0209/0311/0312/1307/1507 全部落地并在 `done`；二批只读审查意见甄别成卡 1610 并落地。
+- 1609 已落地并归档：`ModuleLoader` 对非内置 `web0:<name>` 合成插件模块，主脚本用 `kHost` `PluginContext` + 白名单，runtime Stop 注销；host_test 4/4、host 108、v8 42×3、client 8/8，端到端 `create`/`iconSet`/`menuSet`/`onClick`/`rm` 全标记通过。托盘 crate 的原生对象所有权缺陷（`menuSet` 悬垂弱引用、`rm` 过度释放）已修：registry 持有 `Retained`，多图标压力用例通过。
+- `issue` 现状：`bun tool/issuePlanCheck.js` 105 卡 0 错误；P02 9/9、P03 12/12 在 `done` 待审，P13 6 张在 `done` + 1306 在 `ing`，P16 10/10 在 `done`。
+- 测试现状：`./test.sh` 全绿（bun 119 + cargo 260）；0311 删除 `from_error` 导致的 `web0_app_sysinfo` 编译回归已修并提交（`d090dc4`）。三个 issue 校验 0 错误。
 
 ## 2. 待办（按顺序）
 
-1. **1609 主脚本导入插件模块**（`issue/todo/16_main_script_capability/1609_main_plugin_module.md`）：让主脚本在 `loadPlugin(['tray'])` 之后 `import 'web0:tray'`；1306 的托盘半边与 1305 的演示收尾都等它，前置 0307/1601/1603 已归档。
-2. **1306 收尾**（`issue/ing/13_window_tray_host/1306_demo_pet.md`）：演示核心已完成；还差托盘（依赖 1609）与两页 `BroadcastChannel`、Worker 重计算示例。托盘真机图标、全屏/半透明属人工验收，别在无人值守时开全屏。
-3. **待用户拍板**：托盘保活 ABI 入口（1307 第 26 条，按 1302 的版本化规则追加宿主表项，托盘在 `icon_new`/`icon_rm`/`sweep` 调用）；`app://` 安全姿态（1307 第 27 条 (a)，网页窗口主 frame 是否按离开应用来源拦下）。拍板前不动 ABI、不收紧 `security.cc`/`browser_client.cc` 的这一处。
-4. **`unresponsive` 夹具**：Chromium 只在输入事件等不到 ack 时判定，纯 `--test` 没有输入，20 秒后以 `host: FAIL:no unresponsive event` 退出 1。要验得加 0204 的合成鼠标事件，或改写夹具；否则留给人工。
-5. **其它工期卡**：P04–P12、P14/P15 的剩余需要别的平台/工具链或全量重编引擎，本机未做；接手前先看各工期 README 与卡上的前置。
+1. **1306 收尾**（`issue/ing/13_window_tray_host/1306_demo_pet.md`）：演示核心已完成；托盘菜单要接进 `app/pet`（1609 已通），再补两页 `BroadcastChannel`、Worker 重计算示例；保活 ABI 拍板后接托盘图标。托盘真机图标、全屏/半透明属人工验收，别在无人值守时开全屏。
+2. **待用户拍板**：托盘保活 ABI 入口（1307 第 26 条，按 1302 的版本化规则追加宿主表项，托盘在 `icon_new`/`icon_rm`/`sweep` 调用）；`app://` 安全姿态（1307 第 27 条 (a)，网页窗口主 frame 是否按离开应用来源拦下）。拍板前不动 ABI、不收紧 `security.cc`/`browser_client.cc` 的这一处。
+3. **`unresponsive` 夹具**：Chromium 只在输入事件等不到 ack 时判定，纯 `--test` 没有输入，20 秒后以 `host: FAIL:no unresponsive event` 退出 1。要验得加 0204 的合成鼠标事件，或改写夹具；否则留给人工。
+4. **其它工期卡**：P04–P12、P14/P15 的剩余需要别的平台/工具链或全量重编引擎，本机未做；接手前先看各工期 README 与卡上的前置。
 
 ## 3. 已经定下的设计（不要再改）
 
@@ -80,12 +80,12 @@
 
 ## 4. 已知遗留与坑
 
-- 主脚本还不能 import 插件模块（1609）；在那之前，1306 的托盘只能等。
+- 1306 的托盘菜单还没接进演示；保活 ABI 未拍板前，托盘图标不作为保活来源（`keepAlive(true)` 已能保活）。
 - `name` 只改窗口标题缺省值与菜单栏；`navigator.userAgent` 的 `web0/0.1.0` 在渲染器预热时已定，启动脚本改不到，换 UA 用 `--user-agent`。
 - 插件登记表只在 browser 进程加载，当前单进程可用；多进程布局要各 renderer 有只读表。
 - 客户端还不认 `--remote-debugging-port`：`//content` 里远程调试服务要嵌入方自己启动，归 1501。
 - 只有 `app://localhost` 能进特权形态；错误页按窗口记下的 URL 放行，别的 `data:` 不放行。
-- `unresponsive` 的 `--test` 限制见待办第 4 条；托盘真机图标、全屏/半透明只能人工验收。
+- `unresponsive` 的 `--test` 限制见待办第 3 条；托盘真机图标、全屏/半透明只能人工验收。
 - `FastIntegerRangesLikeTheSlowEntry` 已修稳：`v8_test` 先驱动到快入口命中，不再偶发走慢入口。
 
 ## 5. 接手命令
