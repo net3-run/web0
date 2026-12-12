@@ -19,7 +19,6 @@
 #include "url/gurl.h"
 #include "url/origin.h"
 #include "web0/plugin/cap.h"
-#include "web0/client/config.h"
 #include "web0/client/window.h"
 #include "web0/client/window_create.h"
 #include "web0/plugin/builtin.h"
@@ -320,11 +319,6 @@ HostResult HostServiceUi::Create(const WindowOp& op) const {
   if (!manager_->Allow(who, WindowAction::kCreate, who.window_id)) {
     return ErrorOf(WEB0_PL_ERR_NOT_ALLOWED);
   }
-  const std::optional<WindowTrust> trust = TrustOfAbi(op.trust);
-  const std::optional<NavPolicy> nav = NavOfAbi(op.nav);
-  if (!trust || !nav) {
-    return ErrorOf(WEB0_PL_ERR_ARG);
-  }
   // The parent is the window the caller is the page of, or one it may act on:
   // a new window above another one follows it on the screen, so it asks for
   // `win:others` as any other window does (1303).
@@ -337,36 +331,11 @@ HostResult HostServiceUi::Create(const WindowOp& op) const {
       return ErrorOf(WEB0_PL_ERR_NO_WINDOW);
     }
   }
-  // One ask, one check: the same core the startup script goes through, with
-  // the preset and the switches of the ABI options of the ask (1303).
-  WindowCreateAsk ask;
-  ask.url = WindowUrlOf(op.url, *trust);
-  if (!ask.url.is_valid()) {
-    return ErrorOf(WEB0_PL_ERR_ARG, *trust == WindowTrust::kWeb
-                                        ? "a web window wants an absolute url"
-                                        : "the url of the window is not valid");
-  }
-  ask.trust = *trust;
-  ask.cap = static_cast<CapSet>(op.cap);
-  ask.nav = *nav;
+  // One ask, one check: the caller the UI thread resolved, and the one
+  // mapping of the ask to the native options of the window.
+  WindowOp ask = op;
   ask.caller_cap = caller_cap;
   ask.caller_is_host = who.is_host;
-  ask.mode = op.mode;
-  ask.shape = op.shape;
-  ask.shape_have = op.shape_have;
-  ask.skip_taskbar = op.skip_taskbar;
-  ask.size = gfx::Size(op.bounds.width, op.bounds.height);
-  ask.min_size = gfx::Size(op.limit.x, op.limit.y);
-  ask.max_size = gfx::Size(op.limit.width, op.limit.height);
-  ask.origin = gfx::Point(op.origin.x, op.origin.y);
-  ask.origin_have = op.origin_have;
-  ask.center = op.center;
-  ask.title = base::UTF8ToUTF16(op.window_title);
-  ask.title_have = !op.window_title.empty();
-  ask.background = op.background;
-  ask.background_have = op.background_have;
-  ask.show = op.show;
-  ask.parent = op.parent;
   std::string error;
   web0_pl_status_t status = WEB0_PL_OK;
   Window* window = CreateWindowChecked(manager_, ask, &error, &status);

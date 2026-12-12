@@ -15,12 +15,9 @@
 #include "content/public/browser/render_process_host.h"
 #include "ui/display/screen.h"
 #include "url/gurl.h"
-#include "url/origin.h"
 #include "url/url_constants.h"
-#include "web0/plugin/cap.h"
 #include "web0/client/clipboard.h"
 #include "web0/client/config.h"
-#include "web0/client/security.h"
 #include "web0/client/file_dialog.h"
 #include "web0/client/host/host_thread.h"
 #include "web0/client/host/prewarm.h"
@@ -279,24 +276,6 @@ void BrowserMainParts::StartHost() {
   // still be valid, the one question of it that is safe off its sequence.
   const base::WeakPtr<BrowserMainParts> self = weak_self_;
   host::HostServices services;
-  services.open_window = base::BindRepeating(
-      [](base::WeakPtr<BrowserMainParts> parts,
-         const host::OpenWindowOptions& ask, host::OpenWindowCallback done) {
-        if (!parts.MaybeValid()) {
-          std::move(done).Run(host::OpenWindowResult{0, 1, "the client is closing"});
-          return;
-        }
-        // The window is made on the UI thread, and the closure comes back to
-        // the host thread.
-        content::GetUIThreadTaskRunner({})->PostTask(
-            FROM_HERE,
-            base::BindOnce(
-                &BrowserMainParts::OpenWindowOnUi, parts, ask,
-                base::BindPostTask(
-                    base::SequencedTaskRunner::GetCurrentDefault(),
-                    std::move(done))));
-      },
-      self);
   services.load_plugin = base::BindRepeating(
       [](base::WeakPtr<BrowserMainParts> parts,
          const std::vector<std::string>& name_li,
@@ -348,14 +327,14 @@ void BrowserMainParts::StartHost() {
       self);
   services.new_window_answer = base::BindRepeating(
       [](base::WeakPtr<BrowserMainParts> parts, uint64_t request, bool open,
-         const host::OpenWindowOptions& ask) {
+         WindowOp ask) {
         if (!parts.MaybeValid()) {
           return;
         }
         content::GetUIThreadTaskRunner({})->PostTask(
             FROM_HERE,
             base::BindOnce(&BrowserMainParts::NewWindowAnswerOnUi, parts,
-                           request, open, ask));
+                           request, open, std::move(ask)));
       },
       self);
   host_ = std::make_unique<host::HostThread>(
@@ -397,70 +376,6 @@ void BrowserMainParts::Quit() {
   } else {
     quit_requested_ = true;
   }
-}
-
-void BrowserMainParts::OpenWindowOnUi(const host::OpenWindowOptions& ask,
-                                      host::OpenWindowCallback done) {
-  host::OpenWindowResult result;
-  if (!window_mgr_) {
-    result.error = "the client is closing";
-    std::move(done).Run(std::move(result));
-    return;
-  }
-  const GURL url = WindowUrlOf(ask.url, ask.trust);
-  if (!url.is_valid()) {
-    result.error = ask.trust == WindowTrust::kWeb
-                       ? "the url of a web window must be absolute"
-                       : "the url of the window is not valid";
-    std::move(done).Run(std::move(result));
-    return;
-  }
-  // What a caller with the window in hand may do with it (1602). An
-  // application page gets `win:read` and `win:write` unless the script
-  // grants a set of its own; a web window gets nothing.
-  WindowCreateAsk create;
-  create.cap = ask.trust == WindowTrust::kWeb ? kNoCap : AppPageCap();
-  if (ask.trust == WindowTrust::kApp && ask.cap_li) {
-    std::string cap_error;
-    if (!ParseCapLi(*ask.cap_li, &create.cap, &cap_error)) {
-      result.error = cap_error;
-      std::move(done).Run(std::move(result));
-      return;
-    }
-  }
-  // One ask, one check: the same core the window_create ABI entry goes
-  // through, with the preset and the switches of the script (1303).
-  create.url = url;
-  create.trust = ask.trust;
-  create.nav = ask.nav;
-  create.caller_cap = ask.caller_cap;
-  create.caller_is_host = ask.caller_is_host;
-  if (ask.size) {
-    create.size = *ask.size;
-  }
-  create.mode = ask.mode;
-  create.shape = ask.shape;
-  create.shape_have = ask.shape_have;
-  create.skip_taskbar = ask.skip_taskbar;
-  create.min_size = ask.min_size;
-  create.max_size = ask.max_size;
-  create.origin = ask.origin;
-  create.origin_have = ask.origin_have;
-  create.center = ask.center;
-  create.title = ask.title;
-  create.title_have = ask.title_have;
-  create.background = ask.background;
-  create.background_have = ask.background_have;
-  create.show = ask.show;
-  create.parent = ask.parent;
-  web0_pl_status_t status = WEB0_PL_OK;
-  Window* window =
-      CreateWindowChecked(window_mgr_.get(), create, &result.error, &status);
-  if (window) {
-    result.id = window->id();
-    result.generation = window->generation();
-  }
-  std::move(done).Run(std::move(result));
 }
 
 void BrowserMainParts::LoadPluginOnUi(
@@ -617,43 +532,40 @@ void BrowserMainParts::AskNewWindow(Window* opener,
 }
 
 void BrowserMainParts::NewWindowAnswerOnUi(uint64_t request, bool open,
-                                           const host::OpenWindowOptions& ask) {
+                                           WindowOp ask) {
   new_window_timer_li_.erase(request);
   const auto wanted = new_window_ask_li_.extract(request);
   const std::optional<PendingAsk::State> state =
       AppEvents::Get().AskState(request);
   AppEvents::Get().CloseAsk(request);
-  if (!open || state != PendingAsk::State::kOpen || wanted.empty()) {
-    // A refusal, or an answer that lost the race with the deadline: the page
-    // gets nothing, as it did from its window.open (1604).
+  if (!open || state != PendingAsk::State::kOpen || wanted.empty() ||
+      !window_mgr_) {
+    // A refusal, an answer that lost the race with the deadline, or one that
+    // came as the client closed: the page gets nothing, as it did from its
+    // window.open (1604).
     LOG(INFO) << "web0: no window for "
               << (wanted.empty()
                       ? std::string()
                       : wanted.mapped().url.possibly_invalid_spec());
     return;
   }
-  host::OpenWindowOptions opts = ask;
   // Where the script left the url out, the window loads the one the page
-  // asked for (1604).
-  if (opts.url.empty()) {
-    opts.url = wanted.mapped().url.possibly_invalid_spec();
+  // asked for; the opener stays above the new window where the script named
+  // no parent (1604). The ask comes from the startup script, so it already
+  // speaks for the host, with every capability.
+  if (ask.url.empty()) {
+    ask.url = wanted.mapped().url.possibly_invalid_spec();
   }
-  // The script speaks for the application: every capability, and the opener
-  // above the window it makes, where it named none itself (1604). The same
-  // road `open` of `web0:window` takes, with the same checks.
-  opts.caller_is_host = true;
-  opts.caller_cap = AllCap();
-  if (opts.parent == 0) {
-    opts.parent = wanted.mapped().opener_id;
+  if (ask.parent == 0) {
+    ask.parent = wanted.mapped().opener_id;
   }
-  OpenWindowOnUi(
-      opts, base::BindOnce(
-                [](const GURL& url, host::OpenWindowResult result) {
-                  LOG_IF(WARNING, !result.error.empty())
-                      << "web0: the window for " << url.possibly_invalid_spec()
-                      << " was not made: " << result.error;
-                },
-                wanted.mapped().url));
+  std::string error;
+  web0_pl_status_t status = WEB0_PL_OK;
+  if (!CreateWindowChecked(window_mgr_.get(), ask, &error, &status)) {
+    LOG(WARNING) << "web0: the window for "
+                 << wanted.mapped().url.possibly_invalid_spec()
+                 << " was not made: " << error;
+  }
 }
 
 void BrowserMainParts::NewWindowTimeoutOnUi(uint64_t request) {

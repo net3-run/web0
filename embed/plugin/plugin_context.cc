@@ -37,6 +37,7 @@
 #include "web0/plugin/plugin_host.h"
 #include "web0/plugin/status.h"
 #include "web0/plugin/v8_util.h"
+#include "web0/plugin/window_options.h"
 #include "web0/plugin/window_shape.h"
 
 namespace web0 {
@@ -132,168 +133,6 @@ uint32_t CallerBitsOf(CallerKind kind) {
       return kCallerWorker;
   }
   return 0;
-}
-
-// The ask of `open` of a page (1603): the URL, the content size, and the
-// capabilities of the new window, never more than the caller holds.
-bool OpenOptionsOf(v8::Isolate* isolate,
-                   v8::Local<v8::Context> context,
-                   const v8::FunctionCallbackInfo<v8::Value>& info,
-                   uint32_t caller_grant,
-                   WindowOp* op,
-                   std::string* error) {
-  if (info.Length() < 1 || !info[0]->IsObject()) {
-    *error = "open takes an object";
-    return false;
-  }
-  v8::Local<v8::Object> options = info[0].As<v8::Object>();
-  v8::Local<v8::Value> url;
-  if (!options->Get(context, StringOf(isolate, "url")).ToLocal(&url) ||
-      !url->IsString()) {
-    *error = "open wants a url of the page";
-    return false;
-  }
-  v8::String::Utf8Value url_text(isolate, url);
-  if (!*url_text) {
-    *error = "open wants a shorter url";
-    return false;
-  }
-  op->url.assign(*url_text, url_text.length());
-  // An application page gets the capabilities of the app unless the page
-  // grants a set of its own, and never more than the caller holds.
-  op->cap = AppPageCap() & caller_grant;
-  const auto number = [&](const char* name, int32_t* out) {
-    v8::Local<v8::Value> value;
-    if (!options->Get(context, StringOf(isolate, name)).ToLocal(&value)) {
-      return false;
-    }
-    if (value->IsUndefined() || value->IsNull()) {
-      return true;
-    }
-    return value->Int32Value(context).To(out);
-  };
-  // A switch the options wrote is a bit of the shape, as `shapeSet` names
-  // them, and the preset of the ask is a number (1303). What the shape and
-  // the trust make of each other, the UI thread checks.
-  if (!BuiltinShapeOf(isolate, context, options, &op->shape, &op->shape_have)) {
-    *error = "a window switch is a boolean";
-    return false;
-  }
-  if (!number("mode", &op->mode)) {
-    *error = "mode is a number the module names";
-    return false;
-  }
-  if (!number("trust", &op->trust) || !number("nav", &op->nav)) {
-    *error = "trust and nav are numbers the module names";
-    return false;
-  }
-  int32_t width = 0;
-  int32_t height = 0;
-  if (!number("width", &width) || !number("height", &height)) {
-    *error = "width and height are numbers";
-    return false;
-  }
-  op->bounds.width = width > 0 ? width : 0;
-  op->bounds.height = height > 0 ? height : 0;
-  int32_t min_w = 0;
-  int32_t min_h = 0;
-  int32_t max_w = 0;
-  int32_t max_h = 0;
-  if (!number("min_width", &min_w) || !number("min_height", &min_h) ||
-      !number("max_width", &max_w) || !number("max_height", &max_h)) {
-    *error = "the sizes of a window are numbers";
-    return false;
-  }
-  op->limit = HostRect{min_w, min_h, max_w, max_h};
-  int32_t x = 0;
-  int32_t y = 0;
-  int32_t center = 1;
-  if (!number("x", &x) || !number("y", &y) || !number("center", &center)) {
-    *error = "x, y and center are numbers";
-    return false;
-  }
-  v8::Local<v8::Value> origin;
-  if (!options->Get(context, StringOf(isolate, "x")).ToLocal(&origin)) {
-    return false;
-  }
-  op->origin_have = !origin->IsUndefined() && !origin->IsNull();
-  op->origin = HostRect{x, y, 0, 0};
-  op->center = center != 0;
-  int32_t background = 0;
-  if (!number("background", &background)) {
-    *error = "background is a number of 0xRRGGBBAA";
-    return false;
-  }
-  v8::Local<v8::Value> color;
-  if (!options->Get(context, StringOf(isolate, "background")).ToLocal(&color)) {
-    return false;
-  }
-  op->background = static_cast<uint32_t>(background);
-  op->background_have = !color->IsUndefined() && !color->IsNull();
-  int32_t show = 1;
-  if (!number("show", &show)) {
-    *error = "show is a boolean";
-    return false;
-  }
-  op->show = show != 0;
-  v8::Local<v8::Value> parent_value;
-  if (!options->Get(context, StringOf(isolate, "parent"))
-           .ToLocal(&parent_value)) {
-    return false;
-  }
-  if (!parent_value->IsUndefined() && !parent_value->IsNull()) {
-    op->parent = BuiltinWindowIdOf(context, parent_value);
-  }
-  v8::Local<v8::Value> title;
-  if (!options->Get(context, StringOf(isolate, "title")).ToLocal(&title)) {
-    return false;
-  }
-  if (!title->IsUndefined() && !title->IsNull()) {
-    if (!title->IsString()) {
-      *error = "title is a string";
-      return false;
-    }
-    v8::String::Utf8Value title_text(isolate, title);
-    if (!*title_text) {
-      *error = "title is too long";
-      return false;
-    }
-    op->window_title.assign(*title_text, title_text.length());
-  }
-  v8::Local<v8::Value> cap;
-  if (!options->Get(context, StringOf(isolate, "cap_li")).ToLocal(&cap)) {
-    return false;
-  }
-  if (!cap->IsUndefined() && !cap->IsNull()) {
-    if (!cap->IsArray()) {
-      *error = "cap_li is an array of capability names";
-      return false;
-    }
-    v8::Local<v8::Array> cap_li = cap.As<v8::Array>();
-    std::vector<std::string> name_li;
-    name_li.reserve(cap_li->Length());
-    for (uint32_t at = 0; at < cap_li->Length(); ++at) {
-      v8::Local<v8::Value> name;
-      if (!cap_li->Get(context, at).ToLocal(&name) || !name->IsString()) {
-        *error = "cap_li is an array of capability names";
-        return false;
-      }
-      v8::String::Utf8Value name_text(isolate, name);
-      if (!*name_text) {
-        *error = "a name of cap_li is too long";
-        return false;
-      }
-      name_li.emplace_back(*name_text, name_text.length());
-    }
-    CapSet grant = kNoCap;
-    if (!ParseCapLi(name_li, &grant, error)) {
-      return false;
-    }
-    // Defense in depth: the UI checks the subset again, and a page never
-    // hands a window a capability it does not hold.
-    op->cap = grant & caller_grant;
-  }
-  return true;
 }
 
 // The wake the host hands a plugin: an id of the process, and the post of one
@@ -1519,9 +1358,15 @@ void PluginContext::BuiltinCall(
   WindowOp op;
   BuiltinResult result = BuiltinResult::kVoid;
   if (name == "open") {
+    // A page opens with what it holds: the capabilities of an application
+    // page, cropped by the grant of its window (1602, 1603).
+    WindowOp seed;
+    seed.cap = AppPageCap();
+    seed.caller_cap = self->BuiltinGrant();
     std::string error;
-    if (!OpenOptionsOf(isolate, context, info, self->BuiltinGrant(), &op,
-                       &error)) {
+    v8::Local<v8::Value> options =
+        info.Length() > 0 ? info[0] : v8::Undefined(isolate).As<v8::Value>();
+    if (!ReadWindowOp(isolate, context, options, &seed, &op, &error)) {
       self->Refuse(error);
       return;
     }

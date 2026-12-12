@@ -27,6 +27,7 @@
 #include "url/origin.h"
 #include "url/url_util.h"
 #include "v8/include/v8-initialization.h"
+#include "web0/client/app_url.h"
 #include "web0/client/config.h"
 #include "web0/client/host/host_services.h"
 #include "web0/client/host/runtime.h"

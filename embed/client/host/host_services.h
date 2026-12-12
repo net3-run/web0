@@ -5,7 +5,7 @@
 #include <vector>
 
 #include "base/functional/callback.h"
-#include "web0/client/host/window_open.h"
+#include "web0/plugin/window_op.h"
 
 namespace web0::host {
 
@@ -37,14 +37,12 @@ using ExitAppFn = base::RepeatingCallback<void(int code)>;
 // thread then builds; a refusal where it did not. An ask that timed out
 // already takes no more answers.
 using NewWindowAnswerFn =
-    base::RepeatingCallback<void(uint64_t request, bool open,
-                                 const OpenWindowOptions& ask)>;
+    base::RepeatingCallback<void(uint64_t request, bool open, WindowOp ask)>;
 
 // The UI side of the host thread: what the startup script asks the browser
 // process for. Every call comes from the host thread; each implementation
 // posts to the UI thread and returns the result to the host thread.
 struct HostServices {
-  OpenWindowFn open_window;
   LoadPluginFn load_plugin;
   UpdateNameFn update_name;
   // The lifecycle calls of 1604.

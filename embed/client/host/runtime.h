@@ -151,14 +151,6 @@ class Runtime {
   static void AppExit(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void AppOn(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void AppOff(const v8::FunctionCallbackInfo<v8::Value>& info);
-  // The options of `open`, read into `ask` (1604). The url is taken where
-  // the caller wrote one: `open` wants it, and the `answer` of a
-  // `new_window` ask may leave it out and take the one of the request. False,
-  // with a TypeError thrown, where an option is of the wrong kind.
-  static bool ReadOpenOptions(v8::Isolate* isolate,
-                              v8::Local<v8::Context> context,
-                              v8::Local<v8::Object> options,
-                              OpenWindowOptions* ask);
   // The answer of the startup script for a `new_window` ask (1604). The data
   // of the function is the ask, as a word, so an answer kept past its event
   // names nothing live.
@@ -173,9 +165,6 @@ class Runtime {
   // V8 says a promise was rejected (1604): one with no handler is held until
   // a task of the runtime ends, one whose handler arrived late is forgotten.
   static void OnPromiseReject(v8::PromiseRejectMessage message);
-  // The UI thread made the window, or did not: the host thread resolves the
-  // Promise of `open` of `web0:window`.
-  void Opened(int open_id, OpenWindowResult result);
   // Plugins asked for, on their way to the UI thread.
   void PluginsLoaded(int load_id,
                      const std::vector<std::string>& name_li,
@@ -212,8 +201,6 @@ class Runtime {
   std::map<int, Call> interval_li_;
   std::map<int, std::unique_ptr<base::OneShotTimer>> timeout_timer_li_;
   std::map<int, std::unique_ptr<base::RepeatingTimer>> interval_timer_li_;
-  // The resolver of each `open` of `web0:window` still waiting on the UI thread.
-  std::map<int, v8::Global<v8::Object>> open_li_;
   std::map<int, v8::Global<v8::Object>> plugin_li_;
   // The plugins the script named in `loadPlugin`, and the loads still on
   // their way, by name (1609): a module binds a function of the table only
@@ -223,7 +210,6 @@ class Runtime {
   // The plugin side of the context of the script, from the first plugin
   // module to Stop.
   std::unique_ptr<PluginContext> plugin_context_;
-  int next_open_ = 1;
   int next_plugin_load_ = 1;
   // The rejections no handler has taken (1604), until a task of the runtime
   // ends.

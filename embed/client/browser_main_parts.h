@@ -94,10 +94,6 @@ class BrowserMainParts : public content::BrowserMainParts,
   // Stops the host once, before //content shuts the in-process renderer
   // down (1601).
   void StopHostOnce();
-  // `open` of `web0:window` from the startup script, on the UI thread. The result
-  // goes back to the host thread, where the Promise is resolved.
-  void OpenWindowOnUi(const host::OpenWindowOptions& ask,
-                      host::OpenWindowCallback done);
   // `loadPlugin(...)` of `web0:app`, on the UI thread.
   void LoadPluginOnUi(const std::vector<std::string>& name_li,
                       host::LoadPluginCallback done);
@@ -129,8 +125,7 @@ class BrowserMainParts : public content::BrowserMainParts,
   void QuitAskTimeoutOnUi();
   // The answer of the script for a `new_window` ask, and its deadline
   // (1604).
-  void NewWindowAnswerOnUi(uint64_t request, bool open,
-                           const host::OpenWindowOptions& ask);
+  void NewWindowAnswerOnUi(uint64_t request, bool open, WindowOp ask);
   void NewWindowTimeoutOnUi(uint64_t request);
   // `keepAlive(on)` and `exit(code)` of `web0:app`, on the UI thread (1604).
   void KeepAliveOnUi(bool on);

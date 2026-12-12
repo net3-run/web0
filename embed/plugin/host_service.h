@@ -18,6 +18,7 @@
 #include "web0/include/web0_plugin.h"
 #include "web0/plugin/cap.h"
 #include "web0/plugin/event_kind.h"
+#include "web0/plugin/window_op.h"
 #include "web0/plugin/window_shape.h"
 
 // The service behind the window group of the plugin ABI (1302).
@@ -39,36 +40,6 @@ bool CallerStructOkay(const web0_pl_caller_t* caller);
 bool CallStructOkay(const web0_pl_call_t* call);
 bool ResultStructOkay(const web0_pl_result_t* result);
 
-// What a caller is, as `web0_pl_caller_kind_t` names it.
-enum class CallerKind : int32_t {
-  kHost = WEB0_PL_CALLER_HOST,
-  kPage = WEB0_PL_CALLER_PAGE,
-  kWorker = WEB0_PL_CALLER_WORKER,
-};
-
-// Who calls: the identity the host fills from the context of the call, never
-// from the arguments of the plugin.
-struct HostCaller {
-  CallerKind kind = CallerKind::kHost;
-  // A hint of the window the caller has in hand, checked again on the UI
-  // thread; 0 where there is none.
-  int64_t window_id = 0;
-  // The id of the context of the process.
-  uint64_t context = 0;
-  // The words of the frame token, or of the worker token where there is one.
-  uint64_t token_hi = 0;
-  uint64_t token_lo = 0;
-  std::string origin;
-};
-
-// A rectangle in screen points.
-struct HostRect {
-  int32_t x = 0;
-  int32_t y = 0;
-  int32_t width = 0;
-  int32_t height = 0;
-};
-
 // What a window is doing, as a snapshot of the UI thread.
 struct HostWindowState {
   HostRect bounds;
@@ -89,18 +60,9 @@ struct HostResult {
   std::string message;
 };
 
-// What a `kSet` names of a rectangle (1303): one bit per side, so the sides
-// the call did not write keep what the window has.
-inline constexpr uint32_t kEdgeX = 1u << 0;
-inline constexpr uint32_t kEdgeY = 1u << 1;
-inline constexpr uint32_t kEdgeWidth = 1u << 2;
-inline constexpr uint32_t kEdgeHeight = 1u << 3;
-inline constexpr uint32_t kEdgeAll = kEdgeX | kEdgeY | kEdgeWidth | kEdgeHeight;
-
 // Whether the operation names a shape next to its own capability: a `kSet`
 // with shape bits wants `win:shape` next to `win:write`, and a caller that
 // lacks either has the whole call refused (1303).
-struct WindowOp;
 bool WindowOpWantsShape(const WindowOp& op);
 
 // The ask of the close of a window that a subscriber may prevent (1303). The
@@ -109,45 +71,6 @@ bool WindowOpWantsShape(const WindowOp& op);
 // first: `allowed` is false where one of them prevented the close, and true
 // where nobody did, or where the window has no close subscriber at all.
 using CloseDecided = base::OnceCallback<void(bool allowed)>;
-
-struct WindowOp {
-  WindowOpKind kind = WindowOpKind::kClose;
-  // The identity of the caller, as the service filled it.
-  HostCaller caller;
-  int64_t window_id = 0;
-  // kBoundsSet, the position of kMove, and the bounds of kSet.
-  HostRect bounds;
-  // kShapeSet, and the shape of kSet: the bits, and the ones the caller
-  // wrote.
-  uint32_t shape = 0;
-  uint32_t shape_have = 0;
-  // kIgnoreMouse: the mouse goes below, and its moves still come.
-  bool ignore_mouse = false;
-  bool forward_mouse = false;
-  // kSet: the edges of `bounds` the ask names, and the title it names. An
-  // empty mask leaves the bounds alone; `title_have` says the title was
-  // written, empty string included (1303).
-  uint32_t bounds_have = 0;
-  bool title_have = false;
-  std::string title;
-  // kCreate (1303): what the options of the ask named. The shape bits carry
-  // the switches; the preset rides in `mode`, expanded by the UI thread.
-  std::string url;
-  int32_t trust = WEB0_PL_TRUST_APP;
-  int32_t nav = WEB0_PL_NAV_EXTERNAL;
-  uint32_t cap = 0;
-  int32_t mode = WEB0_PL_MODE_NORMAL;
-  HostRect limit;  // min_width/height in xy, max_width/height in width/height
-  HostRect origin; // x and y of the content, where the ask wrote them
-  bool center = true;
-  bool origin_have = false;
-  std::string window_title;
-  uint32_t background = 0;
-  bool background_have = false;
-  bool skip_taskbar = false;
-  bool show = true;
-  int64_t parent = 0;
-};
 
 // One event of a window, as the UI thread made it. `title` is the new text of
 // the title bar where the kind is one of a title; `request` names the close

@@ -37,6 +37,7 @@
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"
 #include "web0/plugin/test_policy.h"
+#include "web0/plugin/window_options.h"
 
 // The plugin SDK of `web0:demo` on a real isolate (0310). One process, one
 // V8; every test gets a context of its own, and the demo plugin loads once,
@@ -722,6 +723,141 @@ TEST_F(Web0PluginV8Test, EntriesRunOnIsolateThread) {
       " const c = demo.make(); c.bump(1);"
       " demo.listen(() => 0);"
       " demo.last_thread_matches()"));
+}
+
+// The seed of `open` of the startup script: the host, with every capability
+// and the defaults of the client.
+WindowOp OpenSeed() {
+  WindowOp seed;
+  seed.cap = AppPageCap();
+  seed.caller_cap = AllCap();
+  seed.caller_is_host = true;
+  return seed;
+}
+
+// Reads one options object over the seed of the startup script.
+bool ReadOp(Bench& bench,
+            std::string_view source,
+            WindowOp* out,
+            std::string* error) {
+  WindowOp seed = OpenSeed();
+  return ReadWindowOp(bench.isolate, bench.context, bench.Run(source), &seed,
+                      out, error);
+}
+
+TEST_F(Web0PluginV8Test, WindowOpTakesTheFieldsOfTheAbi) {
+  Bench bench(test_isolate());
+  WindowOp op;
+  std::string error;
+  ASSERT_TRUE(ReadOp(
+      bench,
+      "({url: 'index.html', width: 300, height: 160, min_width: 10,"
+      " min_height: 20, max_width: 500, max_height: 600, x: 4, y: 5,"
+      " title: 'T', background: 0x11223344, show: false, fullscreen: true})",
+      &op, &error))
+      << error;
+  EXPECT_EQ(op.url, "index.html");
+  EXPECT_TRUE(op.url_have);
+  EXPECT_EQ(op.bounds.width, 300);
+  EXPECT_EQ(op.bounds.height, 160);
+  EXPECT_EQ(op.limit.x, 10);
+  EXPECT_EQ(op.limit.y, 20);
+  EXPECT_EQ(op.limit.width, 500);
+  EXPECT_EQ(op.limit.height, 600);
+  EXPECT_TRUE(op.origin_have);
+  EXPECT_EQ(op.origin.x, 4);
+  EXPECT_EQ(op.origin.y, 5);
+  EXPECT_FALSE(op.center);
+  EXPECT_EQ(op.window_title, "T");
+  EXPECT_EQ(op.background, 0x11223344u);
+  EXPECT_TRUE(op.background_have);
+  EXPECT_FALSE(op.show);
+  EXPECT_NE(op.shape & WEB0_PL_SHAPE_FULLSCREEN, 0u);
+  EXPECT_NE(op.shape_have & WEB0_PL_SHAPE_FULLSCREEN, 0u);
+  EXPECT_EQ(op.trust, WEB0_PL_TRUST_APP);
+  EXPECT_EQ(op.nav, WEB0_PL_NAV_EXTERNAL);
+  EXPECT_EQ(op.cap, AppPageCap());
+}
+
+TEST_F(Web0PluginV8Test, WindowOpZeroKeepsTheDefaults) {
+  Bench bench(test_isolate());
+  WindowOp op;
+  std::string error;
+  ASSERT_TRUE(ReadOp(bench,
+                     "({url: 'a', width: 0, height: 0, min_width: 0,"
+                     " min_height: 0, max_width: 0, max_height: 0})",
+                     &op, &error))
+      << error;
+  EXPECT_EQ(op.bounds.width, 0);
+  EXPECT_EQ(op.bounds.height, 0);
+  EXPECT_EQ(op.limit.x, 0);
+  EXPECT_EQ(op.limit.y, 0);
+  EXPECT_EQ(op.limit.width, 0);
+  EXPECT_EQ(op.limit.height, 0);
+  EXPECT_TRUE(op.center);
+  EXPECT_TRUE(op.show);
+}
+
+TEST_F(Web0PluginV8Test, WindowOpRefusesWhatIsNoAbiOption) {
+  Bench bench(test_isolate());
+  for (const char* source :
+       {"({url: 'a', trust: 'app'})", "({url: 'a', nav: 'external'})",
+        "({url: 'a', trust: 9})", "({url: 'a', nav: 9})",
+        "({url: 'a', mode: 9})", "({url: 'a', width: 3.5})",
+        "({url: 'a', show: 1})", "({url: 'a', title: 3})",
+        "({url: 'a', cap_li: ['nope']})", "({url: 'a', cap_li: 'win:read'})",
+        "({url: 3})", "({url: 'a', x: 1})", "3"}) {
+    WindowOp op;
+    std::string error;
+    EXPECT_FALSE(ReadOp(bench, source, &op, &error)) << source;
+    EXPECT_FALSE(error.empty()) << source;
+  }
+}
+
+TEST_F(Web0PluginV8Test, WindowOpOfAPageKeepsItsGrant) {
+  Bench bench(test_isolate());
+  const std::optional<CapSet> read = CapOfName("win:read");
+  ASSERT_TRUE(read);
+  WindowOp seed;
+  seed.caller_cap = *read;
+  seed.caller_is_host = false;
+  WindowOp op;
+  std::string error;
+  ASSERT_TRUE(ReadWindowOp(
+      bench.isolate, bench.context,
+      bench.Run("({url: 'a', cap_li: ['win:write', 'msg:host']})"), &seed,
+      &op, &error))
+      << error;
+  // A page never grants more than its window holds: `cap_li` is the word of
+  // the startup script and of a `new_window` answer (1602, 1604).
+  EXPECT_EQ(op.cap, AppPageCap() & *read);
+}
+
+TEST_F(Web0PluginV8Test, WindowOpKeepsTheUrlOfTheRequest) {
+  Bench bench(test_isolate());
+  WindowOp seed = OpenSeed();
+  seed.url = "https://example.com/next";
+  WindowOp op;
+  std::string error;
+  ASSERT_TRUE(ReadWindowOp(bench.isolate, bench.context,
+                           bench.Run("({width: 10})"), &seed, &op, &error))
+      << error;
+  EXPECT_EQ(op.url, "https://example.com/next");
+  EXPECT_FALSE(op.url_have);
+}
+
+TEST_F(Web0PluginV8Test, WindowOpTakesTheGrantsOfTheScript) {
+  Bench bench(test_isolate());
+  WindowOp op;
+  std::string error;
+  ASSERT_TRUE(ReadOp(bench, "({url: 'a', cap_li: ['win:read', 'msg:host']})",
+                     &op, &error))
+      << error;
+  const std::optional<CapSet> read = CapOfName("win:read");
+  const std::optional<CapSet> msg = CapOfName("msg:host");
+  ASSERT_TRUE(read);
+  ASSERT_TRUE(msg);
+  EXPECT_EQ(op.cap, *read | *msg);
 }
 
 }  // namespace

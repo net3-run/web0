@@ -14,6 +14,7 @@
 #include "base/containers/span.h"
 #include "base/no_destructor.h"
 #include "web0/include/web0_cap.h"
+#include "web0/plugin/window_op.h"
 
 // The capability vocabulary of web0 (1602): one table of the names the
 // JavaScript side writes and the bits of `web0_cap.h`, the actions of the
@@ -177,29 +178,6 @@ inline const std::optional<CapSet>& CapOf(WindowAction action) {
       }();
   return UNSAFE_BUFFERS(cap_li[static_cast<size_t>(action)]);
 }
-
-// What one window operation asks the UI thread for.
-enum class WindowOpKind {
-  kCreate,
-  kClose,
-  kShow,
-  kHide,
-  kBoundsGet,
-  kBoundsSet,
-  kMove,
-  kDrag,
-  kIgnoreMouse,
-  kShapeSet,
-  // The operations of 1303.
-  kTitleGet,
-  kTitleSet,
-  kFocus,
-  kMinimize,
-  kMaximize,
-  kRestore,
-  // One round trip that changes what it names.
-  kSet,
-};
 
 // The capability an operation asks for (1602, 1303).
 inline constexpr WindowAction kWindowActionOfLi[] = {

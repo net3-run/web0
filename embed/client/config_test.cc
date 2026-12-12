@@ -3,6 +3,7 @@
 // switches, a switch with no value, and the empty argument the value search
 // used to take for the value of a switch that has none (0209).
 
+#include "web0/client/app_url.h"
 #include "web0/client/config.h"
 
 #include <string>

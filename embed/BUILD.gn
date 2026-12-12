@@ -281,6 +281,7 @@ source_set("plugin_host") {
     "plugin/plugin_host.h",
     "plugin/status.h",
     "plugin/v8_util.h",
+    "plugin/window_op.h",
     "plugin/window_shape.h",
   ]
   public_deps = [ "//base" ]
@@ -302,6 +303,8 @@ source_set("plugin_context") {
   sources = [
     "plugin/plugin_context.cc",
     "plugin/plugin_context.h",
+    "plugin/window_options.cc",
+    "plugin/window_options.h",
   ]
   check_includes = false
   public_deps = [
@@ -363,6 +366,7 @@ source_set("web0_core") {
 # what they share. The window of each platform is in platform/.
 source_set("web0_client") {
   sources = [
+    "client/app_url.h",
     "client/browser_client.cc",
     "client/browser_client.h",
     "client/browser_main_parts.cc",
@@ -385,7 +389,6 @@ source_set("web0_client") {
     "client/host/prewarm.h",
     "client/host/runtime.cc",
     "client/host/runtime.h",
-    "client/host/window_open.h",
     "client/host_service_ui.cc",
     "client/host_service_ui.h",
     "client/lifecycle.cc",

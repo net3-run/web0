@@ -39,6 +39,7 @@
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/status.h"
 #include "web0/plugin/v8_util.h"
+#include "web0/plugin/window_options.h"
 
 namespace web0::host {
 
@@ -98,7 +99,7 @@ std::string Describe(v8::Isolate* isolate,
 // state lives here, next to the runtime, which the host thread owns alone.
 struct HostWindowCall {
   v8::Global<v8::Promise::Resolver> resolver;
-  enum class Kind { kBounds, kTitle, kVoid };
+  enum class Kind { kBounds, kTitle, kHandle, kVoid };
   Kind kind = Kind::kVoid;
 };
 
@@ -315,6 +316,56 @@ void AfterTask(v8::Isolate* isolate) {
 void WakeHostWindow(uint64_t context);
 void DrainHostWindow(std::shared_ptr<HostWindow> win);
 
+// The window state of the one runtime, or null with the error thrown.
+std::shared_ptr<HostWindow> LiveHostWindow(v8::Isolate* isolate) {
+  if (HostWindowLi().empty()) {
+    ThrowError(isolate, kScriptGone);
+    return nullptr;
+  }
+  std::shared_ptr<HostWindow> win = HostWindowLi().begin()->second;
+  if (!win->alive->load(std::memory_order_acquire)) {
+    ThrowError(isolate, kScriptGone);
+    return nullptr;
+  }
+  return win;
+}
+
+// Starts `op` on the service and answers its promise; a call the service
+// refused at once rejects it here.
+void StartHostWindowOp(v8::Isolate* isolate,
+                       v8::Local<v8::Context> context,
+                       std::shared_ptr<HostWindow> win,
+                       WindowOp op,
+                       HostWindowCall::Kind kind,
+                       const v8::FunctionCallbackInfo<v8::Value>& info) {
+  v8::Local<v8::Promise::Resolver> resolver;
+  if (!v8::Promise::Resolver::New(context).ToLocal(&resolver)) {
+    return;
+  }
+  v8::Local<v8::Promise> promise = resolver->GetPromise();
+  web0_pl_call_t call_desc = {};
+  call_desc.abi_version = WEB0_PL_ABI_VERSION;
+  call_desc.struct_size = sizeof(call_desc);
+  call_desc.waker.ctx = win->context;
+  call_desc.waker.wake = &WakeHostWindow;
+  uint64_t token = 0;
+  const web0_pl_status_t status =
+      web0::HostService::Get().StartOp(win->context, std::move(op), &call_desc,
+                                       &token);
+  if (status != WEB0_PL_OK) {
+    resolver->Reject(context, StatusError(isolate, context, status)).Check();
+    info.GetReturnValue().Set(promise);
+    return;
+  }
+  // The call is on its way to the UI thread: the resolver of its promise
+  // goes with the record, and the drain settles through it.
+  HostWindowCall call;
+  call.kind = kind;
+  call.resolver.Reset(isolate, resolver);
+  win->call_li.emplace(token, std::move(call));
+  info.GetReturnValue().Set(promise);
+}
+
 // The entry of one window function of the module: the name the export
 // carries decides the operation, the argument the window. The process has
 // one runtime (1601), whose caller of the service the calls run through.
@@ -327,13 +378,8 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     return;
   }
   const std::string_view name = entry->name;
-  if (HostWindowLi().empty()) {
-    ThrowError(isolate, kScriptGone);
-    return;
-  }
-  std::shared_ptr<HostWindow> win = HostWindowLi().begin()->second;
-  if (!win->alive->load(std::memory_order_acquire)) {
-    ThrowError(isolate, kScriptGone);
+  std::shared_ptr<HostWindow> win = LiveHostWindow(isolate);
+  if (!win) {
     return;
   }
   web0::WindowOp op;
@@ -642,31 +688,8 @@ void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
   if (isolate->HasPendingException()) {
     return;
   }
-  v8::Local<v8::Promise::Resolver> resolver;
-  if (!v8::Promise::Resolver::New(context).ToLocal(&resolver)) {
-    return;
-  }
-  v8::Local<v8::Promise> promise = resolver->GetPromise();
-  web0_pl_call_t call_desc = {};
-  call_desc.abi_version = WEB0_PL_ABI_VERSION;
-  call_desc.struct_size = sizeof(call_desc);
-  call_desc.waker.ctx = win->context;
-  call_desc.waker.wake = &WakeHostWindow;
-  uint64_t token = 0;
-  const web0_pl_status_t status =
-      web0::HostService::Get().StartOp(win->context, std::move(op), &call_desc,
-                                       &token);
-  if (status != WEB0_PL_OK) {
-    // The service refused the call at once: the promise hears it here.
-    resolver->Reject(context, StatusError(isolate, context, status)).Check();
-    info.GetReturnValue().Set(promise);
-    return;
-  }
-  // The call is on its way to the UI thread: the resolver of its promise
-  // goes with the record, and the drain settles through it.
-  call.resolver.Reset(isolate, resolver);
-  win->call_li.emplace(token, std::move(call));
-  info.GetReturnValue().Set(promise);
+  StartHostWindowOp(isolate, context, std::move(win), std::move(op), call.kind,
+                    info);
 }
 
 // The waker of a window call of the startup script: one drain of the calls
@@ -743,6 +766,14 @@ void DrainHostWindow(std::shared_ptr<HostWindow> win) {
                              bounds.height});
           break;
         }
+        case HostWindowCall::Kind::kHandle:
+          // The opaque handle of the window: the id lives in the private
+          // slots of the object, where the functions of the module read it
+          // and JS cannot (1303).
+          outcome = web0::BuiltinWindowHandle(win->isolate, context,
+                                              result.window_id,
+                                              result.generation);
+          break;
         case HostWindowCall::Kind::kVoid:
           outcome = v8::Undefined(win->isolate);
           break;
@@ -893,7 +924,6 @@ void Runtime::Stop() {
     interval_timer_li_.clear();
     timeout_li_.clear();
     interval_li_.clear();
-    open_li_.clear();
     plugin_li_.clear();
     // The app events of the script end with the runtime: the hub drops every
     // subscription of it, on this thread, before the functions go (1604).
@@ -1491,258 +1521,36 @@ void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
   }
   v8::Isolate* isolate = info.GetIsolate();
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
-  if (!self->services_.open_window) {
-    ThrowError(isolate, "the platform has no windows");
+  std::shared_ptr<HostWindow> win = LiveHostWindow(isolate);
+  if (!win) {
     return;
   }
-  if (info.Length() < 1 || !info[0]->IsObject()) {
-    ThrowType(isolate, "open takes an object");
+  // The startup script is the host: it holds every capability, and no
+  // capability of the window is beyond its range (1602).
+  WindowOp seed;
+  seed.cap = AppPageCap();
+  seed.caller_cap = AllCap();
+  seed.caller_is_host = true;
+  WindowOp op;
+  std::string error;
+  v8::Local<v8::Value> options =
+      info.Length() > 0 ? info[0] : v8::Undefined(isolate).As<v8::Value>();
+  if (!ReadWindowOp(isolate, context, options, &seed, &op, &error)) {
+    RefuseIfNoPending(isolate, error);
     return;
   }
-  v8::Local<v8::Object> options = info[0].As<v8::Object>();
-  v8::Local<v8::Value> url;
-  if (!options->Get(context, StringOf(isolate, "url")).ToLocal(&url) ||
-      !url->IsString()) {
+  if (!op.url_have) {
     ThrowType(isolate, "open wants a url of the page");
     return;
   }
-  OpenWindowOptions ask;
-  ask.url = TextOf(isolate, url);
-  // The startup script is the host: it holds every capability, and no
-  // capability of the window is beyond its range (1602).
-  ask.caller_is_host = true;
-  ask.caller_cap = AllCap();
-  if (!ReadOpenOptions(isolate, context, options, &ask)) {
-    return;
-  }
+  op.kind = WindowOpKind::kCreate;
   if (self->terminate_requested_.load()) {
     return;
   }
-
-  v8::Local<v8::Promise::Resolver> resolver;
-  if (!v8::Promise::Resolver::New(context).ToLocal(&resolver)) {
-    return;
-  }
-  v8::Local<v8::Promise> promise = resolver->GetPromise();
-  const int open_id = self->next_open_++;
-  self->open_li_.emplace(open_id, v8::Global<v8::Object>(isolate, resolver));
-  self->services_.open_window.Run(
-      ask,
-      base::BindPostTask(
-          base::SingleThreadTaskRunner::GetCurrentDefault(),
-          base::BindOnce(&Runtime::Opened, base::Unretained(self), open_id)));
-  info.GetReturnValue().Set(promise);
-}
-
-// static
-bool Runtime::ReadOpenOptions(v8::Isolate* isolate,
-                              v8::Local<v8::Context> context,
-                              v8::Local<v8::Object> options,
-                              OpenWindowOptions* ask) {
-  // The url, where the caller wrote one: `open` has checked its own, and the
-  // `answer` of a `new_window` ask may leave it out and take the one of the
-  // request (1604).
-  v8::Local<v8::Value> url;
-  if (!options->Get(context, StringOf(isolate, "url")).ToLocal(&url)) {
-    return false;
-  }
-  if (!url->IsUndefined() && !url->IsNull()) {
-    if (!url->IsString()) {
-      ThrowType(isolate, "url is a string");
-      return false;
-    }
-    ask->url = TextOf(isolate, url);
-  }
-  // A side or a switch the script leaves out is the default of the client.
-  const auto number = [&](const char* name, int* out) {
-    v8::Local<v8::Value> value;
-    if (!options->Get(context, StringOf(isolate, name)).ToLocal(&value)) {
-      return false;
-    }
-    if (value->IsUndefined() || value->IsNull()) {
-      return true;
-    }
-    int32_t parsed = 0;
-    if (!value->Int32Value(context).To(&parsed)) {
-      return false;
-    }
-    *out = parsed;
-    return true;
-  };
-  int width = 0;
-  int height = 0;
-  if (!number("width", &width) || !number("height", &height)) {
-    ThrowType(isolate, "width and height are numbers");
-    return false;
-  }
-  if (width != 0 || height != 0) {
-    ask->size = gfx::Size(width, height);
-  }
-  int32_t background = 0;
-  int32_t show = 1;
-  int32_t min_w = 0;
-  int32_t min_h = 0;
-  int32_t max_w = 0;
-  int32_t max_h = 0;
-  // The switches of the shape, as the page writes them (1303).
-  uint32_t shape = 0;
-  uint32_t shape_have = 0;
-  if (!web0::BuiltinShapeOf(isolate, context, options, &shape, &shape_have)) {
-    ThrowType(isolate, "a window switch is a boolean");
-    return false;
-  }
-  ask->shape = shape;
-  ask->shape_have = shape_have;
-  // The kind of the window: an application window, unless the script names
-  // another one, by the constant of the module or by the text it had before
-  // the constants were here (1602).
-  v8::Local<v8::Value> trust;
-  if (!options->Get(context, StringOf(isolate, "trust")).ToLocal(&trust)) {
-    return false;
-  }
-  if (!trust->IsUndefined() && !trust->IsNull()) {
-    std::optional<WindowTrust> kind;
-    if (trust->IsNumber()) {
-      int32_t value = 0;
-      if (trust->Int32Value(context).To(&value)) {
-        kind = TrustOfAbi(value);
-      }
-    } else if (trust->IsString()) {
-      kind = TrustOfName(TextOf(isolate, trust));
-    }
-    if (!kind) {
-      ThrowType(isolate, "trust is TRUST_APP or TRUST_WEB");
-      return false;
-    }
-    ask->trust = *kind;
-  }
-  // Where a top level navigation that leaves the trusted origins goes.
-  v8::Local<v8::Value> nav;
-  if (!options->Get(context, StringOf(isolate, "nav")).ToLocal(&nav)) {
-    return false;
-  }
-  if (!nav->IsUndefined() && !nav->IsNull()) {
-    std::optional<NavPolicy> policy;
-    if (nav->IsNumber()) {
-      int32_t value = 0;
-      if (nav->Int32Value(context).To(&value)) {
-        policy = NavOfAbi(value);
-      }
-    } else if (nav->IsString()) {
-      policy = NavOfName(TextOf(isolate, nav));
-    }
-    if (!policy) {
-      ThrowType(isolate, "nav is NAV_EXTERNAL, NAV_DENY or NAV_ALLOW");
-      return false;
-    }
-    ask->nav = *policy;
-  }
-  // The rest of the options of 1303: the preset, the least and most size,
-  // the position, the title, the color under the page, and the parent.
-  const auto number32 = [&](const char* name, int32_t* out) {
-    v8::Local<v8::Value> value;
-    if (!options->Get(context, StringOf(isolate, name)).ToLocal(&value)) {
-      return false;
-    }
-    if (value->IsUndefined() || value->IsNull()) {
-      return true;
-    }
-    return value->Int32Value(context).To(out);
-  };
-  if (!number32("mode", &ask->mode) || !number32("background", &background) ||
-      !number32("show", &show)) {
-    ThrowType(isolate, "the options of a window are numbers");
-    return false;
-  }
-  if (number32("min_width", &min_w) && number32("min_height", &min_h) &&
-      number32("max_width", &max_w) && number32("max_height", &max_h)) {
-    ask->min_size = gfx::Size(min_w, min_h);
-    ask->max_size = gfx::Size(max_w, max_h);
-  } else {
-    ThrowType(isolate, "the sizes of a window are numbers");
-    return false;
-  }
-  v8::Local<v8::Value> x_value;
-  if (options->Get(context, StringOf(isolate, "x")).ToLocal(&x_value)) {
-    int32_t x = 0;
-    int32_t y = 0;
-    if (!x_value->IsUndefined() && !x_value->IsNull() &&
-        number32("x", &x) && number32("y", &y)) {
-      ask->origin = gfx::Point(x, y);
-      ask->origin_have = true;
-      ask->center = false;
-    }
-  } else {
-    return false;
-  }
-  v8::Local<v8::Value> show_value;
-  if (options->Get(context, StringOf(isolate, "show")).ToLocal(&show_value)) {
-    if (!show_value->IsUndefined() && !show_value->IsNull()) {
-      ask->show = show != 0;
-    }
-  } else {
-    return false;
-  }
-  v8::Local<v8::Value> color_value;
-  if (options->Get(context, StringOf(isolate, "background"))
-          .ToLocal(&color_value)) {
-    if (!color_value->IsUndefined() && !color_value->IsNull()) {
-      ask->background = static_cast<uint32_t>(background);
-      ask->background_have = true;
-    }
-  } else {
-    return false;
-  }
-  v8::Local<v8::Value> title_value;
-  if (options->Get(context, StringOf(isolate, "title")).ToLocal(&title_value)) {
-    if (!title_value->IsUndefined() && !title_value->IsNull()) {
-      if (!title_value->IsString()) {
-        ThrowType(isolate, "title is a string");
-        return false;
-      }
-      const std::string text = TextOf(isolate, title_value);
-      ask->title = base::UTF8ToUTF16(text);
-      ask->title_have = !text.empty();
-    }
-  } else {
-    return false;
-  }
-  v8::Local<v8::Value> parent_value;
-  if (options->Get(context, StringOf(isolate, "parent"))
-          .ToLocal(&parent_value)) {
-    if (!parent_value->IsUndefined() && !parent_value->IsNull()) {
-      ask->parent = web0::BuiltinWindowIdOf(context, parent_value);
-    }
-  } else {
-    return false;
-  }
-  // The capabilities of the window, where the script grants a set of its own.
-  v8::Local<v8::Value> cap;
-  if (!options->Get(context, StringOf(isolate, "cap_li")).ToLocal(&cap)) {
-    return false;
-  }
-  if (!cap->IsUndefined() && !cap->IsNull()) {
-    if (!cap->IsArray()) {
-      ThrowType(isolate, "cap_li is an array of capability names");
-      return false;
-    }
-    v8::Local<v8::Array> cap_li = cap.As<v8::Array>();
-    std::vector<std::string> name_li;
-    name_li.reserve(cap_li->Length());
-    for (uint32_t at = 0; at < cap_li->Length(); ++at) {
-      v8::Local<v8::Value> name;
-      if (!cap_li->Get(context, at).ToLocal(&name)) {
-        return false;
-      }
-      if (!name->IsString()) {
-        ThrowType(isolate, "cap_li is an array of capability names");
-        return false;
-      }
-      name_li.push_back(TextOf(isolate, name));
-    }
-    ask->cap_li = std::move(name_li);
-  }
-  return true;
+  // The one path of the window calls: the service, the UI thread, and the
+  // drain of the runtime that settles the promise.
+  StartHostWindowOp(isolate, context, std::move(win), std::move(op),
+                    HostWindowCall::Kind::kHandle, info);
 }
 
 v8::Local<v8::Array> Runtime::MakeArgLi(v8::Local<v8::Context> context) {
@@ -2125,17 +1933,19 @@ void Runtime::AppNewWindowAnswer(
   }
   v8::Isolate* isolate = info.GetIsolate();
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
-  OpenWindowOptions ask;
+  WindowOp ask;
   bool open = false;
   if (info.Length() > 0 && !info[0]->IsNull() && !info[0]->IsUndefined()) {
-    if (!info[0]->IsObject()) {
-      ThrowType(isolate, "answer takes the options of open, or null");
-      return;
-    }
     // The options of `open`, read here where the isolate is: the UI thread
     // takes the ask as it is (1604). A bad option is a TypeError of the
     // script, and the ask stays pending for its deadline.
-    if (!ReadOpenOptions(isolate, context, info[0].As<v8::Object>(), &ask)) {
+    WindowOp seed;
+    seed.cap = AppPageCap();
+    seed.caller_cap = AllCap();
+    seed.caller_is_host = true;
+    std::string error;
+    if (!ReadWindowOp(isolate, context, info[0], &seed, &ask, &error)) {
+      RefuseIfNoPending(isolate, error);
       return;
     }
     open = true;
@@ -2147,7 +1957,7 @@ void Runtime::AppNewWindowAnswer(
   // accepted ask is the one that makes a window, a refused one is a no, and
   // the first verdict wins over the deadline (1604).
   AppEvents::Get().AnswerAsk(request, open);
-  self->services_.new_window_answer.Run(request, open, ask);
+  self->services_.new_window_answer.Run(request, open, std::move(ask));
 }
 
 // static
@@ -2178,17 +1988,6 @@ void Runtime::PluginsLoaded(int load_id,
   SettlePromise(plugin_li_, load_id, result.error,
                 [](v8::Isolate* isolate, v8::Local<v8::Context>) {
                   return v8::Undefined(isolate);
-                });
-}
-
-void Runtime::Opened(int open_id, OpenWindowResult result) {
-  SettlePromise(open_li_, open_id, result.error,
-                [&](v8::Isolate* isolate, v8::Local<v8::Context> context) {
-                  // The opaque handle of the window: the id lives in the
-                  // private slots of the object, where the functions of the
-                  // module read it and JS cannot (1303).
-                  return web0::BuiltinWindowHandle(isolate, context, result.id,
-                                                   result.generation);
                 });
 }
 

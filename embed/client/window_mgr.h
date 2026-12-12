@@ -23,7 +23,6 @@
 #include "web0/client/window_write.h"
 #include "web0/include/web0_plugin.h"
 #include "web0/platform/native_window.h"
-#include "web0/plugin/host_service.h"
 
 namespace content {
 class WebContents;
