@@ -98,21 +98,21 @@ const settingsOpen = async () => {
   console.log('PET_SETTINGS_OPEN', settings_open_count)
   // The title bar closes the settings window without a message: the closed
   // event frees the handle for the next open.
-  on(['closed'], () => {
+  on(settings_win, ['closed'], () => {
     settings_win = null
     console.log('PET_SETTINGS_GONE')
-  }, settings_win)
+  })
   if (!SELFTEST) {
     return
   }
   // The second window takes a write and reads it back: the bounds of the
   // main script and the UI thread agree.
-  await boundsSet({
+  await boundsSet(settings_win, {
     x: SETTINGS_MOVED_X,
     y: SETTINGS_MOVED_Y,
     width: SETTINGS_WIDTH,
     height: SETTINGS_HEIGHT,
-  }, settings_win)
+  })
   const b = await bounds(settings_win)
   console.log('PET_SETTINGS_BOUNDS',
               b.x === SETTINGS_MOVED_X && b.y === SETTINGS_MOVED_Y,

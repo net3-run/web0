@@ -10,6 +10,7 @@ import {
   onMsg,
   open,
   postHost,
+  self,
   shapeSet,
 } from 'web0:window'
 
@@ -28,7 +29,10 @@ const SELFTEST = location.search.includes('selftest'),
   SELFTEST_CLOSE_AGAIN_MS = 2700,
   SELFTEST_FEED_MS = 3300
 
-const canvas = document.getElementById('pet'),
+// The handle of this page's window: `self()` is synchronous, and every
+// window call names its window first (1303).
+const win = self(),
+  canvas = document.getElementById('pet'),
   ctx = canvas.getContext('2d'),
   mode_btn = document.getElementById('mode'),
   settings_btn = document.getElementById('settings'),
@@ -56,7 +60,7 @@ const petHit = (x, y) => {
 
 const setPassthrough = async (on) => {
   passthrough = on
-  await shapeSet({ accept_events: !on, forward_mouse: on })
+  await shapeSet(win, { accept_events: !on, forward_mouse: on })
   mode_btn.textContent = on ? '穿透' : '互动'
 }
 
@@ -108,13 +112,14 @@ const onDown = (e) => {
   down = [e.screenX, e.screenY]
   canvas.setPointerCapture?.(e.pointerId)
   if (!cap.move) {
-    drag()
+    drag(win)
   }
 }
 
 const onMove = (e) => {
   if (down !== null) {
-    move(base[0] + (e.screenX - down[0]), base[1] + (e.screenY - down[1]))
+    move(win, base[0] + (e.screenX - down[0]),
+         base[1] + (e.screenY - down[1]))
     return
   }
   if (!passthrough) {
