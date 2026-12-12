@@ -55,6 +55,12 @@ BytesSource::BytesSource(scoped_refptr<base::RefCountedMemory> bytes,
       offset_(offset),
       len_(len) {}
 
+BytesSource::~BytesSource() = default;
+
+uint64_t BytesSource::GetLength() const {
+  return len_;
+}
+
 BytesSource::ReadResult BytesSource::Read(uint64_t offset,
                                           base::span<char> buffer) {
   ReadResult result;
@@ -71,11 +77,21 @@ BytesSource::ReadResult BytesSource::Read(uint64_t offset,
   return result;
 }
 
+bool BytesSource::MayInspectReadBuffer() const {
+  return false;
+}
+
 MemoryLoader::MemoryLoader(
     mojo::PendingRemote<network::mojom::URLLoaderClient> client)
     : client_(std::move(client)) {}
 
 MemoryLoader::~MemoryLoader() = default;
+
+void MemoryLoader::FollowRedirect(
+    network::HttpRequestHeadersUpdateParams /* headers_update_params */,
+    const std::optional<GURL>& /* new_url */) {
+  Fail(net::ERR_UNSAFE_REDIRECT);
+}
 
 void MemoryLoader::SendBytes(int status,
                              std::string_view mime,

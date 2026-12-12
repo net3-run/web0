@@ -253,6 +253,26 @@ if (is_mac) {
   }
 }
 
+# The mojo half of the two loaders that answer from memory (1705): the
+# response line, the bytes of a body and the one completion, which the site
+# and the modules of `web0:` share. The header names types of the network
+# service, so the target keeps them in its own public deps.
+source_set("loader_support") {
+  sources = [
+    "client/loader_support.cc",
+    "client/loader_support.h",
+  ]
+  public_deps = [
+    "//base",
+    "//mojo/public/cpp/bindings",
+    "//mojo/public/cpp/system",
+    "//net",
+    "//services/network/public/cpp",
+    "//services/network/public/mojom:url_loader_base",
+    "//url",
+  ]
+}
+
 # The plugin registry and the table the host hands a plugin (0302, 0303, 0304):
 # the loader test links these without the rest of the client, where Blink comes
 # in.
@@ -398,8 +418,6 @@ source_set("web0_client") {
     "client/host_service_ui.h",
     "client/lifecycle.cc",
     "client/lifecycle.h",
-    "client/loader_support.cc",
-    "client/loader_support.h",
     "client/permission.cc",
     "client/permission.h",
     "client/plugin_platform.cc",
@@ -461,6 +479,7 @@ source_set("web0_client") {
 
   deps = [
     ":cap",
+    ":loader_support",
     ":policy",
     ":site",
     ":web0_buildflags",

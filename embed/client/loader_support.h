@@ -45,11 +45,12 @@ class BytesSource final : public mojo::DataPipeProducer::DataSource {
               size_t len);
   BytesSource(const BytesSource&) = delete;
   BytesSource& operator=(const BytesSource&) = delete;
+  ~BytesSource() override;
 
   // mojo::DataPipeProducer::DataSource:
-  uint64_t GetLength() const override { return len_; }
+  uint64_t GetLength() const override;
   ReadResult Read(uint64_t offset, base::span<char> buffer) override;
-  bool MayInspectReadBuffer() const override { return false; }
+  bool MayInspectReadBuffer() const override;
 
  private:
   // The memory is the source's, and the span into it is taken here.
@@ -69,10 +70,8 @@ class MemoryLoader : public network::mojom::URLLoader {
   // network::mojom::URLLoader: a scheme of one answer has nowhere to follow a
   // redirect to.
   void FollowRedirect(
-      network::HttpRequestHeadersUpdateParams /* headers_update_params */,
-      const std::optional<GURL>& /* new_url */) override {
-    Fail(net::ERR_UNSAFE_REDIRECT);
-  }
+      network::HttpRequestHeadersUpdateParams headers_update_params,
+      const std::optional<GURL>& new_url) override;
   void SetPriority(net::RequestPriority /* priority */,
                    int32_t /* intra_priority_value */) override {}
   ~MemoryLoader() override;

@@ -18,6 +18,7 @@
 #include "base/functional/bind.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/path_service.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/synchronization/waitable_event.h"
 #include "base/test/test_simple_task_runner.h"
@@ -2347,6 +2348,45 @@ TEST(PluginBuiltin, OneUrlRuleForBothLoaders) {
   EXPECT_EQ(ModuleOfUrl("web0:app//"), "");
   EXPECT_EQ(ModuleOfUrl("web0:"), "");
   EXPECT_EQ(ModuleOfUrl("https://app/"), "");
+}
+
+TEST(PluginBuiltin, TheUrlRuleRefusesANameThatIsNotUtf8) {
+  EXPECT_EQ(ModuleOfUrl("web0:app\xff"), "");
+  EXPECT_EQ(ModuleOfUrl("web0:app\xe4\xb8\xad"), "app\xe4\xb8\xad");
+}
+
+TEST(PluginHostChannel, TheScriptCarriesTheChannelAsJson) {
+  // The quotes, the backslash and the control characters are the escapes of
+  // JSON, and the bytes ride as base64.
+  EXPECT_EQ(ScriptOfHostMessage("a\"b\\c\n", {1, 2}),
+            "__web0Msg(\"a\\\"b\\\\c\\n\",\"AQI=\")");
+}
+
+TEST(PluginHostChannel, TheCapOfAMessageIsOneRule) {
+  std::string error;
+  EXPECT_TRUE(CheckHostMessage(std::string(kHostMessageByteMax, 'c'), 0,
+                               &error));
+  EXPECT_FALSE(CheckHostMessage(std::string(kHostMessageByteMax + 1, 'c'), 0,
+                                &error));
+  EXPECT_EQ(error,
+            "a channel is at most " +
+                base::NumberToString(kHostMessageByteMax) + " bytes");
+  EXPECT_TRUE(CheckHostMessage("chan", kHostMessageByteMax, &error));
+  EXPECT_FALSE(CheckHostMessage("chan", kHostMessageByteMax + 1, &error));
+  EXPECT_EQ(error, "a message is at most " +
+                       base::NumberToString(kHostMessageByteMax) + " bytes");
+}
+
+TEST(PluginHostChannel, TheBytesComeBackOutOfTheScript) {
+  std::string channel;
+  std::vector<uint8_t> bytes;
+  ASSERT_TRUE(DecodeHostMessage("chan", "AQI=", &channel, &bytes));
+  EXPECT_EQ(channel, "chan");
+  EXPECT_EQ(bytes, std::vector<uint8_t>({1, 2}));
+  // A call that named no value carries no body.
+  ASSERT_TRUE(DecodeHostMessage("chan", "", &channel, &bytes));
+  EXPECT_TRUE(bytes.empty());
+  EXPECT_FALSE(DecodeHostMessage("chan", "!!", &channel, &bytes));
 }
 
 TEST(PluginBuiltin, TheGrantCropsTheExports) {

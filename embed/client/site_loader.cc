@@ -81,13 +81,13 @@ class SiteLoader final : public MemoryLoader {
   void Missing(const GURL& url, Read& read);
   void Method();
 
-  // The answer of the site may come after the request is gone.
-  base::WeakPtrFactory<SiteLoader> weak_factory_{this};
   // The target of the redirect the site sent, kept until the client follows
   // it or the request ends.
   GURL redirect_url_;
   // The method of the request, kept for the request a redirect starts.
   std::string method_;
+  // The answer of the site may come after the request is gone.
+  base::WeakPtrFactory<SiteLoader> weak_factory_{this};
 };
 
 // The factory of the loaders of the site, as //content asks for one.
