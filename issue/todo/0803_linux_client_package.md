@@ -32,7 +32,7 @@ Linux x86_64 上 `executable("web0")` 连同资源成包，`jit` 开与 `jit-bas
 - `./engine/src/third_party/icu/BUILD.gn:434`
 - `./engine/src/tools/v8_context_snapshot/BUILD.gn:50`
 - `./engine/src/base/native_library.h:73`
-- `./embed/plugin/plugin_host.cc:445`
+- `./embed/plugin/plugin_host.cc`（`PathOf`：插件库的路径布局）
 - `./embed/client/content_main_delegate.cc:41-51`
 
 ## 五、验收标准与执行命令
