@@ -16,7 +16,6 @@
 #include "base/functional/callback.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
-#include "base/synchronization/lock.h"
 #include "base/task/sequenced_task_runner.h"
 #include "v8/include/v8-function.h"
 #include "v8/include/v8-local-handle.h"
@@ -68,10 +67,10 @@ class ChannelEntry;
 using ChannelRunCallback =
     base::RepeatingCallback<void(ChannelEntry&, ChannelTask&)>;
 
-// One channel of a context: the JS function the page handed over, the sequence
-// the calls run on, and the calls that wait for it. The function and the run
-// belong to the thread of the isolate; a call comes from any thread, so the
-// queue of the calls and the flag of the channel are locked.
+// One channel of a context: the JS function the page handed over and the
+// sequence the calls run on. The function and the run belong to the thread of
+// the isolate; a call comes from any thread, so the task of the call carries
+// its own descriptor and the flag of the channel is atomic.
 class ChannelEntry : public base::RefCountedThreadSafe<ChannelEntry> {
  public:
   ChannelEntry();
@@ -89,10 +88,9 @@ class ChannelEntry : public base::RefCountedThreadSafe<ChannelEntry> {
   v8::Global<v8::Function> fn;
   // The run of one call on the sequence of the context.
   ChannelRunCallback run;
-  // The calls queued for the runner, taken by a close or a drop of the channel.
-  base::Lock lock;
-  std::vector<ChannelTaskRef> task_li;
-  bool closed = false;
+  // The channel let go by a drop or by the close of the context: a queued call
+  // finds it and cancels its descriptor.
+  std::atomic<bool> closed{false};
 
  private:
   friend class base::RefCountedThreadSafe<ChannelEntry>;
@@ -102,12 +100,13 @@ class ChannelEntry : public base::RefCountedThreadSafe<ChannelEntry> {
 using ChannelEntryRef = scoped_refptr<ChannelEntry>;
 
 // The channels of one context, on the thread of its isolate: `Add` keeps a
-// function, and `Close` cancels the calls that did not run and lets every
-// function go. The registry of the ids is the process-wide one of the module.
+// function, and `Close` lets every function go. The registry of the ids is the
+// process-wide one of the module; the table holds the entries until the close,
+// so a channel dropped from another thread resets its function there.
 class ChannelTable {
  public:
-  // `alive` is the flag of the context: the close of it drains the channels
-  // that let their function go without a sequence of their own.
+  // `alive` is the flag of the context: a call of a channel that finds it down
+  // touches nothing.
   explicit ChannelTable(std::shared_ptr<std::atomic<bool>> alive);
   ~ChannelTable();
   ChannelTable(const ChannelTable&) = delete;
@@ -124,17 +123,21 @@ class ChannelTable {
   // own.
   void set_run(ChannelRunCallback run) { run_ = std::move(run); }
 
-  // The channels this context holds: the tests read it.
-  size_t size() const { return id_li_.size(); }
+  // The entries this context holds, a dropped one until the close: the tests
+  // read it.
+  size_t size() const { return entry_li_.size(); }
 
   // Lets every channel go on the thread of the isolate: the calls that did not
-  // run are cancelled with one drop each, and the functions go.
+  // run find the flag and drop their descriptors on the sequence, and the
+  // functions are reset here.
   void Close(v8::Isolate* isolate);
 
  private:
   std::shared_ptr<std::atomic<bool>> alive_;
   ChannelRunCallback run_;
-  std::vector<uint64_t> id_li_;
+  // The entries of the context, a dropped one included: the close resets its
+  // function where the drop could not reach the sequence.
+  std::vector<ChannelEntryRef> entry_li_;
 };
 
 // Posts one call of the channel `id` from any thread. The host takes the
@@ -145,10 +148,10 @@ web0_pl_status_t PostChannel(uint64_t id,
                              const web0_pl_channel_desc_t& desc,
                              const web0_pl_waker_t& waker);
 
-// Lets the channel `id` go from any thread: the calls that did not run are
-// cancelled, each with one drop. The function waits for the close of its
-// context, the one thread that may reset the global. False where the process
-// holds no such channel.
+// Lets the channel `id` go from any thread: a queued call finds the flag and
+// drops its descriptor on the sequence, once. The function is reset on the
+// sequence of the context, or by its close where the sequence is gone. False
+// where the process holds no such channel.
 bool DropChannel(uint64_t id);
 
 }  // namespace web0

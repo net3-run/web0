@@ -125,10 +125,6 @@ AskTable& AskTable::operator=(AskTable&& other) = default;
 
 AskTable::~AskTable() = default;
 
-PendingAsk* AskTable::Open(uint64_t id) {
-  return &ask_li_[id];
-}
-
 PendingAsk* AskTable::Find(uint64_t id) {
   const auto at = ask_li_.find(id);
   return at == ask_li_.end() ? nullptr : &at->second;

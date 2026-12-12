@@ -1,9 +1,9 @@
 #include "web0/plugin/async_task.h"
 
 #include <atomic>
-#include <set>
 #include <utility>
 
+#include "absl/container/flat_hash_set.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
@@ -75,7 +75,7 @@ void AsyncTable::Close() {
     return;
   }
   closed_ = true;
-  std::set<uint64_t> id_li;
+  absl::flat_hash_set<uint64_t> id_li;
   id_li.swap(id_li_);
   for (const uint64_t id : id_li) {
     FutureEntryRef entry;

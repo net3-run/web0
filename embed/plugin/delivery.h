@@ -4,13 +4,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "base/functional/callback.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
@@ -143,8 +143,10 @@ class EventHub {
   bool Remove(uint64_t id) { return entry_li_.erase(id) != 0; }
   size_t size() const { return entry_li_.size(); }
 
-  std::map<uint64_t, Entry>& entry_li() { return entry_li_; }
-  const std::map<uint64_t, Entry>& entry_li() const { return entry_li_; }
+  absl::flat_hash_map<uint64_t, Entry>& entry_li() { return entry_li_; }
+  const absl::flat_hash_map<uint64_t, Entry>& entry_li() const {
+    return entry_li_;
+  }
 
   // One traversal: every entry whose mask covers `bit` hears the payload, and
   // `visit` may change the state of its own entry. True where anyone heard it.
@@ -177,7 +179,7 @@ class EventHub {
   }
 
  private:
-  std::map<uint64_t, Entry> entry_li_;
+  absl::flat_hash_map<uint64_t, Entry> entry_li_;
 };
 
 // One ask a side waits the answer for: the `before_quit` or the `new_window`
@@ -236,7 +238,9 @@ class AskTable {
   AskTable& operator=(AskTable&& other);
   ~AskTable();
 
-  PendingAsk* Open(uint64_t id);
+  // Opens a pending ask under `id`: a no-op where one is there already. The
+  // table is flat, so no pointer of it outlives the next open.
+  void Open(uint64_t id) { ask_li_.try_emplace(id); }
   PendingAsk* Find(uint64_t id);
   bool Answer(uint64_t id, bool open);
   bool Timeout(uint64_t id);
@@ -245,7 +249,7 @@ class AskTable {
   void Clear() { ask_li_.clear(); }
 
  private:
-  std::map<uint64_t, PendingAsk> ask_li_;
+  absl::flat_hash_map<uint64_t, PendingAsk> ask_li_;
 };
 
 // One kind of write of a window, coalesced over a turn of the loop: the last
@@ -341,7 +345,7 @@ class WriteQueue {
   }
 
  private:
-  std::map<int64_t, CoalescedWrite<T>> write_li_;
+  absl::flat_hash_map<int64_t, CoalescedWrite<T>> write_li_;
 };
 
 // What a window is doing, as a snapshot of the UI thread.

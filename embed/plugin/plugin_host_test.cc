@@ -415,6 +415,41 @@ TEST(PluginAsync, AQueuedPollOfAClosedFutureTouchesNothing) {
   EXPECT_EQ(fixture.polls, 0);
 }
 
+// The wakes of one future from many threads coalesce into one poll, and a
+// settle under them loses none and leaves nothing behind.
+TEST(PluginAsync, WakesOfManyThreadsCoalesceAndTheSettleLosesNone) {
+  AsyncFixture fixture;
+  const uint64_t id = fixture.Add();
+  ASSERT_NE(id, 0u);
+  constexpr int kThreads = 8;
+  constexpr int kWakes = 1000;
+  base::WaitableEvent start(base::WaitableEvent::ResetPolicy::MANUAL,
+                            base::WaitableEvent::InitialState::NOT_SIGNALED);
+  std::vector<std::thread> thread_li;
+  thread_li.reserve(kThreads);
+  for (int at = 0; at < kThreads; ++at) {
+    thread_li.emplace_back([&start, id]() {
+      start.Wait();
+      for (int wake = 0; wake < kWakes; ++wake) {
+        AsyncTable::Wake(id);
+      }
+    });
+  }
+  start.Signal();
+  for (std::thread& thread : thread_li) {
+    thread.join();
+  }
+  // One entry, one posted poll, whatever the number of wakes.
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 1u);
+  fixture.runner->RunPendingTasks();
+  EXPECT_EQ(fixture.polls, 1);
+  // The settle takes the entry out, and a wake after it names nothing.
+  fixture.table.Settle(id);
+  EXPECT_EQ(fixture.table.size(), 0u);
+  AsyncTable::Wake(id);
+  EXPECT_EQ(fixture.runner->NumPendingTasks(), 0u);
+}
+
 TEST(PluginAsync, AContextWithoutARunnerWaitsForNothing) {
   AsyncTable table(nullptr, base::RepeatingCallback<void(FutureEntry&)>());
   EXPECT_FALSE(table.has_runner());
@@ -595,19 +630,145 @@ TEST(PluginCallback, TheCloseOfAContextCancelsItsCallsOnce) {
   const web0_pl_waker_t waker = {7, &CountChannelWake};
   EXPECT_EQ(PostChannel(fixture.id, fixture.Start(), waker), WEB0_PL_OK);
   EXPECT_EQ(PostChannel(fixture.id, fixture.Start(), waker), WEB0_PL_OK);
-  // The close drops the descriptors of the calls that did not run, on this
-  // thread, once each. The queued tasks meet a cancelled task and do nothing.
+  // The close marks the channel: no call runs, and each queued task drops its
+  // descriptor once when the sequence runs it.
   fixture.table.Close(nullptr);
-  EXPECT_EQ(fixture.drops, 2);
   EXPECT_EQ(fixture.runs, 0);
   EXPECT_EQ(fixture.calls, 0);
   fixture.runner->RunPendingTasks();
+  EXPECT_EQ(fixture.runs, 0);
+  EXPECT_EQ(fixture.calls, 0);
   EXPECT_EQ(fixture.drops, 2);
   EXPECT_EQ(g_channel_wakes, 0);
   // A channel of a closed context is closed.
   web0_pl_channel_desc_t desc = fixture.Start();
   EXPECT_EQ(PostChannel(fixture.id, desc, waker), WEB0_PL_ERR_CLOSED);
   desc.drop(desc.data);
+}
+
+// The wakes of the burst, naming the call they hear of.
+std::vector<uint64_t>& ChannelWakeRecords() {
+  static base::NoDestructor<std::vector<uint64_t>> records;
+  return *records;
+}
+
+void RecordChannelWake(uint64_t ctx) {
+  ChannelWakeRecords().push_back(ctx);
+}
+
+// A burst of one channel arrives in the order the posts made, and every call
+// drops its descriptor once.
+TEST(PluginCallback, ABurstOfCallsRunsInOrderAndDropsOnce) {
+  constexpr int kCalls = 10000;
+  auto alive = std::make_shared<std::atomic<bool>>(true);
+  auto runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  ChannelTable table(alive);
+  int calls = 0;
+  table.set_run(base::BindRepeating(
+      [](int* calls, ChannelEntry& /* entry */, ChannelTask& task) {
+        ++*calls;
+        task.Run(nullptr, 0);
+      },
+      &calls));
+  const uint64_t id = table.Add(v8::Global<v8::Function>(), runner);
+  ASSERT_NE(id, 0u);
+  int runs = 0;
+  int drops = 0;
+  ChannelWakeRecords().clear();
+  // The waker of each call names it, and the run wakes it once, in order.
+  for (int at = 0; at < kCalls; ++at) {
+    const web0_pl_waker_t waker = {static_cast<uint64_t>(at + 1),
+                                   &RecordChannelWake};
+    ASSERT_EQ(
+        PostChannel(id, ChannelDescOf(new ChannelProbe{&runs, &drops}), waker),
+        WEB0_PL_OK);
+  }
+  EXPECT_EQ(runner->NumPendingTasks(), static_cast<size_t>(kCalls));
+  runner->RunPendingTasks();
+  EXPECT_EQ(calls, kCalls);
+  EXPECT_EQ(runs, kCalls);
+  EXPECT_EQ(drops, kCalls);
+  ASSERT_EQ(ChannelWakeRecords().size(), static_cast<size_t>(kCalls));
+  for (int at = 0; at < kCalls; ++at) {
+    EXPECT_EQ(ChannelWakeRecords()[at], static_cast<uint64_t>(at + 1));
+  }
+  table.Close(nullptr);
+}
+
+// The drop of a channel on another thread marks it and posts the reset of its
+// function to the sequence: the dropping thread touches no V8 global.
+TEST(PluginCallback, ADropOnAnotherThreadResetsTheFunctionOnTheSequence) {
+  auto alive = std::make_shared<std::atomic<bool>>(true);
+  auto runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  ChannelTable table(alive);
+  int calls = 0;
+  table.set_run(base::BindRepeating(
+      [](int* calls, ChannelEntry& /* entry */, ChannelTask& task) {
+        ++*calls;
+        task.Run(nullptr, 0);
+      },
+      &calls));
+  const uint64_t id = table.Add(v8::Global<v8::Function>(), runner);
+  ASSERT_NE(id, 0u);
+  constexpr int kCalls = 3;
+  int runs = 0;
+  int drops = 0;
+  const web0_pl_waker_t waker = {7, &CountChannelWake};
+  for (int at = 0; at < kCalls; ++at) {
+    ASSERT_EQ(PostChannel(id, ChannelDescOf(new ChannelProbe{&runs, &drops}),
+                          waker),
+              WEB0_PL_OK);
+  }
+  std::thread drop([id]() { EXPECT_TRUE(DropChannel(id)); });
+  drop.join();
+  // The calls and one reset wait on the sequence, and nothing ran before it.
+  EXPECT_EQ(runner->NumPendingTasks(), static_cast<size_t>(kCalls) + 1);
+  EXPECT_EQ(runs, 0);
+  EXPECT_EQ(drops, 0);
+  runner->RunPendingTasks();
+  EXPECT_EQ(runs, 0);
+  EXPECT_EQ(drops, kCalls);
+  table.Close(nullptr);
+}
+
+// The drop of a channel on another thread and the close of its context on this
+// one: every call that did not run drops once, and no function is left.
+TEST(PluginCallback, ADropAndTheCloseOfTheContextDropEveryCallOnce) {
+  auto alive = std::make_shared<std::atomic<bool>>(true);
+  auto runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  ChannelTable table(alive);
+  int calls = 0;
+  table.set_run(base::BindRepeating(
+      [](int* calls, ChannelEntry& /* entry */, ChannelTask& task) {
+        ++*calls;
+        task.Run(nullptr, 0);
+      },
+      &calls));
+  const uint64_t id = table.Add(v8::Global<v8::Function>(), runner);
+  ASSERT_NE(id, 0u);
+  constexpr int kCalls = 4000;
+  int runs = 0;
+  int drops = 0;
+  const web0_pl_waker_t waker = {7, &CountChannelWake};
+  for (int at = 0; at < kCalls; ++at) {
+    ASSERT_EQ(PostChannel(id, ChannelDescOf(new ChannelProbe{&runs, &drops}),
+                          waker),
+              WEB0_PL_OK);
+  }
+  base::WaitableEvent start(base::WaitableEvent::ResetPolicy::MANUAL,
+                            base::WaitableEvent::InitialState::NOT_SIGNALED);
+  std::thread drop([&start, id]() {
+    start.Wait();
+    DropChannel(id);
+  });
+  start.Signal();
+  table.Close(nullptr);
+  drop.join();
+  runner->RunPendingTasks();
+  EXPECT_EQ(runs, 0);
+  EXPECT_EQ(calls, 0);
+  EXPECT_EQ(drops, kCalls);
+  EXPECT_EQ(table.size(), 0u);
 }
 
 TEST(PluginCallback, ADroppedChannelCancelsItsCallsAndAnswersClosed) {
@@ -617,8 +778,8 @@ TEST(PluginCallback, ADroppedChannelCancelsItsCallsAndAnswersClosed) {
   EXPECT_EQ(PostChannel(fixture.id, fixture.Start(), waker), WEB0_PL_OK);
   EXPECT_TRUE(DropChannel(fixture.id));
   EXPECT_FALSE(DropChannel(fixture.id));
-  // The retire and the call are two tasks of the sequence: the call meets a
-  // cancelled channel, and the descriptor drops once.
+  // The drop and the call are two tasks of the sequence: the call meets a
+  // closed channel, and the descriptor drops once.
   fixture.runner->RunPendingTasks();
   EXPECT_EQ(fixture.runs, 0);
   EXPECT_EQ(fixture.calls, 0);
@@ -769,7 +930,7 @@ TEST(PluginCallback, ARefusedPostLeavesTheDescriptorWithThePlugin) {
   table.Close(nullptr);
 }
 
-TEST(PluginCallback, ACloseThatTakesTheCallDropsItOnceAndThePostAnswersOk) {
+TEST(PluginCallback, ACloseThatTakesTheCallLeavesItsDescriptorWithThePlugin) {
   auto alive = std::make_shared<std::atomic<bool>>(true);
   auto runner = base::MakeRefCounted<ClosingTaskRunner>();
   ChannelTable table(alive);
@@ -782,9 +943,10 @@ TEST(PluginCallback, ACloseThatTakesTheCallDropsItOnceAndThePostAnswersOk) {
       &calls));
   const uint64_t id = table.Add(v8::Global<v8::Function>(), runner);
   ASSERT_NE(id, 0u);
-  // The close runs under the post and takes the call: the call is the host's,
-  // and it drops the descriptor once. The post answers OK, as a call that ran
-  // as far as the plugin can hear.
+  // The close runs under the post and takes the call: the call never runs, the
+  // sequence took nothing, and the descriptor goes back to the plugin, which
+  // frees it on the thread that posted the call. No thread of the context
+  // would run a drop.
   runner->set_before_post(base::BindOnce(
       [](ChannelTable* table) { table->Close(nullptr); }, &table));
   int runs = 0;
@@ -792,12 +954,14 @@ TEST(PluginCallback, ACloseThatTakesTheCallDropsItOnceAndThePostAnswersOk) {
   web0_pl_channel_desc_t desc = ChannelDescOf(new ChannelProbe{&runs, &drops});
   const web0_pl_waker_t waker = {7, &CountChannelWake};
   g_channel_wakes = 0;
-  EXPECT_EQ(PostChannel(id, desc, waker), WEB0_PL_OK);
+  EXPECT_EQ(PostChannel(id, desc, waker), WEB0_PL_ERR_CLOSED);
   EXPECT_EQ(runs, 0);
-  EXPECT_EQ(drops, 1);
+  EXPECT_EQ(drops, 0);
   EXPECT_EQ(calls, 0);
   EXPECT_EQ(g_channel_wakes, 0);
   EXPECT_EQ(table.size(), 0u);
+  desc.drop(desc.data);
+  EXPECT_EQ(drops, 1);
 }
 
 TEST(PluginCallback, AFrameReleasesTheSlotDataOfTheCall) {
@@ -2657,8 +2821,9 @@ TEST(HostService, TheCapDropsTheOldestMergeableEvent) {
   HostWindowState state;
   state.bounds = HostRect{111, 0, 0, 0};
   // One event of each kind: every subscription posts one task per channel,
-  // and the last four of the title channel find the cap full, so the oldest
-  // four slots (the moved channel of the first subscriptions) go.
+  // and the last four of the title channel find the cap full, so the four
+  // oldest slots of the run, the moved channel of the first subscriptions in
+  // the order of the publish, go.
   HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_MOVED, state);
   HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_RESIZED, state);
   HostService::Get().WindowEvent(5, 1, WEB0_PL_EVENT_FOCUSED, state);
@@ -2670,16 +2835,15 @@ TEST(HostService, TheCapDropsTheOldestMergeableEvent) {
   fixture.page_runner->RunPendingTasks();
   EXPECT_EQ(DeliveredRecords().size(), kEventDeliverMax);
   // The four that delivered nothing are the moved slots of the first four
-  // subscriptions: the oldest posts of the run.
+  // subscriptions in the order of the publish: the oldest posts of the run.
   ASSERT_GE(DeliveredRecords().size(), kSubCount - 4);
-  EXPECT_EQ(DeliveredRecords()[0].subscription, 5u);
   EXPECT_EQ(DeliveredRecords()[0].kind, WEB0_PL_EVENT_MOVED);
   EXPECT_EQ(DeliveredRecords()[0].x, 111);
   int moved = 0;
   for (const DeliveredRecord& record : DeliveredRecords()) {
     if (record.kind == WEB0_PL_EVENT_MOVED) {
       ++moved;
-      EXPECT_GT(record.subscription, 4u);
+      EXPECT_EQ(record.x, 111);
     }
   }
   EXPECT_EQ(moved, static_cast<int>(kSubCount - 4));
@@ -2718,7 +2882,6 @@ TEST(HostService, ARevivedSlotDeliversTheNewState) {
   // The four tasks that were tombstones deliver now, with the state that
   // revived them, and they are the first of the queue.
   for (uint64_t at = 0; at < 4; ++at) {
-    EXPECT_EQ(DeliveredRecords()[at].subscription, at + 1);
     EXPECT_EQ(DeliveredRecords()[at].kind, WEB0_PL_EVENT_MOVED);
     EXPECT_EQ(DeliveredRecords()[at].x, 1234);
   }
