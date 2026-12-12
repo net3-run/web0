@@ -549,9 +549,39 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       module: 'patch/rule/upstreamFlag.js',
       arg_li: [{ name: 'use_on_device_model_service' }]
     },
-    { feature: 'dbus', tier: TIER_A, card_li: ['0802'] },
-    { feature: 'udev', tier: TIER_A, card_li: ['0802'] },
-    { feature: 'gio', tier: TIER_A, card_li: ['0802'] },
+    // Three system services of Linux. The other targets never compile
+    // them, so their upstream defaults hold there.
+    {
+      feature: 'dbus',
+      tier: TIER_A,
+      card_li: ['0802'],
+      arg_li: [
+        { name: 'use_dbus', no_os_li: ['mac', 'win', 'android', 'ios'] }
+      ]
+    },
+    {
+      feature: 'udev',
+      tier: TIER_A,
+      card_li: ['0802'],
+      arg_li: [
+        { name: 'use_udev', no_os_li: ['mac', 'win', 'android', 'ios'] }
+      ]
+    },
+    // `ui/gtk/BUILD.gn` asserts `use_gio` and `use_gtk` defaults to true on
+    // Linux: dropping GIO drops GTK with it.
+    {
+      feature: 'gio',
+      tier: TIER_A,
+      card_li: ['0802'],
+      arg_li: [
+        { name: 'use_gio', no_os_li: ['mac', 'win', 'android', 'ios'] },
+        {
+          name: 'use_gtk',
+          off: false,
+          no_os_li: ['mac', 'win', 'android', 'ios']
+        }
+      ]
+    },
     // The embedder links the crash reporter, content itself never does.
     { feature: 'crash-reporter', tier: TIER_CORE, card_li: ['0609'] },
     // A flag of the host app that never reaches the engine binary.

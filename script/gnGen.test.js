@@ -552,6 +552,34 @@ test('the switches of the table write what their cards verified', () => {
   )
 })
 
+test('the Linux system services follow their features', () => {
+  const linux = 'aarch64-unknown-linux-gnu',
+    name_li = ['use_dbus', 'use_udev', 'use_gio', 'use_gtk'],
+    off_li = linesOf(['preset-minimal'], linux)
+  expect(name_li.map((name) => hasLine(off_li, name + ' = false'))).toEqual([
+    true,
+    true,
+    true,
+    true
+  ])
+  // On, GIO leaves `use_gtk` at the upstream default, true on Linux.
+  const on_li = linesOf(['preset-minimal', 'dbus', 'udev', 'gio'], linux)
+  expect([
+    hasLine(on_li, 'use_dbus = true'),
+    hasLine(on_li, 'use_udev = true'),
+    hasLine(on_li, 'use_gio = true'),
+    on_li.some((line) => line.startsWith('use_gtk'))
+  ]).toEqual([true, true, true, false])
+  // Only Linux declares them, no other target writes an argument.
+  const mac_li = linesOf(['preset-minimal', 'dbus', 'udev', 'gio'])
+  expect(name_li.map((name) => hasLine(mac_li, name))).toEqual([
+    false,
+    false,
+    false,
+    false
+  ])
+})
+
 test('every args.gn carries the baseline and the purge, never a removed switch', () => {
   const gone_li = [
       'enable_nacl',

@@ -24,7 +24,7 @@
 | P05 | [V8 分层裁剪与 Graphite + Dawn](./05_modern_v8_gpu/README.md) | 4 | 4 | 0 | 0 | 0 |
 | P06 | [Tier B 特征补丁原子裁剪](./06_trim_tier_b_img_blink/README.md) | 11 | 11 | 0 | 0 | 0 |
 | P07 | [Tier C 深水区微内核裁剪](./07_trim_tier_c_deep/README.md) | 6 | 6 | 0 | 0 | 0 |
-| P08 | [Linux 客户端](./08_platform_linux/README.md) | 3 | 3 | 0 | 0 | 0 |
+| P08 | [Linux 客户端](./08_platform_linux/README.md) | 3 | 2 | 0 | 1 | 0 |
 | P09 | [Windows 客户端](./09_platform_win/README.md) | 3 | 3 | 0 | 0 | 0 |
 | P10 | [Android 客户端](./10_platform_android/README.md) | 4 | 4 | 0 | 0 | 0 |
 | P11 | [iOS 客户端（无 JIT）](./11_platform_ios/README.md) | 4 | 4 | 0 | 0 | 0 |
