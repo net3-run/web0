@@ -134,8 +134,13 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       card_li: ['0403'],
       arg_li: [{ name: 'disable_zstd_filter', neg: true }]
     },
-    // Web facing switches 0401 first took for Chrome only leftovers. Kerberos
-    // is not compiled for iOS.
+    // Web facing capabilities that 0401 first took for Chrome only
+    // leftovers: Reporting API and NEL answer response headers, mDNS
+    // resolves `.local` hosts, Kerberos is Negotiate authentication. All
+    // three are `declare_args` and need `net-http`; `enable_mdns` is off on
+    // Android upstream and `use_kerberos` everywhere but iOS, the two
+    // arguments are written either way. `enable_reporting` follows
+    // `use_blink`.
     {
       feature: 'mdns',
       tier: TIER_A,
@@ -190,7 +195,12 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       card_li: ['0601'],
       module: 'patch/rule/imgDecoder.js'
     },
-    // Both decoders are on upstream, `enable_av1_decoder` follows the first.
+    // Both decoders are on upstream. `enable_dav1d_decoder` defaults to
+    // `use_blink` in media/media_options.gni and `enable_av1_decoder`
+    // follows it, the second is never written. `enable_jxl_decoder`
+    // defaults to true in the renderer config of Blink. Off, the
+    // image-decoders target drops `avif_image_decoder.cc` with crabbyavif,
+    // and `jxl_image_decoder.cc` with jxl_rs.
     {
       feature: 'img-avif',
       tier: TIER_A,
@@ -236,7 +246,9 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       tier: TIER_A,
       card_li: ['0503']
     },
-    // iOS never turns VR on, the argument would only repeat its default.
+    // `enable_vr` is the one switch of the device VR buildflags; OpenXR,
+    // Cardboard and ARCore only feed its default and are never written. iOS
+    // never turns VR on, the platform default holds there.
     {
       feature: 'webxr',
       tier: TIER_A,
@@ -342,9 +354,10 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
         { name: 'enable_libaom', off: false }
       ]
     },
-    // The two have to go together: with FFmpeg on, a src assert rejects
-    // the codecs under the default Chromium branding (`media/BUILD.gn:93`),
-    // and the branding alone adds codecs the stack would never use.
+    // The two have to go together: `ffmpeg_branding` is declared by
+    // third_party/ffmpeg, a DEPS repository, and the assert of media/BUILD.gn
+    // rejects `proprietary_codecs && media_use_ffmpeg` under the Chromium
+    // branding. Alone, the branding would add codecs the stack never uses.
     {
       feature: 'media-proprietary',
       tier: TIER_A,
@@ -374,10 +387,19 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       card_li: ['0604'],
       module: 'patch/rule/blinkMedia.js'
     },
-    // The Chrome targets that the root build always loads on a desktop assert
-    // both flags, and the print preview needs the PDF viewer, so neither can
-    // be switched off from here yet: see script/lib/baseGn.js. Upstream has both
-    // off on iOS and Android, the derived switches follow them there.
+    // Neither has a working argument yet. `//pdf:pdf` is not in the
+    // dependency graph of `//web0` at all: content never links PDFium, the
+    // viewer is a plugin of the Chrome layer, so off is what a content build
+    // is. `//pdf:buildflags` is a thin target that carries macros alone, it
+    // enters the graph through
+    // `components/signin/public/identity_manager`. `gn gen` parses chrome/
+    // as well and its asserts fire on a desktop:
+    // `chrome/browser/pdf/BUILD.gn` asserts `enable_pdf`, and the print
+    // preview asserts `enable_print_preview`, which needs PDF. Both wait for
+    // the patch on those asserts, see script/lib/baseGn.js. The switches
+    // they derive (`enable_pdf_ink2`, `enable_pdf_save_to_drive`,
+    // `enable_print_preview`, `enable_oop_printing`) are never written.
+    // Upstream has PDF off on iOS and Android, printing off on iOS.
     {
       feature: 'pdf',
       tier: TIER_A,
@@ -500,9 +522,12 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       card_li: ['0608'],
       arg_li: [{ name: 'enable_compute_pressure' }]
     },
-    // The two machine learning APIs carry a runtime each when they are on.
-    // WebNN keeps its service without a backend, `services/webnn` is an
-    // unconditional dependency of //content/browser.
+    // Three backends of WebNN, `declare_args` all and the first two on for
+    // the five platform targets upstream: on, the three flip together; off,
+    // WebNN keeps its service, `services/webnn` is an unconditional
+    // dependency of //content/browser. The service reaches xnnpack through
+    // `build_tflite_with_xnnpack` and LiteRT by another path, neither reads
+    // these three: the patch of 0606 takes the two runtimes out.
     {
       feature: 'webnn',
       tier: TIER_A,
@@ -513,9 +538,10 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
         { name: 'webnn_use_chrome_ml_api' }
       ]
     },
-    // The argument of the on device model service. Blink platform links
-    // LiteRT for its language detection whatever it says, and content/utility
-    // links the service itself: the patch of 0606 takes the two out.
+    // The argument of the on device model service, on for the desktops and
+    // iOS upstream. It only carries the switches: content/utility links the
+    // service whatever it says, and Blink platform links LiteRT for its
+    // language detection. The patch of 0606 takes the two out.
     {
       feature: 'built-in-ai',
       tier: TIER_B,

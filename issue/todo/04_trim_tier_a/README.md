@@ -7,7 +7,7 @@
 | 编号 | 主题 | 前置依赖 |
 |---|---|---|
 | 0401 | [永久剔除与构建基线](../../done/04_trim_tier_a/0401_legacy_purge.md) | 0105, 0201 |
-| 0402 | [Tier A 媒体与文档原生 GN 开关](./0402_gn_feature_media_doc.md) | 0105, 0401 |
+| 0402 | [Tier A 媒体与文档原生 GN 开关](../../done/04_trim_tier_a/0402_gn_feature_media_doc.md) | 0105, 0401 |
 | 0403 | [Tier A 网络与 V8 原生 GN 开关](./0403_gn_feature_net_v8.md) | 0105, 0401 |
 | 0404 | [资源 zstd 内嵌与 ext-res mmap 加载](./0404_res_embed_zstd.md) | 0201, 0203 |
-| 0405 | [Tier A 可选能力的原生开关](./0405_gn_feature_optional.md) | 0105, 0401, 0402 |
+| 0405 | [Tier A 可选能力的原生开关](../../done/04_trim_tier_a/0405_gn_feature_optional.md) | 0105, 0401, 0402 |

@@ -412,6 +412,11 @@ test('args.gn snapshots of the five platforms', () => {
     'aarch64-apple-ios'
   ])
     expect(snap(triple)).toMatchSnapshot(triple)
+  // The optional capabilities of 0402 and 0405 are members of the full
+  // preset; the snapshot pins the values their names turn on.
+  expect(
+    JSON.stringify(argsLi(tripleLi(MAC), activeOf(['preset-full'])))
+  ).toMatchSnapshot('preset-full on macOS')
 })
 
 test('the two gni of embed/ are what the table generates', async () => {
@@ -453,6 +458,17 @@ test('the switches of the table write what their cards verified', () => {
   expect(plain_li.some((line) => line.startsWith('ffmpeg_branding'))).toBe(
     false
   )
+  // The two image decoders are on upstream; off, both go false.
+  const avif_li = linesOf(['preset-minimal', 'img-avif']),
+    jxl_li = linesOf(['preset-minimal', 'img-jxl'])
+  expect([
+    hasLine(plain_li, 'enable_dav1d_decoder = false'),
+    hasLine(plain_li, 'enable_jxl_decoder = false'),
+    hasLine(avif_li, 'enable_dav1d_decoder = true'),
+    hasLine(jxl_li, 'enable_jxl_decoder = true'),
+    // AV1 derives from the dav1d switch, it is never written.
+    avif_li.some((line) => line.startsWith('enable_av1_decoder'))
+  ]).toEqual([true, true, true, true, false])
   // The software decoders: FFmpeg for audio and demuxing, libvpx for video.
   const video_li = linesOf(['preset-minimal', 'media-video'])
   expect([
@@ -470,6 +486,41 @@ test('the switches of the table write what their cards verified', () => {
       'disable_brotli_filter = false'
     )
   ).toBe(true)
+  // The optional capabilities of 0405 switch on with their features.
+  const optional_li = linesOf([
+    'preset-standard',
+    'mdns',
+    'net-reporting',
+    'kerberos',
+    'webxr'
+  ])
+  expect(
+    ['enable_mdns', 'enable_reporting', 'use_kerberos', 'enable_vr'].map(
+      (name) => hasLine(optional_li, name + ' = true')
+    )
+  ).toEqual([true, true, true, true])
+  // Off, all four stay false; iOS compiles neither Kerberos nor VR.
+  expect(
+    ['enable_mdns', 'enable_reporting', 'use_kerberos', 'enable_vr'].map(
+      (name) => hasLine(plain_li, name + ' = false')
+    )
+  ).toEqual([true, true, true, true])
+  expect(
+    ['use_kerberos', 'enable_vr'].map((name) =>
+      hasLine(
+        linesOf(['preset-minimal', 'kerberos', 'webxr'], 'aarch64-apple-ios'),
+        name
+      )
+    )
+  ).toEqual([false, false])
+  // The on device model switch follows built-in-ai.
+  expect([
+    hasLine(plain_li, 'use_on_device_model_service = false'),
+    hasLine(
+      linesOf(['preset-minimal', 'built-in-ai']),
+      'use_on_device_model_service = true'
+    )
+  ]).toEqual([true, true])
   // Three backends of WebNN turn together.
   const webnn_li = linesOf(['preset-minimal', 'webnn'])
   ;['webnn_use_tflite', 'webnn_use_litert', 'webnn_use_chrome_ml_api'].forEach(
@@ -478,12 +529,6 @@ test('the switches of the table write what their cards verified', () => {
       expect(hasLine(webnn_li, name + ' = true')).toBe(true)
     }
   )
-  // Kerberos is not compiled for iOS, the argument is left to the platform.
-  const kerberos = ['preset-minimal', 'kerberos']
-  expect(hasLine(linesOf(kerberos), 'use_kerberos = true')).toBe(true)
-  expect(
-    hasLine(linesOf(kerberos, 'aarch64-apple-ios'), 'use_kerberos = true')
-  ).toBe(false)
   // The audio decoders of FFmpeg and of Symphonia go together, and the AV1
   // encoder leaves with video. On, libaom keeps the upstream default.
   expect([
@@ -499,7 +544,7 @@ test('the switches of the table write what their cards verified', () => {
     hasLine(plain_li, 'optimize_for_size = false'),
     hasLine(plain_li, 'v8_advanced_bigint_algorithms = true')
   ]).toEqual([true, true, true, true])
-  // The desktop root build asserts these three, they carry no argument.
+  // The desktop build locks these three, none carries an argument.
   ;['pdf', 'printing', 'software-gpu'].forEach((feature) =>
     expect(FEATURE_LI.find((entry) => entry.feature === feature).arg_li).toBe(
       undefined
