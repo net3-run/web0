@@ -39,7 +39,7 @@ macOS 基线，Chromium 161.0.8207.0，`preset-full,jit`：`web0.app` 裸体积 
 
 | 目录 | 内容 |
 |---|---|
-| `embed/` | 客户端与插件宿主，挂进内核构建图：`client/`、`platform/`、`include/` 是接 `//content` 与平台的 C++ 与 ObjC，`rust/` 是判定逻辑的树内 crate：策略引擎 `web0_policy`、站点路径 `web0_site` 与能力词表 `web0_cap` |
+| `embed/` | 客户端与插件宿主，挂进内核构建图：`client/`、`platform/`、`include/` 是接 `//content` 与平台的 C++ 与 ObjC，`rust/core/` 是纯 Rust 的判定层 `web0_core`：能力词表、策略、来源、站点与 MIME |
 | `engine/` | 内核版本、同步配置与源码树 |
 | `crate/` | Rust 包，按给谁用分组：`sdk/` 是插件 SDK（`web0_plugin_sys`、`web0_plugin`、`web0_plugin_derive`），`tool/` 是工具链（`web0_cfg`、`web0_icon`、`web0_engine`） |
 | `app/` | 应用，一个目录一个包：`sysinfo` 是参考应用，包旁边是清单 `web0.nt`、页面 `ui/`、图标 `asset/` |
@@ -182,7 +182,7 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 
 ### 命令行开关
 
-其余开关原样交给 Chromium，客户端自己只认 `--test`。窗口的尺寸与形态由启动脚本的 `open` 决定：`width`、`height`、`frameless`、`fullscreen`，或 `MODE_*` 预设；命令行没有对应的开关。
+其余开关原样交给 Chromium，客户端自己只认 `--test`。窗口的尺寸、位置与形态由启动脚本的 `open` 决定：`width`、`height`、`min_width`、`min_height`、`max_width`、`max_height`、`x`、`y`、`background`、`mode` 等参数；命令行没有对应的开关。
 
 - `--test`：测试模式，给一个启动脚本。它的 `console` 转到标准输出，页面写到控制台的内容也转到那里，一行一条。文件选择也不弹面板，要弹的内容写进日志，形如 `web0: file chooser, open .png`。
 
@@ -198,7 +198,7 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 
 - `console.log` 一行写成 `host: <内容>`；`--test` 时进标准输出，否则进客户端日志。
 - 入口完成（包括顶层 await）之后，如果没有任何窗口，客户端退出。入口抛错或顶层 await 拒绝时退出码是 1。
-- `open({ url, width, height, frameless, transparent, on_top, fullscreen, trust, nav, cap_li })` 建一个窗口，返回 Promise，建好后得到窗口句柄；`url` 是相对站点根的路径或一个网址，没写的尺寸与开关取内置缺省值（1024×768，带边框、不全屏）。`trust` 是 `'app'`（缺省）或 `'web'`，`nav` 是 `'external'`（缺省）、`'deny'` 或 `'allow'`，`cap_li` 是新窗口的能力名单。
+- `open({ url, width, height, min_width, min_height, max_width, max_height, x, y, background, show, title, parent, trust, nav, mode, cap_li })` 建一个窗口，返回 Promise，建好后得到窗口句柄；`url` 是相对站点根的路径或一个网址，没写的尺寸、位置与开关取内置缺省值（1024×768，居中，带边框，不全屏）。`background` 是页面下方的颜色，写成 `0xRRGGBBAA`；`show: false` 让窗口先不上屏；`title` 是页面自己给标题之前的标题栏文本；`parent` 是它所属窗口的句柄。`trust` 是 `TRUST_APP`（缺省）或 `TRUST_WEB`，`nav` 是 `NAV_EXTERNAL`（缺省）、`NAV_DENY` 或 `NAV_ALLOW`，`mode` 是 `MODE_*` 预设，`cap_li` 是新窗口的能力名单。
 - 启动脚本写 `import { name, loadPlugin, arg_li } from 'web0:app'`：`name(text)` 设应用名，`loadPlugin(name_li)` 加载随包插件，`arg_li` 是入口之后的命令行参数（冻结的数组）。`name` 与 `loadPlugin` 只能在建第一个窗口之前调用，之后抛 `StateError`。
 - `allow(origin, name_li)` 追加一条权限与模块导入的规则，只能在建第一个窗口之前调用；写错名字或模式当场抛 `Error`。
 - 启动脚本现在能读 `app://` 下的模块、打日志、用定时器、加载插件、声明规则，并 `import { open } from 'web0:window'` 开窗口。

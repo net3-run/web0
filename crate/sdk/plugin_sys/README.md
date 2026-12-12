@@ -6,9 +6,9 @@ web0 插件接口的 Rust 声明，与头文件 `embed/include/web0_plugin.h` �
 
 宿主与插件之间只隔一层 C。插件是一个动态库，只导出 `web0_plugin_main` 一个符号；要宿主做的事都经宿主函数表调用，自己不链接宿主的任何符号，所以 Windows 上不需要导入库。
 
-这里只有 `#[repr(C)]` 的类型、两张带版本号的函数表与状态码，不做安全包装。写插件用上层的 `web0_plugin`，这一层给宿主和测试用。
+这里只有 `#[repr(C)]` 的类型、宿主与插件各自的函数表以及状态码，不做安全包装。写插件用上层的 `web0_plugin`，这一层给宿主和测试用。
 
-- [版本与长度](#版本与长度)
+- [版本与握手](#版本与握手)
 - [调用](#调用)
 - [值与异常](#值与异常)
 - [句柄](#句柄)
@@ -19,48 +19,35 @@ web0 插件接口的 Rust 声明，与头文件 `embed/include/web0_plugin.h` �
 - [内存归属](#内存归属)
 - [测试](#测试)
 
-## 版本与长度
+## 版本与握手
 
-跨边界的结构都以 `abi_version` 与 `struct_size` 开头，只在末尾追加字段，已有字段的含义不变。
-
-一侧读另一侧的字段之前先看两件事：主版本号相同，并且对方的结构长到装得下这个字段。有一条不满足就拒绝加载。
+ABI 版本是 `0x0001000A`。跨边界的结构都以 `abi_version` 与 `struct_size` 开头；两侧报的版本与本侧声明的 `sizeof` 必须完全相等，握手只有整表通过或整表拒绝，没有更短的旧表，也不逐字段探测。
 
 ```rust
-use core::mem::{offset_of, size_of};
-use web0_plugin_sys::{ABI_VERSION, AddObj, Host, OK, abi_check, field_end};
+use web0_plugin_sys::{Host, OK, host_check};
 
-let host = Host {
-  abi_version: ABI_VERSION,
-  struct_size: size_of::<Host>() as u32,
-  add_fn: None,
-  add_obj: None,
-};
-
-let need = field_end::<AddObj>(offset_of!(Host, add_obj));
-assert_eq!(abi_check(host.abi_version, host.struct_size, need), OK);
+fn handshake(host: &Host) {
+  assert_eq!(host_check(host), OK);
+}
 ```
 
-`host_check` 与 `plugin_check` 把这件事做完整：前者是插件对宿主表的检查，后者是宿主对插件表的检查，缺了必需的入口返回 `ERR_ARG`。
-
-插件表的 `struct_size` 是双向的。宿主先写自己分配的字节数，插件只填装得下的部分，再回写自己填了的字节数，旧宿主加载新插件就不会写越界。
+`host_check` 是插件对宿主表的检查，`plugin_check` 是宿主对插件表的检查：版本或长度不等返回 `ERR_ABI`，缺了必需的入口返回 `ERR_ARG`。`abi_check::<T>` 是两者共用的判定。
 
 ## 调用
 
 状态码 `Status` 是一个整数：
 
-| 常量 | 含义 |
-|---|---|
-| `OK` | 调用成功 |
-| `THROW` | 插件抛出了异常，异常挂在上下文上 |
-| `ERR_ABI` | 对方的 ABI 不同：主版本号不同，或结构缺字段 |
-| `ERR_ARG` | 参数不合法：名字为空或重复、标签无效、入口缺失 |
-| `ERR_CLOSED` | 值已经关闭：资源被 `own_take` 收回，或句柄已被插件丢弃（0304） |
-| `ERR_BORROW` | 这次调用正借用着这个资源，独占借用会与它重名（0304） |
-| `PENDING` | 这次轮询的 future 还没完成，`ret` 不动，等 waker 再轮询（0306） |
-| `ERR_NOT_ALLOWED` | 调用者没有这个权限：能力模型拒绝了这次窗口操作（1302） |
-| `ERR_NO_WINDOW` | 调用者没有窗口：frame 已换页、worker 同源窗口不唯一，或窗口已关 |
-| `ERR_UNSUPPORTED` | 平台做不了，或不能在运行期改 |
-| `ERR_STATE` | 值不在可用的状态：客户端正在退出 |
+- `OK`：调用成功。
+- `THROW`：插件抛出了异常，异常挂在上下文上。
+- `ERR_ABI`：对方的 ABI 不同：版本或结构长度与本侧不等。
+- `ERR_ARG`：参数不合法：名字为空或重复、标签无效、入口缺失。
+- `ERR_CLOSED`：值已经关闭：资源被 `own_take` 收回，或句柄已被插件丢弃（0304）。
+- `ERR_BORROW`：这次调用正借用着这个资源，独占借用会与它重名（0304）。
+- `PENDING`：这次轮询的 future 还没完成，`ret` 不动，等 waker 再轮询（0306）。
+- `ERR_NOT_ALLOWED`：调用者没有这个权限：能力模型拒绝了这次窗口操作（1302）。
+- `ERR_NO_WINDOW`：调用者没有窗口：frame 已换页、worker 同源窗口不唯一，或窗口已关。
+- `ERR_UNSUPPORTED`：平台做不了，或不能在运行期改。
+- `ERR_STATE`：值不在可用的状态：客户端正在退出。
 
 参数与返回值装在槽 `Slot` 里，由标签 `Tag` 说明联合体里是哪一种：布尔、`i32`、`u32`、`i64`、`u64`、`f64`、指针、只读字节、可写字节、UTF-8 字符串、V8 句柄或 future。
 
@@ -81,13 +68,12 @@ type Entry = unsafe extern "C" fn(
 
 宿主表的第二组（0303）是值、属性键与异常，都以 `Env` 为第一个参数、在它自己的线程上工作：
 
-| 入口 | 作用 |
-|---|---|
-| `key_intern(env, text, len)` | 按进程驻留一个属性名，同一个文本得到同一个 id；0 表示没有 |
-| `obj_new` / `arr_new` | 空对象 / 长度为 `len` 的空数组 |
-| `obj_get` / `obj_set` | 按 key id 读自己的属性、写自己的数据属性（不碰原型、不走 setter）；缺失、`null`、`undefined` 读成 `TAG_NONE` |
-| `arr_get` / `arr_set` | 按下标读自己的元素、写自己的数据元素，越界与空洞读成 `TAG_NONE` |
-| `throw_error` | 按种类（`Error`、`TypeError`、`RangeError` 或自定义类名）抛出，带可选的 `code` |
+- `key_intern(env, text, len)`：按进程驻留一个属性名，同一个文本得到同一个 id；0 表示没有。
+- `obj_new` / `arr_new`：空对象，或长度为 `len` 的空数组。
+- `obj_get` / `obj_set`：按 key id 读自己的属性、写自己的数据属性（不碰原型、不走 setter）；缺失、`null`、`undefined` 读成 `TAG_NONE`。
+- `arr_get` / `arr_set`：按下标读自己的元素、写自己的数据元素，越界与空洞读成 `TAG_NONE`。
+- `arr_get_batch` / `arr_set_batch`：一次读、写从 `at` 开始的 `len` 个元素，数组只校验一次；SDK 的 `Vec<T>` 以 64 个元素为一批过界（2303）。
+- `throw_error`：按种类（`Error`、`TypeError`、`RangeError` 或自定义类名）抛出，带可选的 `code`。
 
 `i64`/`u64` 槽在 ±2^53 以内封送成 JS number，超出封送成 BigInt；入参与返回同一个约定。
 
@@ -99,17 +85,15 @@ type Entry = unsafe extern "C" fn(
 
 标签 `TAG_RES` 表示一个包装对象，`Slot` 里是它的值字。外部指针走 `TAG_PTR`，含义不变。
 
-| 入口 | 作用 |
-|---|---|
-| `own_new(env, type_id, data, bytes, out)` | 接管 `data`，建包装对象，把 `bytes` 记成 V8 的外部内存；`OK` 之后由宿主的 `drop` 释放，其余状态由插件自己释放。`bytes` 超过 `WEB0_PL_MAX_EXTERNAL_BYTES`（1 TeiB）是 `ERR_ARG` |
-| `own_take(env, value, type_id, out)` | 把值收回给插件，外部内存记账归还，包装对象关闭；再取一次是 `ERR_CLOSED` |
-| `borrow(env, value, type_id, exclusive, out)` | 借出值直到本次调用结束；`exclusive` 为 1 是独占借用，与本次调用已取的借用冲突时是 `ERR_BORROW`。入口返回时宿主无条件归还本次调用的全部借用，抛异常的调用也一样 |
-| `attach` / `attached` | 在对象的 V8 私有槽（`v8::Private`，JS 枚举不到也读不到）写、读一个值。句柄把回调存在这里，“句柄 → 回调 → 句柄”的环整个留在 V8 堆里 |
-| `keep` / `kept` / `drop_keep` | 强句柄：跨调用留住一个值。句柄是槽号加代际号，被丢弃或代际已旧的句柄是 `ERR_CLOSED`，不会读到另一个值 |
-| `weak_ref` / `weak_get` / `drop_weak` | 弱句柄：只观察、不阻止回收，值被回收后读到 `TAG_NONE` |
-| `create_fn(env, desc, out)` | 把插件的闭包做成 JS 函数，`desc->drop` 在 JS 不再引用这个函数或上下文销毁时调用一次 |
+- `own_new(env, type_id, data, bytes, out)`：接管 `data`，建包装对象，把 `bytes` 记成 V8 的外部内存；`OK` 之后由宿主的 `drop` 释放，其余状态由插件自己释放。`bytes` 超过 `WEB0_PL_MAX_EXTERNAL_BYTES`（1 TiB）是 `ERR_ARG`。
+- `own_take(env, value, type_id, out)`：把值收回给插件，外部内存记账归还，包装对象关闭；再取一次是 `ERR_CLOSED`。
+- `borrow(env, value, type_id, exclusive, out)`：借出值直到本次调用结束；`exclusive` 为 1 是独占借用，与本次调用已取的借用冲突时是 `ERR_BORROW`。入口返回时宿主无条件归还本次调用的全部借用，抛异常的调用也一样。
+- `attach` / `attached`：在对象的 V8 私有槽（`v8::Private`，JS 枚举不到也读不到）写、读一个值。句柄把回调存在这里，“句柄 → 回调 → 句柄”的环整个留在 V8 堆里。
+- `keep` / `kept` / `drop_keep`：强句柄，跨调用留住一个值。句柄是槽号加代际号，被丢弃或代际已旧的句柄是 `ERR_CLOSED`，不会读到另一个值。
+- `weak_ref` / `weak_get` / `drop_weak`：弱句柄，只观察、不阻止回收，值被回收后读到 `TAG_NONE`。
+- `create_fn(env, desc, out)`：把插件的闭包做成 JS 函数，`desc->drop` 在 JS 不再引用这个函数或上下文销毁时调用一次。
 
-`web0_pl_handle_t` 是一台机器字里的句柄：低 20 位是槽，其余是代际，每个槽的代际从进程内一个随机值开始，复用时加一。别的上下文的句柄、复用了槽的旧句柄因此都是 `ERR_CLOSED`，撞上一个已发出的句柄的概率是 2^-44。0 不是句柄。
+`web0_pl_handle_t` 是一台机器字里的句柄：低 20 位是槽，其余是代际，槽表构造时播一次种，新槽的代际由它派生（2402）。别的上下文的句柄、复用了槽的旧句柄因此都是 `ERR_CLOSED`，撞上一个已发出的句柄的概率是 2^-44。0 不是句柄。
 
 终结分两遍：第一遍只 `Reset` 弱句柄并登记第二遍，第二遍才调 `drop` 并释放槽。第一遍里不能碰 V8 的其它接口，第二遍里不能执行 JS。上下文销毁时宿主按闭包、资源、句柄的顺序立刻释放，不等回收；包装对象的槽不随上下文销毁而释放，因为同一个 isolate 里的另一个上下文可能还拿着那个对象，它由包装对象自己的第二遍回调释放。
 
@@ -117,20 +101,16 @@ type Entry = unsafe extern "C" fn(
 
 宿主表的第四组（0305）是字节。构建开了 V8 的沙箱，`ArrayBuffer` 的 backing store 必须落在沙箱地址空间里，所以插件不把自己的堆内存交给 V8：插件要写的那块字节由宿主在沙箱内分配，插件原地填好再提交；插件手上已有的字节，由宿主分配再拷贝一次。
 
-| 标签 | 槽里是什么 |
-|---|---|
-| `TAG_BUF` | 只读字节：宿主把 `ArrayBuffer` 或视图的 backing store 留到本次调用结束；共享缓冲被拒，别的线程可以改它的字节 |
-| `TAG_BUF_MUT` | 可写字节：宿主拒绝共享、已 detach、不可变与用户可 resize 的缓冲；同一 store 与已有的任何借用冲突时被拒，被 pin 钉住的 store 也不能独占借 |
+- `TAG_BUF`：只读字节。宿主把 `ArrayBuffer` 或视图的 backing store 留到本次调用结束；共享缓冲被拒，别的线程可以改它的字节。
+- `TAG_BUF_MUT`：可写字节。宿主拒绝共享、已 detach、不可变与用户可 resize 的缓冲；同一 store 与已有的任何借用冲突时被拒，被 pin 钉住的 store 也不能独占借。
 
-| 入口 | 作用 |
-|---|---|
-| `buf_alloc(env, len, data, token)` | 在沙箱内分配 `len` 字节并清零（整块会交给 JS，可能先被读），`data` 是写入地址、长度为 0 时是 NULL，`token` 命名这次分配；超出 V8 的上限或分配失败是 `ERR_ARG` |
-| `buf_commit(env, token, len, out)` | 把分配包成 `Uint8Array`（`TAG_VALUE`），`len` 必须等于分配长度，`u8.buffer.byteLength` 因此正好是插件填的字节数；`OK` 之后字节归宿主，其余状态仍归插件 |
-| `buf_abort(env, token)` | 释放未提交的分配；未知或已提交的 token 是无操作 |
-| `buf_new(env, data, len, out)` | 在沙箱内分配并拷贝一次，返回 `Uint8Array`；`OK` 之后字节归宿主 |
-| `buf_pin(env, value, data, len, pin)` | 钉住一个 `ArrayBuffer` 或视图的 backing store，返回字节与 pin（`web0_pl_buf_pin_t`，0 不是 pin） |
-| `buf_unpin(env, pin)` | 释放一次 pin，未知的 pin 是无操作；上下文关闭时宿主释放剩下的 pin 与未提交的分配 |
-| `buf_live(env)` / `buf_live_release` / `buf_live_alive` | 上下文字节的寿命：`buf_live` 取一个引用，跨调用的值持有它；上下文关闭时把标记置死，`buf_live_alive` 因此可以安全地在关闭之后读；值 drop 时归还引用 |
+- `buf_alloc(env, len, data, token)`：在沙箱内分配 `len` 字节并清零（整块会交给 JS，可能先被读），`data` 是写入地址、长度为 0 时是 NULL，`token` 命名这次分配；超出 V8 的上限或分配失败是 `ERR_ARG`。
+- `buf_commit(env, token, len, out)`：把分配包成 `Uint8Array`（`TAG_VALUE`），`len` 必须等于分配长度，`u8.buffer.byteLength` 因此正好是插件填的字节数；`OK` 之后字节归宿主，其余状态仍归插件。
+- `buf_abort(env, token)`：释放未提交的分配；未知或已提交的 token 是无操作。
+- `buf_new(env, data, len, out)`：在沙箱内分配并拷贝一次，返回 `Uint8Array`；`OK` 之后字节归宿主。
+- `buf_pin(env, value, data, len, pin)`：钉住一个 `ArrayBuffer` 或视图的 backing store，返回字节与 pin（`web0_pl_buf_pin_t`，0 不是 pin）。
+- `buf_unpin(env, pin)`：释放一次 pin，未知的 pin 是无操作；上下文关闭时宿主释放剩下的 pin 与未提交的分配。
+- `buf_live(env)` / `buf_live_release` / `buf_live_alive`：上下文字节的寿命：`buf_live` 取一个引用，跨调用的值持有它；上下文关闭时把标记置死，`buf_live_alive` 因此可以安全地在关闭之后读；值 drop 时归还引用。
 
 `TAG_BUF` 的槽只在这次调用的入口里有效。借用按 store 记在调用帧里：共享可以多次，独占只能一次，两者互斥；入口返回时（抛异常的调用也一样）全部归还。重入时冲突的借用由宿主的 `BufferTable` 拒绝，但参数封送只返回 bool，所以 JS 看到的是 `TypeError`（消息说明是“被借用”），`ERR_BORROW` 是宿主内部的口径。被 pin 钉住的 store 也不能独占借，反过来 pin 也不能钉住正在被独占借的 store。持有可写借用期间不要经 `obj_get`/`arr_get`/`obj_set`/`arr_set` 访问页面对象：那些调用会跑 getter 与 proxy trap，页面代码可以在那一刻 `transfer()` 或 `resize()`。
 
@@ -149,31 +129,49 @@ ArrayBuffer 的字节由 V8 的 sweeper 自己记账，这里不报 `external_si
 
 ## 窗口与 UI 线程
 
-宿主表在 `spawn_blocking` 之后追加了一组窗口入口（1302），这一组把 ABI 升到 `0x00010006`。只追加，旧组的插件照常加载：`host_check` 仍只要求到 `spawn_blocking`，`window_check` 单独判这一组，短表上的窗口调用返回 `ERR_ABI`。
-
-一个 `0x00010005` 的宿主，表在 `spawn_blocking` 处结束：插件调用任何一个窗口入口都得到 `ERR_ABI`（SDK 里是 `HostError::Abi`），`spawn_blocking` 与它之前的入口照常工作。`window_check` 要求表一直长到 `call_cancel`；SDK 在读取每个窗口表项之前先看 `struct_size`，表短就返回 `Abi`，不会读过表的末尾。
+宿主表在 `spawn_blocking` 之后追加的一组是窗口与 UI 线程（1302）。整张表的版本与长度必须与本侧完全相等，短表在加载时就被拒绝，不会走到窗口调用。
 
 调用方身份由宿主填，不由插件给：
 
-- `web0_pl_caller_t { abi_version, struct_size, kind, window_id, context, token_hi, token_lo, origin }`。`kind` 是 `HOST`、`PAGE` 或 `WORKER`；`context` 是进程内的上下文 id；`token_hi/lo` 是 frame token 或 worker token 的两个字；`origin` 只在调用期借用。`window_id` 只是提示，UI 线程按 token 重新解析。
+- `web0_pl_caller_t { abi_version, struct_size, kind, window_id, context, token_hi, token_lo, origin }`。`kind` 是 `HOST`、`PAGE` 或 `WORKER`；`context` 是进程内的上下文 id；`token_hi/lo` 是 frame token 或 worker token 的两个字；`origin` 只在调用期借用。
 - `caller_get(env, out)` 与 `window_cap(env, out)` 同步返回，是纯数据查询，不往返 UI 线程；后者给平台的窗口能力位 `WEB0_PL_WINCAP_*`。
 
-窗口操作都是异步的：
+窗口操作只有这一个入口：
+
+```rust
+type WindowOpFn = unsafe extern "C" fn(
+  env: *mut Env,
+  op: *const WindowOp,
+  call: *const Call,
+  out_token: *mut CallToken,
+) -> Status;
+```
+
+`web0_pl_window_op_t` 由 `kind` 说明是哪种操作，参数在 `u` 联合体里：
+
+- `WIN_CREATE`：`options`，带 url、bounds、trust、nav、形态开关、能力、mode、尺寸上下限、位置、标题、底色、`show` 与 `parent`。
+- `WIN_BOUNDS_SET` / `WIN_SET`：`change`，改边界、标题与形态开关。
+- `WIN_MOVE`：`x`、`y`。
+- `WIN_IGNORE_MOUSE`：`ignore`、`forward`。
+- `WIN_SHAPE_SET`：`bits`、`have`。
+- `WIN_TITLE_SET`：`title`。
+- `WIN_ON`：`kind_mask`、回调、`data` 与 `drop`，订阅 id 当场写进 `out_subscription`。
+- `WIN_OFF`：`subscription`。
+
+`window_id` 只是提示，UI 线程按 frame token 或 worker 来源重新解析，两者都在宿主填的调用方身份里。窗口操作都是异步的：
 
 - 调用带 `web0_pl_call_t { abi_version, struct_size, waker }`，宿主当场返回一个 `web0_pl_call_token_t`。UI 线程做完后写结果并 `wake`，插件下次轮询用 `call_take(env, token, out)` 取走结果。返回 `PENDING` 时槽还在；`ERR_CLOSED` 表示已取消。
 - `call_cancel(env, token)` 放弃这次调用；UI 线程仍可能执行操作，结果无处可去。token 从不重用。
 - 结果结构 `web0_pl_result_t` 带 `status`、平台错误码、`window_id`/`generation`、窗口能力位、订阅 id 与窗口状态；`message` 只在 `call_take` 调用期可读。
 - `waker.ctx == 0` 是 fire-and-forget：UI 线程完成后宿主自己释放槽。
 
-入口：`window_create`（`web0_pl_window_options_t` 带 url、bounds、trust、nav、shape/shape_have 与 cap）、`window_close`、`window_show`、`window_hide`、`window_bounds_get`、`window_bounds_set`、`window_move`、`window_drag`、`window_ignore_mouse`、`window_shape_set`。
-
-`window_on(env, caller, id, kind_mask, cb, data, drop, call, out_subscription, out_token)` 订阅窗口事件，订阅 id 当场返回；事件在上下文的线程上按 `(订阅, 种类)` 合并，最多一个在途任务。`window_off` 停止订阅并在上下文线程上释放 `data`，恰好一次；窗口关闭先发 `closed` 再清掉订阅。事件种类有 moved、resized、focused、blurred、closed、shown、hidden。
+`WIN_ON` 订阅窗口事件，订阅 id 当场返回；事件在上下文的线程上按 `(订阅, 种类)` 合并，最多一个在途任务。`WIN_OFF` 停止订阅并在上下文线程上释放 `data`，恰好一次；窗口关闭先发 `closed` 再清掉订阅。事件种类有 moved、resized、focused、blurred、closed、shown、hidden。
 
 `ui_post(env, caller, task, call, out_token)` 把 `web0_pl_ui_task_t { data, run, drop }` 投到 UI 线程：`run` 不碰 V8、不调宿主，返回的状态进结果；运行超过 16 毫秒记一条日志；`drop` 在 UI 线程（跑过）或 JS 线程（没跑）恰好一次。
 
 ## 回调、通道与方法
 
-宿主表在 `call_cancel` 之后追加了一组（0308），ABI 版本是 `0x00010007`：`value_call`、`channel_new`、`channel_call`、`channel_emit`、`channel_drop` 与 `add_method`。只追加，`host_check` 仍只要求到 `spawn_blocking`；`callback_check` 单独判这一组，短表上的调用返回 `ERR_ABI`，SDK 先看 `struct_size` 再读表项。
+宿主表在 `call_cancel` 之后追加的一组（0308）是 `value_call`、`channel_new`、`channel_call`、`channel_emit`、`channel_drop` 与 `add_method`。它在窗口组之后，由精确握手保证整组都在。
 
 新标签 `WEB0_PL_TAG_FN = 14` 是页面交给插件的函数：槽里是值字，`SlotFromValue` 校验 `IsFunction()`，不是函数抛 `TypeError`。
 
@@ -213,7 +211,7 @@ ArrayBuffer 的字节由 V8 的 sweeper 自己记账，这里不报 `external_si
 
 - bindgen 用源码树的 libclang 读头文件，编出一个探针程序，逐类型比对大小、对齐与字段偏移，常量的值也逐一比对。
 - 头文件单独以 C99 和 C++ 编译，宏的求值结果与 Rust 侧的计算一致。
-- 一个用 C99 写的插件编成动态库，在这里写的宿主上跑通握手、登记与调用，以及主版本不同、结构过短时的拒绝分支。
+- 一个用 C99 写的插件编成动态库，在这里写的宿主上跑通握手、登记与调用，以及版本不同、结构长度不同时的拒绝分支。
 
 没同步源码树的机器跳过第一项，没有 C 编译器时跳过后两项。
 
