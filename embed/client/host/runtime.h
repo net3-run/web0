@@ -2,15 +2,15 @@
 #define WEB0_CLIENT_HOST_RUNTIME_H_
 
 #include <atomic>
-#include <map>
 #include <memory>
-#include <set>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "base/functional/callback.h"
-#include "base/functional/function_ref.h"
 #include "base/timer/timer.h"
 #include "gin/public/isolate_holder.h"
 #include "url/gurl.h"
@@ -86,11 +86,6 @@ class Runtime {
   // The one runtime of the process, while it is up: the callbacks that carry
   // only a word of data find it here (1604, 1703).
   static Runtime* Get();
-  // The Error object of one uncaught error, for the `error` event (1604).
-  // The deliverer of the window events reports through these too.
-  static AppEventPayload ErrorPayloadOf(v8::Isolate* isolate,
-                                        v8::Local<v8::Context> context,
-                                        v8::Local<v8::Value> error);
   // One uncaught error: the `error` subscribers hear it, or the log has it
   // as before (1604).
   void ReportError(const AppEventPayload& payload);
@@ -107,6 +102,33 @@ class Runtime {
     // after the callback, not under it.
     bool firing = false;
     bool cleared = false;
+  };
+
+  // The timer of an entry: a one-shot fires once, and a repeating one until
+  // clearInterval names it. The timers are held by pointer, for a timer of
+  // base does not move and the table of the runtime does.
+  using TimerPtr = std::variant<std::unique_ptr<base::OneShotTimer>,
+                                std::unique_ptr<base::RepeatingTimer>>;
+
+  // One timer of the script, by the id setTimeout or setInterval answered
+  // with: the callback and the timer that fires it. The timer is the kind.
+  // The callback is held by pointer: a callback that makes timers moves the
+  // entries of the table, its own among them.
+  struct TimerEntry {
+    std::unique_ptr<Call> call;
+    TimerPtr timer;
+
+    bool is_interval() const {
+      return std::holds_alternative<std::unique_ptr<base::RepeatingTimer>>(
+          timer);
+    }
+  };
+
+  // One subscription of the startup script to an app event (1604). The hub of
+  // the events holds it by the pointer, and its drop is the only owner, as the
+  // events of a window are.
+  struct HostAppEvent {
+    v8::Global<v8::Function> fn;
   };
 
   // A promise that was rejected with nobody listening (1604). It is held
@@ -164,6 +186,15 @@ class Runtime {
   static void DeliverAppEvent(void* dispatch,
                               const AppEventCallback& cb,
                               const AppEventPayload& payload);
+  // The marker and the drop of one subscription of the script: the deliveries
+  // go through DeliverAppEvent, where the scopes of the runtime are up.
+  static void HostAppEventMarker(void* data, const AppEventPayload& payload);
+  static void DropHostAppEvent(void* data);
+  // The data of the answer and of the prevent of an ask: the word a script
+  // holds, without the kind, for the external pointer of V8 holds a canonical
+  // address and an id of the process is no address (1707).
+  static void* AskData(uint64_t request);
+  static uint64_t AskOf(v8::Local<v8::Data> data);
   // V8 says a promise was rejected (1604): one with no handler is held until
   // a task of the runtime ends, one whose handler arrived late is forgotten.
   static void OnPromiseReject(v8::PromiseRejectMessage message);
@@ -171,14 +202,6 @@ class Runtime {
   void PluginsLoaded(uint64_t load_id,
                      const std::vector<std::string>& name_li,
                      PluginLoadResult result);
-  // Settles one promise the UI thread answered, with the error of the call or
-  // the value `value_of` gives the success.
-  void SettlePromise(
-      std::map<uint64_t, v8::Global<v8::Object>>& promise_li,
-      uint64_t id,
-      std::string_view error,
-      base::FunctionRef<v8::Local<v8::Value>(v8::Isolate*,
-                                            v8::Local<v8::Context>)> value_of);
   static void InitImportMeta(v8::Local<v8::Context> context,
                              v8::Local<v8::Module> module,
                              v8::Local<v8::Object> meta);
@@ -198,17 +221,16 @@ class Runtime {
   v8::Global<v8::Context> context_;
   std::unique_ptr<ModuleLoader> loader_;
   int next_id_ = 1;
-  // A timeout and an interval both keep their callback here until cleared.
-  std::map<int, Call> timeout_li_;
-  std::map<int, Call> interval_li_;
-  std::map<int, std::unique_ptr<base::OneShotTimer>> timeout_timer_li_;
-  std::map<int, std::unique_ptr<base::RepeatingTimer>> interval_timer_li_;
-  std::map<uint64_t, v8::Global<v8::Object>> plugin_li_;
+  // The timers of the script, by the id it holds: a fire, a clear and an add
+  // each look the table up once.
+  absl::flat_hash_map<int, TimerEntry> timer_li_;
+  // The promises of the `loadPlugin` calls, by the id of the load.
+  absl::flat_hash_map<uint64_t, v8::Global<v8::Object>> plugin_li_;
   // The plugins the script named in `loadPlugin`, and the loads still on
   // their way, by name (1609): a module binds a function of the table only
   // once no load is under way, and only for a name the script asked for.
-  std::set<std::string, std::less<>> plugin_allow_li_;
-  std::map<std::string, int, std::less<>> plugin_wait_li_;
+  absl::flat_hash_set<std::string> plugin_allow_li_;
+  absl::flat_hash_map<std::string, int> plugin_wait_li_;
   // The plugin side of the context of the script, from Start to Stop.
   std::unique_ptr<PluginContext> plugin_context_;
   // False once Stop ran: an app event that was already queued finds no sink.

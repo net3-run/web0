@@ -1,13 +1,13 @@
 #ifndef WEB0_CLIENT_BROWSER_MAIN_PARTS_H_
 #define WEB0_CLIENT_BROWSER_MAIN_PARTS_H_
 
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/location.h"
@@ -185,14 +185,14 @@ class BrowserMainParts : public content::BrowserMainParts,
   // none.
   uint64_t quit_ask_ = 0;
   std::unique_ptr<base::OneShotTimer> quit_timer_;
-  // The `new_window` asks under way (1604), each with its deadline and what
-  // the answer needs of the request.
+  // The `new_window` asks under way (1604), by the id of the ask: what the
+  // answer needs of the request, and its deadline.
   struct NewWindowAsk {
     GURL url;
     int64_t opener_id = 0;
+    std::unique_ptr<base::OneShotTimer> deadline;
   };
-  std::map<uint64_t, std::unique_ptr<base::OneShotTimer>> new_window_timer_li_;
-  std::map<uint64_t, NewWindowAsk> new_window_ask_li_;
+  absl::flat_hash_map<uint64_t, NewWindowAsk> new_window_li_;
   // The pointer the host thread and the posted UI tasks hold: made on the UI
   // thread, where the factory lives, and dropped when this goes.
   base::WeakPtr<BrowserMainParts> weak_self_;

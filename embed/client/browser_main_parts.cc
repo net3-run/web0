@@ -470,14 +470,14 @@ void BrowserMainParts::AskNewWindow(Window* opener,
   payload.has_height = has_height;
   payload.width = width;
   payload.height = height;
-  parts->new_window_ask_li_.emplace(
-      request, NewWindowAsk{target_url, opener ? opener->id() : 0});
-  auto timer = std::make_unique<base::OneShotTimer>();
-  timer->Start(
-      FROM_HERE, kAskTimeout,
-      base::BindOnce(&BrowserMainParts::NewWindowTimeoutOnUi, parts->weak_self_,
-                     request));
-  parts->new_window_timer_li_.emplace(request, std::move(timer));
+  NewWindowAsk ask;
+  ask.url = target_url;
+  ask.opener_id = opener ? opener->id() : 0;
+  ask.deadline = std::make_unique<base::OneShotTimer>();
+  ask.deadline->Start(FROM_HERE, kAskTimeout,
+                      base::BindOnce(&BrowserMainParts::NewWindowTimeoutOnUi,
+                                     parts->weak_self_, request));
+  parts->new_window_li_.emplace(request, std::move(ask));
   LOG(INFO) << "web0: the window for " << target_url.possibly_invalid_spec()
             << " waits for the startup script";
   AppEvents::Get().Deliver(payload);
@@ -485,8 +485,9 @@ void BrowserMainParts::AskNewWindow(Window* opener,
 
 void BrowserMainParts::NewWindowAnswerOnUi(uint64_t request, bool open,
                                            WindowOp ask) {
-  new_window_timer_li_.erase(request);
-  const auto wanted = new_window_ask_li_.extract(request);
+  // The ask leaves the table with its deadline: an answer that comes after the
+  // deadline named an ask that is gone, and the page gets nothing.
+  const auto wanted = new_window_li_.extract(request);
   const std::optional<PendingAsk::State> state =
       AppEvents::Get().AskState(request);
   AppEvents::Get().CloseAsk(request);
@@ -521,8 +522,7 @@ void BrowserMainParts::NewWindowAnswerOnUi(uint64_t request, bool open,
 }
 
 void BrowserMainParts::NewWindowTimeoutOnUi(uint64_t request) {
-  new_window_timer_li_.erase(request);
-  const auto wanted = new_window_ask_li_.extract(request);
+  const auto wanted = new_window_li_.extract(request);
   // The deadline came first: the window is refused, whatever the script
   // answers from here (1604).
   AppEvents::Get().TimeoutAsk(request);

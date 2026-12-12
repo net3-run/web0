@@ -108,7 +108,6 @@ WindowManager::~WindowManager() {
   // telling anything, so this does not come back to a manager on its way out.
   window_li_.clear();
   frame_li_.clear();
-  pending_frame_li_.clear();
   move_li_.Clear();
   bounds_li_.Clear();
   // The grants of the windows of the client go with it: no renderer reads a
@@ -138,7 +137,7 @@ Window* WindowManager::Add(std::unique_ptr<Window> window, Window* parent) {
   // From here on `name` and `loadPlugin` of `web0:app` are too late (1606).
   MarkWindowCreated();
   Window* raw = window.get();
-  window_li_.emplace(raw->id(), std::move(window));
+  window_li_.emplace(raw->id(), Entry{std::move(window), std::nullopt});
   if (parent) {
     // The child stays above its parent, and moves with it, where the
     // platform has windows that belong together (1303).
@@ -193,10 +192,20 @@ Window* WindowManager::Adopt(std::unique_ptr<content::WebContents> contents,
              nullptr);
 }
 
+WindowManager::Entry* WindowManager::FindEntry(int64_t id) {
+  const auto at = window_li_.find(id);
+  return at == window_li_.end() ? nullptr : &at->second;
+}
+
+const WindowManager::Entry* WindowManager::FindEntry(int64_t id) const {
+  const auto at = window_li_.find(id);
+  return at == window_li_.end() ? nullptr : &at->second;
+}
+
 Window* WindowManager::Find(int64_t id) const {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  const auto at = window_li_.find(id);
-  return at == window_li_.end() ? nullptr : at->second.get();
+  const Entry* entry = FindEntry(id);
+  return entry ? entry->window.get() : nullptr;
 }
 
 Window* WindowManager::FindLive(int64_t id) const {
@@ -211,9 +220,9 @@ Window* WindowManager::FindByContents(content::WebContents* contents) const {
   }
   // The windows of a client are few, and this runs once per top level
   // navigation: a walk is enough.
-  for (const auto& [id, window] : window_li_) {
-    if (window->web_contents() == contents) {
-      return window.get();
+  for (const auto& [id, entry] : window_li_) {
+    if (entry.window->web_contents() == contents) {
+      return entry.window.get();
     }
   }
   return nullptr;
@@ -232,7 +241,7 @@ void WindowManager::CloseAll() {
   // changes then: the ids are taken first.
   std::vector<int64_t> id_li;
   id_li.reserve(window_li_.size());
-  for (const auto& [id, window] : window_li_) {
+  for (const auto& [id, entry] : window_li_) {
     id_li.push_back(id);
   }
   for (const int64_t id : id_li) {
@@ -490,7 +499,7 @@ void WindowManager::CloseDecided(int64_t id, uint32_t generation,
 int64_t WindowManager::FindByFrame(uint64_t token_hi,
                                    uint64_t token_lo) const {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  const auto at = frame_li_.find({token_hi, token_lo});
+  const auto at = frame_li_.find(FrameKey{token_hi, token_lo});
   return at == frame_li_.end() ? 0 : at->second;
 }
 
@@ -498,12 +507,12 @@ std::vector<Window*> WindowManager::FindByOrigin(
     const url::Origin& origin) const {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   std::vector<Window*> window_li;
-  for (const auto& [id, window] : window_li_) {
-    content::WebContents* contents = window->web_contents();
+  for (const auto& [id, entry] : window_li_) {
+    content::WebContents* contents = entry.window->web_contents();
     content::RenderFrameHost* frame =
         contents ? contents->GetPrimaryMainFrame() : nullptr;
     if (frame && frame->GetLastCommittedOrigin() == origin) {
-      window_li.push_back(window.get());
+      window_li.push_back(entry.window.get());
     }
   }
   return window_li;
@@ -511,7 +520,7 @@ std::vector<Window*> WindowManager::FindByOrigin(
 
 void WindowManager::ClearGrantsOf(int64_t id) {
   GrantClearWindow(id);
-  std::erase_if(frame_li_, [id](const auto& item) {
+  absl::erase_if(frame_li_, [id](const auto& item) {
     return item.second == id;
   });
 }
@@ -521,27 +530,27 @@ void WindowManager::OnMainFrameReadyToCommit(Window* window,
                                              uint64_t token_lo,
                                              const url::Origin& origin) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!Find(window->id())) {
+  Entry* entry = FindEntry(window->id());
+  if (!entry) {
     return;
   }
   // The token is a caller from here on, and its grant is there before the
   // renderer can run a script of the document. The old document may still be
   // running: its token and grant stay until it is replaced.
   PublishFrame(window, token_hi, token_lo, origin);
-  pending_frame_li_.insert_or_assign(
-      window->id(), PendingFrame{token_hi, token_lo, origin});
+  entry->pending = PendingFrame{token_hi, token_lo, origin};
 }
 
 void WindowManager::OnMainFrameCommitted(Window* window) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!Find(window->id())) {
+  Entry* entry = FindEntry(window->id());
+  if (!entry) {
     return;
   }
-  const auto at = pending_frame_li_.find(window->id());
   PendingFrame pending;
-  if (at != pending_frame_li_.end()) {
-    pending = at->second;
-    pending_frame_li_.erase(at);
+  if (entry->pending) {
+    pending = std::move(*entry->pending);
+    entry->pending.reset();
   } else {
     // A restore from the back/forward cache has no ready-to-commit step: the
     // frame that is there now names the document that came back.
@@ -566,7 +575,7 @@ void WindowManager::PublishFrame(Window* window,
                                  uint64_t token_hi,
                                  uint64_t token_lo,
                                  const url::Origin& origin) {
-  frame_li_.insert_or_assign({token_hi, token_lo}, window->id());
+  frame_li_.insert_or_assign(FrameKey{token_hi, token_lo}, window->id());
   GrantPublish(token_hi, token_lo, window->id(), window->cap(),
                origin.opaque() ? std::string() : origin.Serialize());
 }
@@ -725,13 +734,14 @@ void WindowManager::OnWindowKind(Window* window,
 void WindowManager::Drop(int64_t id, uint32_t generation) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   const auto at = window_li_.find(id);
-  if (at == window_li_.end() || at->second->generation() != generation) {
+  if (at == window_li_.end() || at->second.window->generation() != generation) {
     // The window was already let go, or the id names another one now.
     return;
   }
-  std::unique_ptr<Window> window = std::move(at->second);
+  // The record leaves the table whole: a frame on its way to commit goes with
+  // the window, before the window itself is let go.
+  std::unique_ptr<Window> window = std::move(at->second.window);
   window_li_.erase(at);
-  pending_frame_li_.erase(id);
   // Every token the window ever published, including one of a navigation
   // that never committed, is no caller any more (1603).
   ClearGrantsOf(id);

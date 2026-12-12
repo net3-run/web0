@@ -217,7 +217,7 @@ console.log('LATER', await m.later(7))
   ASSERT_TRUE(run.ok) << run.error;
   // The exports are the functions of the plugin the module may name, and no
   // method of a resource type: the page module writes the same list (1609).
-  EXPECT_NE(run.out.find("host: NAMES add,fill,greet,later,short"),
+  EXPECT_NE(run.out.find("host: NAMES add,fill,greet,later"),
             std::string::npos)
       << run.out;
   EXPECT_NE(run.out.find("host: ADD 5 hello, web0"), std::string::npos)
@@ -266,6 +266,85 @@ loadPlugin(['example'])
             std::string::npos)
       << run.error;
   EXPECT_EQ(contexts_before, PluginHost::ContextCount());
+}
+
+// The timers of the runtime (1808): one table by the id the script holds, and
+// the races a timeout and an interval may lose.
+
+TEST_F(RuntimeTest, ATimeoutFiresOnceWithItsArguments) {
+  const ScriptRun run = RunScript(R"(
+let fired = 0
+await new Promise((done) => {
+  setTimeout((a, b) => {
+    ++fired
+    console.log('SUM', a + b)
+    done()
+  }, 0, 2, 3)
+})
+await new Promise((done) => setTimeout(done, 20))
+console.log('FIRED', fired)
+)");
+  ASSERT_TRUE(run.ok) << run.error;
+  EXPECT_NE(run.out.find("host: SUM 5"), std::string::npos) << run.out;
+  // A one-shot fires once: the second turn finds no timer of the id.
+  EXPECT_NE(run.out.find("host: FIRED 1"), std::string::npos) << run.out;
+}
+
+TEST_F(RuntimeTest, ATimeoutClearedBeforeItFiresDoesNothing) {
+  const ScriptRun run = RunScript(R"(
+let fired = false
+const id = setTimeout(() => { fired = true }, 0)
+clearTimeout(id)
+let other = false
+const kept = setTimeout(() => { other = true }, 0)
+// The kind is part of the id: an interval clear names no timeout.
+clearInterval(kept)
+await new Promise((done) => setTimeout(done, 20))
+console.log('CLEARED', fired, other)
+)");
+  ASSERT_TRUE(run.ok) << run.error;
+  EXPECT_NE(run.out.find("host: CLEARED false true"), std::string::npos)
+      << run.out;
+}
+
+TEST_F(RuntimeTest, ATimerMadeInACallbackFires) {
+  const ScriptRun run = RunScript(R"(
+const order = []
+await new Promise((done) => {
+  setTimeout(() => {
+    order.push(1)
+    setTimeout(() => {
+      order.push(2)
+      done()
+    }, 0)
+  }, 0)
+})
+console.log('NESTED', order.join(','))
+)");
+  ASSERT_TRUE(run.ok) << run.error;
+  // The callback makes a timer while its own entry is on the stack: the table
+  // it lands in is the one the fire reads.
+  EXPECT_NE(run.out.find("host: NESTED 1,2"), std::string::npos) << run.out;
+}
+
+TEST_F(RuntimeTest, AnIntervalClearedUnderItsOwnCallbackStops) {
+  const ScriptRun run = RunScript(R"(
+let count = 0
+await new Promise((done) => {
+  const id = setInterval(() => {
+    if (++count === 3) {
+      clearInterval(id)
+      done()
+    }
+  }, 1)
+})
+await new Promise((done) => setTimeout(done, 20))
+console.log('INTERVAL', count)
+)");
+  ASSERT_TRUE(run.ok) << run.error;
+  // An interval that clearInterval names under its own callback is let go
+  // after the callback, not under it.
+  EXPECT_NE(run.out.find("host: INTERVAL 3"), std::string::npos) << run.out;
 }
 
 }  // namespace

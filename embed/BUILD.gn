@@ -110,11 +110,17 @@ source_set("host_runtime") {
     "client/host/module_loader.h",
     "client/host/runtime.cc",
     "client/host/runtime.h",
+    "client/host/runtime_app.cc",
+    "client/host/runtime_app_event.cc",
+    "client/host/runtime_builtin.cc",
   ]
   public_deps = [
     ":client_core",
     ":plugin_context",
     ":plugin_host",
+    # The timers, the promises and the plugins of the runtime are flat tables,
+    # which its header names.
+    "//third_party/abseil-cpp:absl",
     "//base",
     "//gin",
     "//url",
@@ -476,6 +482,9 @@ source_set("web0_client") {
     ":plugin_context",
     ":plugin_host",
     ":web0_core",
+    # The windows and the asks of the client are flat tables, which its
+    # headers name.
+    "//third_party/abseil-cpp:absl",
     "//base",
     "//content/public/app",
     "//content/public/browser",
