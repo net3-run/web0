@@ -6,7 +6,7 @@
 |---|---|---|
 | 1701 | [词表、状态码、事件与形状单表化](../../done/17_arch_refactor/1701_table_single_source.md) | 无 |
 | 1702 | [WindowOp 单一 DTO 与 open 选项链统一](../../done/17_arch_refactor/1702_window_op_dto.md) | 1701 |
-| 1703 | [主脚本复用 PluginContext::BindBuiltin，删 HostWindow 双实现](./1703_builtin_binding.md) | 1701, 1702 |
+| 1703 | [主脚本复用 PluginContext::BindBuiltin，删 HostWindow 双实现](../../done/17_arch_refactor/1703_builtin_binding.md) | 1701, 1702 |
 | 1704 | [分层归位与 grant 桥](./1704_layer_and_grant.md) | 1701, 1702 |
 | 1705 | [URL loader 与 host 消息通道基础设施](./1705_loader_and_channel.md) | 1701, 1702 |
 | 1706 | [投递、预算、ask 与 context 合一](./1706_delivery_merge.md) | 1702, 1703 |

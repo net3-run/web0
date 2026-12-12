@@ -2426,6 +2426,45 @@ TEST(PluginBuiltin, TheGrantCropsTheExports) {
   EXPECT_FALSE(HasExport(direct, "close"));
 }
 
+TEST(PluginBuiltin, TheHostBindsTheCallsOfTheMainScript) {
+  // The startup script and a page import one table: the host sees every name
+  // of the page except the ones that speak for the page itself, and the other
+  // half of the host channel (1303, 1703).
+  const BuiltinModule* window = FindBuiltin("window");
+  ASSERT_NE(window, nullptr);
+  const BuiltinPlatform platform = BuiltinPlatformOfBuild();
+  const uint32_t grant = AllCap();
+  const std::vector<const BuiltinExport*> host =
+      CropBuiltin(*window, kCallerMain, grant, platform);
+  const std::vector<const BuiltinExport*> page =
+      CropBuiltin(*window, kCallerPage, grant, platform);
+  for (const BuiltinExport* entry : page) {
+    if (entry->name == "self" || entry->name == "onMsg" ||
+        entry->name == "postHost") {
+      EXPECT_FALSE(HasExport(host, entry->name)) << entry->name;
+      continue;
+    }
+    EXPECT_TRUE(HasExport(host, entry->name)) << entry->name;
+  }
+  for (const BuiltinExport* entry : host) {
+    EXPECT_TRUE(IsExportIdentifier(entry->name)) << entry->name;
+    if (!HasExport(page, entry->name)) {
+      EXPECT_TRUE(entry->name == "send" || entry->name == "onHostMsg")
+          << entry->name;
+    }
+  }
+}
+
+TEST(PluginBuiltin, IsExportIdentifierRejectsWhatAModuleMayNotName) {
+  EXPECT_TRUE(IsExportIdentifier("add"));
+  EXPECT_TRUE(IsExportIdentifier("$x_1"));
+  EXPECT_FALSE(IsExportIdentifier(""));
+  EXPECT_FALSE(IsExportIdentifier("1x"));
+  EXPECT_FALSE(IsExportIdentifier("a-b"));
+  EXPECT_FALSE(IsExportIdentifier("import"));
+  EXPECT_FALSE(IsExportIdentifier("__web0_m"));
+}
+
 TEST(PluginBuiltin, TheSourceNamesOnlyTheCroppedExports) {
   const BuiltinModule* window = FindBuiltin("window");
   ASSERT_NE(window, nullptr);
@@ -2552,6 +2591,8 @@ TEST(PluginBuiltin, AGrantIsMissingUntilTheUiPublishesIt) {
   GrantPublish(1, 2, 7, kCapWinRead | kCapWinWrite, "app://localhost");
   ASSERT_TRUE(GrantOfToken(1, 2).has_value());
   EXPECT_EQ(*GrantOfToken(1, 2), kCapWinRead | kCapWinWrite);
+  // The synchronous `self()` of a page reads the window of the token here.
+  EXPECT_EQ(GrantWindowOfToken(1, 2), 7);
   // One window of the origin: a worker resolves it.
   ASSERT_TRUE(GrantOfOrigin("app://localhost").has_value());
   EXPECT_EQ(*GrantOfOrigin("app://localhost"), kCapWinRead | kCapWinWrite);
@@ -2570,6 +2611,7 @@ TEST(PluginBuiltin, AGrantIsMissingUntilTheUiPublishesIt) {
   // the origin is still the one a worker resolves, with its own empty set.
   GrantClear(1, 2);
   EXPECT_EQ(GrantOfToken(1, 2), std::nullopt);
+  EXPECT_EQ(GrantWindowOfToken(1, 2), std::nullopt);
   ASSERT_TRUE(GrantOfOrigin("app://localhost").has_value());
   EXPECT_EQ(*GrantOfOrigin("app://localhost"), 0u);
   // The second window goes too: the origin names no window at all.

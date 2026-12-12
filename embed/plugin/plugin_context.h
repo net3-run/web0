@@ -63,8 +63,8 @@ v8::Local<v8::Value> BuiltinWindowHandle(v8::Isolate* isolate,
                                          v8::Local<v8::Context> context,
                                          int64_t window_id,
                                          uint32_t generation);
-// The window an argument names: the id of the private slot of a handle, or a
-// plain number. 0 for no value.
+// The window an argument names: the id of the private slot of a handle. 0
+// where the value is no handle or names no window.
 int64_t BuiltinWindowIdOf(v8::Local<v8::Context> context,
                           v8::Local<v8::Value> value);
 // The capabilities of the platform, as a frozen object of the snapshot the
@@ -133,9 +133,10 @@ bool ChannelNamesOf(v8::Isolate* isolate,
                     v8::Local<v8::Value> value,
                     std::vector<std::string>* out);
 
-// The web0 side of one JS context of a page: `__web0Bind` and the plugin
-// modules it has bound. It lives on the thread of the context, from
-// DidCreateScriptContext to WillReleaseScriptContext (0302).
+// The web0 side of one JS context: `__web0Bind`, the plugin modules and the
+// modules of the client it has bound, for a page, a worker or the startup
+// script. It lives on the thread of the context, from DidCreateScriptContext
+// to WillReleaseScriptContext (0302).
 class PluginContext {
  public:
   // `runner` is the sequence of the context, where a pending future is polled
@@ -163,6 +164,20 @@ class PluginContext {
   // bind and kept. The loaders fill the module they import from it (1603,
   // 1609).
   v8::MaybeLocal<v8::Object> Bind(std::string_view name);
+
+  // The exports of `module` this context may see, cropped on the first ask
+  // and kept: the bind, the synthetic module of the startup script and the
+  // object of a page read one list (1603, 1703).
+  const std::vector<const BuiltinExport*>& ExportsOf(
+      const BuiltinModule& module);
+  // The object of a builtin module, cropped by the grant of this context and
+  // kept with the module. The functions of it are the entries of `BuiltinCall`
+  // (1603, 1303).
+  v8::MaybeLocal<v8::Object> BindBuiltin(const BuiltinModule& module);
+
+  // Whether a module of a plugin was bound to this context: the table of the
+  // plugins does not move from then on (1609).
+  bool has_bound_module() const { return bound_module_; }
 
   // Lets the modules, the functions and the env go, and tells the plugin modules.
   void Release();
@@ -238,9 +253,6 @@ class PluginContext {
   // The capability set of the window this context speaks for, from the
   // snapshot of the UI thread. 0 where the snapshot has no entry: fail closed.
   uint32_t BuiltinGrant() const;
-  // The object of a builtin module, cropped by `grant`.
-  v8::MaybeLocal<v8::Object> BindBuiltin(const BuiltinModule& module,
-                                         uint32_t grant);
   // Starts one call of a builtin function on the UI thread, with the promise
   // of the page.
   void StartBuiltinCall(WindowOp op,
@@ -260,13 +272,18 @@ class PluginContext {
   // context (1303). The subscriptions of `onMsg` live here, outside the host
   // service: the messages of a page arrive on the page's own thread.
   void ForgetBuiltinMsg(BuiltinMsg* sub);
-  // Runs the callbacks of `channel` of the message channel with `data`, on
-  // the thread of the context. What a callback throws is caught and logged
-  // (1303).
+  // Runs the callbacks of the message channel with `data`, on the thread of
+  // the context. A page hears the channel and the value; the startup script
+  // hears the handle of the window that sent and the value. What a callback
+  // throws is caught and logged (1303).
   void DeliverBuiltinMsg(v8::Isolate* isolate,
                          v8::Local<v8::Context> context,
-                         const std::string& channel,
+                         const HostMessage& message,
                          v8::Local<v8::Value> data);
+  // One message of the host channel on its way to the startup script: the
+  // deliverer of `HostContext::msg_deliver`, with the bytes read back on the
+  // thread of the context (1303).
+  static void BuiltinMsgDeliver(void* dispatch, const HostMessage& message);
   // The waker of a builtin call: an id of the process, and one drain on the
   // sequence of the context.
   static void WakeBuiltin(uint64_t id);
@@ -389,6 +406,11 @@ class PluginContext {
   // The subscriptions of the message channel (1303), by the pointer of the
   // entry: few, and walked by channel on arrival.
   std::set<BuiltinMsg*> msg_sub_li_;
+  // The exports of the modules of the client this context may see, cropped on
+  // the first ask (1703).
+  std::map<BuiltinModuleId, std::vector<const BuiltinExport*>> export_li_;
+  // A module of a plugin was bound here (1609).
+  bool bound_module_ = false;
   // A context that let its state go, once.
   bool closed_ = false;
   // A worker context is kept by the global of its JS context; the callback

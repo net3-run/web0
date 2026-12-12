@@ -279,18 +279,15 @@ v8::Local<v8::Value> BuiltinWindowHandle(v8::Isolate* isolate,
   return object;
 }
 
-// The window a handle names: the id of the private slot of the handle, or a
-// plain number. 0 for no value, which is the window the context speaks for.
+// The window a handle names: the id of the private slot of the handle. 0
+// where the value is no handle: a bare number and an object of another shape
+// name no window (1303).
 int64_t BuiltinWindowIdOf(v8::Local<v8::Context> context,
                           v8::Local<v8::Value> value) {
-  v8::Isolate* isolate = v8::Isolate::GetCurrent();
-  if (value->IsNumber()) {
-    int64_t id = 0;
-    return value->IntegerValue(context).To(&id) ? id : 0;
-  }
   if (!value->IsObject()) {
     return 0;
   }
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
   v8::Local<v8::Private> id_key =
       v8::Private::ForApi(isolate, StringOf(isolate, kWinIdSlot));
   v8::Local<v8::Value> id;
@@ -527,6 +524,11 @@ PluginContext::PluginContext(v8::Isolate* isolate,
   info.runner = runner_;
   info.dispatch = this;
   info.deliver = &PluginContext::DeliverEvent;
+  // The startup script is the one receiver of the host channel (1303): the
+  // service hands its messages here, on this sequence.
+  if (kind == CallerKind::kHost) {
+    info.msg_deliver = &PluginContext::BuiltinMsgDeliver;
+  }
   host_id_ = HostService::Get().RegisterContext(std::move(info));
   // A worker has no token of its own: the one window of its origin at the
   // moment it came up is the window it speaks for, and the grant stays what
@@ -535,8 +537,13 @@ PluginContext::PluginContext(v8::Isolate* isolate,
     builtin_grant_ = GrantOfOrigin(origin_.Serialize()).value_or(0);
   }
   RegisterBuiltinWake(host_id_, this, alive_, runner_);
-  // The plugin table only changes while no context is alive.
-  PluginHost::ContextCreated();
+  // The plugin table only changes while no renderer context is alive. The
+  // context of the startup script counts for nothing here: it exists as long
+  // as the runtime, and `loadPlugin` grows the table until a plugin module
+  // binds (1609, 1703).
+  if (kind_ != CallerKind::kHost) {
+    PluginHost::ContextCreated();
+  }
 }
 
 PluginContext::~PluginContext() {
@@ -780,7 +787,9 @@ void PluginContext::Close(v8::Isolate* isolate) {
     context_.Get(isolate)->SetAlignedPointerInEmbedderDataV2(
         kPluginContextSlot, nullptr, kPluginContextTag);
   }
-  PluginHost::ContextDestroyed();
+  if (kind_ != CallerKind::kHost) {
+    PluginHost::ContextDestroyed();
+  }
 }
 
 // static
@@ -897,7 +906,7 @@ v8::MaybeLocal<v8::Object> PluginContext::Bind(std::string_view name) {
       return v8::MaybeLocal<v8::Object>();
     }
     v8::Local<v8::Object> object;
-    if (!BindBuiltin(*builtin, BuiltinGrant()).ToLocal(&object)) {
+    if (!BindBuiltin(*builtin).ToLocal(&object)) {
       return v8::MaybeLocal<v8::Object>();
     }
     module_li_.emplace(key, v8::Global<v8::Object>(isolate_, object));
@@ -918,6 +927,7 @@ v8::MaybeLocal<v8::Object> PluginContext::Bind(std::string_view name) {
   if (!Prepare(*plugin, name)) {
     return v8::MaybeLocal<v8::Object>();
   }
+  bound_module_ = true;
   v8::Local<v8::Object> object = v8::Object::New(isolate_);
   const auto attributes = static_cast<v8::PropertyAttribute>(
       v8::ReadOnly | v8::DontEnum | v8::DontDelete);
@@ -952,15 +962,26 @@ v8::MaybeLocal<v8::Object> PluginContext::Bind(std::string_view name) {
   return object;
 }
 
+const std::vector<const BuiltinExport*>& PluginContext::ExportsOf(
+    const BuiltinModule& module) {
+  const auto at = export_li_.find(module.id);
+  if (at != export_li_.end()) {
+    return at->second;
+  }
+  return export_li_
+      .emplace(module.id,
+               CropBuiltin(module, CallerBitsOf(kind_), BuiltinGrant(),
+                           BuiltinPlatformOfBuild()))
+      .first->second;
+}
+
 v8::MaybeLocal<v8::Object> PluginContext::BindBuiltin(
-    const BuiltinModule& module,
-    uint32_t grant) {
+    const BuiltinModule& module) {
   v8::Local<v8::Context> context = context_.Get(isolate_);
   v8::Local<v8::Object> object = v8::Object::New(isolate_);
   const auto attributes = static_cast<v8::PropertyAttribute>(
       v8::ReadOnly | v8::DontEnum | v8::DontDelete);
-  const std::vector<const BuiltinExport*> export_li =
-      CropBuiltin(module, CallerBitsOf(kind_), grant, BuiltinPlatformOfBuild());
+  const std::vector<const BuiltinExport*>& export_li = ExportsOf(module);
   // A window module whose grant leaves no call is not there: the import
   // fails rather than a page calling a name that does nothing. The constants
   // and `cap` need no capability, so they are never in this count (1303).
@@ -1300,26 +1321,63 @@ void PluginContext::MsgCallback(
     LOG(WARNING) << "web0: a message for a page carries bytes it cannot read";
     return;
   }
-  self->DeliverBuiltinMsg(isolate, context,
-                          std::string(*channel, channel.length()), data);
+  HostMessage message;
+  message.channel.assign(*channel, channel.length());
+  self->DeliverBuiltinMsg(isolate, context, message, data);
+}
+
+// static
+void PluginContext::BuiltinMsgDeliver(void* dispatch,
+                                      const HostMessage& message) {
+  auto* self = static_cast<PluginContext*>(dispatch);
+  if (!self || self->is_closed()) {
+    return;
+  }
+  v8::Isolate* isolate = self->isolate_;
+  v8::Isolate::Scope isolate_scope(isolate);
+  v8::HandleScope handle_scope(isolate);
+  v8::Local<v8::Context> context = self->context_.Get(isolate);
+  if (context.IsEmpty()) {
+    return;
+  }
+  v8::Context::Scope context_scope(context);
+  v8::Local<v8::Value> data;
+  if (message.bytes.empty()) {
+    // The page sent no value: the callback reads undefined.
+    data = v8::Undefined(isolate);
+  } else if (!DeserializeMsgValue(isolate, context, message.bytes, &data)) {
+    LOG(WARNING) << "web0: a message of the host channel carries bytes it "
+                    "cannot read";
+    return;
+  }
+  self->DeliverBuiltinMsg(isolate, context, message, data);
 }
 
 void PluginContext::DeliverBuiltinMsg(v8::Isolate* isolate,
                                       v8::Local<v8::Context> context,
-                                      const std::string& channel,
+                                      const HostMessage& message,
                                       v8::Local<v8::Value> data) {
   // The callbacks run where the call of the receiver already is: the scope
-  // of the context is up. A callback may stop a subscription of its own, so
-  // the walk is over a snapshot, and one that went under an earlier callback
-  // is skipped. Every callback has its own catch, so one that throws cannot
-  // take the others down (1303).
-  v8::Local<v8::Value> arg_li[2] = {StringOf(isolate, channel), data};
+  // of the context is up. A page hears the channel and the value; the startup
+  // script hears the handle of the window that sent and the value (1303). A
+  // callback may stop a subscription of its own, so the walk is over a
+  // snapshot, and one that went under an earlier callback is skipped. Every
+  // callback has its own catch, so one that throws cannot take the others
+  // down.
+  v8::Local<v8::Value> arg_li[2];
+  if (kind_ == CallerKind::kHost) {
+    arg_li[0] = BuiltinWindowHandle(isolate, context, message.window_id,
+                                   message.generation);
+  } else {
+    arg_li[0] = StringOf(isolate, message.channel);
+  }
+  arg_li[1] = data;
   const std::vector<BuiltinMsg*> walk_li(msg_sub_li_.begin(),
                                          msg_sub_li_.end());
   for (BuiltinMsg* sub : walk_li) {
     if (!msg_sub_li_.contains(sub) || sub->fn.IsEmpty() ||
-        std::find(sub->channel_li.begin(), sub->channel_li.end(), channel) ==
-            sub->channel_li.end()) {
+        std::find(sub->channel_li.begin(), sub->channel_li.end(),
+                  message.channel) == sub->channel_li.end()) {
       continue;
     }
     v8::TryCatch try_catch(isolate);
@@ -1327,7 +1385,7 @@ void PluginContext::DeliverBuiltinMsg(v8::Isolate* isolate,
         ->Call(context, v8::Undefined(isolate), 2, arg_li)
         .IsEmpty();
     if (try_catch.HasCaught()) {
-      LOG(WARNING) << "web0: the message callback of a page threw";
+      LOG(WARNING) << "web0: the message callback of a context threw";
     }
   }
 }
@@ -1355,14 +1413,17 @@ void PluginContext::BuiltinCall(
     return;
   }
   const std::string_view name = entry->name;
+  const bool host = self->kind_ == CallerKind::kHost;
   WindowOp op;
   BuiltinResult result = BuiltinResult::kVoid;
   if (name == "open") {
-    // A page opens with what it holds: the capabilities of an application
-    // page, cropped by the grant of its window (1602, 1603).
+    // The startup script opens with every capability; a page opens with the
+    // ones of an application page, cropped by the grant of its window (1602,
+    // 1603).
     WindowOp seed;
     seed.cap = AppPageCap();
     seed.caller_cap = self->BuiltinGrant();
+    seed.caller_is_host = host;
     std::string error;
     v8::Local<v8::Value> options =
         info.Length() > 0 ? info[0] : v8::Undefined(isolate).As<v8::Value>();
@@ -1370,14 +1431,27 @@ void PluginContext::BuiltinCall(
       self->Refuse(error);
       return;
     }
+    // The startup script opens a page by its url; the answer of a
+    // `new_window` ask is the one place that may leave it out (1303).
+    if (host && !op.url_have) {
+      self->Refuse("open wants a url of the page");
+      return;
+    }
     op.kind = WindowOpKind::kCreate;
     result = BuiltinResult::kHandle;
   } else if (name == "self") {
-    op.kind = WindowOpKind::kBoundsGet;
-    // `self` is the window of the caller itself: an argument it was given is
-    // no window id. It answers the opaque handle of the window (1303).
-    op.window_id = 0;
-    result = BuiltinResult::kHandle;
+    // The window of the frame the context speaks for, from the grant the UI
+    // thread published. The handle is synchronous: no call of the UI thread
+    // is behind it (1303).
+    const std::optional<int64_t> window_id =
+        GrantWindowOfToken(self->token_hi_, self->token_lo_);
+    if (!window_id) {
+      self->ThrowNamed("NoWindow", "the page has no window");
+      return;
+    }
+    info.GetReturnValue().Set(BuiltinWindowHandle(isolate, context, *window_id,
+                                                 /*generation=*/1));
+    return;
   } else if (name == "bounds") {
     op.kind = WindowOpKind::kBoundsGet;
     op.window_id = BuiltinWindowIdArg(context, info, 0);
@@ -1493,20 +1567,21 @@ void PluginContext::BuiltinCall(
   } else if (name == "move") {
     int32_t x = 0;
     int32_t y = 0;
-    if (!BuiltinIntArg(context, info, 0, &x) || !BuiltinIntArg(context, info, 1, &y)) {
-      self->Refuse("move takes x and y");
+    if (!BuiltinIntArg(context, info, 1, &x) ||
+        !BuiltinIntArg(context, info, 2, &y)) {
+      self->Refuse("move takes the window, x and y");
       return;
     }
     op.kind = WindowOpKind::kMove;
     op.bounds.x = x;
     op.bounds.y = y;
-    op.window_id = BuiltinWindowIdArg(context, info, 2);
+    op.window_id = BuiltinWindowIdArg(context, info, 0);
   } else if (name == "boundsSet") {
-    if (info.Length() < 1 || !info[0]->IsObject()) {
-      self->Refuse("boundsSet takes a rectangle");
+    if (info.Length() < 2 || !info[1]->IsObject()) {
+      self->Refuse("boundsSet takes the window and a rectangle");
       return;
     }
-    v8::Local<v8::Object> rect = info[0].As<v8::Object>();
+    v8::Local<v8::Object> rect = info[1].As<v8::Object>();
     const auto number = [&](const char* key, int32_t* out) {
       v8::Local<v8::Value> value;
       if (!rect->Get(context, StringOf(isolate, key)).ToLocal(&value)) {
@@ -1526,32 +1601,36 @@ void PluginContext::BuiltinCall(
     }
     op.bounds_have = kEdgeAll;
     op.kind = WindowOpKind::kBoundsSet;
-    op.window_id = BuiltinWindowIdArg(context, info, 1);
+    op.window_id = BuiltinWindowIdArg(context, info, 0);
   } else if (name == "shapeSet") {
-    if (info.Length() < 1 ||
-        !BuiltinShapeOf(isolate, context, info[0], &op.shape, &op.shape_have)) {
-      self->Refuse("shapeSet takes an object of switches");
+    if (info.Length() < 2 ||
+        !BuiltinShapeOf(isolate, context, info[1], &op.shape, &op.shape_have)) {
+      self->Refuse("shapeSet takes the window and an object of switches");
       return;
     }
     op.kind = WindowOpKind::kShapeSet;
-    op.window_id = BuiltinWindowIdArg(context, info, 1);
+    op.window_id = BuiltinWindowIdArg(context, info, 0);
   } else if (name == "on") {
     uint32_t mask = 0;
-    if (info.Length() < 2 || !info[1]->IsFunction() ||
-        !BuiltinEventMaskOf(isolate, context, info[0], &mask)) {
-      self->Refuse("on takes the kinds of events and a function");
+    if (info.Length() < 3 || !info[2]->IsFunction() ||
+        !BuiltinEventMaskOf(isolate, context, info[1], &mask)) {
+      self->Refuse("on takes the window, the kinds of events and a function");
       return;
     }
-    const int64_t window_id = BuiltinWindowIdArg(context, info, 2);
+    const int64_t window_id = BuiltinWindowIdArg(context, info, 0);
     // A getter of an argument threw: the page sees its exception, and nothing
     // is subscribed.
     if (isolate->HasPendingException()) {
       return;
     }
+    if (window_id == 0) {
+      self->Refuse("on takes the handle of the window it watches");
+      return;
+    }
     auto* event = new BuiltinEvent();
     event->self = self;
     event->alive = self->alive_;
-    event->fn.Reset(isolate, info[1].As<v8::Function>());
+    event->fn.Reset(isolate, info[2].As<v8::Function>());
     HostEventCallback callback;
     callback.data = event;
     callback.call = &PluginContext::BuiltinEventCall;
@@ -1596,6 +1675,82 @@ void PluginContext::BuiltinCall(
     if (info.Length() < 2 || !info[1]->IsFunction() ||
         !ChannelNamesOf(isolate, context, info[0], &channel_li)) {
       self->Refuse("onMsg takes the names of the channels and a function");
+      return;
+    }
+    auto* sub = new BuiltinMsg();
+    sub->self = self;
+    sub->alive = self->alive_;
+    sub->id = HostService::AllocId();
+    sub->channel_li = std::move(channel_li);
+    sub->fn.Reset(isolate, info[1].As<v8::Function>());
+    self->msg_sub_li_.insert(sub);
+    info.GetReturnValue().Set(
+        v8::Number::New(isolate, static_cast<double>(sub->id)));
+    return;
+  } else if (name == "send") {
+    // `send(win, channel, data)` of the startup script: one message to the
+    // page of a window, over the service the pages post through (1303). The
+    // value goes as the structured clone of V8, and a message that named no
+    // value carries no bytes, which the page reads as undefined.
+    if (info.Length() < 2 || !info[1]->IsString()) {
+      self->Refuse("send takes the window and the name of a channel");
+      return;
+    }
+    v8::String::Utf8Value channel(isolate, info[1]);
+    if (!*channel) {
+      self->Refuse("send takes a shorter channel");
+      return;
+    }
+    if (static_cast<size_t>(channel.length()) > kHostMessageByteMax) {
+      self->ThrowNamed("RangeError",
+                       "send takes a channel of at most " +
+                           std::to_string(kHostMessageByteMax) + " bytes");
+      return;
+    }
+    const int64_t window_id = BuiltinWindowIdArg(context, info, 0);
+    // A getter of an argument threw: the script sees its own exception, and
+    // nothing is sent.
+    if (isolate->HasPendingException()) {
+      return;
+    }
+    if (window_id == 0) {
+      self->ThrowNamed("NoWindow", "send takes the handle of a window");
+      return;
+    }
+    std::vector<uint8_t> bytes;
+    if (info.Length() > 2 && !info[2]->IsUndefined() && !info[2]->IsNull()) {
+      if (!SerializeMsgValue(isolate, context, info[2], &bytes)) {
+        // The refusal of the clone left its TypeError: the script reads it.
+        return;
+      }
+    }
+    if (bytes.size() > kHostMessageByteMax) {
+      self->ThrowNamed("RangeError",
+                       "send takes a value of at most " +
+                           std::to_string(kHostMessageByteMax) + " bytes");
+      return;
+    }
+    // A window that is gone drops the message on the UI thread: a send is
+    // fire and forget, as the `postHost` of a page is (1303). A message the
+    // service does not take is the one failure the script hears.
+    if (!HostService::Get().SendToPage(
+            self->host_id_, window_id,
+            std::string(*channel, channel.length()), std::move(bytes))) {
+      self->ThrowNamed("StateError",
+                       "the message to the page was not taken");
+      return;
+    }
+    return;
+  } else if (name == "onHostMsg") {
+    // `onHostMsg(channels, cb)` of the startup script: it hears the pages
+    // that post, and the callback gets the handle of the window that sent and
+    // the value (1303). The id comes from the space of the subscription ids
+    // of the service, so one `off` answers this and a window subscription
+    // alike.
+    std::vector<std::string> channel_li;
+    if (info.Length() < 2 || !info[1]->IsFunction() ||
+        !ChannelNamesOf(isolate, context, info[0], &channel_li)) {
+      self->Refuse("onHostMsg takes the names of the channels and a function");
       return;
     }
     auto* sub = new BuiltinMsg();
@@ -1653,6 +1808,12 @@ void PluginContext::BuiltinCall(
   // A getter of an argument threw on the way here: the page sees its
   // exception, and nothing is asked of the UI thread.
   if (isolate->HasPendingException()) {
+    return;
+  }
+  // Every window call names the window it acts on: no call falls back to the
+  // window of the caller, `self()` writes it down (1303).
+  if (op.kind != WindowOpKind::kCreate && op.window_id == 0) {
+    self->Refuse("the call takes the handle of a window");
     return;
   }
   self->StartBuiltinCall(std::move(op), result, info);

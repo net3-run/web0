@@ -37,6 +37,7 @@
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"
 #include "web0/plugin/test_policy.h"
+#include "web0/plugin/v8_util.h"
 #include "web0/plugin/window_options.h"
 
 // The plugin SDK of `web0:demo` on a real isolate (0310). One process, one
@@ -371,9 +372,11 @@ TEST_F(Web0PluginV8Test, HostContextBindsTheModuleOfAPlugin) {
   int64_t drops_before = 0;
   {
     // The context of the startup script (1609): its caller kind is the host,
-    // and the plugin module binds to it as it does to a page.
+    // and the plugin module binds to it as it does to a page. It does not
+    // freeze the plugin table: `loadPlugin` grows the table until a module
+    // binds, and the runtime creates this context at Start (1703).
     Bench bench(test_isolate(), CallerKind::kHost);
-    EXPECT_EQ(contexts_before + 1, PluginHost::ContextCount());
+    EXPECT_EQ(contexts_before, PluginHost::ContextCount());
     EXPECT_TRUE(bench.RunIsTrue(
         "typeof demo.add === 'function' && typeof demo.make === 'function'"
         " && typeof demo.ping === 'function' && demo.__web0_m === undefined"));
@@ -392,6 +395,80 @@ TEST_F(Web0PluginV8Test, HostContextBindsTheModuleOfAPlugin) {
     Bench bench(test_isolate());
     EXPECT_EQ(drops_before + 1, bench.RunInt("demo.counter_drops()"));
   }
+}
+
+TEST_F(Web0PluginV8Test, TheHostBindsTheWindowModule) {
+  Bench bench(test_isolate(), CallerKind::kHost);
+  const BuiltinModule* window = FindBuiltin("window");
+  ASSERT_NE(window, nullptr);
+  // One crop per context and module: the bind, the synthetic module and the
+  // source read the same list (1703).
+  const std::vector<const BuiltinExport*>* first =
+      &bench.plugin->ExportsOf(*window);
+  EXPECT_EQ(first, &bench.plugin->ExportsOf(*window));
+  // The object of the bind answers every name of that list, the other half of
+  // the host channel next to the page calls, and no `self`: the script has no
+  // window of its own (1303).
+  EXPECT_TRUE(bench.RunIsTrue(
+      "globalThis.win = __web0Bind('window');"
+      " typeof win.send === 'function'"
+      " && typeof win.onHostMsg === 'function'"
+      " && typeof win.onMsg === 'undefined'"
+      " && typeof win.postHost === 'undefined'"
+      " && typeof win.self === 'undefined'"
+      " && typeof win.open === 'function'"
+      " && typeof win.bounds === 'function'"));
+  v8::Local<v8::Value> object_value = bench.Run("__web0Bind('window')");
+  ASSERT_TRUE(object_value->IsObject());
+  v8::Local<v8::Object> object = object_value.As<v8::Object>();
+  for (const BuiltinExport* entry : *first) {
+    v8::Local<v8::Value> value;
+    ASSERT_TRUE(object->Get(bench.context, StringOf(bench.isolate, entry->name))
+                    .ToLocal(&value))
+        << entry->name;
+    EXPECT_FALSE(value->IsUndefined()) << entry->name;
+  }
+}
+
+TEST_F(Web0PluginV8Test, APageSelfIsSynchronous) {
+  // The grant of the frame token names the window the page speaks for: the
+  // synchronous `self()` reads it and answers the opaque handle, with no call
+  // of the UI thread behind it (1303, 1703).
+  GrantReset();
+  GrantPublish(0, 0, 7, AppPageCap(), "app://localhost");
+  {
+    Bench bench(test_isolate());
+    EXPECT_TRUE(bench.RunIsTrue(
+        "globalThis.win = __web0Bind('window');"
+        " const w = win.self();"
+        " w instanceof Object && typeof w.then !== 'function'"
+        " && typeof win.bounds === 'function'"
+        " && typeof win.send === 'undefined'"
+        " && typeof win.onHostMsg === 'undefined'"));
+    v8::Local<v8::Value> self = bench.Run("win.self()");
+    ASSERT_TRUE(self->IsObject());
+    EXPECT_FALSE(self->IsPromise());
+    EXPECT_EQ(7, BuiltinWindowIdOf(bench.context, self));
+    // The handle came from the grant, not from a call the UI thread answered.
+    EXPECT_EQ(0u, bench.runner->NumPendingTasks());
+  }
+  GrantReset();
+}
+
+TEST_F(Web0PluginV8Test, TheMainScriptHearsTheHostMessages) {
+  // `onHostMsg` of the startup script subscribes in its own context, on an id
+  // of the same space as the page subscriptions, and needs no UI thread
+  // (1303, 1703).
+  Bench host(test_isolate(), CallerKind::kHost);
+  EXPECT_TRUE(host.RunIsTrue(
+      "globalThis.win = __web0Bind('window');"
+      " globalThis.sub = win.onHostMsg(['probe'], (from, value) => {});"
+      " typeof sub === 'number' && sub > 0"));
+  EXPECT_EQ(0u, host.runner->NumPendingTasks());
+  const int64_t subscription = host.RunInt("sub");
+  EXPECT_GT(subscription, 0);
+  // One `off` answers it, and the list of the context goes empty.
+  EXPECT_TRUE(host.RunIsTrue("win.off(sub); true"));
 }
 
 TEST_F(Web0PluginV8Test, BorrowReentry) {

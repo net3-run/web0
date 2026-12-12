@@ -75,13 +75,17 @@ class ModuleLoader {
   // startup script loaded (1609). No file is read.
   v8::MaybeLocal<v8::Module> LoadBuiltin(const GURL& url);
   // The module of the plugin `name`: the exports are the functions of the
-  // plugin an ES module may name (1609). The plugin context of the runtime is
-  // made here, on the first one.
+  // plugin an ES module may name (1609).
   v8::MaybeLocal<v8::Module> LoadPluginModule(std::string_view name);
-  static v8::MaybeLocal<v8::Promise> EvaluateBuiltin(
-      v8::Local<v8::Context> context,
-      v8::Local<v8::Module> module);
-  static v8::MaybeLocal<v8::Promise> EvaluatePlugin(
+  // One synthetic module of the client under `key`: the exports named, and
+  // one evaluate for the values of every module (1703).
+  v8::MaybeLocal<v8::Module> SyntheticModuleOf(
+      std::string_view key,
+      std::vector<v8::Local<v8::String>> export_name_li);
+  // The values of a synthetic module of the client: the object of a builtin
+  // from `PluginContext::BindBuiltin`, the host functions of `web0:app`, or
+  // the functions of a plugin.
+  static v8::MaybeLocal<v8::Promise> EvaluateSynthetic(
       v8::Local<v8::Context> context,
       v8::Local<v8::Module> module);
   // The URL a specifier names, from the URL of the module that imports it.

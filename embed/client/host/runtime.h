@@ -61,11 +61,11 @@ class Runtime {
 
   // The array `web0:app` exports as `arg_li`.
   v8::Local<v8::Array> MakeArgLi(v8::Local<v8::Context> context);
-  // One export of a module of the client the startup script imports (1603):
-  // the builtin table says which names belong to the main script.
-  v8::MaybeLocal<v8::Value> MakeBuiltinExport(std::string_view module,
-                                              std::string_view name,
-                                              v8::Local<v8::Context> context);
+  // One export of `web0:app` the host answers (1603): the functions of the
+  // application and the constants of the client. Every other module of the
+  // client comes from `PluginContext::BindBuiltin`.
+  v8::MaybeLocal<v8::Value> AppExportOf(std::string_view name,
+                                        v8::Local<v8::Context> context);
   // What the plugins of the script are to its modules (1609): a name
   // `loadPlugin` asked for is loaded once its load came back, and a module
   // import of another name fails.
@@ -79,10 +79,13 @@ class Runtime {
     kNone,
   };
   PluginState PluginStateOf(std::string_view name) const;
-  // The plugin side of the context of the script: the functions of a module
-  // bind to it, and the runtime lets it go in Stop. Made on the first plugin
-  // module, so that a `loadPlugin` before it still grows the table (1609).
-  PluginContext* plugin_context();
+  // The plugin side of the context of the script: one context of the host,
+  // made in Start and let go in Stop. Its `BindBuiltin` answers `web0:window`,
+  // and its `Bind` the modules of the plugins (1603, 1609).
+  PluginContext* plugin_context() { return plugin_context_.get(); }
+  // The one runtime of the process, while it is up: the callbacks that carry
+  // only a word of data find it here (1604, 1703).
+  static Runtime* Get();
   // The Error object of one uncaught error, for the `error` event (1604).
   // The deliverer of the window events reports through these too.
   static AppEventPayload ErrorPayloadOf(v8::Isolate* isolate,
@@ -143,7 +146,6 @@ class Runtime {
   static void ClearTimeout(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void ClearInterval(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void QueueMicrotask(const v8::FunctionCallbackInfo<v8::Value>& info);
-  static void WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void AppName(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void AppLoadPlugin(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void AppAllow(const v8::FunctionCallbackInfo<v8::Value>& info);
@@ -207,9 +209,11 @@ class Runtime {
   // once no load is under way, and only for a name the script asked for.
   std::set<std::string, std::less<>> plugin_allow_li_;
   std::map<std::string, int, std::less<>> plugin_wait_li_;
-  // The plugin side of the context of the script, from the first plugin
-  // module to Stop.
+  // The plugin side of the context of the script, from Start to Stop.
   std::unique_ptr<PluginContext> plugin_context_;
+  // False once Stop ran: an app event that was already queued finds no sink.
+  std::shared_ptr<std::atomic<bool>> alive_ =
+      std::make_shared<std::atomic<bool>>(true);
   int next_plugin_load_ = 1;
   // The rejections no handler has taken (1604), until a task of the runtime
   // ends.

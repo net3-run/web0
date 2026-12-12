@@ -153,21 +153,17 @@ std::map<std::pair<uint64_t, uint64_t>, Grant>& GrantLi() {
   return *grant_li;
 }
 
-// The name of a module, where the export list has one. The names of the table
-// are identifiers: they are written as `export const <name>`.
-bool IsExportName(std::string_view name) {
-  if (name.empty()) {
-    return false;
-  }
-  const auto start = [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
-           c == '$';
-  };
-  return start(name.front()) &&
-         std::all_of(name.begin() + 1, name.end(), [&](char c) {
-           return start(c) || (c >= '0' && c <= '9');
-         });
-}
+// The words a module may not name a binding. Sorted, for the search by half.
+constexpr std::string_view kReservedLi[] = {
+    "await",     "break",    "case",       "catch",  "class",   "const",
+    "continue",  "debugger", "default",    "delete", "do",      "else",
+    "enum",      "export",   "extends",    "false",  "finally", "for",
+    "function",  "if",       "implements", "import", "in",      "instanceof",
+    "interface", "let",      "new",        "null",   "package", "private",
+    "protected", "public",   "return",     "static", "super",   "switch",
+    "this",      "throw",    "true",       "try",    "typeof",  "var",
+    "void",      "while",    "with",       "yield",
+};
 
 // Whether the platform bits of a table entry include `platform`.
 bool ServesPlatform(uint32_t bits, BuiltinPlatform platform) {
@@ -175,6 +171,24 @@ bool ServesPlatform(uint32_t bits, BuiltinPlatform platform) {
 }
 
 }  // namespace
+
+bool IsExportIdentifier(std::string_view name) {
+  if (name.empty() || name == "__web0_m") {
+    return false;
+  }
+  const auto start = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+           c == '$';
+  };
+  if (!start(name.front()) ||
+      !std::all_of(name.begin() + 1, name.end(), [&](char c) {
+        return start(c) || (c >= '0' && c <= '9');
+      })) {
+    return false;
+  }
+  return !std::binary_search(std::begin(kReservedLi), std::end(kReservedLi),
+                             name);
+}
 
 BuiltinPlatform BuiltinPlatformOfBuild() {
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
@@ -287,7 +301,7 @@ std::string BuiltinSource(const BuiltinModule& module,
   // identifier would make a partial module, which a page would import as if
   // the name were never there.
   for (const BuiltinExport* entry : export_li) {
-    if (!IsExportName(entry->name)) {
+    if (!IsExportIdentifier(entry->name)) {
       return std::string();
     }
   }
@@ -344,6 +358,16 @@ std::optional<uint32_t> GrantOfToken(uint64_t token_hi, uint64_t token_lo) {
     return std::nullopt;
   }
   return at->second.cap;
+}
+
+std::optional<int64_t> GrantWindowOfToken(uint64_t token_hi,
+                                          uint64_t token_lo) {
+  base::AutoLock lock(GrantLock());
+  const auto at = GrantLi().find({token_hi, token_lo});
+  if (at == GrantLi().end()) {
+    return std::nullopt;
+  }
+  return at->second.window_id;
 }
 
 std::optional<uint32_t> GrantOfOrigin(std::string_view origin) {

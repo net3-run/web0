@@ -118,6 +118,12 @@ const BuiltinModule* FindBuiltin(std::string_view name,
 // Whether `name` is a module of the client. A plugin of that name is refused.
 bool IsBuiltinName(std::string_view name);
 
+// Whether `name` is one an ES module may export: an identifier of the
+// language, no word of it, and not the binding a module source keeps its
+// object in. The loader of a page and the loader of the startup script write
+// one export per such name (1609).
+bool IsExportIdentifier(std::string_view name);
+
 // The name a `web0:` URL brings: `web0:app`, `web0:app/`, `web0://app` and
 // `web0://app/` all name `app`; a path past the name names no module, and an
 // empty string is returned. Both loaders parse a module name with this one
@@ -164,6 +170,10 @@ void GrantReset();
 
 // The grant of the window whose main frame is the token, where it is there.
 std::optional<uint32_t> GrantOfToken(uint64_t token_hi, uint64_t token_lo);
+// The window whose main frame is the token, where the UI thread published it.
+// The synchronous `self()` of a page reads it (1303).
+std::optional<int64_t> GrantWindowOfToken(uint64_t token_hi,
+                                          uint64_t token_lo);
 // The grant of the one window whose main frame committed `origin`; no value
 // where no window or more than one could be it. A worker has no token, and
 // this is how it resolves the window it speaks for.

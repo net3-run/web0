@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "base/logging.h"
-#include "base/no_destructor.h"
 #include "base/notreached.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/bind_post_task.h"
@@ -32,12 +31,7 @@
 #include "web0/client/config.h"
 #include "web0/client/host/module_loader.h"
 #include "web0/client/site.h"
-#include "web0/client/window_kind.h"
-#include "web0/plugin/builtin.h"
-#include "web0/plugin/event_kind.h"
-#include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_context.h"
-#include "web0/plugin/status.h"
 #include "web0/plugin/v8_util.h"
 #include "web0/plugin/window_options.h"
 
@@ -93,176 +87,6 @@ std::string Describe(v8::Isolate* isolate,
   return text;
 }
 
-// The window calls of the startup script (1303). The runtime registers with
-// the service as a caller of the host, and every window function of the
-// module runs through the same slots and wakes the pages run through. The
-// state lives here, next to the runtime, which the host thread owns alone.
-struct HostWindowCall {
-  v8::Global<v8::Promise::Resolver> resolver;
-  enum class Kind { kBounds, kTitle, kHandle, kVoid };
-  Kind kind = Kind::kVoid;
-};
-
-struct HostWindow {
-  uint64_t context = 0;
-  v8::Isolate* isolate = nullptr;
-  v8::Global<v8::Context> js_context;
-  scoped_refptr<base::SequencedTaskRunner> runner;
-  std::shared_ptr<std::atomic<bool>> alive;
-  std::map<uint64_t, HostWindowCall> call_li;
-  // One subscription of the startup script to the messages of the channels
-  // it names (1303). The function lives on the isolate of the runtime, and
-  // `off` or the stop of the runtime lets it go on that thread.
-  struct MsgSub {
-    std::vector<std::string> channel_li;
-    v8::Global<v8::Function> fn;
-  };
-  std::map<uint64_t, MsgSub> msg_sub_li;
-};
-
-// One subscription of the startup script to the events of a window (1303).
-// The service holds this by the pointer, and its drop is the only owner: the
-// function of the script goes with it, on the thread of the runtime, where
-// the isolate lives until the runtime itself does.
-struct HostWindowEvent {
-  v8::Global<v8::Function> fn;
-};
-
-// The table of the runtimes and the runtime of the script, defined below;
-// the deliverers name them before their definitions.
-std::map<Runtime*, std::shared_ptr<HostWindow>>& HostWindowLi();
-Runtime* HostRuntimeOf();
-void AfterTask(v8::Isolate* isolate);
-
-// The marker of a subscription of the startup script, never an entry: the
-// events go through DeliverHostWindowEvent, where the scopes of the runtime
-// are up, as the events of a page go through the deliverer of its context
-// (1303).
-void HostWindowEventMarker(web0_pl_env_t /* env */,
-                           void* /* data */,
-                           const web0_pl_event_t* /* event */) {
-  NOTREACHED() << "the events of the startup script go through its deliverer";
-}
-
-// One event of a window of the startup script, on the host thread: the same
-// object the pages read, with the prevent of a close ask as the second
-// argument (1303). What the callback throws is caught and logged, and no
-// event takes the runtime down with it.
-void DeliverHostWindowEvent(void* dispatch,
-                            const HostEventCallback& cb,
-                            const HostEvent& event) {
-  auto* win = static_cast<HostWindow*>(dispatch);
-  if (!win || !win->alive->load(std::memory_order_acquire) || !cb.call) {
-    return;
-  }
-  auto* entry = static_cast<HostWindowEvent*>(cb.data);
-  if (!entry || entry->fn.IsEmpty()) {
-    return;
-  }
-  v8::Isolate::Scope isolate_scope(win->isolate);
-  v8::HandleScope handle_scope(win->isolate);
-  v8::Local<v8::Context> context = win->js_context.Get(win->isolate);
-  if (context.IsEmpty()) {
-    return;
-  }
-  v8::Context::Scope context_scope(context);
-  v8::TryCatch try_catch(win->isolate);
-  v8::Local<v8::Value> arg_li[2];
-  const int argc = web0::BuiltinEventArgs(win->isolate, context, event, arg_li);
-  entry->fn.Get(win->isolate)
-      ->Call(context, v8::Undefined(win->isolate), argc, arg_li)
-      .IsEmpty();
-  if (try_catch.HasCaught()) {
-    // What an event callback let escape is an uncaught error like any other
-    // (1604): the `error` subscribers hear it, or the log has it.
-    if (Runtime* self = HostRuntimeOf()) {
-      self->ReportError(Runtime::ErrorPayloadOf(
-          win->isolate, context, try_catch.Exception()));
-    } else {
-      LOG(WARNING) << "web0: the event callback of the startup script threw";
-    }
-    try_catch.Reset();
-  }
-  // The promises the callback queued settle here, as the promises of the
-  // window calls do.
-  AfterTask(win->isolate);
-}
-
-// The drop of a subscription of the startup script. The service calls it on
-// the thread of the runtime, which owns the isolate the function lives on.
-void DropHostWindowEvent(void* data) {
-  auto* entry = static_cast<HostWindowEvent*>(data);
-  delete entry;
-}
-
-// One message of a page to the startup script, on the host thread (1303):
-// the callbacks of the channels hear the handle of the window that sent and
-// the value the bytes carry. A message no callback takes, and one the clone
-// cannot read back, is dropped with a note in the log.
-void DeliverHostMessage(void* dispatch, const HostMessage& message) {
-  auto* win = static_cast<HostWindow*>(dispatch);
-  if (!win || !win->alive->load(std::memory_order_acquire)) {
-    return;
-  }
-  v8::Isolate* isolate = win->isolate;
-  v8::Isolate::Scope isolate_scope(isolate);
-  v8::HandleScope handle_scope(isolate);
-  v8::Local<v8::Context> context = win->js_context.Get(isolate);
-  if (context.IsEmpty()) {
-    return;
-  }
-  v8::Context::Scope context_scope(context);
-  v8::Local<v8::Value> data;
-  if (message.bytes.empty()) {
-    // A message that named no value: the page sent no bytes, and the
-    // callback reads undefined.
-    data = v8::Undefined(isolate);
-  } else if (!web0::DeserializeMsgValue(isolate, context, message.bytes,
-                                        &data)) {
-    LOG(WARNING) << "web0: a message of the host channel carries bytes it "
-                    "cannot read";
-    return;
-  }
-  v8::Local<v8::Value> arg_li[2] = {
-      web0::BuiltinWindowHandle(isolate, context, message.window_id,
-                                message.generation),
-      data};
-  // A callback may stop a subscription of its own: the walk is over a
-  // snapshot, and one that went under an earlier callback is skipped. Every
-  // callback has its own catch, so one that throws cannot take the others
-  // down (1303).
-  std::vector<uint64_t> walk_li;
-  walk_li.reserve(win->msg_sub_li.size());
-  for (const auto& [id, sub] : win->msg_sub_li) {
-    walk_li.push_back(id);
-  }
-  for (const uint64_t id : walk_li) {
-    const auto at = win->msg_sub_li.find(id);
-    if (at == win->msg_sub_li.end() || at->second.fn.IsEmpty() ||
-        std::find(at->second.channel_li.begin(), at->second.channel_li.end(),
-                  message.channel) == at->second.channel_li.end()) {
-      continue;
-    }
-    v8::TryCatch try_catch(isolate);
-    at->second.fn.Get(isolate)
-        ->Call(context, v8::Undefined(isolate), 2, arg_li)
-        .IsEmpty();
-    if (try_catch.HasCaught()) {
-      // What a callback let escape is an uncaught error like any other
-      // (1604): the `error` subscribers hear it, or the log has it.
-      if (Runtime* self = HostRuntimeOf()) {
-        self->ReportError(
-            Runtime::ErrorPayloadOf(isolate, context, try_catch.Exception()));
-      } else {
-        LOG(WARNING) << "web0: the message callback of the startup script "
-                        "threw";
-      }
-      try_catch.Reset();
-    }
-  }
-  AfterTask(isolate);
-}
-
 // One subscription of the startup script to an app event (1604). The hub of
 // the events holds it by the pointer, and its drop is the only owner, as the
 // events of a window are.
@@ -282,22 +106,9 @@ void DropHostAppEvent(void* data) {
   delete entry;
 }
 
-std::map<Runtime*, std::shared_ptr<HostWindow>>& HostWindowLi() {
-  static base::NoDestructor<std::map<Runtime*, std::shared_ptr<HostWindow>>>
-      li;
-  return *li;
-}
-
-// The runtime of the startup script, where one is up: the process has one
-// (1601). The callbacks that carry only a word of data find it here.
-Runtime* HostRuntimeOf() {
-  for (const auto& [runtime, win] : HostWindowLi()) {
-    if (win->alive->load(std::memory_order_acquire)) {
-      return runtime;
-    }
-  }
-  return nullptr;
-}
+// The one runtime of the process, while it is up: Start sets it, Stop clears
+// it, and the callbacks that carry only a word of data find it here (1601).
+Runtime* g_runtime = nullptr;
 
 // The end of one task of the runtime: the microtasks it queued settle, and
 // the rejections no handler took go out (1604). A terminated isolate runs
@@ -306,498 +117,17 @@ void AfterTask(v8::Isolate* isolate) {
   if (!isolate->IsExecutionTerminating()) {
     isolate->PerformMicrotaskCheckpoint();
   }
-  if (Runtime* self = HostRuntimeOf()) {
+  if (Runtime* self = Runtime::Get()) {
     self->FlushUnhandled();
   }
 }
 
-// The waker and the drainer of the calls of the startup script, defined
-// below; the callbacks of the module name them before their definitions.
-void WakeHostWindow(uint64_t context);
-void DrainHostWindow(std::shared_ptr<HostWindow> win);
-
-// The window state of the one runtime, or null with the error thrown.
-std::shared_ptr<HostWindow> LiveHostWindow(v8::Isolate* isolate) {
-  if (HostWindowLi().empty()) {
-    ThrowError(isolate, kScriptGone);
-    return nullptr;
-  }
-  std::shared_ptr<HostWindow> win = HostWindowLi().begin()->second;
-  if (!win->alive->load(std::memory_order_acquire)) {
-    ThrowError(isolate, kScriptGone);
-    return nullptr;
-  }
-  return win;
-}
-
-// Starts `op` on the service and answers its promise; a call the service
-// refused at once rejects it here.
-void StartHostWindowOp(v8::Isolate* isolate,
-                       v8::Local<v8::Context> context,
-                       std::shared_ptr<HostWindow> win,
-                       WindowOp op,
-                       HostWindowCall::Kind kind,
-                       const v8::FunctionCallbackInfo<v8::Value>& info) {
-  v8::Local<v8::Promise::Resolver> resolver;
-  if (!v8::Promise::Resolver::New(context).ToLocal(&resolver)) {
-    return;
-  }
-  v8::Local<v8::Promise> promise = resolver->GetPromise();
-  web0_pl_call_t call_desc = {};
-  call_desc.abi_version = WEB0_PL_ABI_VERSION;
-  call_desc.struct_size = sizeof(call_desc);
-  call_desc.waker.ctx = win->context;
-  call_desc.waker.wake = &WakeHostWindow;
-  uint64_t token = 0;
-  const web0_pl_status_t status =
-      web0::HostService::Get().StartOp(win->context, std::move(op), &call_desc,
-                                       &token);
-  if (status != WEB0_PL_OK) {
-    resolver->Reject(context, StatusError(isolate, context, status)).Check();
-    info.GetReturnValue().Set(promise);
-    return;
-  }
-  // The call is on its way to the UI thread: the resolver of its promise
-  // goes with the record, and the drain settles through it.
-  HostWindowCall call;
-  call.kind = kind;
-  call.resolver.Reset(isolate, resolver);
-  win->call_li.emplace(token, std::move(call));
-  info.GetReturnValue().Set(promise);
-}
-
-// The entry of one window function of the module: the name the export
-// carries decides the operation, the argument the window. The process has
-// one runtime (1601), whose caller of the service the calls run through.
-void HostWindowOpCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
-  v8::Isolate* isolate = info.GetIsolate();
-  v8::Local<v8::Context> context = isolate->GetCurrentContext();
-  auto* entry = static_cast<const BuiltinExport*>(
-      info.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
-  if (!entry) {
-    return;
-  }
-  const std::string_view name = entry->name;
-  std::shared_ptr<HostWindow> win = LiveHostWindow(isolate);
-  if (!win) {
-    return;
-  }
-  web0::WindowOp op;
-  HostWindowCall call;
-  if (name == "title") {
-    // `title(win)` reads, and `title(win, text)` writes (1303).
-    op.window_id = info.Length() > 0
-                       ? web0::BuiltinWindowIdOf(context, info[0])
-                       : 0;
-    if (info.Length() > 1 && !info[1]->IsUndefined() && !info[1]->IsNull()) {
-      if (!info[1]->IsString()) {
-        ThrowType(isolate, "title takes a string");
-        return;
-      }
-      op.kind = web0::WindowOpKind::kTitleSet;
-      op.title = TextOf(isolate, info[1]);
-    } else {
-      op.kind = web0::WindowOpKind::kTitleGet;
-      call.kind = HostWindowCall::Kind::kTitle;
-    }
-  } else if (name == "minimize") {
-    op.kind = web0::WindowOpKind::kMinimize;
-    op.window_id =
-        info.Length() > 0 ? web0::BuiltinWindowIdOf(context, info[0]) : 0;
-  } else if (name == "maximize") {
-    op.kind = web0::WindowOpKind::kMaximize;
-    op.window_id =
-        info.Length() > 0 ? web0::BuiltinWindowIdOf(context, info[0]) : 0;
-  } else if (name == "restore") {
-    op.kind = web0::WindowOpKind::kRestore;
-    op.window_id =
-        info.Length() > 0 ? web0::BuiltinWindowIdOf(context, info[0]) : 0;
-  } else if (name == "focus") {
-    op.kind = web0::WindowOpKind::kFocus;
-    op.window_id =
-        info.Length() > 0 ? web0::BuiltinWindowIdOf(context, info[0]) : 0;
-  } else if (name == "set") {
-    // One round trip over the bounds, the title and the shape switches
-    // (1303). The bounds are the edges the ask writes: a side left out keeps
-    // what the window has. The startup script holds every capability, so the
-    // shape switches are always in its range; the UI thread checks again.
-    if (info.Length() < 2 || !info[1]->IsObject()) {
-      ThrowType(isolate, "set takes the window and an object of changes");
-      return;
-    }
-    v8::Local<v8::Object> changes = info[1].As<v8::Object>();
-    const auto edge = [&](uint32_t bit, const char* key, int32_t* out) {
-      v8::Local<v8::Value> value;
-      if (!changes->Get(context, StringOf(isolate, key)).ToLocal(&value)) {
-        // The getter threw: the script sees its exception, and the call
-        // stops.
-        return false;
-      }
-      if (value->IsUndefined() || value->IsNull()) {
-        return true;
-      }
-      if (!web0::NumberField(value, out)) {
-        return false;
-      }
-      op.bounds_have |= bit;
-      return true;
-    };
-    if (!edge(web0::kEdgeX, "x", &op.bounds.x) ||
-        !edge(web0::kEdgeY, "y", &op.bounds.y) ||
-        !edge(web0::kEdgeWidth, "width", &op.bounds.width) ||
-        !edge(web0::kEdgeHeight, "height", &op.bounds.height)) {
-      if (!isolate->HasPendingException()) {
-        ThrowType(isolate, "the bounds of set are numbers");
-      }
-      return;
-    }
-    v8::Local<v8::Value> title;
-    if (!changes->Get(context, StringOf(isolate, "title")).ToLocal(&title)) {
-      // The getter threw, and the call stops with it.
-      return;
-    }
-    if (!title->IsUndefined() && !title->IsNull()) {
-      if (!title->IsString()) {
-        ThrowType(isolate, "the title of set is a string");
-        return;
-      }
-      op.title = TextOf(isolate, title);
-      op.title_have = true;
-    }
-    if (!web0::BuiltinShapeOf(isolate, context, changes, &op.shape,
-                              &op.shape_have)) {
-      if (!isolate->HasPendingException()) {
-        ThrowType(isolate, "the switches of set are booleans");
-      }
-      return;
-    }
-    op.kind = web0::WindowOpKind::kSet;
-    op.window_id = web0::BuiltinWindowIdOf(context, info[0]);
-  } else if (name == "bounds") {
-    op.kind = web0::WindowOpKind::kBoundsGet;
-    op.window_id = web0::BuiltinWindowIdArg(context, info, 0);
-    call.kind = HostWindowCall::Kind::kBounds;
-  } else if (name == "close") {
-    op.kind = web0::WindowOpKind::kClose;
-    op.window_id = web0::BuiltinWindowIdArg(context, info, 0);
-  } else if (name == "show") {
-    op.kind = web0::WindowOpKind::kShow;
-    op.window_id = web0::BuiltinWindowIdArg(context, info, 0);
-  } else if (name == "hide") {
-    op.kind = web0::WindowOpKind::kHide;
-    op.window_id = web0::BuiltinWindowIdArg(context, info, 0);
-  } else if (name == "drag") {
-    op.kind = web0::WindowOpKind::kDrag;
-    op.window_id = web0::BuiltinWindowIdArg(context, info, 0);
-  } else if (name == "move") {
-    // `move(x, y, win)`, the window last, as the page writes it (1302).
-    int32_t x = 0;
-    int32_t y = 0;
-    if (!web0::BuiltinIntArg(context, info, 0, &x) ||
-        !web0::BuiltinIntArg(context, info, 1, &y)) {
-      ThrowType(isolate, "move takes x and y");
-      return;
-    }
-    op.kind = web0::WindowOpKind::kMove;
-    op.bounds.x = x;
-    op.bounds.y = y;
-    op.window_id = web0::BuiltinWindowIdArg(context, info, 2);
-  } else if (name == "boundsSet") {
-    // `boundsSet(rect, win)`, the rectangle first, the window last (1302).
-    if (info.Length() < 1 || !info[0]->IsObject()) {
-      ThrowType(isolate, "boundsSet takes a rectangle");
-      return;
-    }
-    v8::Local<v8::Object> rect = info[0].As<v8::Object>();
-    const auto number = [&](const char* key, int32_t* out) {
-      v8::Local<v8::Value> value;
-      if (!rect->Get(context, StringOf(isolate, key)).ToLocal(&value)) {
-        // The getter threw, and the call stops with it.
-        return false;
-      }
-      if (value->IsUndefined() || value->IsNull()) {
-        return false;
-      }
-      return web0::NumberField(value, out);
-    };
-    if (!number("x", &op.bounds.x) || !number("y", &op.bounds.y) ||
-        !number("width", &op.bounds.width) ||
-        !number("height", &op.bounds.height)) {
-      if (!isolate->HasPendingException()) {
-        ThrowType(isolate, "boundsSet wants x, y, width and height");
-      }
-      return;
-    }
-    op.bounds_have = web0::kEdgeAll;
-    op.kind = web0::WindowOpKind::kBoundsSet;
-    op.window_id = web0::BuiltinWindowIdArg(context, info, 1);
-  } else if (name == "shapeSet") {
-    // `shapeSet(switches, win)`, the switches first, the window last (1302).
-    // The startup script holds every capability, so the switches are always
-    // in its range; the UI thread checks again.
-    if (info.Length() < 1 ||
-        !web0::BuiltinShapeOf(isolate, context, info[0], &op.shape,
-                              &op.shape_have)) {
-      ThrowType(isolate, "shapeSet takes an object of switches");
-      return;
-    }
-    op.kind = web0::WindowOpKind::kShapeSet;
-    op.window_id = web0::BuiltinWindowIdArg(context, info, 1);
-  } else if (name == "on") {
-    // `on(kinds, cb, win)` of the startup script: the same subscription the
-    // pages run, answered with the id of it at once (1302, 1303). The events
-    // come back through DeliverHostWindowEvent, on this thread.
-    uint32_t mask = 0;
-    if (info.Length() < 2 || !info[1]->IsFunction() ||
-        !web0::BuiltinEventMaskOf(isolate, context, info[0], &mask)) {
-      ThrowType(isolate, "on takes the kinds of events and a function");
-      return;
-    }
-    const int64_t window_id = web0::BuiltinWindowIdArg(context, info, 2);
-    // A getter of an argument threw: the script sees its exception, and
-    // nothing is subscribed.
-    if (isolate->HasPendingException()) {
-      return;
-    }
-    // The startup script has no window of its own: an `on` that names none
-    // watches a window id that never comes, so it is refused here (1303).
-    if (window_id == 0) {
-      ThrowType(isolate, "on takes the window it watches");
-      return;
-    }
-    auto* event = new HostWindowEvent();
-    event->fn.Reset(isolate, info[1].As<v8::Function>());
-    HostEventCallback callback;
-    callback.data = event;
-    callback.call = &HostWindowEventMarker;
-    callback.drop = &DropHostWindowEvent;
-    uint64_t subscription = 0;
-    const web0_pl_status_t status = web0::HostService::Get().Subscribe(
-        win->context, window_id, mask, callback, &subscription);
-    if (status != WEB0_PL_OK) {
-      event->fn.Reset();
-      delete event;
-      ThrowError(isolate, StatusName(status));
-      return;
-    }
-    info.GetReturnValue().Set(
-        v8::Number::New(isolate, static_cast<double>(subscription)));
-    return;
-  } else if (name == "off") {
-    // One `off` answers both kinds of subscription (1303): the ids of the
-    // messages and the ids of the events draw from one space, so the id
-    // names one of them and the other call is a no-op.
-    uint64_t id = 0;
-    if (info.Length() < 1 || !web0::SafeSubscriptionId(isolate, info[0], &id)) {
-      return;
-    }
-    const auto at = win->msg_sub_li.find(id);
-    if (at != win->msg_sub_li.end()) {
-      at->second.fn.Reset();
-      win->msg_sub_li.erase(at);
-    } else {
-      web0::HostService::Get().Unsubscribe(win->context, id);
-    }
-    info.GetReturnValue().Set(v8::Undefined(isolate));
-    return;
-  } else if (name == "send") {
-    // `send(win, channel, data)`: one message to the page of a window, over
-    // the service the pages post through (1303). The value goes as the
-    // structured clone of V8, and a message that named no value carries no
-    // bytes, which the page reads as undefined.
-    if (info.Length() < 2 || !info[1]->IsString()) {
-      ThrowType(isolate, "send takes the window and the name of a channel");
-      return;
-    }
-    v8::String::Utf8Value channel(isolate, info[1]);
-    if (!*channel) {
-      ThrowType(isolate, "send takes a shorter channel");
-      return;
-    }
-    if (static_cast<size_t>(channel.length()) > web0::kHostMessageByteMax) {
-      ThrowRange(isolate, "send takes a channel of at most " +
-                       std::to_string(web0::kHostMessageByteMax) + " bytes");
-      return;
-    }
-    const int64_t window_id = web0::BuiltinWindowIdOf(context, info[0]);
-    // A getter of an argument threw: the script sees its own exception, and
-    // nothing is sent.
-    if (isolate->HasPendingException()) {
-      return;
-    }
-    if (window_id == 0) {
-      ThrowNamed(isolate, context, "NoWindow",
-                 "send wants the handle of a window");
-      return;
-    }
-    std::vector<uint8_t> bytes;
-    if (info.Length() > 2 && !info[2]->IsUndefined() && !info[2]->IsNull()) {
-      if (!web0::SerializeMsgValue(isolate, context, info[2], &bytes)) {
-        // The refusal of the clone left its TypeError: the script reads it.
-        return;
-      }
-    }
-    if (bytes.size() > web0::kHostMessageByteMax) {
-      ThrowRange(isolate, "send takes a value of at most " +
-                       std::to_string(web0::kHostMessageByteMax) + " bytes");
-      return;
-    }
-    // A window that is gone drops the message on the UI thread: a send is
-    // fire and forget, as the `postHost` of a page is (1303). A message the
-    // service does not take is the one failure the script hears.
-    if (!web0::HostService::Get().SendToPage(
-            win->context, window_id,
-            std::string(*channel, channel.length()), std::move(bytes))) {
-      ThrowNamed(isolate, context, "StateError",
-                 "the message to the page was not taken");
-      return;
-    }
-    info.GetReturnValue().Set(v8::Undefined(isolate));
-    return;
-  } else if (name == "onHostMsg") {
-    // `onHostMsg(channels, cb)`: the startup script hears the pages that
-    // post, and the callback gets the handle of the window that sent and the
-    // value (1303). The id comes from the space of subscription ids of the
-    // service, so one `off` answers this and a window subscription alike.
-    std::vector<std::string> channel_li;
-    if (info.Length() < 2 || !info[1]->IsFunction()) {
-      ThrowType(isolate, "onHostMsg takes the names of the channels and a function");
-      return;
-    }
-    if (!web0::ChannelNamesOf(isolate, context, info[0], &channel_li)) {
-      // A getter of an element threw: the script sees its own exception.
-      if (isolate->HasPendingException()) {
-        return;
-      }
-      ThrowType(isolate, "onHostMsg takes the names of the channels and a function");
-      return;
-    }
-    const uint64_t subscription = web0::HostService::AllocId();
-    HostWindow::MsgSub& sub = win->msg_sub_li[subscription];
-    sub.channel_li = std::move(channel_li);
-    sub.fn.Reset(isolate, info[1].As<v8::Function>());
-    info.GetReturnValue().Set(
-        v8::Number::New(isolate, static_cast<double>(subscription)));
-    return;
-  } else {
-    ThrowError(isolate, "the module of the client has no such export");
-    return;
-  }
-  // A getter of an argument threw on the way here: the script sees its
-  // exception, and nothing is asked of the UI thread.
-  if (isolate->HasPendingException()) {
-    return;
-  }
-  StartHostWindowOp(isolate, context, std::move(win), std::move(op), call.kind,
-                    info);
-}
-
-// The waker of a window call of the startup script: one drain of the calls
-// the UI thread completed, on the host thread.
-void WakeHostWindow(uint64_t context) {
-  std::shared_ptr<HostWindow> win;
-  for (const auto& [runtime, entry] : HostWindowLi()) {
-    if (entry->context == context) {
-      win = entry;
-      break;
-    }
-  }
-  if (!win || !win->alive->load(std::memory_order_acquire) || !win->runner) {
-    return;
-  }
-  win->runner->PostTask(
-      FROM_HERE,
-      base::BindOnce(&DrainHostWindow, std::move(win)));
-}
-
-// Takes every window call the UI thread completed, on the host thread, and
-// settles the promise of each with what the call answered.
-void DrainHostWindow(std::shared_ptr<HostWindow> win) {
-  if (!win->alive->load(std::memory_order_acquire) || win->call_li.empty()) {
-    return;
-  }
-  v8::Isolate::Scope isolate_scope(win->isolate);
-  v8::HandleScope handle_scope(win->isolate);
-  v8::Local<v8::Context> context = win->js_context.Get(win->isolate);
-  if (context.IsEmpty()) {
-    return;
-  }
-  v8::Context::Scope context_scope(context);
-  // The settle of a promise may refuse where the isolate is on its way out:
-  // the exception is caught here and logged, as a page event is.
-  v8::TryCatch try_catch(win->isolate);
-  for (auto it = win->call_li.begin(); it != win->call_li.end();) {
-    HostResult result;
-    const web0_pl_status_t status =
-        HostService::Get().TakeCall(win->context, it->first, &result);
-    if (status == WEB0_PL_PENDING) {
-      ++it;
-      continue;
-    }
-    HostWindowCall call = std::move(it->second);
-    it = win->call_li.erase(it);
-    v8::Local<v8::Promise::Resolver> resolver =
-        call.resolver.Get(win->isolate);
-    call.resolver.Reset();
-    // A record without a resolver has no promise to settle: the call is
-    // taken all the same, and nothing below dereferences it.
-    if (resolver.IsEmpty()) {
-      continue;
-    }
-    v8::Local<v8::Value> outcome;
-    bool resolved = false;
-    if (status == WEB0_PL_OK && result.status == WEB0_PL_OK) {
-      switch (call.kind) {
-        case HostWindowCall::Kind::kTitle:
-          outcome =
-              v8::String::NewFromUtf8(win->isolate, result.message.data(),
-                                      v8::NewStringType::kNormal,
-                                      result.message.size())
-                  .ToLocalChecked();
-          break;
-        case HostWindowCall::Kind::kBounds: {
-          // The rectangle of the window, as the object of its named sides:
-          // the shape the pages read, and the one `boundsSet` and `set`
-          // take, so what one call answers the next takes (1303).
-          const HostRect& bounds = result.state.bounds;
-          outcome = web0::BuiltinRectValue(
-              win->isolate, context,
-              web0_pl_rect_t{bounds.x, bounds.y, bounds.width,
-                             bounds.height});
-          break;
-        }
-        case HostWindowCall::Kind::kHandle:
-          // The opaque handle of the window: the id lives in the private
-          // slots of the object, where the functions of the module read it
-          // and JS cannot (1303).
-          outcome = web0::BuiltinWindowHandle(win->isolate, context,
-                                              result.window_id,
-                                              result.generation);
-          break;
-        case HostWindowCall::Kind::kVoid:
-          outcome = v8::Undefined(win->isolate);
-          break;
-      }
-      resolved = true;
-    } else {
-      const web0_pl_status_t code =
-          status == WEB0_PL_OK ? result.status : status;
-      outcome = StatusError(win->isolate, context, code, result.message,
-                            result.window_id);
-    }
-    if (resolved) {
-      resolver->Resolve(context, outcome).IsJust();
-    } else {
-      resolver->Reject(context, outcome).IsJust();
-    }
-    if (try_catch.HasCaught()) {
-      try_catch.Reset();
-    }
-  }
-  AfterTask(win->isolate);
-}
-
 }  // namespace
+
+// static
+Runtime* Runtime::Get() {
+  return g_runtime;
+}
 
 Runtime::Runtime(Site* site,
                  const GURL& entry,
@@ -861,43 +191,28 @@ void Runtime::Start() {
   }
   context_.Reset(isolate_, context);
   loader_ = std::make_unique<ModuleLoader>(isolate_, context, site_, this);
+  // The one context of the plugin side of the script: the caller of the
+  // service for every window call of the script, the receiver of the app
+  // messages, and the source of `web0:window` and of the plugin modules
+  // (1302, 1303, 1603, 1609).
+  plugin_context_ = std::make_unique<PluginContext>(
+      isolate_, context, url::Origin::Create(GURL(kAppUrl)),
+      base::SingleThreadTaskRunner::GetCurrentDefault(),
+      web0::CallerKind::kHost, 0, 0);
   {
     v8::Context::Scope context_scope(context);
     Install(context);
   }
-  // The startup script speaks for the application to the windows (1302):
-  // one caller of the service, on the host thread, whose window calls wake
-  // this loop.
-  {
-    auto win = std::make_shared<HostWindow>();
-    win->isolate = isolate_;
-    win->js_context.Reset(isolate_, context);
-    win->runner = base::SingleThreadTaskRunner::GetCurrentDefault();
-    win->alive = std::make_shared<std::atomic<bool>>(true);
-    web0::HostContext info;
-    info.kind = web0::CallerKind::kHost;
-    info.runner = win->runner;
-    // The events of the subscriptions of the script come back here, on this
-    // thread, where the scopes of the runtime go up again (1303). The window
-    // lives in the table of the runtimes until Stop, which unregisters the
-    // caller before its state goes, so the pointer is good for every event.
-    info.dispatch = win.get();
-    info.deliver = &DeliverHostWindowEvent;
-    // The messages of the pages come back here too, through the one receiver
-    // of the host channel (1303): `onHostMsg` of the script hears them.
-    info.msg_deliver = &DeliverHostMessage;
-    win->context = web0::HostService::Get().RegisterContext(std::move(info));
-    // The app events of 1604 go through the same host window state: one sink
-    // on this thread, whose deliverer enters the isolate for every callback.
-    // Set before the entry runs, so the script subscribes from the start.
-    AppEventSink sink;
-    sink.runner = win->runner;
-    sink.alive = win->alive;
-    sink.dispatch = win.get();
-    sink.deliver = &Runtime::DeliverAppEvent;
-    AppEvents::Get().SetSink(std::move(sink));
-    HostWindowLi().emplace(this, std::move(win));
-  }
+  // The app events of 1604 go through one sink on this thread, whose
+  // deliverer enters the isolate for every callback. Set before the entry
+  // runs, so the script subscribes from the start.
+  AppEventSink sink;
+  sink.runner = base::SingleThreadTaskRunner::GetCurrentDefault();
+  sink.alive = alive_;
+  sink.dispatch = this;
+  sink.deliver = &Runtime::DeliverAppEvent;
+  AppEvents::Get().SetSink(std::move(sink));
+  g_runtime = this;
   RunEntry();
   // A promise resolved from C++ (the entry of a script without a top-level
   // await) has its microtasks queued but no JavaScript call to unwind. Run
@@ -928,29 +243,12 @@ void Runtime::Stop() {
     // The app events of the script end with the runtime: the hub drops every
     // subscription of it, on this thread, before the functions go (1604).
     reject_li_.clear();
+    alive_->store(false, std::memory_order_release);
     AppEvents::Get().ClearSink();
-    // The caller of the windows goes with the runtime: the service cancels
-    // the calls that wait, on this thread (1302, 1303).
-    if (const auto win = HostWindowLi().extract(this); !win.empty()) {
-      win.mapped()->alive->store(false, std::memory_order_release);
-      if (win.mapped()->context != 0) {
-        web0::HostService::Get().UnregisterContext(win.mapped()->context);
-      }
-      for (auto& [token, call] : win.mapped()->call_li) {
-        call.resolver.Reset();
-      }
-      win.mapped()->call_li.clear();
-      // The subscriptions to the messages of the channel go with the runtime,
-      // on this thread, where their functions live (1303).
-      for (auto& [id, sub] : win.mapped()->msg_sub_li) {
-        sub.fn.Reset();
-      }
-      win.mapped()->msg_sub_li.clear();
-      win.mapped()->js_context.Reset();
-    }
     // The plugin side of the context goes before the modules: the plugins
-    // hear the end of the context, and the service forgets its caller, on
-    // this thread (1609).
+    // hear the end of the context, and the service forgets its caller and
+    // cancels the window calls and the messages of the script, on this thread
+    // (1302, 1303, 1609).
     plugin_context_.reset();
     plugin_allow_li_.clear();
     plugin_wait_li_.clear();
@@ -960,6 +258,7 @@ void Runtime::Stop() {
     }
     context_.Reset();
   }
+  g_runtime = nullptr;
   // The isolate itself stays with holder_, which the destructor of this
   // Runtime lets go on the host thread after its loop ended. Stop only clears
   // the references and the pointers that name it: Terminate is forbidden once
@@ -1096,18 +395,18 @@ std::string Runtime::Report(v8::TryCatch& try_catch,
 void Runtime::DeliverAppEvent(void* dispatch,
                               const AppEventCallback& cb,
                               const AppEventPayload& payload) {
-  auto* win = static_cast<HostWindow*>(dispatch);
-  if (!win || !win->alive->load(std::memory_order_acquire) || !cb.data) {
+  auto* self = static_cast<Runtime*>(dispatch);
+  if (!self || !self->alive_->load(std::memory_order_acquire) || !cb.data) {
     return;
   }
   auto* entry = static_cast<HostAppEvent*>(cb.data);
   if (entry->fn.IsEmpty()) {
     return;
   }
-  v8::Isolate* isolate = win->isolate;
+  v8::Isolate* isolate = self->isolate_;
   v8::Isolate::Scope isolate_scope(isolate);
   v8::HandleScope handle_scope(isolate);
-  v8::Local<v8::Context> context = win->js_context.Get(isolate);
+  v8::Local<v8::Context> context = self->context_.Get(isolate);
   if (context.IsEmpty()) {
     return;
   }
@@ -1233,14 +532,11 @@ void Runtime::DeliverAppEvent(void* dispatch,
     if (payload.kind == AppEventKind::kError) {
       // An error event that throws reports no second error: the log has it.
       LOG(WARNING) << "web0: the error callback of the startup script threw";
-    } else if (Runtime* self = HostRuntimeOf()) {
+    } else {
       // What an app event callback let escape is an uncaught error like any
       // other (1604).
       self->ReportError(
           ErrorPayloadOf(isolate, context, try_catch.Exception()));
-    } else {
-      LOG(WARNING) << "web0: the app event callback of the startup script "
-                      "threw";
     }
     try_catch.Reset();
   }
@@ -1301,7 +597,7 @@ void Runtime::FlushUnhandled() {
 
 // static
 void Runtime::OnPromiseReject(v8::PromiseRejectMessage message) {
-  Runtime* self = HostRuntimeOf();
+  Runtime* self = Get();
   if (!self || !self->isolate_) {
     return;
   }
@@ -1514,45 +810,6 @@ void Runtime::QueueMicrotask(const v8::FunctionCallbackInfo<v8::Value>& info) {
       self->isolate_, info[0].As<v8::Function>());
 }
 
-void Runtime::WindowOpen(const v8::FunctionCallbackInfo<v8::Value>& info) {
-  Runtime* self = Self(info);
-  if (!self) {
-    return;
-  }
-  v8::Isolate* isolate = info.GetIsolate();
-  v8::Local<v8::Context> context = isolate->GetCurrentContext();
-  std::shared_ptr<HostWindow> win = LiveHostWindow(isolate);
-  if (!win) {
-    return;
-  }
-  // The startup script is the host: it holds every capability, and no
-  // capability of the window is beyond its range (1602).
-  WindowOp seed;
-  seed.cap = AppPageCap();
-  seed.caller_cap = AllCap();
-  seed.caller_is_host = true;
-  WindowOp op;
-  std::string error;
-  v8::Local<v8::Value> options =
-      info.Length() > 0 ? info[0] : v8::Undefined(isolate).As<v8::Value>();
-  if (!ReadWindowOp(isolate, context, options, &seed, &op, &error)) {
-    RefuseIfNoPending(isolate, error);
-    return;
-  }
-  if (!op.url_have) {
-    ThrowType(isolate, "open wants a url of the page");
-    return;
-  }
-  op.kind = WindowOpKind::kCreate;
-  if (self->terminate_requested_.load()) {
-    return;
-  }
-  // The one path of the window calls: the service, the UI thread, and the
-  // drain of the runtime that settles the promise.
-  StartHostWindowOp(isolate, context, std::move(win), std::move(op),
-                    HostWindowCall::Kind::kHandle, info);
-}
-
 v8::Local<v8::Array> Runtime::MakeArgLi(v8::Local<v8::Context> context) {
   v8::Local<v8::Array> array = v8::Array::New(isolate_, arg_li_.size());
   for (size_t at = 0; at < arg_li_.size(); ++at) {
@@ -1569,90 +826,52 @@ v8::Local<v8::Array> Runtime::MakeArgLi(v8::Local<v8::Context> context) {
   return array;
 }
 
-v8::MaybeLocal<v8::Value> Runtime::MakeBuiltinExport(
-    std::string_view module,
+v8::MaybeLocal<v8::Value> Runtime::AppExportOf(
     std::string_view name,
     v8::Local<v8::Context> context) {
-  if (module == "window") {
-    if (name == "open") {
-      return MakeFunction(context, &Runtime::WindowOpen);
+  // The exports of `web0:app` the host answers (1603): a call of the
+  // application, the frozen list of the arguments, or a constant of the
+  // client. The window module and the plugins never come through here.
+  enum class Value { kNone, kArgLi, kAppDir, kExeDir, kVersion };
+  struct Entry {
+    std::string_view name;
+    v8::FunctionCallback fn;
+    Value value;
+  };
+  static constexpr Entry kEntryLi[] = {
+      {"name", &Runtime::AppName, Value::kNone},
+      {"loadPlugin", &Runtime::AppLoadPlugin, Value::kNone},
+      // The lifecycle of the application (1604): keep-alive, exit and the app
+      // events, the main script alone.
+      {"allow", &Runtime::AppAllow, Value::kNone},
+      {"keepAlive", &Runtime::AppKeepAlive, Value::kNone},
+      {"exit", &Runtime::AppExit, Value::kNone},
+      {"on", &Runtime::AppOn, Value::kNone},
+      {"off", &Runtime::AppOff, Value::kNone},
+      {"arg_li", nullptr, Value::kArgLi},
+      {"app_dir", nullptr, Value::kAppDir},
+      {"exe_dir", nullptr, Value::kExeDir},
+      {"version", nullptr, Value::kVersion},
+  };
+  for (const Entry& entry : kEntryLi) {
+    if (entry.name != name) {
+      continue;
     }
-    // The constants of the module (1303): the same numbers the ABI carries.
-    if (const BuiltinConstant* constant = FindWindowConstant(name)) {
-      return v8::Number::New(isolate_, constant->value);
+    if (entry.fn) {
+      return MakeFunction(context, entry.fn);
     }
-    // The capabilities of the platform, a synchronous snapshot of them.
-    if (name == "cap") {
-      return web0::BuiltinPlatformCap(
-          isolate_, context, web0::HostService::Get().Capabilities());
+    switch (entry.value) {
+      case Value::kArgLi:
+        return MakeArgLi(context);
+      case Value::kAppDir:
+        return StringOf(isolate_, AppDir());
+      case Value::kExeDir:
+        return StringOf(isolate_, ExeDir());
+      case Value::kVersion:
+        return StringOf(isolate_, ClientVersion());
+      case Value::kNone:
+        break;
     }
-    // The window functions of 1303: the same service the pages run their
-    // calls through, from this thread (1302).
-    if (const BuiltinModule* builtin = FindBuiltin("window")) {
-      for (const BuiltinExport& entry : builtin->export_li) {
-        if (entry.name != name || entry.CapBit() == 0) {
-          continue;
-        }
-        v8::Local<v8::Function> function;
-        if (!v8::Function::New(
-                 context, &HostWindowOpCallback,
-                 v8::External::New(isolate_, const_cast<BuiltinExport*>(&entry),
-                                   v8::kExternalPointerTypeTagDefault))
-                 .ToLocal(&function)) {
-          return v8::MaybeLocal<v8::Value>();
-        }
-        return function;
-      }
-    }
-    ThrowError(isolate_, kNoSuchExport);
-    return v8::MaybeLocal<v8::Value>();
-  }
-  if (module == "app") {
-    if (name == "name") {
-      return MakeFunction(context, &Runtime::AppName);
-    }
-    if (name == "loadPlugin") {
-      return MakeFunction(context, &Runtime::AppLoadPlugin);
-    }
-    if (name == "allow") {
-      return MakeFunction(context, &Runtime::AppAllow);
-    }
-    // The lifecycle of the application (1604): keep-alive, exit and the app
-    // events, the main script alone.
-    if (name == "keepAlive") {
-      return MakeFunction(context, &Runtime::AppKeepAlive);
-    }
-    if (name == "exit") {
-      return MakeFunction(context, &Runtime::AppExit);
-    }
-    if (name == "on") {
-      return MakeFunction(context, &Runtime::AppOn);
-    }
-    if (name == "off") {
-      return MakeFunction(context, &Runtime::AppOff);
-    }
-    if (name == "arg_li") {
-      return MakeArgLi(context);
-    }
-    // The read-only constants of the client (1603).
-    std::string text;
-    if (name == "app_dir") {
-      text = AppDir();
-    } else if (name == "exe_dir") {
-      text = ExeDir();
-    } else if (name == "version") {
-      text = ClientVersion();
-    } else {
-      ThrowError(isolate_, kNoSuchExport);
-      return v8::MaybeLocal<v8::Value>();
-    }
-    v8::Local<v8::String> value;
-    if (!v8::String::NewFromUtf8(isolate_, text.data(),
-                                 v8::NewStringType::kNormal, text.size())
-             .ToLocal(&value)) {
-      return v8::MaybeLocal<v8::Value>();
-    }
-    return value;
   }
   ThrowError(isolate_, kNoSuchExport);
   return v8::MaybeLocal<v8::Value>();
@@ -1666,19 +885,6 @@ Runtime::PluginState Runtime::PluginStateOf(std::string_view name) const {
   }
   return plugin_allow_li_.contains(name) ? PluginState::kLoaded
                                          : PluginState::kNone;
-}
-
-PluginContext* Runtime::plugin_context() {
-  // The context comes with the first plugin module, not with the runtime: the
-  // table of the plugins only freezes once a function of it is bound, and
-  // `loadPlugin` appends to it until then (1609).
-  if (!plugin_context_) {
-    plugin_context_ = std::make_unique<PluginContext>(
-        isolate_, context_.Get(isolate_), url::Origin::Create(GURL(kAppUrl)),
-        base::SingleThreadTaskRunner::GetCurrentDefault(),
-        web0::CallerKind::kHost, 0, 0);
-  }
-  return plugin_context_.get();
 }
 
 // static
@@ -1722,7 +928,7 @@ void Runtime::AppLoadPlugin(const v8::FunctionCallbackInfo<v8::Value>& info) {
   // The table of the plugins does not move once a module bound a function of
   // it (1609): a load now would leave the functions that are there naming a
   // table that moved.
-  if (self->plugin_context_) {
+  if (self->plugin_context_->has_bound_module()) {
     ThrowNamed(isolate, context, "StateError",
                "a plugin module is imported already");
     return;
@@ -1927,7 +1133,7 @@ void Runtime::AppOff(const v8::FunctionCallbackInfo<v8::Value>& info) {
 void Runtime::AppNewWindowAnswer(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
   const uint64_t request = AskOf(info.Data());
-  Runtime* self = HostRuntimeOf();
+  Runtime* self = Get();
   if (!self || request == 0) {
     return;
   }

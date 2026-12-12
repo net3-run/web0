@@ -193,8 +193,9 @@ struct HostContext {
   // The V8 side of the context, for `deliver`.
   void* dispatch = nullptr;
   EventDeliverFn deliver = nullptr;
-  // The receiver of the messages of the host channel (1303): the startup
-  // script sets it, a page or a worker leaves it empty.
+  // The receiver of the messages of the host channel (1303): the PluginContext
+  // of the startup script sets it (1703), and a page or a worker leaves it
+  // empty.
   HostMessageDeliverFn msg_deliver = nullptr;
 };
 
