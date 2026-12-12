@@ -2,8 +2,8 @@
 //! registration of its descriptor, and the one export of the plugin.
 
 use core::{
-  ffi::{CStr, c_char, c_void},
-  mem::{offset_of, size_of},
+  ffi::{CStr, c_void},
+  mem::size_of,
   slice, str,
 };
 #[cfg(panic = "unwind")]
@@ -306,11 +306,6 @@ pub unsafe fn register(
     }
   }
   if !method_li.is_empty() {
-    // The methods of a type are a group of the ABI of 0308: a host without it
-    // refuses the registration, so a method is never silently dropped.
-    if sys::callback_check(host) != sys::OK {
-      return sys::ERR_ABI;
-    }
     let Some(add_method) = host.add_method else {
       return sys::ERR_ABI;
     };
@@ -327,8 +322,7 @@ pub unsafe fn register(
 }
 
 /// Fills the table of the plugin the host allocated and keeps the table of the
-/// host. The calls of the life of a context go into the table where it is long
-/// enough to hold them.
+/// host. Both tables must be the ones of this ABI.
 ///
 /// # Safety
 ///
@@ -348,34 +342,17 @@ pub unsafe fn main(
   if status != sys::OK {
     return status;
   }
-  // The host allocated `out` with the bytes it carries; the plugin fills what
-  // fits and writes back what it filled.
-  let size = out.struct_size.min(size_of::<sys::Plugin>() as u32);
-  let need_name = sys::field_end::<*const c_char>(offset_of!(sys::Plugin, plugin_name));
-  let need_register = sys::field_end::<Option<sys::Register>>(offset_of!(sys::Plugin, register_fn));
-  // The table must hold the name and the one entry the host calls; a shorter
-  // one is an ABI this plugin cannot answer.
-  if (size as usize) < need_name.max(need_register) {
+  let size = size_of::<sys::Plugin>() as u32;
+  // The host allocates the table of this ABI; one of another length is no
+  // table to fill.
+  if out.struct_size != size {
     return sys::ERR_ABI;
   }
-  // The host zeroed the table it allocated; the plugin fills the fields it
-  // carries and writes back how many bytes it filled.
-  out.struct_size = size;
   out.abi_version = sys::ABI_VERSION;
   out.plugin_name = name.as_ptr();
   out.register_fn = Some(register_fn);
-  // The two calls of the life of a context are the tail of the table: a host of
-  // before them allocated a shorter one, which gets neither.
-  let need_created =
-    sys::field_end::<Option<sys::ContextFn>>(offset_of!(sys::Plugin, context_created));
-  let need_destroyed =
-    sys::field_end::<Option<sys::Release>>(offset_of!(sys::Plugin, context_destroyed));
-  if (size as usize) >= need_destroyed {
-    out.context_created = context_created;
-    out.context_destroyed = context_destroyed;
-  } else if (size as usize) >= need_created {
-    out.context_created = context_created;
-  }
+  out.context_created = context_created;
+  out.context_destroyed = context_destroyed;
   // SAFETY: the table is the one the host made, for the process.
   unsafe { set_host(host as *const sys::Host) };
   sys::OK

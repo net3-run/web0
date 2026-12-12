@@ -1,6 +1,5 @@
 #include "web0/plugin/plugin_env.h"
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -12,7 +11,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <utility>
 
 #include "base/compiler_specific.h"
@@ -780,10 +778,7 @@ web0_pl_status_t CreateFn(web0_pl_env_t env,
   if (!self || self->is_closed() || !out || !desc) {
     return WEB0_PL_ERR_ARG;
   }
-  if (WEB0_PL_ABI_MAJOR(desc->abi_version) !=
-          WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION) ||
-      desc->struct_size < WEB0_PL_FIELD_END(web0_pl_closure_desc_t, drop) ||
-      !desc->call) {
+  if (!Exact(*desc) || !desc->call) {
     return WEB0_PL_ERR_ARG;
   }
   v8::Local<v8::Value> function;
@@ -970,11 +965,7 @@ web0_pl_status_t SpawnBlocking(web0_pl_env_t env,
   if (!self || self->is_closed() || !desc) {
     return WEB0_PL_ERR_ARG;
   }
-  // The length decides before a field past the struct of the plugin is read.
-  if (WEB0_PL_ABI_MAJOR(desc->abi_version) !=
-          WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION) ||
-      desc->struct_size < WEB0_PL_FIELD_END(web0_pl_blocking_desc_t, drop) ||
-      !desc->run) {
+  if (!Exact(*desc) || !desc->run) {
     return WEB0_PL_ERR_ARG;
   }
   // The local reference keeps the block alive while the pool may refuse the
@@ -993,8 +984,8 @@ web0_pl_status_t SpawnBlocking(web0_pl_env_t env,
   return WEB0_PL_OK;
 }
 
-// The windows and the UI thread (1302). The entries read the identity of the
-// context and hand the call to the host service, which posts it to the UI
+// The windows and the UI thread (1302). The entry reads the identity of the
+// context and hands the call to the host service, which posts it to the UI
 // thread and wakes the plugin when the result is there.
 
 // The text of a span, empty for none.
@@ -1008,26 +999,16 @@ PluginContext* LiveContext(web0_pl_env_t env) {
   return self && !self->is_closed() && self->host_id() != 0 ? self : nullptr;
 }
 
-// Starts a window operation: the caller struct is the shape this ABI reads,
-// and the identity of the caller is the one of the context.
-web0_pl_status_t StartWindowOp(web0_pl_env_t env,
-                               const web0_pl_caller_t* caller,
+HostRect RectOf(const web0_pl_rect_t& rect) {
+  return HostRect{rect.x, rect.y, rect.width, rect.height};
+}
+
+// Starts a window operation. The identity of the caller is the one of the
+// context, which the service reads from its registration.
+web0_pl_status_t StartWindowOp(PluginContext* self,
                                WindowOp op,
                                const web0_pl_call_t* call,
                                web0_pl_call_token_t* out_token) {
-  PluginContext* self = LiveContext(env);
-  if (!self) {
-    return WEB0_PL_ERR_STATE;
-  }
-  if (!out_token) {
-    return WEB0_PL_ERR_ARG;
-  }
-  if (!CallerStructOkay(caller) || !CallStructOkay(call)) {
-    return WEB0_PL_ERR_ABI;
-  }
-  // The window id of the struct is a hint for the host alone: the UI thread
-  // resolves a page from the token of its frame.
-  op.caller.window_id = caller ? caller->window_id : 0;
   return HostService::Get().StartOp(self->host_id(), std::move(op), call,
                                     out_token);
 }
@@ -1040,7 +1021,7 @@ web0_pl_status_t CallerGet(web0_pl_env_t env, web0_pl_caller_t* out) {
   if (!out) {
     return WEB0_PL_ERR_ARG;
   }
-  if (!CallerStructOkay(out)) {
+  if (!Exact(*out)) {
     return WEB0_PL_ERR_ABI;
   }
   HostCaller caller;
@@ -1075,342 +1056,186 @@ web0_pl_status_t WindowCap(web0_pl_env_t env, uint32_t* out) {
   return WEB0_PL_OK;
 }
 
-web0_pl_status_t WindowCreate(web0_pl_env_t env,
-                              const web0_pl_caller_t* caller,
-                              const web0_pl_window_options_t* options,
-                              const web0_pl_call_t* call,
-                              web0_pl_call_token_t* out_token) {
-  if (!options) {
+// The ask of a create, from the options of the call.
+bool ReadCreateOptions(const web0_pl_window_options_t& options, WindowOp* op) {
+  if ((options.trust != WEB0_PL_TRUST_APP &&
+       options.trust != WEB0_PL_TRUST_WEB) ||
+      (options.nav != WEB0_PL_NAV_EXTERNAL &&
+       options.nav != WEB0_PL_NAV_DENY && options.nav != WEB0_PL_NAV_ALLOW) ||
+      options.mode < WEB0_PL_MODE_NORMAL ||
+      options.mode > WEB0_PL_MODE_FULLSCREEN ||
+      !ShapeBitsKnown(options.shape, options.shape_have)) {
+    return false;
+  }
+  op->kind = WindowOpKind::kCreate;
+  op->url = TextOfSpan(options.url);
+  op->bounds = RectOf(options.bounds);
+  op->trust = options.trust;
+  op->nav = options.nav;
+  op->shape = options.shape;
+  op->shape_have = options.shape_have;
+  op->cap = options.cap;
+  op->mode = options.mode;
+  op->limit = HostRect{options.min_width, options.min_height, options.max_width,
+                       options.max_height};
+  op->origin = HostRect{options.x, options.y, 0, 0};
+  op->origin_have = options.center == 0;
+  op->center = options.center != 0;
+  op->window_title = TextOfSpan(options.title);
+  op->background = options.background;
+  op->background_have = options.has_background != 0;
+  op->skip_taskbar = options.skip_taskbar != 0;
+  op->show = options.show != 0;
+  op->parent = options.parent;
+  return true;
+}
+
+// The subscription of a context to the events of a window: it answers at
+// once, with no token and no call of the UI thread.
+web0_pl_status_t WindowOn(PluginContext* self,
+                          const web0_pl_window_op_t& raw,
+                          web0_pl_call_token_t* out_token) {
+  const auto& on = raw.u.on;
+  if (!on.out_subscription || !on.cb) {
     return WEB0_PL_ERR_ARG;
   }
-  if (WEB0_PL_ABI_MAJOR(options->abi_version) !=
-          WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION) ||
-      options->struct_size <
-          WEB0_PL_FIELD_END(web0_pl_window_options_t, cap)) {
-    return WEB0_PL_ERR_ABI;
-  }
-  if ((options->trust != WEB0_PL_TRUST_APP &&
-       options->trust != WEB0_PL_TRUST_WEB) ||
-      (options->nav != WEB0_PL_NAV_EXTERNAL &&
-       options->nav != WEB0_PL_NAV_DENY && options->nav != WEB0_PL_NAV_ALLOW) ||
-      !ShapeBitsKnown(options->shape, options->shape_have)) {
-    return WEB0_PL_ERR_ARG;
-  }
-  WindowOp op;
-  op.kind = WindowOpKind::kCreate;
-  op.url = TextOfSpan(options->url);
-  op.bounds = HostRect{options->bounds.x, options->bounds.y,
-                       options->bounds.width, options->bounds.height};
-  op.trust = options->trust;
-  op.nav = options->nav;
-  op.shape = options->shape;
-  op.shape_have = options->shape_have;
-  op.cap = options->cap;
-  // The options of 1303, read once the ask is long enough to hold them: a
-  // plugin of an older minor asks a shorter struct, and keeps the defaults.
-  if (options->struct_size >=
-      WEB0_PL_FIELD_END(web0_pl_window_options_t, mode)) {
-    if (options->mode < WEB0_PL_MODE_NORMAL ||
-        options->mode > WEB0_PL_MODE_FULLSCREEN) {
-      return WEB0_PL_ERR_ARG;
-    }
-    op.mode = options->mode;
-  }
-  if (options->struct_size >=
-      WEB0_PL_FIELD_END(web0_pl_window_options_t, min_width)) {
-    op.limit = HostRect{options->min_width, options->min_height,
-                        options->max_width, options->max_height};
-  }
-  if (options->struct_size >=
-      WEB0_PL_FIELD_END(web0_pl_window_options_t, x)) {
-    op.origin = HostRect{options->x, options->y, 0, 0};
-    op.origin_have = options->center == 0;
-    op.center = options->center != 0;
-  }
-  if (options->struct_size >=
-      WEB0_PL_FIELD_END(web0_pl_window_options_t, title)) {
-    op.window_title = TextOfSpan(options->title);
-  }
-  if (options->struct_size >=
-      WEB0_PL_FIELD_END(web0_pl_window_options_t, background)) {
-    op.background = options->background;
-    op.background_have = options->has_background != 0;
-  }
-  if (options->struct_size >=
-      WEB0_PL_FIELD_END(web0_pl_window_options_t, skip_taskbar)) {
-    op.skip_taskbar = options->skip_taskbar != 0;
-  }
-  if (options->struct_size >=
-      WEB0_PL_FIELD_END(web0_pl_window_options_t, show)) {
-    op.show = options->show != 0;
-  }
-  if (options->struct_size >=
-      WEB0_PL_FIELD_END(web0_pl_window_options_t, parent)) {
-    op.parent = options->parent;
-  }
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
+  *out_token = 0;
+  HostEventCallback entry;
+  entry.data = on.data;
+  entry.call = on.cb;
+  entry.drop = on.drop;
+  return HostService::Get().Subscribe(self->host_id(), raw.window_id,
+                                      on.kind_mask, entry, on.out_subscription);
 }
 
-web0_pl_status_t WindowClose(web0_pl_env_t env,
-                             const web0_pl_caller_t* caller,
-                             int64_t window_id,
-                             const web0_pl_call_t* call,
-                             web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kClose;
-  op.window_id = window_id;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
+web0_pl_status_t WindowOff(PluginContext* self,
+                           const web0_pl_window_op_t& raw) {
+  HostService::Get().Unsubscribe(self->host_id(), raw.u.subscription);
+  return WEB0_PL_OK;
 }
 
-web0_pl_status_t WindowShow(web0_pl_env_t env,
-                            const web0_pl_caller_t* caller,
-                            int64_t window_id,
-                            const web0_pl_call_t* call,
-                            web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kShow;
-  op.window_id = window_id;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-// The window operations of 1303. What a call answers rides in the result:
-// the text a title_get asks for is the message of it, borrowed for the take.
-web0_pl_status_t WindowTitleGet(web0_pl_env_t env,
-                                const web0_pl_caller_t* caller,
-                                int64_t window_id,
-                                const web0_pl_call_t* call,
-                                web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kTitleGet;
-  op.window_id = window_id;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowTitleSet(web0_pl_env_t env,
-                                const web0_pl_caller_t* caller,
-                                int64_t window_id,
-                                web0_pl_str_t title,
-                                const web0_pl_call_t* call,
-                                web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kTitleSet;
-  op.window_id = window_id;
-  op.title = TextOfSpan(title);
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowFocus(web0_pl_env_t env,
-                             const web0_pl_caller_t* caller,
-                             int64_t window_id,
-                             const web0_pl_call_t* call,
-                             web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kFocus;
-  op.window_id = window_id;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowMinimize(web0_pl_env_t env,
-                                const web0_pl_caller_t* caller,
-                                int64_t window_id,
-                                const web0_pl_call_t* call,
-                                web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kMinimize;
-  op.window_id = window_id;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowMaximize(web0_pl_env_t env,
-                                const web0_pl_caller_t* caller,
-                                int64_t window_id,
-                                const web0_pl_call_t* call,
-                                web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kMaximize;
-  op.window_id = window_id;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowRestore(web0_pl_env_t env,
-                               const web0_pl_caller_t* caller,
-                               int64_t window_id,
+// The one entry of every window operation: the kind names the member of the
+// union the call read, and the operation travels to the UI thread.
+web0_pl_status_t WindowOpEntry(web0_pl_env_t env,
+                               const web0_pl_window_op_t* raw,
                                const web0_pl_call_t* call,
                                web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kRestore;
-  op.window_id = window_id;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowSet(web0_pl_env_t env,
-                           const web0_pl_caller_t* caller,
-                           int64_t window_id,
-                           const web0_pl_rect_t* bounds,
-                           const web0_pl_str_t* title,
-                           uint32_t shape,
-                           uint32_t shape_have,
-                           const web0_pl_call_t* call,
-                           web0_pl_call_token_t* out_token) {
-  if (!ShapeBitsKnown(shape, shape_have)) {
-    return WEB0_PL_ERR_ARG;
-  }
-  WindowOp op;
-  op.kind = WindowOpKind::kSet;
-  op.window_id = window_id;
-  op.shape = shape;
-  op.shape_have = shape_have;
-  if (bounds) {
-    op.bounds = HostRect{bounds->x, bounds->y, bounds->width, bounds->height};
-    // The ABI names the whole rectangle: every edge of it is written.
-    op.bounds_have = kEdgeAll;
-  }
-  if (title && title->data) {
-    op.title = TextOfSpan(*title);
-    op.title_have = true;
-  }
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowHide(web0_pl_env_t env,
-                            const web0_pl_caller_t* caller,
-                            int64_t window_id,
-                            const web0_pl_call_t* call,
-                            web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kHide;
-  op.window_id = window_id;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowBoundsGet(web0_pl_env_t env,
-                                 const web0_pl_caller_t* caller,
-                                 int64_t window_id,
-                                 const web0_pl_call_t* call,
-                                 web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kBoundsGet;
-  op.window_id = window_id;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowBoundsSet(web0_pl_env_t env,
-                                 const web0_pl_caller_t* caller,
-                                 int64_t window_id,
-                                 const web0_pl_rect_t* bounds,
-                                 const web0_pl_call_t* call,
-                                 web0_pl_call_token_t* out_token) {
-  if (!bounds) {
-    return WEB0_PL_ERR_ARG;
-  }
-  WindowOp op;
-  op.kind = WindowOpKind::kBoundsSet;
-  op.window_id = window_id;
-  op.bounds = HostRect{bounds->x, bounds->y, bounds->width, bounds->height};
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowMove(web0_pl_env_t env,
-                            const web0_pl_caller_t* caller,
-                            int64_t window_id,
-                            int32_t x,
-                            int32_t y,
-                            const web0_pl_call_t* call,
-                            web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kMove;
-  op.window_id = window_id;
-  op.bounds.x = x;
-  op.bounds.y = y;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowDrag(web0_pl_env_t env,
-                            const web0_pl_caller_t* caller,
-                            int64_t window_id,
-                            const web0_pl_call_t* call,
-                            web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kDrag;
-  op.window_id = window_id;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowIgnoreMouse(web0_pl_env_t env,
-                                   const web0_pl_caller_t* caller,
-                                   int64_t window_id,
-                                   int32_t ignore,
-                                   int32_t forward,
-                                   const web0_pl_call_t* call,
-                                   web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kIgnoreMouse;
-  op.window_id = window_id;
-  op.ignore_mouse = ignore != 0;
-  op.forward_mouse = forward != 0;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowShapeSet(web0_pl_env_t env,
-                                const web0_pl_caller_t* caller,
-                                int64_t window_id,
-                                uint32_t shape,
-                                uint32_t shape_have,
-                                const web0_pl_call_t* call,
-                                web0_pl_call_token_t* out_token) {
-  WindowOp op;
-  op.kind = WindowOpKind::kShapeSet;
-  op.window_id = window_id;
-  op.shape = shape;
-  op.shape_have = shape_have;
-  return StartWindowOp(env, caller, std::move(op), call, out_token);
-}
-
-web0_pl_status_t WindowOn(web0_pl_env_t env,
-                          const web0_pl_caller_t* caller,
-                          int64_t window_id,
-                          uint32_t kind_mask,
-                          web0_pl_event_cb_t cb,
-                          void* data,
-                          web0_pl_drop_t drop,
-                          const web0_pl_call_t* call,
-                          uint64_t* out_subscription,
-                          web0_pl_call_token_t* out_token) {
   PluginContext* self = LiveContext(env);
   if (!self) {
     return WEB0_PL_ERR_STATE;
   }
-  if (!out_subscription || !cb) {
+  if (!raw || !out_token) {
     return WEB0_PL_ERR_ARG;
   }
-  if (!CallerStructOkay(caller)) {
+  if (!Exact(*raw)) {
     return WEB0_PL_ERR_ABI;
   }
-  // The subscription answers at once: no token names a call of this group.
-  if (out_token) {
-    *out_token = 0;
+  switch (raw->kind) {
+    case WEB0_PL_WIN_ON:
+      return WindowOn(self, *raw, out_token);
+    case WEB0_PL_WIN_OFF:
+      return WindowOff(self, *raw);
+    default:
+      break;
   }
-  std::ignore = call;
-  HostEventCallback entry;
-  entry.data = data;
-  entry.call = cb;
-  entry.drop = drop;
-  return HostService::Get().Subscribe(self->host_id(), window_id, kind_mask,
-                                      entry, out_subscription);
-}
-
-web0_pl_status_t WindowOff(web0_pl_env_t env,
-                           const web0_pl_caller_t* caller,
-                           uint64_t subscription) {
-  PluginContext* self = LiveContext(env);
-  if (!self) {
-    return WEB0_PL_ERR_STATE;
+  WindowOp op;
+  op.window_id = raw->window_id;
+  switch (raw->kind) {
+    case WEB0_PL_WIN_CREATE: {
+      const web0_pl_window_options_t* options = raw->u.options;
+      if (!options) {
+        return WEB0_PL_ERR_ARG;
+      }
+      if (!Exact(*options)) {
+        return WEB0_PL_ERR_ABI;
+      }
+      if (!ReadCreateOptions(*options, &op)) {
+        return WEB0_PL_ERR_ARG;
+      }
+      break;
+    }
+    case WEB0_PL_WIN_CLOSE:
+      op.kind = WindowOpKind::kClose;
+      break;
+    case WEB0_PL_WIN_SHOW:
+      op.kind = WindowOpKind::kShow;
+      break;
+    case WEB0_PL_WIN_HIDE:
+      op.kind = WindowOpKind::kHide;
+      break;
+    case WEB0_PL_WIN_BOUNDS_GET:
+      op.kind = WindowOpKind::kBoundsGet;
+      break;
+    case WEB0_PL_WIN_BOUNDS_SET: {
+      const web0_pl_rect_t* bounds = raw->u.change.bounds;
+      if (!bounds) {
+        return WEB0_PL_ERR_ARG;
+      }
+      op.kind = WindowOpKind::kBoundsSet;
+      op.bounds = RectOf(*bounds);
+      break;
+    }
+    case WEB0_PL_WIN_MOVE:
+      op.kind = WindowOpKind::kMove;
+      op.bounds.x = raw->u.move.x;
+      op.bounds.y = raw->u.move.y;
+      break;
+    case WEB0_PL_WIN_DRAG:
+      op.kind = WindowOpKind::kDrag;
+      break;
+    case WEB0_PL_WIN_IGNORE_MOUSE:
+      op.kind = WindowOpKind::kIgnoreMouse;
+      op.ignore_mouse = raw->u.ignore_mouse.ignore != 0;
+      op.forward_mouse = raw->u.ignore_mouse.forward != 0;
+      break;
+    case WEB0_PL_WIN_SHAPE_SET:
+      op.kind = WindowOpKind::kShapeSet;
+      op.shape = raw->u.shape.bits;
+      op.shape_have = raw->u.shape.have;
+      break;
+    case WEB0_PL_WIN_TITLE_GET:
+      op.kind = WindowOpKind::kTitleGet;
+      break;
+    case WEB0_PL_WIN_TITLE_SET:
+      op.kind = WindowOpKind::kTitleSet;
+      op.title = TextOfSpan(raw->u.title);
+      break;
+    case WEB0_PL_WIN_FOCUS:
+      op.kind = WindowOpKind::kFocus;
+      break;
+    case WEB0_PL_WIN_MINIMIZE:
+      op.kind = WindowOpKind::kMinimize;
+      break;
+    case WEB0_PL_WIN_MAXIMIZE:
+      op.kind = WindowOpKind::kMaximize;
+      break;
+    case WEB0_PL_WIN_RESTORE:
+      op.kind = WindowOpKind::kRestore;
+      break;
+    case WEB0_PL_WIN_SET: {
+      const web0_pl_window_change_t& change = raw->u.change;
+      if (!ShapeBitsKnown(change.shape, change.shape_have)) {
+        return WEB0_PL_ERR_ARG;
+      }
+      op.kind = WindowOpKind::kSet;
+      op.shape = change.shape;
+      op.shape_have = change.shape_have;
+      if (change.bounds) {
+        op.bounds = RectOf(*change.bounds);
+        // The ABI names the whole rectangle: every edge of it is written.
+        op.bounds_have = kEdgeAll;
+      }
+      if (change.title && change.title->data) {
+        op.title = TextOfSpan(*change.title);
+        op.title_have = true;
+      }
+      break;
+    }
+    case WEB0_PL_WIN_ON:
+    case WEB0_PL_WIN_OFF:
+      return WEB0_PL_ERR_ARG;
   }
-  if (!CallerStructOkay(caller)) {
-    return WEB0_PL_ERR_ABI;
-  }
-  HostService::Get().Unsubscribe(self->host_id(), subscription);
-  return WEB0_PL_OK;
+  return StartWindowOp(self, std::move(op), call, out_token);
 }
 
 web0_pl_status_t UiPost(web0_pl_env_t env,
@@ -1425,7 +1250,7 @@ web0_pl_status_t UiPost(web0_pl_env_t env,
   if (!task || !out_token) {
     return WEB0_PL_ERR_ARG;
   }
-  if (!CallerStructOkay(caller) || !CallStructOkay(call)) {
+  if (caller && !Exact(*caller)) {
     return WEB0_PL_ERR_ABI;
   }
   return HostService::Get().PostUiTask(self->host_id(), *task, call, out_token);
@@ -1441,7 +1266,7 @@ web0_pl_status_t CallTake(web0_pl_env_t env,
   if (!out) {
     return WEB0_PL_ERR_ARG;
   }
-  if (!ResultStructOkay(out)) {
+  if (!Exact(*out)) {
     return WEB0_PL_ERR_ABI;
   }
   HostResult result;
@@ -1455,36 +1280,20 @@ web0_pl_status_t CallTake(web0_pl_env_t env,
   // exit runs none.
   static thread_local base::NoDestructor<std::string> message;
   *message = std::move(result.message);
-  const uint32_t size = std::min(
-      out->struct_size, static_cast<uint32_t>(sizeof(web0_pl_result_t)));
   out->abi_version = WEB0_PL_ABI_VERSION;
-  out->struct_size = size;
+  out->struct_size = sizeof(web0_pl_result_t);
   out->status = result.status;
-  if (size >= WEB0_PL_FIELD_END(web0_pl_result_t, code)) {
-    out->code = result.code;
-  }
-  if (size >= WEB0_PL_FIELD_END(web0_pl_result_t, window_id)) {
-    out->window_id = result.window_id;
-  }
-  if (size >= WEB0_PL_FIELD_END(web0_pl_result_t, generation)) {
-    out->generation = result.generation;
-  }
-  if (size >= WEB0_PL_FIELD_END(web0_pl_result_t, cap)) {
-    out->cap = result.cap;
-  }
-  if (size >= WEB0_PL_FIELD_END(web0_pl_result_t, subscription)) {
-    out->subscription = result.subscription;
-  }
-  if (size >= WEB0_PL_FIELD_END(web0_pl_result_t, state)) {
-    out->state.bounds = {result.state.bounds.x, result.state.bounds.y,
-                         result.state.bounds.width, result.state.bounds.height};
-    out->state.show = result.state.show;
-    out->state.on_top = result.state.on_top;
-    out->state.focused = result.state.focused;
-  }
-  if (size >= WEB0_PL_FIELD_END(web0_pl_result_t, message)) {
-    out->message = web0_pl_str_t{message->c_str(), message->size()};
-  }
+  out->code = result.code;
+  out->window_id = result.window_id;
+  out->generation = result.generation;
+  out->cap = result.cap;
+  out->subscription = result.subscription;
+  out->state.bounds = {result.state.bounds.x, result.state.bounds.y,
+                       result.state.bounds.width, result.state.bounds.height};
+  out->state.show = result.state.show;
+  out->state.on_top = result.state.on_top;
+  out->state.focused = result.state.focused;
+  out->message = web0_pl_str_t{message->c_str(), message->size()};
   return WEB0_PL_OK;
 }
 
@@ -1622,11 +1431,7 @@ web0_pl_status_t ValueCall(web0_pl_env_t env,
 // The descriptor of a channel call: one that carries the run and the drop of
 // this ABI, and no other.
 bool ChannelDescOkay(const web0_pl_channel_desc_t* desc) {
-  return desc &&
-         WEB0_PL_ABI_MAJOR(desc->abi_version) ==
-             WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION) &&
-         desc->struct_size >= WEB0_PL_FIELD_END(web0_pl_channel_desc_t, drop) &&
-         desc->run && desc->drop;
+  return desc && Exact(*desc) && desc->run && desc->drop;
 }
 
 web0_pl_status_t ChannelNew(web0_pl_env_t env,
@@ -2108,18 +1913,7 @@ const web0_pl_host_t* PluginHostTable() {
       .spawn_blocking = &SpawnBlocking,
       .caller_get = &CallerGet,
       .window_cap = &WindowCap,
-      .window_create = &WindowCreate,
-      .window_close = &WindowClose,
-      .window_show = &WindowShow,
-      .window_hide = &WindowHide,
-      .window_bounds_get = &WindowBoundsGet,
-      .window_bounds_set = &WindowBoundsSet,
-      .window_move = &WindowMove,
-      .window_drag = &WindowDrag,
-      .window_ignore_mouse = &WindowIgnoreMouse,
-      .window_shape_set = &WindowShapeSet,
-      .window_on = &WindowOn,
-      .window_off = &WindowOff,
+      .window_op = &WindowOpEntry,
       .ui_post = &UiPost,
       .call_take = &CallTake,
       .call_cancel = &CallCancel,
@@ -2129,18 +1923,6 @@ const web0_pl_host_t* PluginHostTable() {
       .channel_emit = &ChannelEmit,
       .channel_drop = &ChannelDrop,
       .add_method = &AddMethod,
-      // The window operations of 1303. A table that ends before them
-      // answers WEB0_PL_ERR_ABI to every one of them, and the groups above
-      // work as they did.
-      .window_title_get = &WindowTitleGet,
-      .window_title_set = &WindowTitleSet,
-      .window_focus = &WindowFocus,
-      .window_minimize = &WindowMinimize,
-      .window_maximize = &WindowMaximize,
-      .window_restore = &WindowRestore,
-      .window_set = &WindowSet,
-      // The fast call of 0307: the env of the context of the isolate of a
-      // fast call. The reads of it touch no handle and no heap of V8.
       .fast_env_of = &FastEnvOf,
     };
   return &table;

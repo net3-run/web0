@@ -29,22 +29,10 @@ extern "C" {
 // Version and size.
 //
 // Every struct that crosses the boundary starts with `abi_version` and
-// `struct_size`, and only grows at its end. A side reads a field once the
-// struct of the other side is long enough to hold it:
-//
-//   WEB0_PL_FIELD_END(web0_pl_host_t, add_obj) <= host->struct_size
-//
-// and refuses the other side when the major version differs. A minor version
-// differs in what was appended, never in what was there.
-
-// 0x00010009 appends the fast call of 0307: the tail of a function descriptor
-// and the last entry of the host table.
+// `struct_size`. Both sides must agree exactly: the version below, and the
+// `sizeof` of the struct this header declares. There is no shorter table and
+// no older version: a struct of another size answers WEB0_PL_ERR_ABI.
 #define WEB0_PL_ABI_VERSION 0x00010009u
-#define WEB0_PL_ABI_MAJOR(version) ((uint32_t)(version) >> 16)
-#define WEB0_PL_ABI_MINOR(version) ((uint32_t)(version) & 0xffffu)
-// The offset behind a field: the length a struct needs to hold it.
-#define WEB0_PL_FIELD_END(type, field) \
-  (offsetof(type, field) + sizeof(((type*)0)->field))
 
 typedef int32_t web0_pl_status_t;
 enum {
@@ -243,9 +231,6 @@ typedef struct web0_pl_fn_desc_t {
   // truth of its signature is in the tags: the receiver of the call first,
   // then one argument per tag of `arg_tag_li` (a pointer to a one byte string
   // where the tag is WEB0_PL_TAG_STR), and the options of the fast call last.
-  // A side reads it once the struct is long enough to hold it:
-  //
-  //   WEB0_PL_FIELD_END(web0_pl_fn_desc_t, fast_entry) <= desc->struct_size
   void* fast_entry;
 } web0_pl_fn_desc_t;
 
@@ -774,13 +759,8 @@ enum {
 // places a new window). `cap` is what a caller with the window in hand may do
 // with it, never more than the caller holds.
 //
-// The fields behind `cap` came with 0x00010008 (1303). A side reads one once
-// the struct is long enough to hold it:
-//
-//   WEB0_PL_FIELD_END(web0_pl_window_options_t, min_width) <= options->struct_size
-//
 // `mode` is one of the WEB0_PL_MODE_* presets, expanded by the host; the
-// switches of the caller live in `shape` and `shape_have` as before. A side of
+// switches of the caller live in `shape` and `shape_have`. A side of
 // `min_*`/`max_*` that is 0 or less keeps the default. `x` and `y` are the
 // content origin, in screen points, where `center` is 0; `center` puts the
 // window in the middle of the screen, which is the default. `title` is the
@@ -835,9 +815,7 @@ typedef struct web0_pl_window_options_t {
 #define WEB0_PL_WINCAP_SHOW_HIDE (1u << 11)
 
 // What a window event is. The mask of `window_on` holds the bits of the kinds
-// it wants; WEB0_PL_EVENT_ALL is every kind of this ABI. The kinds behind
-// HIDDEN came with 0x00010008 (1303): a bit of them in a mask a host of
-// 0x00010007 reads is refused as one it does not know.
+// it wants; WEB0_PL_EVENT_ALL is every kind of this ABI.
 typedef int32_t web0_pl_event_kind_t;
 enum {
   WEB0_PL_EVENT_MOVED = 0,
@@ -900,96 +878,98 @@ typedef web0_pl_status_t (*web0_pl_caller_get_t)(web0_pl_env_t env,
 // WEB0_PL_WINCAP_*, into `out`.
 typedef web0_pl_status_t (*web0_pl_window_cap_t)(web0_pl_env_t env,
                                                  uint32_t* out);
-// The window operations. `caller` is the identity `caller_get` answered, and
-// the host checks it again on the UI thread. `call` may be NULL where the
-// plugin asks for nothing; `out_token` is filled on WEB0_PL_OK.
-typedef web0_pl_status_t (*web0_pl_window_create_t)(
+// What one window operation asks the UI thread for, the kinds of the UI side
+// (embed/plugin/window_op.h). The identity of the caller is the one of the
+// context, which the host reads itself: nothing of it crosses the boundary.
+typedef int32_t web0_pl_window_kind_t;
+enum {
+  WEB0_PL_WIN_CREATE = 0,
+  WEB0_PL_WIN_CLOSE = 1,
+  WEB0_PL_WIN_SHOW = 2,
+  WEB0_PL_WIN_HIDE = 3,
+  WEB0_PL_WIN_BOUNDS_GET = 4,
+  WEB0_PL_WIN_BOUNDS_SET = 5,
+  WEB0_PL_WIN_MOVE = 6,
+  WEB0_PL_WIN_DRAG = 7,
+  WEB0_PL_WIN_IGNORE_MOUSE = 8,
+  WEB0_PL_WIN_SHAPE_SET = 9,
+  WEB0_PL_WIN_ON = 10,
+  WEB0_PL_WIN_OFF = 11,
+  WEB0_PL_WIN_TITLE_GET = 12,
+  WEB0_PL_WIN_TITLE_SET = 13,
+  WEB0_PL_WIN_FOCUS = 14,
+  WEB0_PL_WIN_MINIMIZE = 15,
+  WEB0_PL_WIN_MAXIMIZE = 16,
+  WEB0_PL_WIN_RESTORE = 17,
+  WEB0_PL_WIN_SET = 18
+};
+
+// What a WEB0_PL_WIN_BOUNDS_SET or a WEB0_PL_WIN_SET changes: a NULL `bounds`
+// keeps the content area, a NULL `title` keeps the text of the title bar, and
+// a `shape_have` of 0 keeps the shape.
+typedef struct web0_pl_window_change_t {
+  const web0_pl_rect_t* bounds;
+  const web0_pl_str_t* title;
+  uint32_t shape;
+  uint32_t shape_have;
+} web0_pl_window_change_t;
+
+// One window operation: the kind, the window the caller has in hand, and the
+// parameters of the kind. `window_id` is a hint the UI thread checks again; the
+// operation resolves the window from the token of the frame, or the origin of
+// the worker.
+typedef struct web0_pl_window_op_t {
+  uint32_t abi_version;
+  uint32_t struct_size;
+  web0_pl_window_kind_t kind;
+  int64_t window_id;
+  union {
+    // WEB0_PL_WIN_CREATE.
+    const web0_pl_window_options_t* options;
+    // WEB0_PL_WIN_BOUNDS_SET, and WEB0_PL_WIN_SET.
+    web0_pl_window_change_t change;
+    // WEB0_PL_WIN_MOVE.
+    struct {
+      int32_t x;
+      int32_t y;
+    } move;
+    // WEB0_PL_WIN_IGNORE_MOUSE: the mouse goes below, and its moves still
+    // come.
+    struct {
+      int32_t ignore;
+      int32_t forward;
+    } ignore_mouse;
+    // WEB0_PL_WIN_SHAPE_SET.
+    struct {
+      uint32_t bits;
+      uint32_t have;
+    } shape;
+    // WEB0_PL_WIN_TITLE_SET.
+    web0_pl_str_t title;
+    // WEB0_PL_WIN_ON: the kinds, the callback of the context, and the data it
+    // frees once. The subscription answers at once, into `out_subscription`,
+    // with no token.
+    struct {
+      uint32_t kind_mask;
+      web0_pl_event_cb_t cb;
+      void* data;
+      web0_pl_drop_t drop;
+      uint64_t* out_subscription;
+    } on;
+    // WEB0_PL_WIN_OFF.
+    uint64_t subscription;
+  } u;
+} web0_pl_window_op_t;
+
+// The window operations. `op` is the one ask; `call` may be NULL where the
+// plugin asks for nothing; `out_token` is filled on WEB0_PL_OK, and is 0 for a
+// subscription.
+typedef web0_pl_status_t (*web0_pl_window_op_fn_t)(
     web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    const web0_pl_window_options_t* options,
+    const web0_pl_window_op_t* op,
     const web0_pl_call_t* call,
     web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_close_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_show_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_hide_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_bounds_get_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_bounds_set_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    const web0_pl_rect_t* bounds,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_move_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    int32_t x,
-    int32_t y,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_drag_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_ignore_mouse_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    int32_t ignore,
-    int32_t forward,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_shape_set_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    uint32_t shape,
-    uint32_t shape_have,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-// Subscribes to the events of a window: `kind_mask` holds the bits of the
-// kinds, `cb` is the function of the context, and `drop` frees `data` once.
-// The subscription is answered at once: `out_token` is 0 and `call` is not
-// read. The UI thread checks the identity after the call, and a refusal drops
-// `data` on the thread of the context without an event. `window_off` stops
-// the events, and the close of the window does too, after `closed` went out.
-typedef web0_pl_status_t (*web0_pl_window_on_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    uint32_t kind_mask,
-    web0_pl_event_cb_t cb,
-    void* data,
-    web0_pl_drop_t drop,
-    const web0_pl_call_t* call,
-    uint64_t* out_subscription,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_off_t)(web0_pl_env_t env,
-                                                 const web0_pl_caller_t* caller,
-                                                 uint64_t subscription);
+
 // Runs `task` on the UI thread. `task` is the one of the plugin on WEB0_PL_OK,
 // and the plugin keeps it, and frees it, on any other status.
 typedef web0_pl_status_t (*web0_pl_ui_post_t)(web0_pl_env_t env,
@@ -1009,68 +989,8 @@ typedef web0_pl_status_t (*web0_pl_call_take_t)(web0_pl_env_t env,
 typedef void (*web0_pl_call_cancel_t)(web0_pl_env_t env,
                                       web0_pl_call_token_t token);
 
-// The window operations of 0x00010008 (1303), appended after the callbacks of
-// 0x00010007. A table that ends before one of them answers WEB0_PL_ERR_ABI to
-// it, and the groups above work as they did. What a call answers rides in the
-// result: the text of `window_title_get` is the `message` of it, borrowed for
-// the `call_take` call alone.
-typedef web0_pl_status_t (*web0_pl_window_title_get_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_title_set_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    web0_pl_str_t title,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_focus_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_minimize_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_maximize_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-typedef web0_pl_status_t (*web0_pl_window_restore_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-// One round trip that changes what it names and leaves the rest alone: a null
-// `bounds` keeps the content area, a `title` with a null `data` keeps the
-// text, and a `shape_have` of 0 keeps the shape. The shape bits ask for the
-// `win:shape` capability next to `win:write`; a caller that lacks either has
-// the whole call refused.
-typedef web0_pl_status_t (*web0_pl_window_set_t)(
-    web0_pl_env_t env,
-    const web0_pl_caller_t* caller,
-    int64_t window_id,
-    const web0_pl_rect_t* bounds,
-    const web0_pl_str_t* title,
-    uint32_t shape,
-    uint32_t shape_have,
-    const web0_pl_call_t* call,
-    web0_pl_call_token_t* out_token);
-
-// What the host offers. The groups are appended card by card: registration
-// here, then the values and exceptions, the handles, the buffers, the pool of
-// the async work, the windows and the UI thread, the callbacks, the channels
-// and the methods, and the fast call last.
+// What the host offers. Every entry of this table is here: a table of another
+// size is refused as a whole.
 struct web0_pl_host_t {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -1113,47 +1033,21 @@ struct web0_pl_host_t {
   web0_pl_buf_live_alive_fn_t buf_live_alive;
   // The pool of the host (0306).
   web0_pl_spawn_blocking_t spawn_blocking;
-  // The windows and the UI thread (1302). A table that ends before these
-  // answers WEB0_PL_ERR_ABI to every one of them: the host still takes the
-  // plugins of the groups above.
+  // The windows and the UI thread (1302).
   web0_pl_caller_get_t caller_get;
   web0_pl_window_cap_t window_cap;
-  web0_pl_window_create_t window_create;
-  web0_pl_window_close_t window_close;
-  web0_pl_window_show_t window_show;
-  web0_pl_window_hide_t window_hide;
-  web0_pl_window_bounds_get_t window_bounds_get;
-  web0_pl_window_bounds_set_t window_bounds_set;
-  web0_pl_window_move_t window_move;
-  web0_pl_window_drag_t window_drag;
-  web0_pl_window_ignore_mouse_t window_ignore_mouse;
-  web0_pl_window_shape_set_t window_shape_set;
-  web0_pl_window_on_t window_on;
-  web0_pl_window_off_t window_off;
+  web0_pl_window_op_fn_t window_op;
   web0_pl_ui_post_t ui_post;
   web0_pl_call_take_t call_take;
   web0_pl_call_cancel_t call_cancel;
-  // The callbacks, the channels and the methods (0308). A table that ends
-  // before these answers WEB0_PL_ERR_ABI to every one of them, and the groups
-  // above work as they did.
+  // The callbacks, the channels and the methods (0308).
   web0_pl_value_call_t value_call;
   web0_pl_channel_new_t channel_new;
   web0_pl_channel_call_t channel_call;
   web0_pl_channel_emit_t channel_emit;
   web0_pl_channel_drop_t channel_drop;
   web0_pl_add_method_t add_method;
-  // The window operations of 0x00010008 (1303). A table that ends before
-  // these answers WEB0_PL_ERR_ABI to every one of them, and the groups above
-  // work as they did.
-  web0_pl_window_title_get_t window_title_get;
-  web0_pl_window_title_set_t window_title_set;
-  web0_pl_window_focus_t window_focus;
-  web0_pl_window_minimize_t window_minimize;
-  web0_pl_window_maximize_t window_maximize;
-  web0_pl_window_restore_t window_restore;
-  web0_pl_window_set_t window_set;
-  // The fast call (0307). A table that ends before it carries no fast entry,
-  // and the groups above work as they did.
+  // The fast call (0307).
   web0_pl_fast_env_of_t fast_env_of;
 };
 
@@ -1164,12 +1058,11 @@ typedef web0_pl_status_t (*web0_pl_context_fn_t)(web0_pl_env_t env);
 // A JS context is going away on its own thread.
 typedef void (*web0_pl_release_fn_t)(web0_pl_env_t env);
 
-// What a plugin is. The host zeroes the struct, writes into `struct_size`
-// the bytes it allocated and calls `web0_plugin_main`.
+// What a plugin is. The host allocates `sizeof(web0_pl_plugin_t)` zeroed bytes
+// and calls `web0_plugin_main`, which fills every field.
 typedef struct web0_pl_plugin_t {
-  // The ABI the plugin was built against.
+  // The ABI the plugin was built against, and the bytes of this struct.
   uint32_t abi_version;
-  // In: the bytes the host allocated. Out: the bytes the plugin filled.
   uint32_t struct_size;
   // UTF-8 and not empty, the name of the module `web0:<plugin_name>`.
   const char* plugin_name;
@@ -1180,10 +1073,9 @@ typedef struct web0_pl_plugin_t {
   web0_pl_release_fn_t context_destroyed;
 } web0_pl_plugin_t;
 
-// The one export of a plugin. On another major version, or on a host table
-// short of a field the plugin needs, it returns WEB0_PL_ERR_ABI and leaves
-// `out` alone. Else it fills `out` up to the shorter of the two lengths,
-// writes the version and the length it filled, and returns WEB0_PL_OK.
+// The one export of a plugin. On a host of another version or another
+// `sizeof`, it returns WEB0_PL_ERR_ABI and leaves `out` alone. Else it fills
+// `out` and returns WEB0_PL_OK.
 int web0_plugin_main(const web0_pl_host_t* host, web0_pl_plugin_t* out);
 
 // For the definition of `web0_plugin_main` in a plugin built from C.

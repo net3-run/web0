@@ -231,8 +231,7 @@ impl JsChannel {
   where
     A: CallArgs + Send + 'static,
   {
-    let host = callback_host()?;
-    let Some(channel_emit) = host.channel_emit else {
+    let Some(channel_emit) = host_table().and_then(|host| host.channel_emit) else {
       return Err(abi_error());
     };
     // The block is the one of the plugin until the host takes it.
@@ -270,17 +269,6 @@ fn abi_error() -> JsError {
   JsError::from(HostError::abi())
 }
 
-/// The table of the host, where it carries the callbacks and the channels of
-/// this ABI. A table that ends before them is one the calls of the group answer
-/// the error of the ABI to, and the fields past its end are never read.
-fn callback_host() -> Result<&'static sys::Host, JsError> {
-  let host = host_table().ok_or_else(abi_error)?;
-  match sys::callback_check(host) {
-    sys::OK => Ok(host),
-    _ => Err(abi_error()),
-  }
-}
-
 /// The error of a host that refused a call of a channel. `THROW` is no refusal
 /// of its own: the exception of the host stays pending, and the entry answers
 /// it as it is.
@@ -309,11 +297,6 @@ fn invoke<'scope, A: CallArgs>(
   args: &A,
   ret_tag: sys::Tag,
 ) -> Result<CallOutcome, JsError> {
-  // A table short of the group answers the error of the ABI: no field past its
-  // end is read.
-  if sys::callback_check(env.host()) != sys::OK {
-    return Err(abi_error());
-  }
   let Some(value_call) = env.host().value_call else {
     return Err(abi_error());
   };
@@ -401,9 +384,6 @@ pub(crate) fn channel<'scope>(
   env: &Env<'scope>,
   f: &JsFunction<'scope>,
 ) -> Result<JsChannel, JsError> {
-  if sys::callback_check(env.host()) != sys::OK {
-    return Err(abi_error());
-  }
   let Some(channel_new) = env.host().channel_new else {
     return Err(abi_error());
   };
@@ -558,7 +538,7 @@ where
         run: Some(call_run::<A, R>),
         drop: Some(call_drop::<A, R>),
       };
-      let Some(channel_call) = callback_host().ok().and_then(|host| host.channel_call) else {
+      let Some(channel_call) = host_table().and_then(|host| host.channel_call) else {
         // SAFETY: the host took nothing, and the block came from `into_raw`.
         unsafe { drop(Box::from_raw(data)) };
         this.done = true;

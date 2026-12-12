@@ -78,12 +78,11 @@ TEST(PluginHost, LoadsAndDeduplicates) {
   PluginHost::Get().Load({path, path}, base::FilePath());
   const Plugin* plugin = PluginHost::Get().Find("example");
   ASSERT_NE(plugin, nullptr);
-  ASSERT_EQ(plugin->fn_li.size(), 5u);
+  ASSERT_EQ(plugin->fn_li.size(), 4u);
   EXPECT_EQ(plugin->fn_li[0].name, "add");
   EXPECT_EQ(plugin->fn_li[1].name, "greet");
   EXPECT_EQ(plugin->fn_li[2].name, "fill");
-  EXPECT_EQ(plugin->fn_li[3].name, "short");
-  EXPECT_EQ(plugin->fn_li[4].name, "later");
+  EXPECT_EQ(plugin->fn_li[3].name, "later");
   // A buffer to write is an argument the host takes (0305).
   const PluginFunction& fill = plugin->fn_li[2];
   EXPECT_EQ(fill.arg_tag_li,
@@ -91,13 +90,10 @@ TEST(PluginHost, LoadsAndDeduplicates) {
                 {WEB0_PL_TAG_BUF_MUT, WEB0_PL_TAG_U32}));
   EXPECT_EQ(fill.arg_name_li, std::vector<std::string>({"bytes", "value"}));
   EXPECT_EQ(fill.ret_tag, WEB0_PL_TAG_U32);
-  // The table of the last descriptor ends at its entry: its memory carries
-  // names, but the ABI says they are not there, so the host reads none.
-  EXPECT_TRUE(plugin->fn_li[3].arg_name_li.empty());
 
   // An async function is a descriptor like the others, and its value is a
   // future the host makes a Promise of (0306).
-  const PluginFunction& later = plugin->fn_li[4];
+  const PluginFunction& later = plugin->fn_li[3];
   EXPECT_EQ(later.ret_tag, WEB0_PL_TAG_FUTURE);
   EXPECT_EQ(later.arg_tag_li,
             std::vector<web0_pl_tag_t>({WEB0_PL_TAG_U32}));
@@ -173,7 +169,7 @@ web0_pl_fn_desc_t FastDescOf(const web0_pl_tag_t* tag_li,
                              web0_pl_tag_t ret,
                              void* entry = reinterpret_cast<void*>(&FastEntryOfTest)) {
   web0_pl_fn_desc_t desc = {};
-  desc.struct_size = WEB0_PL_FIELD_END(web0_pl_fn_desc_t, fast_entry);
+  desc.struct_size = sizeof(web0_pl_fn_desc_t);
   desc.arg_tag_li = tag_li;
   desc.argc = argc;
   desc.ret_tag = ret;
@@ -244,7 +240,7 @@ web0_pl_fn_desc_t FullDescOf(const web0_pl_tag_t* tag_li,
                              void* fast_entry) {
   web0_pl_fn_desc_t desc = {};
   desc.abi_version = WEB0_PL_ABI_VERSION;
-  desc.struct_size = WEB0_PL_FIELD_END(web0_pl_fn_desc_t, fast_entry);
+  desc.struct_size = sizeof(web0_pl_fn_desc_t);
   desc.name = "probe";
   desc.arg_tag_li = tag_li;
   desc.argc = argc;
@@ -1362,7 +1358,7 @@ TEST(HostService, AMessageTheScriptRefusesLeavesNoEntry) {
 TEST(HostService, AShortUiTaskIsRefusedBeforeItsFields) {
   HostServiceTest fixture;
   web0_pl_ui_task_t task = UiTaskOf();
-  task.struct_size = WEB0_PL_FIELD_END(web0_pl_ui_task_t, drop) - 1;
+  task.struct_size = sizeof(web0_pl_ui_task_t) - 1;
   CallFixture call;
   uint64_t token = 0;
   EXPECT_EQ(HostService::Get().PostUiTask(fixture.page, task, &call.call, &token),
@@ -1643,38 +1639,51 @@ TEST(HostService, AUiTaskTheHostRefusedStaysWithThePlugin) {
   EXPECT_EQ(HostService::Get().CallCount(), 0u);
 }
 
-TEST(HostService, AShortStructIsRefusedAtTheBoundary) {
+TEST(HostService, AShortOrForeignStructIsRefusedAtTheBoundary) {
   HostServiceTest fixture;
   web0_pl_call_t call = {};
   call.abi_version = WEB0_PL_ABI_VERSION;
-  call.struct_size = WEB0_PL_FIELD_END(web0_pl_call_t, waker) - 1;
-  EXPECT_FALSE(CallStructOkay(&call));
+  call.struct_size = sizeof(call) - 1;
+  EXPECT_FALSE(Exact(call));
   call.struct_size = sizeof(call);
-  EXPECT_TRUE(CallStructOkay(&call));
-  EXPECT_TRUE(CallStructOkay(nullptr));
+  EXPECT_TRUE(Exact(call));
+  call.abi_version += 1;
+  EXPECT_FALSE(Exact(call));
 
   web0_pl_caller_t caller = {};
   caller.abi_version = WEB0_PL_ABI_VERSION;
-  caller.struct_size = WEB0_PL_FIELD_END(web0_pl_caller_t, origin) - 1;
-  EXPECT_FALSE(CallerStructOkay(&caller));
+  caller.struct_size = sizeof(caller) - 1;
+  EXPECT_FALSE(Exact(caller));
   caller.struct_size = sizeof(caller);
-  EXPECT_TRUE(CallerStructOkay(&caller));
+  EXPECT_TRUE(Exact(caller));
 
   web0_pl_result_t result = {};
   result.abi_version = WEB0_PL_ABI_VERSION;
-  result.struct_size = WEB0_PL_FIELD_END(web0_pl_result_t, status) - 1;
-  EXPECT_FALSE(ResultStructOkay(&result));
+  result.struct_size = sizeof(result) - 1;
+  EXPECT_FALSE(Exact(result));
   result.struct_size = sizeof(result);
-  EXPECT_TRUE(ResultStructOkay(&result));
+  EXPECT_TRUE(Exact(result));
   result.abi_version += 0x1'0000;
-  EXPECT_FALSE(ResultStructOkay(&result));
+  EXPECT_FALSE(Exact(result));
+
+  // The one window op is a struct of this ABI too: another version or another
+  // length is no ask of this side.
+  web0_pl_window_op_t ask = {};
+  ask.abi_version = WEB0_PL_ABI_VERSION;
+  ask.struct_size = sizeof(ask);
+  EXPECT_TRUE(Exact(ask));
+  ask.struct_size = sizeof(ask) - 1;
+  EXPECT_FALSE(Exact(ask));
+  ask.struct_size = sizeof(ask);
+  ask.abi_version += 0x1'0000;
+  EXPECT_FALSE(Exact(ask));
 
   // The call itself refuses the short descriptor before it reads the waker.
   WindowOp op;
   op.kind = WindowOpKind::kShow;
   uint64_t token = 0;
   call.abi_version = WEB0_PL_ABI_VERSION;
-  call.struct_size = WEB0_PL_FIELD_END(web0_pl_call_t, waker) - 1;
+  call.struct_size = sizeof(call) - 1;
   EXPECT_EQ(HostService::Get().StartOp(fixture.page, std::move(op), &call, &token),
             WEB0_PL_ERR_ABI);
   EXPECT_EQ(token, 0u);

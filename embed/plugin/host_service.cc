@@ -30,14 +30,6 @@ namespace {
 // it.
 constexpr base::TimeDelta kUiTaskWarnTime = base::Milliseconds(16);
 
-// Whether a struct of the plugin is one this ABI reads: the same major
-// version, and long enough for the fields the call names.
-bool StructOkay(uint32_t abi_version, uint32_t struct_size, size_t need) {
-  return WEB0_PL_ABI_MAJOR(abi_version) ==
-             WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION) &&
-         struct_size >= need;
-}
-
 web0_pl_waker_t WakerOf(const web0_pl_call_t* call) {
   if (!call) {
     return web0_pl_waker_t{};
@@ -60,27 +52,6 @@ void DropCallback(const HostEventCallback& cb) {
 }
 
 }  // namespace
-
-bool CallerStructOkay(const web0_pl_caller_t* caller) {
-  return !caller ||
-         StructOkay(caller->abi_version, caller->struct_size,
-                    WEB0_PL_FIELD_END(web0_pl_caller_t, origin));
-}
-
-bool CallStructOkay(const web0_pl_call_t* call) {
-  return !call ||
-         StructOkay(call->abi_version, call->struct_size,
-                    WEB0_PL_FIELD_END(web0_pl_call_t, waker));
-}
-
-bool ResultStructOkay(const web0_pl_result_t* result) {
-  if (!result) {
-    return false;
-  }
-  return result->struct_size >= WEB0_PL_FIELD_END(web0_pl_result_t, status) &&
-         WEB0_PL_ABI_MAJOR(result->abi_version) ==
-             WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION);
-}
 
 bool WindowOpWantsShape(const WindowOp& op) {
   return op.kind == WindowOpKind::kSet && op.shape_have != 0;
@@ -407,7 +378,7 @@ web0_pl_status_t HostService::StartOp(uint64_t context,
   if (!out_token) {
     return WEB0_PL_ERR_ARG;
   }
-  if (!CallStructOkay(call)) {
+  if (call && !Exact(*call)) {
     return WEB0_PL_ERR_ABI;
   }
   uint64_t token = 0;
@@ -492,10 +463,7 @@ web0_pl_status_t HostService::PostUiTask(uint64_t context,
   if (!out_token) {
     return WEB0_PL_ERR_ARG;
   }
-  // The fields of a short struct are not there: the length decides before a
-  // field past it is read.
-  if (!StructOkay(task.abi_version, task.struct_size,
-                  WEB0_PL_FIELD_END(web0_pl_ui_task_t, drop))) {
+  if ((call && !Exact(*call)) || !Exact(task)) {
     return WEB0_PL_ERR_ABI;
   }
   if (!task.run || !task.drop) {

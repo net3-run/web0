@@ -315,6 +315,9 @@ pub struct State {
   // The kind of the caller the host fills, `CALLER_PAGE` unless a test names
   // another one.
   pub caller_kind: raw::CallerKind,
+  /// The calls of `caller_get` since the last reset: a window operation reads
+  /// the identity of its context itself.
+  pub caller_gets: usize,
 }
 
 pub fn state() -> &'static Mutex<State> {
@@ -1728,6 +1731,7 @@ pub unsafe extern "C" fn caller_get(_env: *mut Env, out: *mut raw::Caller) -> ra
   if out.is_null() {
     return raw::ERR_ARG;
   }
+  lock_state().caller_gets += 1;
   unsafe { *out = fake_caller() };
   raw::OK
 }
@@ -1743,115 +1747,100 @@ pub unsafe extern "C" fn window_cap(_env: *mut Env, out: *mut u32) -> raw::Statu
   raw::OK
 }
 
+/// The one entry of the window operations of the tests: the kind names what
+/// the call asks, and the fake host records it for the test to read back.
 /// # Safety
 /// The pointers are the ones the ABI hands this entry, and they live
 /// for the call.
-pub unsafe extern "C" fn window_create(
+pub unsafe extern "C" fn window_op(
   _env: *mut Env,
-  _caller: *const raw::Caller,
-  options: *const raw::WindowOptions,
+  op: *const raw::WindowOp,
   call: *const raw::Call,
   out_token: *mut raw::CallToken,
 ) -> raw::Status {
-  if out_token.is_null() {
+  if op.is_null() || out_token.is_null() {
     return raw::ERR_ARG;
   }
+  // SAFETY: the plugin lends the operation for the call.
+  let op = unsafe { *op };
+  let name = match op.kind {
+    raw::WIN_CREATE => "create",
+    raw::WIN_CLOSE => "close",
+    raw::WIN_SHOW => "show",
+    raw::WIN_HIDE => "hide",
+    raw::WIN_BOUNDS_GET => "bounds_get",
+    raw::WIN_BOUNDS_SET => "bounds_set",
+    raw::WIN_MOVE => "move",
+    raw::WIN_DRAG => "drag",
+    raw::WIN_IGNORE_MOUSE => "ignore_mouse",
+    raw::WIN_SHAPE_SET => "shape_set",
+    raw::WIN_ON => {
+      return unsafe { window_subscribe(&op) };
+    }
+    raw::WIN_OFF => {
+      return unsafe { window_unsubscribe(&op) };
+    }
+    raw::WIN_TITLE_GET => "title_get",
+    raw::WIN_TITLE_SET => "title_set",
+    raw::WIN_FOCUS => "focus",
+    raw::WIN_MINIMIZE => "minimize",
+    raw::WIN_MAXIMIZE => "maximize",
+    raw::WIN_RESTORE => "restore",
+    raw::WIN_SET => "set",
+    _ => return raw::ERR_ARG,
+  };
   // What the ask of the test named, for the test to read back.
-  if !options.is_null() {
-    // SAFETY: the plugin lends the options for the call.
-    let ask = unsafe { *options };
-    let mut state = lock_state();
-    state.create_mode = ask.mode;
-    state.create_show = ask.show;
-    state.create_center = ask.center;
-    state.create_parent = ask.parent;
-  }
-  match start_op("create", waker_of(call)) {
-    Ok(token) => {
-      // The UI thread of the tests names window 5 for every window it makes.
-      let at = lock_state()
-        .call_li
-        .iter()
-        .rposition(|entry| entry.as_ref().is_some_and(|entry| entry.id == token))
-        .expect("the call of the test");
-      lock_state().call_li[at]
-        .as_mut()
-        .expect("the call")
-        .result
-        .window_id = 5;
-      unsafe { *out_token = token };
-      raw::OK
+  match op.kind {
+    raw::WIN_CREATE => {
+      // SAFETY: the plugin lends the options for the call.
+      if let Some(ask) = unsafe { op.u.options.as_ref() } {
+        let mut state = lock_state();
+        state.create_mode = ask.mode;
+        state.create_show = ask.show;
+        state.create_center = ask.center;
+        state.create_parent = ask.parent;
+      }
     }
-    Err(status) => status,
-  }
-}
-
-/// The operations of a window that take no value but the id.
-fn window_op(op: &str, call: *const raw::Call, out_token: *mut raw::CallToken) -> raw::Status {
-  if out_token.is_null() {
-    return raw::ERR_ARG;
-  }
-  match start_op(op, waker_of(call)) {
-    Ok(token) => {
-      unsafe { *out_token = token };
-      raw::OK
+    raw::WIN_TITLE_SET => {
+      // SAFETY: the plugin lends the bytes of the text for the call.
+      let text = unsafe { op.u.title };
+      lock_state().title = text_of(text);
     }
-    Err(status) => status,
+    raw::WIN_SET => {
+      // SAFETY: the plugin lends the change for the call.
+      let change = unsafe { op.u.change };
+      let mut state = lock_state();
+      state.set_shape = (change.shape, change.shape_have);
+      // SAFETY: a rectangle the change names lives for the call.
+      state.set_bounds = match unsafe { change.bounds.as_ref() } {
+        Some(rect) => (rect.x, rect.y, rect.width, rect.height),
+        None => (0, 0, 0, 0),
+      };
+      // SAFETY: a title the change names lives for the call.
+      if let Some(text) = unsafe { change.title.as_ref() } {
+        state.title = text_of(*text);
+      }
+    }
+    _ => {}
   }
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_close(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  window_op("close", call, out_token)
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_show(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  window_op("show", call, out_token)
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_hide(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  window_op("hide", call, out_token)
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_bounds_get(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  let status = window_op("bounds_get", call, out_token);
-  if status == raw::OK {
-    let token = unsafe { *out_token };
+  let token = match start_op(name, waker_of(call)) {
+    Ok(token) => token,
+    Err(status) => return status,
+  };
+  if op.kind == raw::WIN_CREATE {
+    // The UI thread of the tests names window 5 for every window it makes.
+    let at = lock_state()
+      .call_li
+      .iter()
+      .rposition(|entry| entry.as_ref().is_some_and(|entry| entry.id == token))
+      .expect("the call of the test");
+    lock_state().call_li[at]
+      .as_mut()
+      .expect("the call")
+      .result
+      .window_id = 5;
+  }
+  if op.kind == raw::WIN_BOUNDS_GET {
     let at = lock_state()
       .call_li
       .iter()
@@ -1862,96 +1851,7 @@ pub unsafe extern "C" fn window_bounds_get(
     result.width = 800;
     result.height = 600;
   }
-  status
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_bounds_set(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  _bounds: *const raw::Rect,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  window_op("bounds_set", call, out_token)
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_move(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  _x: i32,
-  _y: i32,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  window_op("move", call, out_token)
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_drag(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  window_op("drag", call, out_token)
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_ignore_mouse(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  _ignore: i32,
-  _forward: i32,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  window_op("ignore_mouse", call, out_token)
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_shape_set(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  _shape: u32,
-  _shape_have: u32,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  window_op("shape_set", call, out_token)
-}
-
-// The window operations of 1303. The text operations keep the text the plugin
-// sent, and `title_get` answers it back as the message of the result.
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_title_get(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  let status = window_op("title_get", call, out_token);
-  if status == raw::OK {
-    let token = unsafe { *out_token };
+  if op.kind == raw::WIN_TITLE_GET {
     let mut state = lock_state();
     let at = state
       .call_li
@@ -1962,139 +1862,31 @@ pub unsafe extern "C" fn window_title_get(
     let result = &mut state.call_li[at].as_mut().expect("the call").result;
     result.message = text;
   }
-  status
+  unsafe { *out_token = token };
+  raw::OK
 }
 
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_title_set(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  title: raw::Str,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  // SAFETY: the plugin lends the bytes of the text for the call.
-  let text = if title.data.is_null() {
-    String::new()
-  } else {
-    let bytes = unsafe { from_raw_parts(title.data.cast::<u8>(), title.len) };
-    String::from_utf8_lossy(bytes).into_owned()
-  };
-  lock_state().title = text;
-  window_op("title_set", call, out_token)
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_focus(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  window_op("focus", call, out_token)
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_minimize(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  window_op("minimize", call, out_token)
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_maximize(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  window_op("maximize", call, out_token)
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_restore(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  window_op("restore", call, out_token)
-}
-
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_set(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  bounds: *const raw::Rect,
-  title: *const raw::Str,
-  shape: u32,
-  shape_have: u32,
-  call: *const raw::Call,
-  out_token: *mut raw::CallToken,
-) -> raw::Status {
-  let mut state = lock_state();
-  state.set_shape = (shape, shape_have);
-  if !bounds.is_null() {
-    // SAFETY: the plugin lends the rectangle for the call.
-    let rect = unsafe { *bounds };
-    state.set_bounds = (rect.x, rect.y, rect.width, rect.height);
-  } else {
-    state.set_bounds = (0, 0, 0, 0);
+/// The text of a span of the ABI, empty where it names none.
+fn text_of(text: raw::Str) -> String {
+  if text.data.is_null() {
+    return String::new();
   }
-  if !title.is_null() {
-    // SAFETY: the plugin lends the bytes of the text for the call.
-    let text = unsafe { *title };
-    if !text.data.is_null() {
-      let bytes = unsafe { from_raw_parts(text.data.cast::<u8>(), text.len) };
-      state.title = String::from_utf8_lossy(bytes).into_owned();
-    }
-  }
-  drop(state);
-  window_op("set", call, out_token)
+  // SAFETY: the plugin lends the bytes for the call.
+  let bytes = unsafe { from_raw_parts(text.data.cast::<u8>(), text.len) };
+  String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// A subscription of the test: the switch of the test may refuse it, and its
+/// data stays with the plugin then.
 /// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_on(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  _window_id: i64,
-  _kind_mask: u32,
-  cb: Option<raw::EventCb>,
-  data: *mut c_void,
-  drop: Option<raw::DropFn>,
-  _call: *const raw::Call,
-  out_subscription: *mut u64,
-  _out_token: *mut raw::CallToken,
-) -> raw::Status {
-  if out_subscription.is_null() {
+/// The op is the one of the call.
+unsafe fn window_subscribe(op: &raw::WindowOp) -> raw::Status {
+  // SAFETY: the plugin lends the callback and its data for the call.
+  let on = unsafe { op.u.on };
+  let Some(out_subscription) = (unsafe { on.out_subscription.as_mut() }) else {
     return raw::ERR_ARG;
-  }
+  };
   let mut state = lock_state();
-  // The switch of the test: a subscription the UI thread refuses, whose data
-  // stays with the plugin.
   if let Some(status) = state.next_error.take() {
     return status;
   }
@@ -2102,26 +1894,23 @@ pub unsafe extern "C" fn window_on(
   let id = state.next_sub_id;
   state.sub_li.push(Some(FakeSub {
     id,
-    cb,
-    data: data as usize,
-    drop,
+    cb: on.cb,
+    data: on.data as usize,
+    drop: on.drop,
     dropped: 0,
     active: true,
   }));
-  unsafe { *out_subscription = id };
+  *out_subscription = id;
   raw::OK
 }
 
+/// The end of a subscription of the test.
 /// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn window_off(
-  _env: *mut Env,
-  _caller: *const raw::Caller,
-  subscription: u64,
-) -> raw::Status {
+/// The op is the one of the call.
+unsafe fn window_unsubscribe(op: &raw::WindowOp) -> raw::Status {
+  // SAFETY: the plugin lends the subscription id.
+  let subscription = unsafe { op.u.subscription };
   let mut state = lock_state();
-  // The switch of the test: an unsubscribe the UI thread refuses.
   if let Some(status) = state.next_error.take() {
     return status;
   }
@@ -2413,6 +2202,7 @@ pub fn reset_window() {
   state.create_show = 0;
   state.create_center = 0;
   state.create_parent = 0;
+  state.caller_gets = 0;
 }
 
 /// The slot of a wrapper object, as an argument of `TAG_RES`.
@@ -2684,28 +2474,10 @@ pub fn install() -> &'static Host {
       spawn_blocking: Some(spawn_blocking),
       caller_get: Some(caller_get),
       window_cap: Some(window_cap),
-      window_create: Some(window_create),
-      window_close: Some(window_close),
-      window_show: Some(window_show),
-      window_hide: Some(window_hide),
-      window_bounds_get: Some(window_bounds_get),
-      window_bounds_set: Some(window_bounds_set),
-      window_move: Some(window_move),
-      window_drag: Some(window_drag),
-      window_ignore_mouse: Some(window_ignore_mouse),
-      window_shape_set: Some(window_shape_set),
-      window_on: Some(window_on),
-      window_off: Some(window_off),
+      window_op: Some(window_op),
       ui_post: Some(ui_post),
       call_take: Some(call_take),
       call_cancel: Some(call_cancel),
-      window_title_get: Some(window_title_get),
-      window_title_set: Some(window_title_set),
-      window_focus: Some(window_focus),
-      window_minimize: Some(window_minimize),
-      window_maximize: Some(window_maximize),
-      window_restore: Some(window_restore),
-      window_set: Some(window_set),
       value_call: Some(value_call),
       channel_new: Some(channel_new),
       channel_call: Some(channel_call),

@@ -137,10 +137,8 @@ static web0_pl_status_t point_move(web0_pl_env_t /* env */,
 }
 
 static web0_pl_status_t register_all(const web0_pl_host_t* host) {
-  if (!host ||
-      WEB0_PL_ABI_MAJOR(host->abi_version) !=
-          WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION) ||
-      host->struct_size < WEB0_PL_FIELD_END(web0_pl_host_t, add_obj)) {
+  if (!host || host->abi_version != WEB0_PL_ABI_VERSION ||
+      host->struct_size != sizeof(web0_pl_host_t)) {
     return WEB0_PL_ERR_ABI;
   }
   const web0_pl_fn_desc_t add_desc = {
@@ -157,18 +155,6 @@ static web0_pl_status_t register_all(const web0_pl_host_t* host) {
   const web0_pl_fn_desc_t later_desc = {
       WEB0_PL_ABI_VERSION, sizeof(web0_pl_fn_desc_t), "later", later_arg_li, 1,
       WEB0_PL_TAG_FUTURE, later, later_name_li};
-  // A descriptor of an older plugin: its table ends before the names, which
-  // the host must leave alone however the memory behind it looks.
-  const web0_pl_fn_desc_t short_desc = {
-      .abi_version = WEB0_PL_ABI_VERSION,
-      .struct_size = WEB0_PL_FIELD_END(web0_pl_fn_desc_t, entry),
-      .name = "short",
-      .arg_tag_li = add_arg_li,
-      .argc = 2,
-      .ret_tag = WEB0_PL_TAG_I32,
-      .entry = add,
-      .arg_name_li = add_name_li,
-  };
   if (host->add_fn(host, &add_desc) != WEB0_PL_OK) {
     return WEB0_PL_ERR_ARG;
   }
@@ -176,9 +162,6 @@ static web0_pl_status_t register_all(const web0_pl_host_t* host) {
     return WEB0_PL_ERR_ARG;
   }
   if (host->add_fn(host, &fill_desc) != WEB0_PL_OK) {
-    return WEB0_PL_ERR_ARG;
-  }
-  if (host->add_fn(host, &short_desc) != WEB0_PL_OK) {
     return WEB0_PL_ERR_ARG;
   }
   if (host->add_fn(host, &later_desc) != WEB0_PL_OK) {
@@ -191,25 +174,21 @@ static web0_pl_status_t register_all(const web0_pl_host_t* host) {
   if (host->add_obj(host, &point_desc) != WEB0_PL_ERR_ARG) {
     return WEB0_PL_ERR_ARG;
   }
-  // The methods of a type are a group of 0308: a host that ends before them is
-  // one the plugin registers its functions with, and no method (0308).
-  if (host->struct_size >= WEB0_PL_FIELD_END(web0_pl_host_t, add_method)) {
-    const web0_pl_fn_desc_t move_desc = {
-        WEB0_PL_ABI_VERSION, sizeof(web0_pl_fn_desc_t), "move",
-        point_move_arg_li,   2,                         WEB0_PL_TAG_U32,
-        point_move,          point_move_name_li};
-    if (host->add_method(host, point_desc.type_id, &move_desc) != WEB0_PL_OK) {
-      return WEB0_PL_ERR_ARG;
-    }
-    // The same method twice is a refusal of the host too.
-    if (host->add_method(host, point_desc.type_id, &move_desc) !=
-        WEB0_PL_ERR_ARG) {
-      return WEB0_PL_ERR_ARG;
-    }
-    // A method of a type this plugin never registered is no method.
-    if (host->add_method(host, greet_arg_li, &move_desc) != WEB0_PL_ERR_ARG) {
-      return WEB0_PL_ERR_ARG;
-    }
+  // The methods of a type (0308).
+  const web0_pl_fn_desc_t move_desc = {
+      WEB0_PL_ABI_VERSION, sizeof(web0_pl_fn_desc_t), "move",
+      point_move_arg_li,   2,                         WEB0_PL_TAG_U32,
+      point_move,          point_move_name_li};
+  if (host->add_method(host, point_desc.type_id, &move_desc) != WEB0_PL_OK) {
+    return WEB0_PL_ERR_ARG;
+  }
+  // The same method twice is a refusal of the host too.
+  if (host->add_method(host, point_desc.type_id, &move_desc) != WEB0_PL_ERR_ARG) {
+    return WEB0_PL_ERR_ARG;
+  }
+  // A method of a type this plugin never registered is no method.
+  if (host->add_method(host, greet_arg_li, &move_desc) != WEB0_PL_ERR_ARG) {
+    return WEB0_PL_ERR_ARG;
   }
   return WEB0_PL_OK;
 }
@@ -219,20 +198,11 @@ WEB0_PL_EXPORT int web0_plugin_main(const web0_pl_host_t* host,
   if (!host || !out) {
     return WEB0_PL_ERR_ARG;
   }
-  if (WEB0_PL_ABI_MAJOR(host->abi_version) != WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION) ||
-      host->struct_size < WEB0_PL_FIELD_END(web0_pl_host_t, add_obj)) {
+  if (host->abi_version != WEB0_PL_ABI_VERSION ||
+      host->struct_size != sizeof(web0_pl_host_t) ||
+      out->struct_size != sizeof(web0_pl_plugin_t)) {
     return WEB0_PL_ERR_ABI;
   }
-  /* The host allocated `out`: write the smaller of its size and this one. */
-  uint32_t size = out->struct_size;
-  if (size > sizeof(web0_pl_plugin_t)) {
-    size = sizeof(web0_pl_plugin_t);
-  }
-  if (size < WEB0_PL_FIELD_END(web0_pl_plugin_t, register_fn)) {
-    return WEB0_PL_ERR_ABI;
-  }
-  memset(out, 0, size);
-  out->struct_size = size;
   out->abi_version = WEB0_PL_ABI_VERSION;
   out->plugin_name = "example";
   out->register_fn = register_all;

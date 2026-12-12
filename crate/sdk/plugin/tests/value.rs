@@ -3,8 +3,8 @@
 //! keeps stay in a table of the test process.
 
 use core::{
-  ffi::{CStr, c_char, c_void},
-  mem::{offset_of, size_of},
+  ffi::{CStr, c_void},
+  mem::size_of,
   ptr, slice, str,
 };
 use std::{
@@ -15,10 +15,7 @@ use std::{
   sync::{OnceLock, atomic::Ordering, mpsc::channel},
 };
 
-use web0_plugin::{
-  env::swap_host,
-  raw::{self, Env, Host, Slot, SlotU},
-};
+use web0_plugin::raw::{self, Env, Host, Slot, SlotU};
 use web0_plugin_test_host::*;
 
 thread_local! {
@@ -1498,10 +1495,9 @@ fn the_plugin_fills_its_table_and_registers_its_functions() {
 #[test]
 fn a_table_without_the_registration_is_refused() {
   let _serial = serial();
-  let size = raw::field_end::<*const c_char>(offset_of!(raw::Plugin, plugin_name));
   let mut plugin = raw::Plugin {
     abi_version: raw::ABI_VERSION,
-    struct_size: u32::try_from(size).expect("a size"),
+    struct_size: size_of::<raw::Plugin>() as u32 - 1,
     plugin_name: ptr::null(),
     register_fn: None,
     context_created: None,
@@ -2816,7 +2812,7 @@ fn a_drop_that_panics_stays_inside_the_guard() {
 }
 
 #[test]
-fn an_unknown_caller_kind_is_no_abi() {
+fn an_unknown_caller_kind_is_an_argument() {
   let _serial = serial();
   install();
   reset_window();
@@ -2826,7 +2822,7 @@ fn an_unknown_caller_kind_is_no_abi() {
   assert_eq!(status, raw::THROW);
   assert_eq!(
     thrown().message,
-    "the plugin and this client do not share an ABI"
+    "the plugin was given an argument it does not take"
   );
 }
 
@@ -2854,6 +2850,9 @@ fn a_window_call_round_trips_through_the_ui_thread() {
   // The first poll handed the operation to the host and waits for its waker.
   assert!(matches!(promise_at(promise.at), Promise::Pending));
   assert_eq!(take_ops(), ["create"]);
+  // The window operation reads the identity of its context itself: the plugin
+  // never asked the host for it.
+  assert_eq!(lock_state().caller_gets, 0);
   let token = pending_token();
   complete_call(token, raw::OK);
   poll_wakes();
@@ -3025,50 +3024,6 @@ fn a_refused_subscription_lets_its_data_go_once() {
   assert_eq!(status, raw::THROW);
   assert_eq!(api::CLOSURE_DROPPED.load(Ordering::SeqCst), closed + 1);
   assert!(lock_state().sub_li.is_empty());
-}
-
-#[test]
-fn an_old_host_table_answers_abi_without_reading_past_its_end() {
-  let _serial = serial();
-  let full = install();
-  register();
-  reset_window();
-  // The table of 0x00010005 ends at the pool of the threads: the window group
-  // was appended after it.
-  let end = raw::field_end::<raw::SpawnBlocking>(offset_of!(Host, spawn_blocking));
-  // Words, so the table is aligned as the host makes it: the prefix of the
-  // table of the tests, which is the one of an old host.
-  let mut words = vec![0u64; end / size_of::<u64>()].into_boxed_slice();
-  // SAFETY: the allocation holds `end` bytes of the table of the tests.
-  unsafe {
-    ptr::copy_nonoverlapping(
-      (full as *const Host).cast::<u8>(),
-      words.as_mut_ptr().cast::<u8>(),
-      end,
-    );
-    let short = words.as_mut_ptr().cast::<Host>();
-    (*short).abi_version = 0x0001_0005;
-    (*short).struct_size = end as u32;
-  }
-  let short = words.as_mut_ptr().cast::<Host>();
-  // SAFETY: the tests of the file run one at a time, and the guard puts the
-  // table of the tests back even where the assertion below fails.
-  let old = unsafe { swap_host(short) };
-  struct Restore(*const Host);
-  impl Drop for Restore {
-    fn drop(&mut self) {
-      // SAFETY: the table of the tests is the one that was there before.
-      unsafe { swap_host(self.0) };
-    }
-  }
-  let _restore = Restore(old);
-  let (status, _) = call(&api::__WEB0_FN_WHO, &[]);
-  let thrown = thrown();
-  assert_eq!(status, raw::THROW);
-  assert_eq!(
-    thrown.message,
-    "the plugin and this client do not share an ABI"
-  );
 }
 
 /// The slot of a function of the page, as an argument of a call.
@@ -3408,46 +3363,6 @@ fn a_mut_borrow_held_across_a_callback_refuses_the_nested_borrow() {
 }
 
 #[test]
-fn an_old_host_answers_abi_to_the_callbacks_of_the_page() {
-  let _serial = serial();
-  let full = install();
-  register();
-  reset_window();
-  // The table of 0x00010006 ends at the windows: the callbacks and the channels
-  // were appended after it.
-  let end = raw::field_end::<raw::CallCancel>(offset_of!(Host, call_cancel));
-  let mut words = vec![0u64; end / size_of::<u64>()].into_boxed_slice();
-  // SAFETY: the allocation holds `end` bytes of the table of the tests.
-  unsafe {
-    ptr::copy_nonoverlapping(
-      (full as *const Host).cast::<u8>(),
-      words.as_mut_ptr().cast::<u8>(),
-      end,
-    );
-    let short = words.as_mut_ptr().cast::<Host>();
-    (*short).abi_version = 0x0001_0006;
-    (*short).struct_size = end as u32;
-  }
-  let short = words.as_mut_ptr().cast::<Host>();
-  // SAFETY: the tests run one at a time, and the guard puts the table back.
-  let old = unsafe { swap_host(short) };
-  struct Restore(*const Host);
-  impl Drop for Restore {
-    fn drop(&mut self) {
-      // SAFETY: the table of the tests is the one that was there before.
-      unsafe { swap_host(self.0) };
-    }
-  }
-  let _restore = Restore(old);
-  let (status, _) = call(&api::__WEB0_FN_CALL_FN_NONE, &[fn_slot(1)]);
-  assert_eq!(status, raw::THROW);
-  assert_eq!(
-    thrown().message,
-    "the plugin and this client do not share an ABI"
-  );
-}
-
-#[test]
 fn the_message_and_code_of_the_host_reach_the_error() {
   let _serial = serial();
   install();
@@ -3529,6 +3444,7 @@ fn window_set_sends_the_bounds_the_title_and_the_shape() {
   reset_window();
   let promise = call_future(&api::__WEB0_FN_WINDOW_SET, &[i64_slot(5)]);
   assert_eq!(take_ops(), ["set"]);
+  assert_eq!(lock_state().caller_gets, 0);
   let state = lock_state();
   assert_eq!(state.set_bounds, (3, 4, 500, 400));
   assert_eq!(
@@ -3595,50 +3511,6 @@ fn the_events_of_1303_reach_a_subscription() {
     // The counter of the test starts over per delivery.
     let (status, _) = call(&api::__WEB0_FN_WATCH, &[i64_slot(5)]);
     assert_eq!(status, raw::OK);
-  }
-}
-
-#[test]
-fn a_host_of_0x00010007_answers_abi_to_the_windows_of_1303() {
-  let _serial = serial();
-  let full = install();
-  register();
-  reset_window();
-  // The table of 0x00010007 ends at the callbacks and the channels: the
-  // operations of 1303 were appended after them.
-  let end = raw::field_end::<raw::AddMethod>(offset_of!(Host, add_method));
-  let mut words = vec![0u64; end / size_of::<u64>()].into_boxed_slice();
-  // SAFETY: the allocation holds `end` bytes of the table of the tests.
-  unsafe {
-    ptr::copy_nonoverlapping(
-      (full as *const Host).cast::<u8>(),
-      words.as_mut_ptr().cast::<u8>(),
-      end,
-    );
-    let short = words.as_mut_ptr().cast::<Host>();
-    (*short).abi_version = 0x0001_0007;
-    (*short).struct_size = end as u32;
-  }
-  let short = words.as_mut_ptr().cast::<Host>();
-  // SAFETY: the tests run one at a time, and the guard puts the table back.
-  let old = unsafe { swap_host(short) };
-  struct Restore(*const Host);
-  impl Drop for Restore {
-    fn drop(&mut self) {
-      // SAFETY: the table of the tests is the one that was there before.
-      unsafe { swap_host(self.0) };
-    }
-  }
-  let _restore = Restore(old);
-  let promise = call_future(&api::__WEB0_FN_WINDOW_FOCUS, &[i64_slot(5)]);
-  match promise_at(promise.at) {
-    Promise::Rejected(thrown) => {
-      assert_eq!(
-        thrown.message,
-        "the plugin and this client do not share an ABI"
-      );
-    }
-    Promise::Pending | Promise::Resolved(_) => panic!("the promise rejected"),
   }
 }
 

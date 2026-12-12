@@ -28,13 +28,14 @@ use core::{
   fmt,
   future::Future,
   marker::PhantomData,
-  mem::{offset_of, size_of},
+  mem::size_of,
   pin::Pin,
   ptr,
   slice::from_raw_parts,
   task::{Context, Poll},
 };
 use std::{
+  borrow::Cow,
   error::Error,
   string::String,
   sync::{Arc, Mutex, MutexGuard},
@@ -92,67 +93,6 @@ macro_rules! abi_li {
   (@one $variant:ident) => { () };
 }
 
-// The end of each entry of the window group in the table of the host: a table
-// that ends before one of them answers HostError::Abi to that entry, and no
-// byte past the end of the table is read. A host of 0x00010005 passes a table
-// that ends at `spawn_blocking`, which is every one of these.
-const END_CALLER_GET: usize = sys::field_end::<sys::CallerGet>(offset_of!(sys::Host, caller_get));
-const END_WINDOW_CAP: usize = sys::field_end::<sys::WindowCap>(offset_of!(sys::Host, window_cap));
-const END_WINDOW_CREATE: usize =
-  sys::field_end::<sys::WindowCreate>(offset_of!(sys::Host, window_create));
-const END_WINDOW_CLOSE: usize =
-  sys::field_end::<sys::WindowClose>(offset_of!(sys::Host, window_close));
-const END_WINDOW_SHOW: usize =
-  sys::field_end::<sys::WindowShow>(offset_of!(sys::Host, window_show));
-const END_WINDOW_HIDE: usize =
-  sys::field_end::<sys::WindowHide>(offset_of!(sys::Host, window_hide));
-const END_WINDOW_BOUNDS_GET: usize =
-  sys::field_end::<sys::WindowBoundsGet>(offset_of!(sys::Host, window_bounds_get));
-const END_WINDOW_BOUNDS_SET: usize =
-  sys::field_end::<sys::WindowBoundsSet>(offset_of!(sys::Host, window_bounds_set));
-const END_WINDOW_MOVE: usize =
-  sys::field_end::<sys::WindowMove>(offset_of!(sys::Host, window_move));
-const END_WINDOW_DRAG: usize =
-  sys::field_end::<sys::WindowDrag>(offset_of!(sys::Host, window_drag));
-const END_WINDOW_IGNORE_MOUSE: usize =
-  sys::field_end::<sys::WindowIgnoreMouse>(offset_of!(sys::Host, window_ignore_mouse));
-const END_WINDOW_SHAPE_SET: usize =
-  sys::field_end::<sys::WindowShapeSet>(offset_of!(sys::Host, window_shape_set));
-const END_WINDOW_ON: usize = sys::field_end::<sys::WindowOn>(offset_of!(sys::Host, window_on));
-const END_WINDOW_OFF: usize = sys::field_end::<sys::WindowOff>(offset_of!(sys::Host, window_off));
-const END_UI_POST: usize = sys::field_end::<sys::UiPost>(offset_of!(sys::Host, ui_post));
-const END_CALL_TAKE: usize = sys::field_end::<sys::CallTake>(offset_of!(sys::Host, call_take));
-const END_CALL_CANCEL: usize =
-  sys::field_end::<sys::CallCancel>(offset_of!(sys::Host, call_cancel));
-// The operations of 0x00010008 (1303), past the callbacks of 0308: a host of
-// that minor answers HostError::Abi to every one of these.
-const END_WINDOW_TITLE_GET: usize =
-  sys::field_end::<sys::WindowTitleGet>(offset_of!(sys::Host, window_title_get));
-const END_WINDOW_TITLE_SET: usize =
-  sys::field_end::<sys::WindowTitleSet>(offset_of!(sys::Host, window_title_set));
-const END_WINDOW_FOCUS: usize =
-  sys::field_end::<sys::WindowFocus>(offset_of!(sys::Host, window_focus));
-const END_WINDOW_MINIMIZE: usize =
-  sys::field_end::<sys::WindowMinimize>(offset_of!(sys::Host, window_minimize));
-const END_WINDOW_MAXIMIZE: usize =
-  sys::field_end::<sys::WindowMaximize>(offset_of!(sys::Host, window_maximize));
-const END_WINDOW_RESTORE: usize =
-  sys::field_end::<sys::WindowRestore>(offset_of!(sys::Host, window_restore));
-const END_WINDOW_SET: usize = sys::field_end::<sys::WindowSet>(offset_of!(sys::Host, window_set));
-
-/// One entry of the window group of the host table. A table that ends before
-/// the entry answers [`HostError::Abi`]: the field past its end is never read.
-fn window_entry<F: Copy>(
-  host: &'static sys::Host,
-  end: usize,
-  read: impl FnOnce(&'static sys::Host) -> Option<F>,
-) -> Result<F, HostError> {
-  if (host.struct_size as usize) < end {
-    return Err(HostError::abi());
-  }
-  read(host).ok_or_else(HostError::abi)
-}
-
 /// The kind of the caller of a plugin function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallerKind {
@@ -162,23 +102,32 @@ pub enum CallerKind {
   Page,
   /// A worker of the page.
   Worker,
-  /// A kind this ABI does not name: the host of a newer version.
-  Unknown,
 }
 
-abi_li!(
-  #[doc(hidden)]
-  CallerKind,
-  sys::CallerKind,
-  [
-    sys::CALLER_HOST => Host,
-    sys::CALLER_PAGE => Page,
-    sys::CALLER_WORKER => Worker,
-    // A kind of a newer host goes to the host, as the C side of this ABI has
-    // it; `of` reads `CALLER_HOST` as `Host` first.
-    sys::CALLER_HOST => Unknown,
-  ]
-);
+impl CallerKind {
+  /// The ABI value of each kind, in the order of the variants.
+  const ABI_LI: [(Self, sys::CallerKind); 3] = [
+    (Self::Host, sys::CALLER_HOST),
+    (Self::Page, sys::CALLER_PAGE),
+    (Self::Worker, sys::CALLER_WORKER),
+  ];
+
+  /// The ABI value of the kind.
+  #[must_use]
+  pub const fn abi(self) -> sys::CallerKind {
+    Self::ABI_LI[self as usize].1
+  }
+
+  /// The kind an ABI value names. A value this ABI does not name is no caller.
+  fn of(abi: sys::CallerKind) -> Result<Self, HostError> {
+    match abi {
+      sys::CALLER_HOST => Ok(Self::Host),
+      sys::CALLER_PAGE => Ok(Self::Page),
+      sys::CALLER_WORKER => Ok(Self::Worker),
+      _ => Err(HostError::arg()),
+    }
+  }
+}
 
 /// Who calls, as the host filled it. The identity of a page or a worker comes
 /// from the host, never from the arguments of the call; `window_id` is a hint
@@ -200,7 +149,7 @@ pub struct Caller {
 }
 
 impl Caller {
-  fn of(raw: &sys::Caller) -> Self {
+  fn of(raw: &sys::Caller) -> Result<Self, HostError> {
     let origin = if raw.origin.data.is_null() || raw.origin.len == 0 {
       String::new()
     } else {
@@ -208,14 +157,14 @@ impl Caller {
       let bytes = unsafe { from_raw_parts(raw.origin.data.cast::<u8>(), raw.origin.len) };
       String::from_utf8_lossy(bytes).into_owned()
     };
-    Self {
-      kind: CallerKind::of(raw.kind).unwrap_or(CallerKind::Unknown),
+    Ok(Self {
+      kind: CallerKind::of(raw.kind)?,
       window_id: WindowId::from_raw(raw.window_id),
       context: raw.context,
       token_hi: raw.token_hi,
       token_lo: raw.token_lo,
       origin,
-    }
+    })
   }
 
   fn to_sys(&self) -> sys::Caller {
@@ -732,73 +681,41 @@ impl ToJs for WindowId {
   }
 }
 
-/// What a window call or a UI task failed with. The message and the code of
-/// the host ride along where it gave them; the text of the kind is the one of
-/// this SDK where it did not.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HostError {
+/// What kind of refusal a call of the host answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostErrorKind {
   /// The caller may not do this with the window.
-  NotAllowed {
-    /// What the host said, or the text of this kind.
-    message: String,
-    /// The code of the host, 0 where it gave none.
-    code: i32,
-  },
+  NotAllowed,
   /// The caller has no window: its frame is gone, or more than one window
   /// could be the one of its origin.
-  NoWindow {
-    /// What the host said, or the text of this kind.
-    message: String,
-    /// The code of the host, 0 where it gave none.
-    code: i32,
-  },
+  NoWindow,
   /// The platform cannot do it, or not at runtime.
-  Unsupported {
-    /// What the host said, or the text of this kind.
-    message: String,
-    /// The code of the host, 0 where it gave none.
-    code: i32,
-  },
+  Unsupported,
   /// The value is not in a state the call takes: the client is shutting down.
-  State {
-    /// What the host said, or the text of this kind.
-    message: String,
-    /// The code of the host, 0 where it gave none.
-    code: i32,
-  },
+  State,
   /// The call or the resource is closed.
-  Closed {
-    /// What the host said, or the text of this kind.
-    message: String,
-    /// The code of the host, 0 where it gave none.
-    code: i32,
-  },
-  /// The plugin and this client do not share an ABI: a pre-0x00010006 host
-  /// has no window group in its table.
-  Abi {
-    /// What the host said, or the text of this kind.
-    message: String,
-    /// The code of the host, 0 where it gave none.
-    code: i32,
-  },
+  Closed,
+  /// The plugin and this client do not share an ABI.
+  Abi,
   /// The args of the call are malformed.
-  Arg {
-    /// What the host said, or the text of this kind.
-    message: String,
-    /// The code of the host, 0 where it gave none.
-    code: i32,
-  },
+  Arg,
   /// The call is not done yet: the next poll reads it again.
   Pending,
   /// The host answered a status this SDK does not know.
-  Status {
-    /// The status of the host.
-    status: sys::Status,
-    /// What the host said.
-    message: String,
-    /// The code of the host.
-    code: i32,
-  },
+  Status,
+}
+
+/// What a window call or a UI task failed with. The message and the code of
+/// the host ride along where it gave them; the text of the kind is the one of
+/// this SDK where it did not, and costs no allocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostError {
+  /// What kind of refusal the host answered.
+  pub kind: HostErrorKind,
+  /// The code of the host, 0 where it gave none.
+  pub code: i32,
+  /// What the host said, or the text of this kind.
+  pub message: Cow<'static, str>,
 }
 
 // The text of each status, as the host writes it (embed/plugin/status.h): a
@@ -811,74 +728,74 @@ const STATE_TEXT: &str = "the call is not possible now";
 const CLOSED_TEXT: &str = "the resource is closed";
 const ABI_TEXT: &str = "the plugin and this client do not share an ABI";
 const ARG_TEXT: &str = "the plugin was given an argument it does not take";
+const PENDING_TEXT: &str = "the call is not done yet";
 
 impl HostError {
-  /// The text of the host, or the one of this kind where it gave none.
-  fn text(message: String, fallback: &str) -> String {
-    if message.is_empty() {
-      fallback.to_owned()
+  /// The refusal of `kind`, with the message of the host or the static text of
+  /// the kind.
+  fn new(kind: HostErrorKind, code: i32, message: String, text: &'static str) -> Self {
+    let message = if message.is_empty() {
+      Cow::Borrowed(text)
     } else {
-      message
+      Cow::Owned(message)
+    };
+    Self {
+      kind,
+      code,
+      message,
+    }
+  }
+
+  /// A refusal of this SDK: no host call is behind it.
+  fn own(kind: HostErrorKind, text: &'static str) -> Self {
+    Self {
+      kind,
+      code: 0,
+      message: Cow::Borrowed(text),
     }
   }
 
   /// ABI mismatch inside this SDK: no host call is behind it.
   pub(crate) fn abi() -> Self {
-    Self::Abi {
-      message: ABI_TEXT.to_owned(),
-      code: 0,
-    }
+    Self::own(HostErrorKind::Abi, ABI_TEXT)
   }
 
   /// The context of the call is not the one of the host table.
   fn state() -> Self {
-    Self::State {
-      message: STATE_TEXT.to_owned(),
-      code: 0,
-    }
+    Self::own(HostErrorKind::State, STATE_TEXT)
+  }
+
+  /// The kind of the caller, or another argument of the call, is not the one
+  /// this ABI reads.
+  fn arg() -> Self {
+    Self::own(HostErrorKind::Arg, ARG_TEXT)
   }
 
   /// The one mapping of a status of the host: `OK` answers `Ok(())`, and every
   /// other status answers the error of its kind.
   #[doc(hidden)]
   pub fn of(status: sys::Status, code: i32, message: String) -> Result<(), Self> {
-    match status {
-      sys::OK => Ok(()),
-      sys::ERR_NOT_ALLOWED => Err(Self::NotAllowed {
-        message: Self::text(message, NOT_ALLOWED_TEXT),
-        code,
-      }),
-      sys::ERR_NO_WINDOW => Err(Self::NoWindow {
-        message: Self::text(message, NO_WINDOW_TEXT),
-        code,
-      }),
-      sys::ERR_UNSUPPORTED => Err(Self::Unsupported {
-        message: Self::text(message, UNSUPPORTED_TEXT),
-        code,
-      }),
-      sys::ERR_STATE => Err(Self::State {
-        message: Self::text(message, STATE_TEXT),
-        code,
-      }),
-      sys::ERR_CLOSED => Err(Self::Closed {
-        message: Self::text(message, CLOSED_TEXT),
-        code,
-      }),
-      sys::ERR_ABI => Err(Self::Abi {
-        message: Self::text(message, ABI_TEXT),
-        code,
-      }),
-      sys::ERR_ARG => Err(Self::Arg {
-        message: Self::text(message, ARG_TEXT),
-        code,
-      }),
-      sys::PENDING => Err(Self::Pending),
-      other => Err(Self::Status {
-        status: other,
-        message,
-        code,
-      }),
-    }
+    let (kind, text) = match status {
+      sys::OK => return Ok(()),
+      sys::ERR_NOT_ALLOWED => (HostErrorKind::NotAllowed, NOT_ALLOWED_TEXT),
+      sys::ERR_NO_WINDOW => (HostErrorKind::NoWindow, NO_WINDOW_TEXT),
+      sys::ERR_UNSUPPORTED => (HostErrorKind::Unsupported, UNSUPPORTED_TEXT),
+      sys::ERR_STATE => (HostErrorKind::State, STATE_TEXT),
+      sys::ERR_CLOSED => (HostErrorKind::Closed, CLOSED_TEXT),
+      sys::ERR_ABI => (HostErrorKind::Abi, ABI_TEXT),
+      sys::ERR_ARG => (HostErrorKind::Arg, ARG_TEXT),
+      sys::PENDING => (HostErrorKind::Pending, PENDING_TEXT),
+      // An unknown status is a bug of the host: its number and its message are
+      // the text, so nothing of the answer is lost.
+      other => {
+        return Err(Self {
+          kind: HostErrorKind::Status,
+          code,
+          message: Cow::Owned(format!("the host answered status {other}: {message}")),
+        });
+      }
+    };
+    Err(Self::new(kind, code, message, text))
   }
 
   fn of_status(status: sys::Status) -> Result<(), Self> {
@@ -910,38 +827,13 @@ impl HostError {
   /// The code of the host, where it gave one.
   #[must_use]
   pub fn code(&self) -> Option<i32> {
-    let code = match self {
-      Self::Pending => return None,
-      Self::NotAllowed { code, .. }
-      | Self::NoWindow { code, .. }
-      | Self::Unsupported { code, .. }
-      | Self::State { code, .. }
-      | Self::Closed { code, .. }
-      | Self::Abi { code, .. }
-      | Self::Arg { code, .. }
-      | Self::Status { code, .. } => *code,
-    };
-    (code != 0).then_some(code)
+    (self.code != 0).then_some(self.code)
   }
 }
 
 impl fmt::Display for HostError {
   fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::Pending => out.write_str("the call is not done yet"),
-      Self::Status {
-        status, message, ..
-      } => {
-        write!(out, "the host answered status {status}: {message}")
-      }
-      Self::NotAllowed { message, .. }
-      | Self::NoWindow { message, .. }
-      | Self::Unsupported { message, .. }
-      | Self::State { message, .. }
-      | Self::Closed { message, .. }
-      | Self::Abi { message, .. }
-      | Self::Arg { message, .. } => out.write_str(message),
-    }
+    out.write_str(&self.message)
   }
 }
 
@@ -1006,12 +898,24 @@ pub struct WindowChange {
   pub shape: Option<Shape>,
 }
 
-/// The fields of one `window_set` call, as the ABI takes them.
+/// The fields of one `window_set` call, as the ABI takes them, owned.
 struct SetArgs {
   bounds: Option<sys::Rect>,
   title: Option<sys::Str>,
   bits: u32,
   have: u32,
+}
+
+impl SetArgs {
+  /// The change the ABI reads, with its pointers into this value.
+  fn to_sys(&self) -> sys::WindowChange {
+    sys::WindowChange {
+      bounds: self.bounds.as_ref().map_or(ptr::null(), ptr::from_ref),
+      title: self.title.as_ref().map_or(ptr::null(), ptr::from_ref),
+      shape: self.bits,
+      shape_have: self.have,
+    }
+  }
 }
 
 impl WindowChange {
@@ -1051,179 +955,150 @@ enum Op {
 }
 
 impl Op {
-  /// Hands the operation to the host and answers the token of the call.
+  /// Hands the operation to the host and answers the token of the call. The
+  /// identity of the caller is the one of the context, so nothing of it
+  /// crosses the boundary.
   fn start(&self, ctx: u64) -> Result<sys::CallToken, HostError> {
     let env = call_env().ok_or_else(HostError::state)?;
-    let host = host_table().ok_or_else(HostError::state)?;
-    let caller_own = caller_raw(env)?;
-    // The origin of the caller stays alive until the operation returns: the
-    // C caller borrows its bytes.
-    let caller = caller_own.to_sys();
+    let window_op = host_table()
+      .and_then(|host| host.window_op)
+      .ok_or_else(HostError::abi)?;
     let call = sys::Call {
       abi_version: sys::ABI_VERSION,
       struct_size: size_of::<sys::Call>() as u32,
       waker: wake::abi(ctx),
     };
     let mut token: sys::CallToken = 0;
-    // SAFETY: the env is the one of the poll, the caller and the values live
-    // for the call, and the token is local.
-    let status = unsafe {
-      match self {
-        Op::Create(options) => {
-          let create = window_entry(host, END_WINDOW_CREATE, |host| host.window_create)?;
-          create(env, &caller, &options.to_sys(), &call, &mut token)
-        }
-        Op::Close(id) => window_entry(host, END_WINDOW_CLOSE, |host| host.window_close)?(
-          env,
-          &caller,
-          id.to_raw(),
-          &call,
-          &mut token,
-        ),
-        Op::Show(id) => window_entry(host, END_WINDOW_SHOW, |host| host.window_show)?(
-          env,
-          &caller,
-          id.to_raw(),
-          &call,
-          &mut token,
-        ),
-        Op::Hide(id) => window_entry(host, END_WINDOW_HIDE, |host| host.window_hide)?(
-          env,
-          &caller,
-          id.to_raw(),
-          &call,
-          &mut token,
-        ),
-        Op::BoundsGet(id) => {
-          window_entry(host, END_WINDOW_BOUNDS_GET, |host| host.window_bounds_get)?(
-            env,
-            &caller,
-            id.to_raw(),
-            &call,
-            &mut token,
-          )
-        }
-        Op::BoundsSet(id, bounds) => {
-          window_entry(host, END_WINDOW_BOUNDS_SET, |host| host.window_bounds_set)?(
-            env,
-            &caller,
-            id.to_raw(),
-            &bounds.to_sys(),
-            &call,
-            &mut token,
-          )
-        }
-        Op::Move(id, x, y) => window_entry(host, END_WINDOW_MOVE, |host| host.window_move)?(
-          env,
-          &caller,
-          id.to_raw(),
-          *x,
-          *y,
-          &call,
-          &mut token,
-        ),
-        Op::Drag(id) => window_entry(host, END_WINDOW_DRAG, |host| host.window_drag)?(
-          env,
-          &caller,
-          id.to_raw(),
-          &call,
-          &mut token,
-        ),
-        Op::IgnoreMouse(id, ignore, forward) => {
-          window_entry(host, END_WINDOW_IGNORE_MOUSE, |host| {
-            host.window_ignore_mouse
-          })?(
-            env,
-            &caller,
-            id.to_raw(),
-            i32::from(*ignore),
-            i32::from(*forward),
-            &call,
-            &mut token,
-          )
-        }
-        Op::ShapeSet(id, shape) => {
-          window_entry(host, END_WINDOW_SHAPE_SET, |host| host.window_shape_set)?(
-            env,
-            &caller,
-            id.to_raw(),
-            shape.bits,
-            shape.have,
-            &call,
-            &mut token,
-          )
-        }
-        Op::TitleGet(id) => {
-          window_entry(host, END_WINDOW_TITLE_GET, |host| host.window_title_get)?(
-            env,
-            &caller,
-            id.to_raw(),
-            &call,
-            &mut token,
-          )
-        }
-        Op::TitleSet(id, title) => {
-          window_entry(host, END_WINDOW_TITLE_SET, |host| host.window_title_set)?(
-            env,
-            &caller,
-            id.to_raw(),
-            str_of(title),
-            &call,
-            &mut token,
-          )
-        }
-        Op::Focus(id) => window_entry(host, END_WINDOW_FOCUS, |host| host.window_focus)?(
-          env,
-          &caller,
-          id.to_raw(),
-          &call,
-          &mut token,
-        ),
-        Op::Minimize(id) => window_entry(host, END_WINDOW_MINIMIZE, |host| host.window_minimize)?(
-          env,
-          &caller,
-          id.to_raw(),
-          &call,
-          &mut token,
-        ),
-        Op::Maximize(id) => window_entry(host, END_WINDOW_MAXIMIZE, |host| host.window_maximize)?(
-          env,
-          &caller,
-          id.to_raw(),
-          &call,
-          &mut token,
-        ),
-        Op::Restore(id) => window_entry(host, END_WINDOW_RESTORE, |host| host.window_restore)?(
-          env,
-          &caller,
-          id.to_raw(),
-          &call,
-          &mut token,
-        ),
-        Op::Set(id, change) => {
-          let set = change.to_op();
-          window_entry(host, END_WINDOW_SET, |host| host.window_set)?(
-            env,
-            &caller,
-            id.to_raw(),
-            set
-              .bounds
-              .as_ref()
-              .map_or(ptr::null(), |rect| rect as *const sys::Rect),
-            set
-              .title
-              .as_ref()
-              .map_or(ptr::null(), |text| text as *const sys::Str),
-            set.bits,
-            set.have,
-            &call,
-            &mut token,
-          )
-        }
-      }
-    };
+    // SAFETY: the env is the one of the poll, the values the operation names
+    // live until it returns, and the token is local.
+    let status = self.post(env, window_op, &call, &mut token);
     HostError::of_status(status)?;
     Ok(token)
+  }
+
+  /// The one call of the host: the op of the kind, with the values it names.
+  fn post(
+    &self,
+    env: *mut sys::Env,
+    window_op: sys::WindowOpFn,
+    call: &sys::Call,
+    token: &mut sys::CallToken,
+  ) -> sys::Status {
+    // The values the op borrows, one of them live until the call returns.
+    let options;
+    let change;
+    let title;
+    let mut op = sys::WindowOp {
+      abi_version: sys::ABI_VERSION,
+      struct_size: size_of::<sys::WindowOp>() as u32,
+      kind: sys::WIN_CLOSE,
+      window_id: 0,
+      u: sys::WindowOpU { subscription: 0 },
+    };
+    match self {
+      Op::Create(raw) => {
+        options = raw.to_sys();
+        op.kind = sys::WIN_CREATE;
+        op.u = sys::WindowOpU { options: &options };
+      }
+      Op::Close(id) => {
+        op.kind = sys::WIN_CLOSE;
+        op.window_id = id.to_raw();
+      }
+      Op::Show(id) => {
+        op.kind = sys::WIN_SHOW;
+        op.window_id = id.to_raw();
+      }
+      Op::Hide(id) => {
+        op.kind = sys::WIN_HIDE;
+        op.window_id = id.to_raw();
+      }
+      Op::BoundsGet(id) => {
+        op.kind = sys::WIN_BOUNDS_GET;
+        op.window_id = id.to_raw();
+      }
+      Op::BoundsSet(id, bounds) => {
+        change = SetArgs {
+          bounds: Some(bounds.to_sys()),
+          title: None,
+          bits: 0,
+          have: 0,
+        };
+        op.kind = sys::WIN_BOUNDS_SET;
+        op.window_id = id.to_raw();
+        op.u = sys::WindowOpU {
+          change: change.to_sys(),
+        };
+      }
+      Op::Move(id, x, y) => {
+        op.kind = sys::WIN_MOVE;
+        op.window_id = id.to_raw();
+        op.u = sys::WindowOpU {
+          move_to: sys::WindowMove { x: *x, y: *y },
+        };
+      }
+      Op::Drag(id) => {
+        op.kind = sys::WIN_DRAG;
+        op.window_id = id.to_raw();
+      }
+      Op::IgnoreMouse(id, ignore, forward) => {
+        op.kind = sys::WIN_IGNORE_MOUSE;
+        op.window_id = id.to_raw();
+        op.u = sys::WindowOpU {
+          ignore_mouse: sys::WindowIgnoreMouse {
+            ignore: i32::from(*ignore),
+            forward: i32::from(*forward),
+          },
+        };
+      }
+      Op::ShapeSet(id, shape) => {
+        op.kind = sys::WIN_SHAPE_SET;
+        op.window_id = id.to_raw();
+        op.u = sys::WindowOpU {
+          shape: sys::WindowShape {
+            bits: shape.bits,
+            have: shape.have,
+          },
+        };
+      }
+      Op::TitleGet(id) => {
+        op.kind = sys::WIN_TITLE_GET;
+        op.window_id = id.to_raw();
+      }
+      Op::TitleSet(id, text) => {
+        title = str_of(text);
+        op.kind = sys::WIN_TITLE_SET;
+        op.window_id = id.to_raw();
+        op.u = sys::WindowOpU { title };
+      }
+      Op::Focus(id) => {
+        op.kind = sys::WIN_FOCUS;
+        op.window_id = id.to_raw();
+      }
+      Op::Minimize(id) => {
+        op.kind = sys::WIN_MINIMIZE;
+        op.window_id = id.to_raw();
+      }
+      Op::Maximize(id) => {
+        op.kind = sys::WIN_MAXIMIZE;
+        op.window_id = id.to_raw();
+      }
+      Op::Restore(id) => {
+        op.kind = sys::WIN_RESTORE;
+        op.window_id = id.to_raw();
+      }
+      Op::Set(id, changed) => {
+        change = changed.to_op();
+        op.kind = sys::WIN_SET;
+        op.window_id = id.to_raw();
+        op.u = sys::WindowOpU {
+          change: change.to_sys(),
+        };
+      }
+    }
+    // SAFETY: the env is the one of the poll, `op` and the values it names
+    // live for the call, and the token is the one of this future.
+    unsafe { window_op(env, &op, call, token) }
   }
 }
 
@@ -1338,10 +1213,7 @@ impl<T> Drop for Call<T> {
     } else {
       self.env
     };
-    let Some(host) = host_table() else {
-      return;
-    };
-    let Ok(cancel) = window_entry(host, END_CALL_CANCEL, |host| host.call_cancel) else {
+    let Some(cancel) = host_table().and_then(|host| host.call_cancel) else {
       return;
     };
     // SAFETY: the env is the one of the call under way, and the token is the
@@ -1453,16 +1325,9 @@ where
         return Poll::Ready(Err(JsError::from(HostError::state())));
       };
       this.env = env;
-      let Some(host) = host_table() else {
+      let Some(post) = host_table().and_then(|host| host.ui_post) else {
         this.done = true;
-        return Poll::Ready(Err(JsError::from(HostError::state())));
-      };
-      let post = match window_entry(host, END_UI_POST, |host| host.ui_post) {
-        Ok(post) => post,
-        Err(error) => {
-          this.done = true;
-          return Poll::Ready(Err(JsError::from(error)));
-        }
+        return Poll::Ready(Err(JsError::from(HostError::abi())));
       };
       let caller_own = match caller_raw(env) {
         Ok(caller) => caller,
@@ -1562,10 +1427,7 @@ impl<F, R> Drop for RunOnUi<F, R> {
     } else {
       self.env
     };
-    let Some(host) = host_table() else {
-      return;
-    };
-    let Ok(cancel) = window_entry(host, END_CALL_CANCEL, |host| host.call_cancel) else {
+    let Some(cancel) = host_table().and_then(|host| host.call_cancel) else {
       return;
     };
     // SAFETY: the env is the one of the call under way, and the token is the
@@ -1706,8 +1568,9 @@ impl<'scope> Env<'scope> {
   ///
   /// The host of this ABI has no capability snapshot.
   pub fn capabilities(&self) -> Result<WindowCapabilities, JsError> {
-    let host = host_table().ok_or_else(|| JsError::from(HostError::state()))?;
-    let cap = window_entry(host, END_WINDOW_CAP, |host| host.window_cap).map_err(JsError::from)?;
+    let cap = host_table()
+      .and_then(|host| host.window_cap)
+      .ok_or_else(|| JsError::from(HostError::abi()))?;
     let mut bits = 0;
     // SAFETY: the env is the one of the call, and the bits are local.
     let status = unsafe { cap(self.raw(), &mut bits) };
@@ -1744,28 +1607,30 @@ impl<'scope> Env<'scope> {
   where
     F: FnMut(&WindowEvent) + 'static,
   {
-    let host = host_table().ok_or_else(|| JsError::from(HostError::state()))?;
-    let on = window_entry(host, END_WINDOW_ON, |host| host.window_on).map_err(JsError::from)?;
-    let caller = caller_raw(self.raw())?;
-    let raw_caller = caller.to_sys();
+    let window_op = host_table()
+      .and_then(|host| host.window_op)
+      .ok_or_else(|| JsError::from(HostError::abi()))?;
     let data = Box::into_raw(Box::new(cb));
     let mut subscription: u64 = 0;
-    // SAFETY: the env is the one of the call, the caller lives for it, and the
-    // callback block goes to the host, which drops it once.
-    let status = unsafe {
-      on(
-        self.raw(),
-        &raw_caller,
-        id.to_raw(),
-        kind_mask,
-        Some(event_cb::<F>),
-        data.cast::<c_void>(),
-        Some(event_drop::<F>),
-        ptr::null(),
-        &mut subscription,
-        ptr::null_mut(),
-      )
+    let mut token: sys::CallToken = 0;
+    let op = sys::WindowOp {
+      abi_version: sys::ABI_VERSION,
+      struct_size: size_of::<sys::WindowOp>() as u32,
+      kind: sys::WIN_ON,
+      window_id: id.to_raw(),
+      u: sys::WindowOpU {
+        on: sys::WindowOn {
+          kind_mask,
+          cb: Some(event_cb::<F>),
+          data: data.cast::<c_void>(),
+          drop: Some(event_drop::<F>),
+          out_subscription: &mut subscription,
+        },
+      },
     };
+    // SAFETY: the env is the one of the call, the op and the callback block
+    // live for it, and the token is local.
+    let status = unsafe { window_op(self.raw(), &op, ptr::null(), &mut token) };
     if let Err(error) = HostError::of_status(status) {
       // The host did not take the callback block: it is the one of the plugin
       // still.
@@ -1780,12 +1645,22 @@ impl<'scope> Env<'scope> {
     if subscription.0 == 0 {
       return Ok(());
     }
-    let host = host_table().ok_or_else(|| JsError::from(HostError::state()))?;
-    let off = window_entry(host, END_WINDOW_OFF, |host| host.window_off).map_err(JsError::from)?;
-    let caller = caller_raw(self.raw())?;
-    let raw_caller = caller.to_sys();
-    // SAFETY: the env is the one of the call, and the caller lives for it.
-    let status = unsafe { off(self.raw(), &raw_caller, subscription.0) };
+    let window_op = host_table()
+      .and_then(|host| host.window_op)
+      .ok_or_else(|| JsError::from(HostError::abi()))?;
+    let op = sys::WindowOp {
+      abi_version: sys::ABI_VERSION,
+      struct_size: size_of::<sys::WindowOp>() as u32,
+      kind: sys::WIN_OFF,
+      window_id: 0,
+      u: sys::WindowOpU {
+        subscription: subscription.0,
+      },
+    };
+    let mut token: sys::CallToken = 0;
+    // SAFETY: the env is the one of the call, the op lives for it, and the
+    // token is local.
+    let status = unsafe { window_op(self.raw(), &op, ptr::null(), &mut token) };
     HostError::of_status(status).map_err(JsError::from)
   }
 }
@@ -1967,8 +1842,9 @@ fn lock_or_poison<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The identity of the caller of the call under way.
 fn caller_raw(env: *mut sys::Env) -> Result<Caller, HostError> {
-  let host = host_table().ok_or_else(HostError::state)?;
-  let get = window_entry(host, END_CALLER_GET, |host| host.caller_get)?;
+  let get = host_table()
+    .and_then(|host| host.caller_get)
+    .ok_or_else(HostError::abi)?;
   let mut raw = sys::Caller {
     abi_version: sys::ABI_VERSION,
     struct_size: size_of::<sys::Caller>() as u32,
@@ -1985,17 +1861,13 @@ fn caller_raw(env: *mut sys::Env) -> Result<Caller, HostError> {
   // SAFETY: the env is the one of the call, and the struct is local.
   let status = unsafe { get(env, &mut raw) };
   HostError::of_status(status)?;
-  match CallerKind::of(raw.kind) {
-    Some(_) => Ok(Caller::of(&raw)),
-    None => Err(HostError::abi()),
-  }
+  Caller::of(&raw)
 }
 
 /// The two calls of a token, where the host of this table has them.
 fn take_call() -> Option<(*mut sys::Env, sys::CallTake)> {
   let env = call_env()?;
-  let host = host_table()?;
-  let take = window_entry(host, END_CALL_TAKE, |host| host.call_take).ok()?;
+  let take = host_table()?.call_take?;
   Some((env, take))
 }
 

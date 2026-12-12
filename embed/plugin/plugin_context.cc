@@ -2030,12 +2030,9 @@ v8::MaybeLocal<v8::Value> PluginContext::CallFuture(web0_pl_future_t* future) {
     Throw("the plugin returned no future");
     return v8::MaybeLocal<v8::Value>();
   }
-  // A future of another ABI, and one without a poll or a drop, stays with the
+  // A future without a poll or a drop, and one of another ABI, stays with the
   // plugin: the host takes none it cannot poll, and none it cannot free.
-  if (WEB0_PL_ABI_MAJOR(future->abi_version) !=
-          WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION) ||
-      future->struct_size < WEB0_PL_FIELD_END(web0_pl_future_t, drop) ||
-      !future->poll || !future->drop) {
+  if (!Exact(*future) || !future->poll || !future->drop) {
     Throw("the plugin returned a future this client does not take");
     return v8::MaybeLocal<v8::Value>();
   }

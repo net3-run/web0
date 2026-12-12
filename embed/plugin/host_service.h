@@ -36,12 +36,13 @@
 
 namespace web0 {
 
-// Whether the structs a plugin hands a window call are ones this ABI reads:
-// the same major version, and long enough for the fields the call names. A
-// short struct answers WEB0_PL_ERR_ABI, never a field read past its bytes.
-bool CallerStructOkay(const web0_pl_caller_t* caller);
-bool CallStructOkay(const web0_pl_call_t* call);
-bool ResultStructOkay(const web0_pl_result_t* result);
+// Whether a struct of the plugin is the one this ABI reads: the version and the
+// length both equal what this header declares.
+template <typename T>
+constexpr bool Exact(const T& value) {
+  return value.abi_version == WEB0_PL_ABI_VERSION &&
+         value.struct_size == static_cast<uint32_t>(sizeof(T));
+}
 
 // What a call answered.
 struct HostResult {

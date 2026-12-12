@@ -19,6 +19,7 @@
 #include "build/build_config.h"
 #include "web0/plugin/builtin.h"
 #include "web0/plugin/fast_call.h"
+#include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_env.h"
 
 namespace web0 {
@@ -93,10 +94,9 @@ bool ReadFunction(const web0_pl_fn_desc_t* desc,
   if (!desc || !fn) {
     return false;
   }
-  // The length decides before a field past the struct of the plugin is read.
-  if (desc->struct_size < WEB0_PL_FIELD_END(web0_pl_fn_desc_t, entry) ||
-      WEB0_PL_ABI_MAJOR(desc->abi_version) !=
-          WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION)) {
+  // The descriptor must be the one of this ABI: the version and the length
+  // both equal what the header declares.
+  if (!Exact(*desc)) {
     return false;
   }
   if (!desc->name || desc->name[0] == '\0' || !desc->entry ||
@@ -125,11 +125,9 @@ bool ReadFunction(const web0_pl_fn_desc_t* desc,
       return false;
     }
   }
-  // The table of an old plugin ends before the names: the length decides
-  // before the pointer is read.
-  const bool named =
-      desc->struct_size >= WEB0_PL_FIELD_END(web0_pl_fn_desc_t, arg_name_li) &&
-      desc->arg_name_li;
+  // The names of the arguments make the message of a TypeError; a descriptor
+  // that names none registers without them.
+  const bool named = desc->arg_name_li != nullptr;
   fn->name = desc->name;
   fn->ret_tag = desc->ret_tag;
   fn->entry = desc->entry;
@@ -144,14 +142,8 @@ bool ReadFunction(const web0_pl_fn_desc_t* desc,
       fn->arg_name_li.emplace_back(name ? name : "");
     }
   }
-  // The fast entry of 0307 is read where the struct of the plugin carries
-  // it: an older plugin declares none. A descriptor that lies about its
-  // shape is refused before any template of it; a signature the host keeps
-  // slow registers with the slow entry alone.
-  const bool fasted =
-      desc->struct_size >= WEB0_PL_FIELD_END(web0_pl_fn_desc_t, fast_entry) &&
-      desc->fast_entry;
-  if (fasted && !FastOf(desc, method, fn)) {
+  // A signature the host keeps slow registers with the slow entry alone.
+  if (desc->fast_entry && !FastOf(desc, method, fn)) {
     LOG(WARNING) << "web0: the fast entry of " << fn->name
                  << " does not match its tags";
     return false;
@@ -254,17 +246,9 @@ void PluginHost::Load(const std::vector<std::string>& plugin_li,
     loading_plugin_ = &built;
     const int status = main(host, &plugin);
     loading_plugin_ = nullptr;
-    const bool abi = WEB0_PL_ABI_MAJOR(plugin.abi_version) ==
-                     WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION);
-    // The plugin reports the bytes it filled; the rest of the table the host
-    // allocated is no part of the ABI.
-    const uint32_t plugin_size = std::min(
-        plugin.struct_size, static_cast<uint32_t>(sizeof(web0_pl_plugin_t)));
-    if (status != WEB0_PL_OK || !abi ||
-        plugin_size < WEB0_PL_FIELD_END(web0_pl_plugin_t, plugin_name) ||
-        !plugin.plugin_name || plugin.plugin_name[0] == '\0') {
-      // Both versions in the log: a mismatch of the major is the usual
-      // reason, and the numbers say which side is behind.
+    if (status != WEB0_PL_OK || !Exact(plugin) || !plugin.plugin_name ||
+        plugin.plugin_name[0] == '\0') {
+      // Both versions in the log: the numbers say which side is behind.
       LOG(WARNING) << "web0: the plugin refused the host: " << path << ", "
                    << base::StringPrintf(
                           "plugin ABI 0x%08x, host ABI 0x%08x",
@@ -287,16 +271,9 @@ void PluginHost::Load(const std::vector<std::string>& plugin_li,
                    << built.name;
       continue;
     }
-    if (plugin_size >=
-        WEB0_PL_FIELD_END(web0_pl_plugin_t, context_created)) {
-      built.context_created = plugin.context_created;
-    }
-    if (plugin_size >=
-        WEB0_PL_FIELD_END(web0_pl_plugin_t, context_destroyed)) {
-      built.context_destroyed = plugin.context_destroyed;
-    }
-    if (plugin_size >= WEB0_PL_FIELD_END(web0_pl_plugin_t, register_fn) &&
-        plugin.register_fn) {
+    built.context_created = plugin.context_created;
+    built.context_destroyed = plugin.context_destroyed;
+    if (plugin.register_fn) {
       loading_plugin_ = &built;
       const int registered = plugin.register_fn(host);
       loading_plugin_ = nullptr;
@@ -397,10 +374,7 @@ web0_pl_status_t PluginHost::RegisterMethod(const void* type_id,
 }
 
 web0_pl_status_t PluginHost::RegisterObj(const web0_pl_obj_desc_t* desc) {
-  if (!desc || !loading_plugin_ ||
-      desc->struct_size < WEB0_PL_FIELD_END(web0_pl_obj_desc_t, drop) ||
-      WEB0_PL_ABI_MAJOR(desc->abi_version) !=
-          WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION)) {
+  if (!desc || !loading_plugin_ || !Exact(*desc)) {
     return WEB0_PL_ERR_ARG;
   }
   if (!desc->type_name || !desc->type_id) {
