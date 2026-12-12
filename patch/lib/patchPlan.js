@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
-import { copyFile, mkdir, rm } from 'node:fs/promises'
-import { basename, dirname, resolve } from 'node:path'
+import { copyFile, mkdir, realpath, rm } from 'node:fs/promises'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import read from '@1-/read'
 import write from '@3-/write'
 import cmdRun from '../../lib/cmd.js'
@@ -28,6 +28,27 @@ import {
 const // State of an add whose file is neither the template nor a copy of an
   // older template: the rules after it on the file settle it.
   ST_PENDING = 3,
+  // Git processes one run keeps in flight: a directory costs one process, and
+  // a source tree holds thousands.
+  GIT_PAR = 8,
+  // Runs `fn` over `item_li` with at most `limit` calls in flight: every worker
+  // takes the next item until the list is exhausted. Keeps the order of the
+  // results.
+  parMap = async (item_li, limit, fn) => {
+    const out_li = new Array(item_li.length)
+    let next = 0
+    const worker = async () => {
+      while (next < item_li.length) {
+        const idx = next
+        ++next
+        out_li[idx] = await fn(item_li[idx])
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(limit, item_li.length) }, worker)
+    )
+    return out_li
+  },
   // An absent state file is a fresh tree: no rule was applied here yet.
   stateLoad = async (state_path) =>
     existsSync(state_path)
@@ -61,17 +82,23 @@ const // State of an add whose file is neither the template nor a copy of an
       const dir = dirname(file)
       dir_map.set(dir, [...(dir_map.get(dir) ?? []), basename(file)])
     }
-    const out_li = []
-    for (const [dir, name_li] of dir_map) {
-      const [code, out] = await cmdRun(
-        ['git', 'diff', '--name-only', '--relative', 'HEAD', '--', ...name_li],
-        resolve(root_dir, dir)
-      )
-      if (code !== 0) continue
-      for (const name of out.split('\n').filter(Boolean))
-        out_li.push(dir === '.' ? name : dir + '/' + name)
-    }
-    return new Set(out_li)
+    const name_li = await parMap(
+      [...dir_map],
+      GIT_PAR,
+      async ([dir, names]) => {
+        const [code, out] = await cmdRun(
+          ['git', 'diff', '--name-only', '--relative', 'HEAD', '--', ...names],
+          resolve(root_dir, dir)
+        )
+        return code === 0
+          ? out
+              .split('\n')
+              .filter(Boolean)
+              .map((name) => (dir === '.' ? name : dir + '/' + name))
+          : []
+      }
+    )
+    return new Set(name_li.flat())
   }
 
 export const ERR_MIXED = 4, // part of the tree is patched
@@ -146,12 +173,13 @@ export const ERR_MIXED = 4, // part of the tree is patched
         {
           state: state_code,
           text,
-          hit_li
+          hit_li,
+          before_sha
         } = ruleState(entry.text, rule, record, dirty_set.has(rule.file))
       if (state_code === ST_NONE) {
         record_map[rule.id] = {
           file: rule.file,
-          before: sha(entry.text),
+          before: before_sha,
           after: sha(text)
         }
         entry.text = text
@@ -256,33 +284,61 @@ export const ERR_MIXED = 4, // part of the tree is patched
   patchRevert = async (root_dir, state_path) => {
     if (!existsSync(state_path)) return [0, []]
     const record_li = Object.values((await stateLoad(state_path)).rule_map),
-      isAdded = (file) =>
-        record_li.some(
-          (record) => record.file === file && record.before === null
-        ),
       file_li = [...new Set(record_li.map((record) => record.file))],
-      done_li = [],
-      err_li = []
-    for (const file of file_li) {
-      const path = resolve(root_dir, file)
-      if (isAdded(file)) await rm(path, { force: true })
-      else {
-        // Every DEPS repository is a git repo of its own, so git runs in the
-        // directory of the file, like the diff of the check does.
-        const [code, out] = await cmdRun(
-          ['git', 'checkout', '--', basename(file)],
-          resolve(root_dir, dirname(file))
+      added_set = new Set(
+        file_li.filter((file) =>
+          record_li.some(
+            (record) => record.file === file && record.before === null
+          )
         )
-        if (code !== 0) {
-          err_li.push([ERR_IO, file, out.trim()])
-          continue
-        }
-      }
-      done_li.push(file)
+      )
+    await Promise.all(
+      [...added_set].map((file) =>
+        rm(resolve(root_dir, file), { force: true })
+      )
+    )
+    // One checkout a repository: git writes the index of a repo, so two
+    // checkouts in the same one would contend for its lock. A DEPS checkout
+    // is a repo of its own, so the top level of the directory decides.
+    const dir_map = new Map()
+    for (const file of file_li) {
+      if (added_set.has(file)) continue
+      const dir = dirname(file)
+      dir_map.set(dir, [...(dir_map.get(dir) ?? []), file])
     }
+    const dir_li = await parMap(
+        [...dir_map],
+        GIT_PAR,
+        async ([dir, files]) => {
+          const abs_dir = await realpath(resolve(root_dir, dir)),
+            [code, out] = await cmdRun(
+              ['git', 'rev-parse', '--show-toplevel'],
+              abs_dir
+            ),
+            repo = code === 0 ? out.trim() : abs_dir
+          return [
+            repo,
+            files.map((file) =>
+              relative(repo, join(abs_dir, basename(file)))
+            )
+          ]
+        }
+      ),
+      repo_map = new Map()
+    for (const [repo, names] of dir_li)
+      repo_map.set(repo, [...(repo_map.get(repo) ?? []), ...names])
+    const err_li = (
+      await parMap([...repo_map], GIT_PAR, async ([repo, names]) => {
+        const [code, out] = await cmdRun(
+          ['git', 'checkout', '--', ...names],
+          repo
+        )
+        return code === 0 ? [] : [[ERR_IO, repo, out.trim()]]
+      })
+    ).flat()
     if (err_li.length) return [ERR_IO, err_li]
     await rm(state_path)
-    return [0, done_li]
+    return [0, file_li]
   },
   ERR_UPSTREAM = 6, // a git fetch or diff failed
   // Every file a patch covers: the rules of the table and the ones the state

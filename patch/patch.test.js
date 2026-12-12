@@ -18,7 +18,8 @@ import {
   OP_WRAP_GUARD,
   ST_DONE,
   ST_DRIFT,
-  ST_NONE
+  ST_NONE,
+  ruleState
 } from './lib/ruleApply.js'
 import { ERR_RULE, moduleLi, ruleCheck, ruleLi } from './lib/ruleRegistry.js'
 import {
@@ -536,6 +537,68 @@ test('revert checks a file out in the git repo that carries it', async () => {
   expect(code).toBe(0)
   expect(await patchRevert(root_dir, state_path)).toEqual([0, ['v8/BUILD.gn']])
   expect(await read(join(v8_dir, 'BUILD.gn'))).toBe(GN)
+})
+
+test('revert checks a directory out once', async () => {
+  const { base, root_dir, embed_dir, state_path } = await setup()
+  await gitInit(root_dir)
+  await patchApply([addInclude, gnGuard], root_dir, embed_dir, state_path, '')
+  // A `git` that logs its calls before the real one runs them.
+  const bin = join(base, 'bin'),
+    log = join(base, 'git_calls')
+  await mkdir(bin)
+  await write(
+    join(bin, 'git'),
+    '#!/bin/sh\necho "$*" >> "' +
+      log +
+      '"\nexec ' +
+      Bun.which('git') +
+      ' "$@"\n'
+  )
+  await chmod(join(bin, 'git'), 0o755)
+  process.env.PATH = bin + ':' + process.env.PATH
+  expect(await patchRevert(root_dir, state_path)).toEqual([
+    0,
+    ['x.cc', 'BUILD.gn']
+  ])
+  expect(
+    (await readFile(log, 'utf8'))
+      .split('\n')
+      .filter((line) => line.startsWith('checkout '))
+  ).toEqual(['checkout -- x.cc BUILD.gn'])
+})
+
+test('the patched state of a file is read in the git repo of its directory', async () => {
+  const { root_dir, embed_dir, state_path } = await setup()
+  await gitInit(root_dir)
+  // A DEPS checkout carries the file the outer repo does not track.
+  const v8_dir = join(root_dir, 'v8')
+  await mkdir(v8_dir)
+  await write(join(v8_dir, 'x.cc'), CC)
+  await gitInit(v8_dir)
+  const rule_li = [
+      {
+        id: 'v8_drop_legacy',
+        file: 'v8/x.cc',
+        anchor: 'int legacy() { return 1; }\n',
+        op: OP_REMOVE
+      }
+    ],
+    fresh = { tag: '', rule_map: {} }
+  expect(
+    stateLi(await patchPlan(rule_li, root_dir, embed_dir, fresh))
+  ).toEqual([ST_NONE])
+  expect(
+    (await patchApply(rule_li, root_dir, embed_dir, state_path, ''))[0]
+  ).toBe(0)
+  // Without a record, the dirty repo of the file tells the patch is there.
+  expect(
+    stateLi(await patchPlan(rule_li, root_dir, embed_dir, fresh))
+  ).toEqual([ST_DONE])
+})
+
+test('ruleState answers the fingerprint of the text it judged', () => {
+  expect(ruleState(CC, addInclude, undefined, false).before_sha).toBe(sha(CC))
 })
 
 test('ruleCheck refuses a malformed rule and a build file without force', () => {

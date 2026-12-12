@@ -2,13 +2,10 @@
 // page, and the signals that end it (0309).
 
 import { existsSync, watch } from 'node:fs'
-import { stat } from 'node:fs/promises'
-import { join } from 'node:path'
 import {
   PLAN_CLIENT,
   PLAN_MANIFEST,
   PLAN_SRC,
-  PLAN_TOUCHED,
   buildOnce
 } from './pluginBuild.js'
 
@@ -76,16 +73,6 @@ export const watchOf = (path, is_recursive, on_change) =>
     on_change(file ?? '')
   )
 
-// The modification time of a path, NaN where it is gone: a deletion is a
-// change of its own.
-const mtimeOf = async (path) => {
-  try {
-    return (await stat(path)).mtimeMs
-  } catch {
-    return NaN
-  }
-}
-
 // Starts the client of a watch: the shell of the machine runs the command.
 export const clientStart = (client) =>
   client
@@ -138,18 +125,10 @@ export const watchRun = async (plan, watch_of = watchOf, client_li = CLIENT) => 
     proc = client_start(plan[PLAN_CLIENT])
   }
   const [trigger, stop] = buildLoop(build, WATCH_DELAY)
-  // The sources a build touched are no change of the user's: the event of the
-  // touch is no reason to build again.
-  const sourceOf = async (file) => {
-    if (file && watchIgnore(file)) return
-    const touched = plan[PLAN_TOUCHED]
-    if (
-      file &&
-      touched &&
-      (await mtimeOf(join(plan[PLAN_SRC], file))) <= touched
-    )
-      return
-    trigger()
+  // The file system reports the real changes of the sources: a build writes
+  // none of them, so every event is the user's.
+  const sourceOf = (file) => {
+    if (!file || !watchIgnore(file)) trigger()
   }
   const watcher_li = []
   if (existsSync(plan[PLAN_SRC]))

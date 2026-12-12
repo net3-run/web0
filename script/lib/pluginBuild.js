@@ -2,8 +2,7 @@
 // it, and writes the JSDoc stub of its page module (0309).
 
 import { existsSync } from 'node:fs'
-import { copyFile, mkdir, readdir, rm, stat, utimes } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { copyFile, mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import read from '@1-/read'
 import write from '@3-/write'
@@ -69,9 +68,6 @@ export const USAGE =
   PLAN_SRC = 11,
   PLAN_OS = 12,
   PLAN_WATCH = 13,
-  // The time the last build gave the sources it touched, 0 where it touched
-  // none: the watch ignores the events of its own touch.
-  PLAN_TOUCHED = 14,
   // The places of a build that worked.
   BUILD_NAME = 0,
   BUILD_MODULE = 1,
@@ -214,6 +210,13 @@ export const // The artifact format of a Rust target triple, '' where it names n
     )
   }
 
+// The target directory of the crate: the one cargo was given, or the `target`
+// beside the manifest.
+const targetDirOf = (manifest_dir) =>
+  process.env.CARGO_TARGET_DIR
+    ? resolve(manifest_dir, process.env.CARGO_TARGET_DIR)
+    : join(manifest_dir, 'target')
+
 // The plan of a build from its options: the paths, the target and the module
 // name. Returns [0, plan] or [code, message].
 export const planOf = (opt_li) => {
@@ -256,115 +259,107 @@ export const planOf = (opt_li) => {
       optOf(opt_li, OPT_NO_COPY, false) === true,
       client,
       optOf(opt_li, OPT_DRY, false) === true,
-      join(tmpdir(), 'web0-plugin-' + process.pid, 'meta.txt'),
+      join(
+        targetDirOf(manifest_dir),
+        'web0-meta',
+        basename(manifest_dir) + '.txt'
+      ),
       join(manifest_dir, 'src'),
       os,
-      watch,
-      0
+      watch
     ]
   ]
 }
 
-// The source files of the crate, for the build that must re-expand the
-// macros.
+// The Rust files of the crate.
 const rsLiOf = async (dir) => {
-  const out = []
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    const path = join(dir, entry.name)
-    if (entry.isDirectory()) out.push(...(await rsLiOf(path)))
-    else if (entry.name.endsWith('.rs')) out.push(path)
-  }
-  return out
-}
-
-// Touches the sources older than `before`, so cargo runs the macros of the
-// crate again, and answers the time it gave them, 0 where the sources are
-// newer already.
-const sourceTouch = async (dir, before) => {
-  const now = new Date()
-  let total = 0
-  for (const path of await rsLiOf(dir))
-    // A source written in the millisecond the build starts is older than it.
-    if ((await stat(path)).mtimeMs < before + 1) {
-      await utimes(path, now, now)
-      ++total
+    const out = []
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory()) out.push(...(await rsLiOf(path)))
+      else if (entry.name.endsWith('.rs')) out.push(path)
     }
-  return total ? now.getTime() : 0
-}
+    return out
+  },
+  // The fingerprint of what the macros expand: the manifest and every Rust
+  // file of the crate, by path, modification time and size. Cargo re-expands
+  // the macros of exactly these.
+  sourceFp = async (manifest, src_dir) =>
+    (
+      await Promise.all(
+        [manifest, ...(await rsLiOf(src_dir))].sort().map(async (path) => {
+          const { mtimeMs, size } = await stat(path)
+          return path + ':' + mtimeMs + ':' + size
+        })
+      )
+    ).join('\n')
 
-// Builds once, places the artifact and writes the JSDoc. Returns [0, what]
-// or [code, message]; the touch of the sources is left in `PLAN_TOUCHED`.
+// Builds once, places the artifact and writes the JSDoc. The records of the
+// macros stay in the target directory beside the fingerprint of the sources
+// they came from: a build of unchanged sources runs cargo once and reuses
+// them. Returns [0, what] or [code, message].
 export const buildOnce = async (plan) => {
   const manifest = plan[PLAN_MANIFEST],
     manifest_dir = plan[PLAN_MANIFEST_DIR],
     meta_path = plan[PLAN_META],
+    fp_path = meta_path + '.fp',
     env = { ...process.env, WEB0_META_OUT: meta_path },
-    start = Date.now()
-  plan[PLAN_TOUCHED] = 0
+    fp = await sourceFp(manifest, plan[PLAN_SRC]),
+    // Cargo runs no macro of a crate whose sources did not change: the
+    // records of the last build answer while the sources are the ones they
+    // came from.
+    cache =
+      existsSync(meta_path) &&
+      existsSync(fp_path) &&
+      (await read(fp_path)) === fp
+        ? await read(meta_path)
+        : ''
   await mkdir(dirname(meta_path), { recursive: true })
   // The records of the last build are no part of this one.
   await rm(meta_path, { force: true })
-  try {
-    const [cargo_code, cargo_out] = await cargoRun(
-      cargoArgv(plan),
-      manifest_dir,
-      env
-    )
-    if (cargo_code !== 0)
-      return [
-        ERR_CARGO,
-        'cargo exited with ' + cargo_code + ': ' + cargo_out.trim()
-      ]
-    let text = await metaTextOf(meta_path)
-    if (text.trim() === '') {
-      // Cargo does not run a macro of a crate whose sources did not change:
-      // touching them makes the next build write the records again.
-      plan[PLAN_TOUCHED] = await sourceTouch(plan[PLAN_SRC], start)
-      const [again_code, again_out] = await cargoRun(
-        cargoArgv(plan),
-        manifest_dir,
-        env
-      )
-      if (again_code !== 0)
-        return [
-          ERR_CARGO,
-          'cargo exited with ' + again_code + ': ' + again_out.trim()
-        ]
-      text = await metaTextOf(meta_path)
-    }
-    if (text.trim() === '')
-      return [ERR_META, 'the macros wrote no record: check WEB0_META_OUT']
-    const record_li = metaMerge(metaParse(text)),
-      [name_code, name] = pluginNameOf(record_li)
-    if (name_code !== 0) return [name_code, name]
-    // The module of the page is the name of the plugin, or the one given for a
-    // name the client reserves.
-    const module = plan[PLAN_MODULE] || name,
-      dir = pluginDirOf(plan[PLAN_OUT], module),
-      doc_path = plan[PLAN_DOC]
-        ? resolve(plan[PLAN_DOC])
-        : join(dir, 'web0.' + module + '.js'),
-      art_path = join(dir, artName(module, plan[PLAN_OS]))
-    try {
-      if (!plan[PLAN_NO_COPY]) {
-        const source =
-          artifactOf(cargo_out, manifest) || (await artifactFallback(plan))
-        if (source === '' || !existsSync(source))
-          return [ERR_ART, 'the build has no cdylib: ' + source]
-        await mkdir(dir, { recursive: true })
-        await copyFile(source, art_path)
-      }
-      await write(doc_path, docText(metaPlugin(record_li, name), name, module))
-    } catch (err) {
-      return [ERR_IO, err.message]
-    }
+  const [cargo_code, cargo_out] = await cargoRun(
+    cargoArgv(plan),
+    manifest_dir,
+    env
+  )
+  if (cargo_code !== 0)
     return [
-      0,
-      [name, module, plan[PLAN_NO_COPY] ? '' : art_path, doc_path]
+      ERR_CARGO,
+      'cargo exited with ' + cargo_code + ': ' + cargo_out.trim()
     ]
-  } finally {
-    await rm(dirname(meta_path), { recursive: true, force: true })
+  const fresh = await metaTextOf(meta_path),
+    text = fresh || cache
+  if (text.trim() === '')
+    return [ERR_META, 'the macros wrote no record: check WEB0_META_OUT']
+  // The records of the last build go back where they were, or the new ones
+  // get the fingerprint of the sources they came from.
+  if (fresh) await write(fp_path, fp)
+  else await write(meta_path, cache)
+  const record_li = metaMerge(metaParse(text)),
+    [name_code, name] = pluginNameOf(record_li)
+  if (name_code !== 0) return [name_code, name]
+  // The module of the page is the name of the plugin, or the one given for a
+  // name the client reserves.
+  const module = plan[PLAN_MODULE] || name,
+    dir = pluginDirOf(plan[PLAN_OUT], module),
+    doc_path = plan[PLAN_DOC]
+      ? resolve(plan[PLAN_DOC])
+      : join(dir, 'web0.' + module + '.js'),
+    art_path = join(dir, artName(module, plan[PLAN_OS]))
+  try {
+    if (!plan[PLAN_NO_COPY]) {
+      const source =
+        artifactOf(cargo_out, manifest) || (await artifactFallback(plan))
+      if (source === '' || !existsSync(source))
+        return [ERR_ART, 'the build has no cdylib: ' + source]
+      await mkdir(dir, { recursive: true })
+      await copyFile(source, art_path)
+    }
+    await write(doc_path, docText(metaPlugin(record_li, name), name, module))
+  } catch (err) {
+    return [ERR_IO, err.message]
   }
+  return [0, [name, module, plan[PLAN_NO_COPY] ? '' : art_path, doc_path]]
 }
 
 // The command line a dry run prints.
