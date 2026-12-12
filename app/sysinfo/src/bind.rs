@@ -5,12 +5,12 @@
 
 use std::{
   cmp::Reverse,
-  collections::{BTreeMap, BinaryHeap},
+  collections::BinaryHeap,
   future::Future,
   mem::{size_of, size_of_val},
   pin::Pin,
   sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicU64, Ordering},
   },
   task::{Context, Poll, Wake, Waker},
@@ -18,6 +18,7 @@ use std::{
   time::{Duration, Instant},
 };
 
+use ihash::{HashMap, HashMapExt};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use web0_plugin::{
   Env, FromJs, JsChannel, JsError, JsFunction, JsType, OwnedBuf, ToJs, plugin,
@@ -678,7 +679,7 @@ impl Report {
 /// reports of the watches that failed, and the one thread that runs them.
 struct Sched {
   /// The watches of the page, by id.
-  watch_li: BTreeMap<u64, Watch>,
+  watch_li: HashMap<u64, Watch>,
   /// The next round of every watch, the earliest first. An entry of a watch let
   /// go stays until it is popped, and is skipped then.
   due_li: BinaryHeap<Reverse<(Instant, u64)>>,
@@ -690,13 +691,22 @@ struct Sched {
   woken: bool,
 }
 
-static SCHED: Mutex<Sched> = Mutex::new(Sched {
-  watch_li: BTreeMap::new(),
-  due_li: BinaryHeap::new(),
-  report_li: Vec::new(),
-  started: false,
-  woken: false,
-});
+static SCHED: OnceLock<Mutex<Sched>> = OnceLock::new();
+
+/// The scheduler, behind its one lock.
+fn sched() -> MutexGuard<'static, Sched> {
+  SCHED
+    .get_or_init(|| {
+      Mutex::new(Sched {
+        watch_li: HashMap::new(),
+        due_li: BinaryHeap::new(),
+        report_li: Vec::new(),
+        started: false,
+        woken: false,
+      })
+    })
+    .lock()
+}
 
 static SCHED_CV: Condvar = Condvar::new();
 
@@ -713,7 +723,7 @@ impl Wake for ReportWake {
   }
 
   fn wake_by_ref(self: &Arc<Self>) {
-    SCHED.lock().woken = true;
+    sched().woken = true;
     SCHED_CV.notify_one();
   }
 }
@@ -723,7 +733,7 @@ impl Wake for ReportWake {
 /// channel still takes a push. The channel outlives the call: the scheduler
 /// lets it go once the page ran the error.
 fn watch_fail(id: u64, channel: &JsChannel, error: JsError) {
-  let mut sched = SCHED.lock();
+  let mut sched = sched();
   sched.watch_li.remove(&id);
   sched
     .report_li
@@ -759,7 +769,7 @@ fn push_round(job_li: Vec<(u64, Instant, Kind, Duration, JsChannel)>) {
   // was on its way before the stop may still reach the page.
   let mut fail_li = Vec::new();
   {
-    let mut sched = SCHED.lock();
+    let mut sched = sched();
     for (id, due, period, channel, push) in push_li {
       if !sched.watch_li.contains_key(&id) {
         continue;
@@ -792,7 +802,7 @@ fn sched_run() {
   loop {
     // The reports whose calls ran let their channels go here.
     {
-      let mut sched = SCHED.lock();
+      let mut sched = sched();
       report_li.append(&mut sched.report_li);
     }
     report_li.retain_mut(|report| report.poll(&mut context).is_pending());
@@ -800,7 +810,7 @@ fn sched_run() {
     let now = Instant::now();
     let mut job_li = Vec::new();
     {
-      let mut sched = SCHED.lock();
+      let mut sched = sched();
       // A report woke the thread: poll it again before it waits.
       if sched.woken {
         sched.woken = false;
@@ -836,7 +846,7 @@ fn sched_run() {
 /// Stops the watch `id`, and answers whether a watch was stopped. Its channel
 /// is let go here, and no round is posted after this returns.
 fn watch_stop(id: u64) -> bool {
-  let removed = SCHED.lock().watch_li.remove(&id);
+  let removed = sched().watch_li.remove(&id);
   let stopped = removed.is_some();
   drop(removed);
   if stopped {
@@ -873,7 +883,7 @@ fn watch_start(
   let channel = env.channel(&callback)?;
   let id = WATCH_ID.fetch_add(1, Ordering::Relaxed);
   let due = Instant::now() + period;
-  let mut sched = SCHED.lock();
+  let mut sched = sched();
   if !sched.started {
     thread::Builder::new()
       .name("sysinfo watch".into())

@@ -31,8 +31,7 @@ use crate::{
   convert::{FromJs, JsType, ToJs, tag_name},
   entry,
   env::{Env, Value, enter_call, host_table, none_slot, value_slot},
-  error::JsError,
-  host::HostError,
+  error::{HostError, JsError},
 };
 
 /// The greatest number of arguments one call of a function of the page takes.

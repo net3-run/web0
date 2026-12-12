@@ -11,6 +11,7 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ihash = "0.2.5"
 parking_lot = { workspace = true }
 web0_plugin = { path = "../../sdk/plugin" }
 
@@ -21,7 +22,6 @@ web0_plugin_test_host = { path = "../../sdk/plugin_test_host" }
 # of AppKit.
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
-ihash = "0.2.5"
 log = "0.4.35"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [

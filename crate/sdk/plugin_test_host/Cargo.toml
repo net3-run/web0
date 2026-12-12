@@ -11,7 +11,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-web0_plugin = { path = "../plugin" }
+web0_plugin = { path = "../plugin", default-features = false }
 
 [lints]
 workspace = true

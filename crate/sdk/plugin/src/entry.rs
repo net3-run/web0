@@ -140,6 +140,7 @@ pub fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, Panicked> {
 /// Runs `f` with the text of a panic, where the plugin is built to unwind. A
 /// closure of the UI thread answers the text its panic carried to the future
 /// of the plugin, rather than a generic one.
+#[cfg(feature = "host")]
 pub(crate) fn guarded_text<R>(f: impl FnOnce() -> R) -> Result<R, String> {
   #[cfg(panic = "unwind")]
   {

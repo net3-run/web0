@@ -354,6 +354,7 @@ pub mod error;
 pub mod function;
 #[doc(hidden)]
 pub mod handle;
+#[cfg(feature = "host")]
 #[doc(hidden)]
 pub mod host;
 #[doc(hidden)]
@@ -365,13 +366,14 @@ mod name_li;
 pub use buffer::{Buf, MutBuf, OwnedBuf, PinnedBuf};
 pub use convert::{FromJs, JsType, Rest, ToJs};
 pub use env::{ArgLi, Env, Value};
-pub use error::{ErrorKind, JsError};
+pub use error::{ErrorKind, HostError, HostErrorKind, JsError};
 pub use function::{CallArgs, JsChannel, JsFunction};
 pub use handle::{Js, JsFn, Own, Ref, RefMut, Resource, Take, WeakJs};
+#[cfg(feature = "host")]
 pub use host::{
-  Call, Caller, CallerKind, HostError, HostErrorKind, Mode, Nav, Rect, RunOnUi, Shape, ShowState,
-  Subscription, Trust, Window, WindowCapabilities, WindowChange, WindowEvent, WindowEventKind,
-  WindowId, WindowOptions, WindowState,
+  Call, Caller, CallerKind, Mode, Nav, Rect, RunOnUi, Shape, ShowState, Subscription, Trust,
+  Window, WindowCapabilities, WindowChange, WindowEvent, WindowEventKind, WindowId, WindowOptions,
+  WindowState,
 };
 pub use name_li::NameLi;
 pub use task::spawn_blocking;

@@ -6,11 +6,15 @@
 //! owns them. Everything sits behind one lock, and neither thread holds it
 //! beyond the moment of a read or a write.
 
-use std::sync::{
-  Arc, Weak,
-  atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+  collections::VecDeque,
+  sync::{
+    Arc, OnceLock, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+  },
 };
 
+use ihash::{HashMap, HashMapExt};
 use parking_lot::{Mutex, MutexGuard};
 use web0_plugin::{FromJs, JsChannel, JsError};
 
@@ -170,47 +174,106 @@ pub fn state_of(core: &Core) -> MutexGuard<'_, CoreState> {
 /// lets a tray cross into the closures of the UI thread.
 pub type Shared = Arc<Core>;
 
-/// The trays of the process, as the id of each names its tray of JS. An
-/// entry whose tray went goes away when a lookup reads it.
-static TRAY_LI: Mutex<Vec<(u64, Weak<Core>)>> = Mutex::new(Vec::new());
+/// The trays of the process, by the id each one names.
+struct Table {
+  /// The tray each id names, while its tray of JS lives.
+  tray_li: HashMap<u64, Weak<Core>>,
+  /// The ids a creation checks for a tray that went, oldest first. A check
+  /// either drops the entry or sends its id back to the end of the line, so
+  /// the table stays as long as the trays alive and the few that just went.
+  sweep_li: VecDeque<u64>,
+}
+
+impl Table {
+  fn new() -> Self {
+    Self {
+      tray_li: HashMap::new(),
+      sweep_li: VecDeque::new(),
+    }
+  }
+
+  /// Checks the oldest id of the line: an entry whose tray went leaves the
+  /// table, and one still alive takes its turn again.
+  fn sweep(&mut self) {
+    let Some(id) = self.sweep_li.pop_front() else {
+      return;
+    };
+    match self.tray_li.get(&id) {
+      Some(weak) if weak.strong_count() == 0 => {
+        self.tray_li.remove(&id);
+      }
+      Some(_) => self.sweep_li.push_back(id),
+      None => {}
+    }
+  }
+}
+
+static TRAY_LI: OnceLock<Mutex<Table>> = OnceLock::new();
 
 /// The id of the next tray, never 0 and never given twice.
 static NEXT_TRAY: AtomicU64 = AtomicU64::new(1);
 
 /// The table of the trays, behind one lock of the process.
-fn tray_li() -> MutexGuard<'static, Vec<(u64, Weak<Core>)>> {
-  TRAY_LI.lock()
+fn tray_li() -> MutexGuard<'static, Table> {
+  TRAY_LI.get_or_init(|| Mutex::new(Table::new())).lock()
 }
 
-/// Names a new tray, drops the entries of the trays that went, and keeps the
-/// tray itself until its tray of JS goes away.
+/// Names a new tray and keeps it until its tray of JS goes away. The same
+/// call checks one entry whose tray went, so no dead entry stays forever.
 pub fn tray_new(core: &Arc<Core>) -> u64 {
   let id = NEXT_TRAY.fetch_add(1, Ordering::Relaxed);
-  let mut tray_li = tray_li();
-  tray_li.retain(|(_, weak)| weak.upgrade().is_some());
-  tray_li.push((id, Arc::downgrade(core)));
+  let mut table = tray_li();
+  table.tray_li.insert(id, Arc::downgrade(core));
+  table.sweep_li.push_back(id);
+  table.sweep();
   id
 }
 
 /// Forgets the tray `id`, on the `rm` of the page and on the drop of a tray
-/// of JS that no `rm` took.
+/// of JS that no `rm` took. Its id leaves the sweep line when the line reads
+/// it again.
 pub fn tray_rm(id: u64) {
-  tray_li().retain(|(other, _)| *other != id);
+  tray_li().tray_li.remove(&id);
 }
 
 /// The tray `id`, where it still lives.
 pub fn core_of(id: u64) -> Result<Shared, JsError> {
-  let mut tray_li = tray_li();
-  let at = tray_li.iter().position(|(other, _)| *other == id);
-  let Some(at) = at else {
-    return Err(JsError::error(TRAY_GONE_TEXT));
-  };
-  match tray_li[at].1.upgrade() {
+  let mut table = tray_li();
+  match table.tray_li.get(&id).and_then(Weak::upgrade) {
     Some(core) => Ok(core),
     // The tray of JS went: the entry goes with it, and the answer says so.
     None => {
-      tray_li.remove(at);
+      table.tray_li.remove(&id);
       Err(JsError::error(TRAY_GONE_TEXT))
     }
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  fn the_table_keeps_no_tray_that_went() {
+    // A tray that no `rm` took leaves its weak entry behind: the checks that
+    // follow take it away, one per creation, so the table stays small however
+    // many trays came and went.
+    for _ in 0..64 {
+      let core = Arc::new(Core::new());
+      tray_new(&core);
+    }
+    for _ in 0..64 {
+      let core = Arc::new(Core::new());
+      tray_rm(tray_new(&core));
+    }
+    let len = tray_li().tray_li.len();
+    assert!(len <= 2, "{len} entries of trays that went");
+
+    let core = Arc::new(Core::new());
+    let id = tray_new(&core);
+    drop(core);
+    let error = core_of(id).err().expect("the tray went");
+    assert_eq!(error.message(), TRAY_GONE_TEXT);
+    assert!(!tray_li().tray_li.contains_key(&id));
   }
 }

@@ -1813,6 +1813,7 @@ dependencies = [
 name = "web0_app_sysinfo"
 version = "0.1.0"
 dependencies = [
+ "ihash",
  "parking_lot",
  "sysinfo",
  "thiserror",
