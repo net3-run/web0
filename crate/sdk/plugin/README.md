@@ -111,7 +111,7 @@ mod api {
 ```
 
 - `Env::caller()` 与 `Env::capabilities()` 是仅有的两个同步调用：前者返回 `Caller`（种类、窗口提示、上下文 id、token 与来源），后者返回平台能力 `WindowCapabilities`。二者不往返 UI 线程，UI 线程总会再判一次。
-- 其余操作返回 `Call<T>`：`create_window` 与 `Window` 的 `show`、`hide`、`close`、`bounds`、`set_bounds`、`move_to`、`drag`、`ignore_mouse`、`set_shape`。第一次轮询把操作交给宿主并寄存 waker，之后轮询取结果；`Call` 是 `!Send`，只在 JS 线程上轮询，Drop 时取消这次调用。
+- 其余操作返回 `Call<T>`：`create_window` 与 `Window` 的 `show`、`hide`、`close`、`bounds`、`set_bounds`、`move_to`、`drag`、`ignore_mouse`、`set_shape`、`title`、`set_title`、`focus`、`minimize`、`maximize`、`restore`、`set`。第一次轮询把操作交给宿主并寄存 waker，之后轮询取结果；`Call` 是 `!Send`，只在 JS 线程上轮询，Drop 时取消这次调用。
 - future 是 `'static`，`Env` 不能跨 `.await`：异步函数里用模块级函数 `web0_plugin::host::create_window`、`window(id)`、`run_on_ui`，它们取当前轮询的环境。同步入口里也可以用 `Env` 上的同名方法。
 - 失败映射为 `HostError`：`NotAllowed`、`NoWindow`、`Unsupported`、`State`、`Closed`、`Abi`、`Arg`。它实现了 `From<HostError> for JsError`，在返回 `Result<_, JsError>` 的函数里 `?` 直接转成 JS 异常。
 - `Window::on(mask, cb)` 订阅事件，`off(sub)` 停止；`EVENT_*` 是种类掩码，`WindowEvent` 带种类、窗口、generation 与当时的窗口状态。回调在上下文的线程上跑，抛出的异常被宿主吞掉并记日志。
@@ -309,7 +309,7 @@ mod api {
 
 - 导出的入口返回后没有可取消的宿主侧后台任务：`spawn_blocking` 是一次性工作，结果仍须 JS 线程轮询。
 - async 导出里没有可跨 `.await` 借用的资源句柄：`Ref`/`RefMut` 与 `Buf` 过不了 `'static + Send`，`Take` 消费句柄，跨 await 的资源只能用数字 id。
-- 没有可在 async 导出里跨 `.await` 的零拷贝缓冲：`PinnedBuf` 非 `Send`。
+- 没有可在 `spawn_blocking` 的线程上读的零拷贝缓冲：`PinnedBuf` 非 `Send`，交给线程池的字节要先拷成 `Vec<u8>` 或 `Box<[u8]>`。
 - 没有可在 async 导出中跨 `.await` 的私有槽路径：`Env::attach` 与 `Env::attached` 只作用于本次调用的对象，key 也由本次调用驻留。
 
 ## 版本
