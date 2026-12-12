@@ -27,9 +27,6 @@ const HEAD_MAX: usize = 16 << 10;
 /// How long a connection may take to say what it wants.
 const READ_WAIT: Duration = Duration::from_secs(5);
 
-/// How long the loop waits before it looks at the stop flag again.
-const TICK: Duration = Duration::from_millis(10);
-
 /// The files of a directory over HTTP, on a port of the loopback taken when
 /// it opens. The thread of it goes with the value.
 pub struct Server {
@@ -41,7 +38,6 @@ pub struct Server {
 impl Server {
   pub fn open(root: &Path) -> Result<Self> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
     let root = Arc::new(root.to_path_buf());
@@ -63,6 +59,8 @@ impl Server {
 impl Drop for Server {
   fn drop(&mut self) {
     self.stop.store(true, Ordering::Relaxed);
+    // A connection of the loopback is what returns `accept` from its wait.
+    let _ = TcpStream::connect(self.addr);
     if let Some(thread) = self.thread.take() {
       let _ = thread.join();
     }
@@ -70,20 +68,18 @@ impl Drop for Server {
 }
 
 fn serve(listener: &TcpListener, root: &Path, stop: &AtomicBool) {
-  while !stop.load(Ordering::Relaxed) {
-    match listener.accept() {
-      Ok((mut stream, _)) => {
-        let _ = answer(&mut stream, root);
-      }
-      Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(TICK),
-      Err(_) => return,
+  loop {
+    let Ok((mut stream, _)) = listener.accept() else {
+      return;
+    };
+    if stop.load(Ordering::Relaxed) {
+      return;
     }
+    let _ = answer(&mut stream, root);
   }
 }
 
 fn answer(stream: &mut TcpStream, root: &Path) -> io::Result<()> {
-  // The listener waits on its own; a connection is read to its end.
-  stream.set_nonblocking(false)?;
   stream.set_read_timeout(Some(READ_WAIT))?;
   let Some(head) = read_head(stream)? else {
     return status(stream, 400, "bad request");
@@ -129,7 +125,7 @@ fn status(stream: &mut TcpStream, code: u16, text: &str) -> io::Result<()> {
 /// The head of a request: the lines before the empty one. None where the
 /// connection has none, or it is not text.
 fn read_head(stream: &mut TcpStream) -> io::Result<Option<String>> {
-  let mut buf = vec![0; HEAD_MAX];
+  let mut buf = [0u8; HEAD_MAX];
   let mut len = 0;
   loop {
     if len == HEAD_MAX {

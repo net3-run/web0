@@ -1,18 +1,16 @@
 //! The connection to a debugger: where it listens, the wire under the
 //! messages, and the client that sends a command and waits for its reply.
 
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::{
   collections::VecDeque,
-  fs::File,
   io::{self, BufRead, BufReader, Read, Write},
   net::TcpStream,
   str,
-  time::Duration,
-};
-#[cfg(unix)]
-use std::{
-  os::fd::{AsRawFd, OwnedFd, RawFd},
-  time::Instant,
+  time::{Duration, Instant},
 };
 
 use sonic_rs::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Object, Value};
@@ -162,6 +160,13 @@ impl Wire {
     }
   }
 
+  /// How long a read of the wire waits, where the socket is the only wire.
+  #[cfg(not(unix))]
+  fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<()> {
+    let Self::Ws(stream) = self;
+    Ok(stream.set_read_timeout(timeout)?)
+  }
+
   /// Whether a whole message sits in the buffer of the pipe already: the NUL
   /// ends it, and JSON text has no raw NUL. A poll on the descriptor would
   /// not see it. A message with no end yet is none: the wait for the rest of
@@ -242,7 +247,6 @@ impl Client {
 
   /// The next event of a method: one that came already, else what comes
   /// within the time. A target narrows it to the session of the target.
-  #[cfg(unix)]
   pub fn event_wait(
     &mut self,
     target: Option<&Target>,
@@ -258,13 +262,7 @@ impl Client {
       return Ok(hit_li.swap_remove(0));
     }
     let deadline = Instant::now() + timeout;
-    loop {
-      // The buffer of the pipe may hold a message the descriptor says nothing
-      // of; the poll is for what is not in it yet.
-      if !self.wire.buffered() && !ready(self.wire.fd(), deadline)? {
-        return Err(Error::Timeout(method.into(), timeout.as_millis() as u64));
-      }
-      let msg: Value = sonic_rs::from_str(&self.wire.recv()?)?;
+    while let Some(msg) = self.msg_by(deadline)? {
       // A reply is for the command that waits for it, which is none here:
       // what has no method is not an event either, both are left alone.
       if msg.get("id").is_some() || msg.get("method").is_none() {
@@ -278,6 +276,44 @@ impl Client {
       }
       self.event_keep(event);
     }
+    Err(Error::Timeout(method.into(), timeout.as_millis() as u64))
+  }
+
+  /// The next message of the debugger, until the deadline; none where the
+  /// time is over.
+  #[cfg(unix)]
+  fn msg_by(&mut self, deadline: Instant) -> Result<Option<Value>> {
+    // The buffer of the pipe may hold a message the descriptor says nothing
+    // of; the poll is for what is not in it yet.
+    if !self.wire.buffered() && !ready(self.wire.fd(), deadline)? {
+      return Ok(None);
+    }
+    Ok(Some(sonic_rs::from_str(&self.wire.recv()?)?))
+  }
+
+  /// The next message of the debugger, until the deadline; none where the
+  /// time is over. Without `poll(2)` the wait of the socket is its own.
+  #[cfg(not(unix))]
+  fn msg_by(&mut self, deadline: Instant) -> Result<Option<Value>> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+      return Ok(None);
+    }
+    self.wire.set_read_timeout(Some(left))?;
+    let text = match self.wire.recv() {
+      Ok(text) => Some(text),
+      Err(Error::Io(error))
+        if matches!(
+          error.kind(),
+          io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ) =>
+      {
+        None
+      }
+      Err(error) => return Err(error),
+    };
+    self.wire.set_read_timeout(None)?;
+    Ok(text.map(|text| sonic_rs::from_str(&text)).transpose()?)
   }
 
   /// One pass over the events: those of the method leave, the rest stays. A

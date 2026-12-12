@@ -9,21 +9,25 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::{
   env, fs,
+  io::{self, BufRead, BufReader},
   path::{Path, PathBuf},
   process::{self, Child, Command, Stdio},
   thread,
   time::{Duration, Instant},
 };
 
+use sonic_rs::{JsonValueTrait, json};
 use web0_cfg::manifest::Manifest;
 
-use crate::{Result, conn::target_li_http, error::Error, spec::Size};
+use crate::{
+  Result,
+  conn::{Client, Endpoint},
+  error::Error,
+  spec::Size,
+};
 
 /// How long the debugger of a browser has to come up, and a page to appear.
 const WAIT: Duration = Duration::from_secs(15);
-
-/// How often the debugger of a browser is looked for.
-const TICK: Duration = Duration::from_millis(20);
 
 /// Where a macOS keeps Chrome.
 #[cfg(target_os = "macos")]
@@ -52,6 +56,9 @@ const UI_DIR: &str = "ui";
 
 /// What the debugger calls a page.
 const PAGE: &str = "page";
+
+/// The line a browser writes on its standard error once its debugger is up.
+const LISTENING: &str = "DevTools listening on ";
 
 /// The site of an app: the root a page is under, and its `ui_dir`.
 pub struct Site {
@@ -231,8 +238,7 @@ impl Launch {
         "about:blank",
       ])
       .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::null());
+      .stdout(Stdio::null());
     Self::spawn(cmd, dir, None)
   }
 
@@ -248,8 +254,7 @@ impl Launch {
       .arg(format!("--user-data-dir={}", dir.display()))
       .arg(format!("--size={size}"))
       .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::null());
+      .stdout(Stdio::null());
     Self::spawn(cmd, dir, Some(app))
   }
 
@@ -259,6 +264,7 @@ impl Launch {
       use std::os::unix::process::CommandExt;
       cmd.process_group(0);
     }
+    cmd.stderr(Stdio::piped());
     let program = cmd.get_program().to_os_string();
     let child = cmd.spawn().map_err(|error| {
       Error::Connect(format!("cannot start {}: {error}", PathBuf::from(program).display()).into())
@@ -268,11 +274,22 @@ impl Launch {
     let mut launch = Self {
       child,
       base: Box::default(),
-      temp_li: vec![dir.clone()],
+      temp_li: vec![dir],
       _app: app,
     };
-    let port = launch.port(&dir)?;
-    launch.base = format!("http://127.0.0.1:{port}").into();
+    let mut err = BufReader::new(
+      launch
+        .child
+        .stderr
+        .take()
+        .expect("the standard error of the browser is a pipe"),
+    );
+    launch.base = endpoint(&mut err, &mut launch.child)?;
+    // What the browser says after the line is read and dropped, so that its
+    // standard error never fills.
+    thread::spawn(move || {
+      let _ = io::copy(&mut err, &mut io::sink());
+    });
     launch.await_page()?;
     Ok(launch)
   }
@@ -282,53 +299,32 @@ impl Launch {
     &self.base
   }
 
-  /// The port the browser wrote for its debugger.
-  fn port(&mut self, dir: &Path) -> Result<u16> {
-    let file = dir.join("DevToolsActivePort");
-    let deadline = Instant::now() + WAIT;
-    loop {
-      if let Some(status) = self.child.try_wait()? {
-        return Err(Error::Connect(
-          format!("the browser left before its debugger came: {status}").into(),
-        ));
-      }
-      if let Some(port) = fs::read_to_string(&file)
-        .ok()
-        .and_then(|text| text.lines().next()?.trim().parse().ok())
-      {
-        return Ok(port);
-      }
-      if Instant::now() >= deadline {
-        return Err(Error::Connect(
-          format!("no debugger port in {} within 15 s", file.display()).into(),
-        ));
-      }
-      thread::sleep(TICK);
-    }
-  }
-
   /// The first page of the browser: an app lists one when it opens its
   /// window, Chrome on the blank page it starts with.
   fn await_page(&mut self) -> Result<()> {
+    let mut client = Client::open(Endpoint::Http(self.base.clone()))?;
+    client.send(None, "Target.setDiscoverTargets", json!({"discover": true}))?;
     let deadline = Instant::now() + WAIT;
     loop {
-      if let Some(status) = self.child.try_wait()? {
-        return Err(Error::Connect(
-          format!("the browser left before a page came: {status}").into(),
-        ));
-      }
-      if target_li_http(&self.base)
-        .ok()
-        .is_some_and(|target_li| target_li.iter().any(|target| target.kind == PAGE))
-      {
-        return Ok(());
-      }
-      if Instant::now() >= deadline {
+      let left = deadline.saturating_duration_since(Instant::now());
+      if left.is_zero() {
         return Err(Error::Connect(
           format!("{} lists no page within 15 s", self.base).into(),
         ));
       }
-      thread::sleep(TICK);
+      let event = client.event_wait(None, "Target.targetCreated", left)?;
+      let page = event
+        .param
+        .get("targetInfo")
+        .and_then(|info| info.get("type"))
+        .and_then(|kind| kind.as_str())
+        == Some(PAGE);
+      if page {
+        // The page is what this wait wanted: the end of the temporary
+        // connection is not its concern.
+        let _ = client.close();
+        return Ok(());
+      }
     }
   }
 
@@ -359,6 +355,35 @@ impl Launch {
 impl Drop for Launch {
   fn drop(&mut self) {
     self.stop();
+  }
+}
+
+/// The endpoint of the debugger, `http://127.0.0.1:<port>`, from the line the
+/// browser writes once it is up. A browser gone before the line ends its
+/// standard error at once, and the wait for it comes back with its status.
+fn endpoint(err: &mut impl BufRead, child: &mut Child) -> Result<Box<str>> {
+  let mut line = String::new();
+  loop {
+    if err.read_line(&mut line)? == 0 {
+      return Err(Error::Connect(
+        format!(
+          "the browser left before its debugger came: {}",
+          child.wait()?
+        )
+        .into(),
+      ));
+    }
+    if let Some(ws) = line.trim_end().strip_prefix(LISTENING) {
+      // `ws://<host>:<port>/devtools/browser/<id>` is the browser level.
+      let host = ws
+        .strip_prefix("ws://")
+        .and_then(|rest| rest.split('/').next())
+        .ok_or_else(|| {
+          Error::Connect(format!("the debugger names no WebSocket, but {ws}").into())
+        })?;
+      return Ok(format!("http://{host}").into());
+    }
+    line.clear();
   }
 }
 

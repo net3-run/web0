@@ -41,12 +41,11 @@ offscreen. The report goes to <out>/report.md, the screenshots beside it.
 /// What is said where the port is missing, or is not a number.
 const PORT_TEXT: &str = "--port or -p wants a number";
 
-/// How long a selector waits to come, and how often it is looked for.
+/// How long a selector waits to come, and a page to load.
 const WAIT: Duration = Duration::from_secs(15);
-const POLL: Duration = Duration::from_millis(100);
 
-/// How often a page that loads is asked whether it has.
-const LOAD_POLL: Duration = Duration::from_millis(20);
+/// That time in the milliseconds a page counts a timer in.
+const WAIT_MS: u128 = WAIT.as_millis();
 
 fn main() -> ExitCode {
   match run(env::args().skip(1)) {
@@ -275,6 +274,9 @@ fn run_script(arg: RunArg) -> Result<ExitCode> {
   let mut client = Client::open(Endpoint::Http(launch.base().into()))?;
   let page = client.page()?;
   client.viewport(&page, spec.size.width, spec.size.height, spec.dpr)?;
+  // The load of the page is waited for as an event of the page, so the
+  // events of it are asked for before the navigation that makes one.
+  client.send(Some(&page), "Page.enable", Value::new_null())?;
   if let Some(url) = url {
     client.navigate(&page, &url)?;
   }
@@ -308,27 +310,24 @@ fn run_script(arg: RunArg) -> Result<ExitCode> {
 }
 
 /// Waits for the page to finish loading, so the first step starts at a page
-/// that is there.
+/// that is there. A page that has loaded already says so; one that has not
+/// says it with the event of its load.
 fn await_load(client: &mut Client, page: &Target) -> Result<()> {
-  let deadline = Instant::now() + WAIT;
-  loop {
-    // The blank page the target starts at is complete as well: the href is
-    // what says the navigation came.
-    if client
-      .evaluate(
-        page,
-        "document.readyState === 'complete' && location.href !== 'about:blank'",
-      )?
-      .as_bool()
-      == Some(true)
-    {
-      return Ok(());
-    }
-    if Instant::now() >= deadline {
-      return Err(Error::Timeout("document.readyState".into(), 15_000));
-    }
-    thread::sleep(LOAD_POLL);
+  // The blank page the target starts at is complete as well: the href is
+  // what says the navigation came.
+  if client
+    .evaluate(
+      page,
+      "document.readyState === 'complete' && location.href !== 'about:blank'",
+    )?
+    .as_bool()
+    == Some(true)
+  {
+    return Ok(());
   }
+  client
+    .event_wait(Some(page), "Page.loadEventFired", WAIT)
+    .map(|_| ())
 }
 
 /// Walks the steps, and stops at the first that fails.
@@ -392,22 +391,30 @@ fn walk_step(
 ) -> Result<StepOut> {
   match step {
     Step::Wait { selector } => {
+      let want = sonic_rs::to_string(selector)?;
+      // One evaluation waits in the page: the observer is the event that an
+      // element came, and one timer is the end of the wait.
       let js = format!(
-        "!!document.querySelector({})",
-        sonic_rs::to_string(selector)?
+        "new Promise((resolve) => {{
+          const done = (found) => {{ resolve(found) }};
+          if (document.querySelector({want})) return done(true);
+          const observer = new MutationObserver(() => {{
+            if (!document.querySelector({want})) return;
+            observer.disconnect();
+            done(true);
+          }});
+          observer.observe(document.documentElement, {{
+            childList: true, subtree: true, attributes: true,
+          }});
+          setTimeout(() => {{ observer.disconnect(); done(false) }}, {WAIT_MS});
+        }})"
       );
-      let deadline = Instant::now() + WAIT;
-      loop {
-        if client.evaluate(page, &js)?.as_bool() == Some(true) {
-          return Ok(StepOut::ok());
-        }
-        if Instant::now() >= deadline {
-          return Ok(StepOut::fail(format!(
-            "no element matches `{selector}` within 15 s"
-          )));
-        }
-        thread::sleep(POLL);
+      if client.evaluate(page, &js)?.as_bool() == Some(true) {
+        return Ok(StepOut::ok());
       }
+      Ok(StepOut::fail(format!(
+        "no element matches `{selector}` within 15 s"
+      )))
     }
     Step::WaitMs { ms } => {
       thread::sleep(Duration::from_millis(*ms));
