@@ -88,11 +88,6 @@ const ANY: &str = "*";
 /// What tells a module from a permission in a name.
 const MODULE: &str = "plugin:";
 
-/// Every permission a rule can name, in the order the engine keeps them.
-pub fn perm_li() -> &'static [&'static str] {
-  PERM_LI
-}
-
 /// A rule as the client hands it over, before the engine compiles it. The
 /// startup script makes them with `allow` of `web0:app` (1602).
 #[derive(Debug)]
@@ -236,4 +231,26 @@ fn is_module(name: &str) -> bool {
     .next()
     .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
     && byte_li.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+// The table is what `Allow::new` searches by half: the order and the names
+// are an invariant no caller can see.
+#[cfg(test)]
+mod tests {
+  use super::{PERM_LI, Policy, Rule};
+
+  #[test]
+  fn the_vocabulary_is_sorted_and_takes_every_name() {
+    assert!(PERM_LI.is_sorted() && PERM_LI.windows(2).all(|pair| pair[0] != pair[1]));
+    for &name in PERM_LI {
+      assert!(
+        Policy::new(&[Rule {
+          origin: "*",
+          allow_li: &[name],
+        }])
+        .is_ok(),
+        "{name}"
+      );
+    }
+  }
 }

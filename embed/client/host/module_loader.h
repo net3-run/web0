@@ -42,6 +42,11 @@ class ModuleLoader {
   // modules the client itself brings.
   v8::MaybeLocal<v8::Module> Load(const GURL& url);
 
+  // Evaluates `module` once: the result settles with its namespace, or with
+  // its error. A second call while the evaluation runs answers the same
+  // promise, and a module already evaluated answers its namespace at once.
+  v8::MaybeLocal<v8::Promise> Evaluate(v8::Local<v8::Module> module);
+
   // Lets the modules and the context go, on the thread of the isolate.
   void Reset();
 
@@ -82,6 +87,9 @@ class ModuleLoader {
   raw_ptr<Site> site_;
   raw_ptr<Runtime> runtime_;
   std::map<std::string, v8::Global<v8::Module>, std::less<>> cache_;
+  // The evaluations still in flight, by the name of their module: every
+  // import of the module waits on one promise.
+  std::map<std::string, ImportState*, std::less<>> evaluating_;
   std::vector<ImportState*> pending_;
 };
 

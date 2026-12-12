@@ -57,5 +57,5 @@ assert_eq!(CapSet::app_page().missing(ask), ask);
 - `CapSet`：一个授权集合。`parse` 解析名单，`has` 查一项，`subset_of` 查是否越权，`missing` 给出缺少的几项，`name_li` 按位序给出名字。
 - `CapSet::app_page`：应用页面的默认授权。
 - `CapSet::ALL`：全部能力，主脚本持有。
-- C 接口：`web0/include/web0_cap.h`，给客户端的 C++ 用，`web0_cap_of_name` 查位，`web0_cap_name` 反查名字，`web0_cap_subset` 查子集。
+- C 接口：`web0/include/web0_cap.h`，给客户端的 C++ 用，`web0_cap_of_name` 查位，`web0_cap_name` 反查名字，`web0_cap_subset` 查子集。跨 ABI 的文本跨度是 `Text`，与 `web0_policy`、`web0_site` 各有一份同名的定义：`//web0` 下的 crate 不能互相引用，cargo 工作区也不接受没有 `Cargo.toml` 的共享目录，这是既定的重复。
 

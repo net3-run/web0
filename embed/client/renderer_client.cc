@@ -19,17 +19,9 @@
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_frame_observer.h"
 #include "web0/plugin/plugin_host.h"
+#include "web0/plugin/v8_util.h"
 
 namespace web0 {
-
-namespace {
-
-v8::Local<v8::String> StringOf(v8::Isolate* isolate, const char* text) {
-  return v8::String::NewFromUtf8(isolate, text, v8::NewStringType::kNormal)
-      .ToLocalChecked();
-}
-
-}  // namespace
 
 void RendererClient::RenderThreadStarted() {
   // Blink keeps lists of its own of what a scheme may do, and //content locks

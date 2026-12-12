@@ -2,7 +2,7 @@
 //!
 //! Run with `cargo run -p web0_policy --example rule`.
 
-use web0_policy::{Ask, Policy, Rule, Site, perm_li};
+use web0_policy::{Ask, Policy, Rule, Site};
 
 fn main() {
   // Whose page, and what it may do there. A rule only allows: what no rule
@@ -43,9 +43,4 @@ fn main() {
     ..site
   };
   assert!(!policy.allows(apex, Ask::Perm("camera")));
-
-  // Every permission a rule can name.
-  for name in perm_li() {
-    println!("{name}");
-  }
 }

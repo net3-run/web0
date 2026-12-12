@@ -32,6 +32,7 @@
 #include "web0/plugin/builtin.h"
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_context.h"
+#include "web0/plugin/v8_util.h"
 
 namespace web0::host {
 
@@ -40,7 +41,7 @@ namespace {
 // The text of a V8 value, empty where it is not a string.
 std::string TextOf(v8::Isolate* isolate, v8::Local<v8::Value> value) {
   v8::String::Utf8Value text(isolate, value);
-  return *text ? std::string(*text, text.length()) : std::string();
+  return std::string(web0::TextOf(*text, text.length()));
 }
 
 // The text of the arguments of console.log, as one line.
@@ -56,10 +57,15 @@ std::string TextOf(const v8::FunctionCallbackInfo<v8::Value>& info) {
   return text;
 }
 
-// A V8 string of a C string.
-v8::Local<v8::String> StringOf(v8::Isolate* isolate, const char* text) {
-  return v8::String::NewFromUtf8(isolate, text, v8::NewStringType::kNormal)
-      .ToLocalChecked();
+// Throws the error of a call of `web0:app` that came after the first window:
+// the name, the plugins and the rules of the app are before it.
+void ThrowStateError(v8::Isolate* isolate, v8::Local<v8::Context> context) {
+  v8::Local<v8::Value> error =
+      v8::Exception::Error(StringOf(isolate, "the first window is there"));
+  error.As<v8::Object>()
+      ->Set(context, StringOf(isolate, "name"), StringOf(isolate, "StateError"))
+      .Check();
+  isolate->ThrowException(error);
 }
 
 // The text of an error, with the file and the line where it was made.
@@ -1013,16 +1019,8 @@ void Runtime::RunEntry() {
     return;
   }
   v8::Local<v8::Promise> promise;
-  if (!module->Evaluate(context).ToLocal(&promise)) {
+  if (!loader_->Evaluate(module).ToLocal(&promise)) {
     Done(false, Report(try_catch, context));
-    return;
-  }
-  if (promise->State() == v8::Promise::kFulfilled) {
-    Done(true, std::string());
-    return;
-  }
-  if (promise->State() == v8::Promise::kRejected) {
-    Done(false, TextOf(isolate_, promise->Result()));
     return;
   }
   v8::Local<v8::Function> on_ok =
@@ -2007,14 +2005,7 @@ void Runtime::AppName(const v8::FunctionCallbackInfo<v8::Value>& info) {
     return;
   }
   if (HasWindow()) {
-    v8::Local<v8::Context> context = isolate->GetCurrentContext();
-    v8::Local<v8::Value> error =
-        v8::Exception::Error(StringOf(isolate, "the first window is there"));
-    error.As<v8::Object>()
-        ->Set(context, StringOf(isolate, "name"),
-              StringOf(isolate, "StateError"))
-        .Check();
-    isolate->ThrowException(error);
+    ThrowStateError(isolate, isolate->GetCurrentContext());
     return;
   }
   const std::string name = TextOf(isolate, info[0]);
@@ -2036,13 +2027,7 @@ void Runtime::AppLoadPlugin(const v8::FunctionCallbackInfo<v8::Value>& info) {
     return;
   }
   if (HasWindow()) {
-    v8::Local<v8::Value> error =
-        v8::Exception::Error(StringOf(isolate, "the first window is there"));
-    error.As<v8::Object>()
-        ->Set(context, StringOf(isolate, "name"),
-              StringOf(isolate, "StateError"))
-        .Check();
-    isolate->ThrowException(error);
+    ThrowStateError(isolate, context);
     return;
   }
   v8::Local<v8::Array> ask = info[0].As<v8::Array>();
@@ -2088,13 +2073,7 @@ void Runtime::AppAllow(const v8::FunctionCallbackInfo<v8::Value>& info) {
     return;
   }
   if (HasWindow()) {
-    v8::Local<v8::Value> error =
-        v8::Exception::Error(StringOf(isolate, "the first window is there"));
-    error.As<v8::Object>()
-        ->Set(context, StringOf(isolate, "name"),
-              StringOf(isolate, "StateError"))
-        .Check();
-    isolate->ThrowException(error);
+    ThrowStateError(isolate, context);
     return;
   }
   const std::string origin = TextOf(isolate, info[0]);
@@ -2289,70 +2268,49 @@ void Runtime::AppPreventQuit(const v8::FunctionCallbackInfo<v8::Value>& info) {
 }
 
 void Runtime::PluginsLoaded(int load_id, PluginLoadResult result) {
-  const auto at = plugin_li_.find(load_id);
-  if (at == plugin_li_.end() || !isolate_) {
-    return;
-  }
-  v8::Isolate::Scope isolate_scope(isolate_);
-  v8::HandleScope handle_scope(isolate_);
-  v8::Local<v8::Context> context = context_.Get(isolate_);
-  v8::Context::Scope context_scope(context);
-  v8::Local<v8::Object> object = at->second.Get(isolate_);
-  v8::Local<v8::Promise::Resolver> resolver =
-      v8::Local<v8::Promise::Resolver>::Cast(object);
-  if (!result.error.empty()) {
-    v8::Local<v8::String> text;
-    if (!v8::String::NewFromUtf8(isolate_, result.error.data(),
-                                 v8::NewStringType::kNormal,
-                                 result.error.size())
-             .ToLocal(&text)) {
-      return;
-    }
-    resolver->Reject(context, v8::Exception::Error(text)).Check();
-  } else {
-    resolver->Resolve(context, v8::Undefined(isolate_)).Check();
-  }
-  plugin_li_.erase(at);
-  if (!terminate_requested_.load()) {
-    isolate_->PerformMicrotaskCheckpoint();
-  }
-  FlushUnhandled();
+  SettlePromise(plugin_li_, load_id, result.error,
+                [](v8::Isolate* isolate, v8::Local<v8::Context>) {
+                  return v8::Undefined(isolate);
+                });
 }
 
 void Runtime::Opened(int open_id, OpenWindowResult result) {
-  const auto at = open_li_.find(open_id);
-  if (at == open_li_.end() || !isolate_) {
+  SettlePromise(open_li_, open_id, result.error,
+                [&](v8::Isolate* isolate, v8::Local<v8::Context> context) {
+                  // The opaque handle of the window: the id lives in the
+                  // private slots of the object, where the functions of the
+                  // module read it and JS cannot (1303).
+                  return web0::BuiltinWindowHandle(isolate, context, result.id,
+                                                   result.generation);
+                });
+}
+
+void Runtime::SettlePromise(
+    std::map<int, v8::Global<v8::Object>>& promise_li,
+    int id,
+    std::string_view error,
+    base::FunctionRef<v8::Local<v8::Value>(v8::Isolate*,
+                                          v8::Local<v8::Context>)> value_of) {
+  const auto at = promise_li.find(id);
+  if (at == promise_li.end() || !isolate_) {
     return;
   }
   v8::Isolate::Scope isolate_scope(isolate_);
   v8::HandleScope handle_scope(isolate_);
   v8::Local<v8::Context> context = context_.Get(isolate_);
   v8::Context::Scope context_scope(context);
-  v8::Local<v8::Object> object = at->second.Get(isolate_);
   v8::Local<v8::Promise::Resolver> resolver =
-      v8::Local<v8::Promise::Resolver>::Cast(object);
-  if (!result.error.empty()) {
-    v8::Local<v8::String> text;
-    if (!v8::String::NewFromUtf8(isolate_, result.error.data(),
-                                 v8::NewStringType::kNormal,
-                                 result.error.size())
-             .ToLocal(&text)) {
-      return;
-    }
-    resolver->Reject(context, v8::Exception::Error(text)).Check();
+      v8::Local<v8::Promise::Resolver>::Cast(at->second.Get(isolate_));
+  if (error.empty()) {
+    resolver->Resolve(context, value_of(isolate_, context)).Check();
   } else {
-    // The opaque handle of the window: the id lives in the private slots of
-    // the object, where the functions of the module read it and JS cannot
-    // (1303).
     resolver
-        ->Resolve(context, web0::BuiltinWindowHandle(isolate_, context,
-                                                     result.id,
-                                                     result.generation))
+        ->Reject(context, v8::Exception::Error(StringOf(isolate_, error)))
         .Check();
   }
-  open_li_.erase(at);
+  promise_li.erase(at);
   if (!terminate_requested_.load()) {
-      isolate_->PerformMicrotaskCheckpoint();
+    isolate_->PerformMicrotaskCheckpoint();
   }
   FlushUnhandled();
 }

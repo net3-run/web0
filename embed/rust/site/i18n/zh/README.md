@@ -43,3 +43,4 @@ match site.read("/data.json") {
 - `Site::root`：它服务的目录，已解析过。
 - `Answer`：文件、目录、没有三种。
 - `Error`：目录为什么不能当站点。
+- C 接口的文本跨度是 `Text`，与 `web0_cap`、`web0_policy` 各有一份同名的定义：`//web0` 下的 crate 不能互相引用，cargo 工作区也不接受没有 `Cargo.toml` 的共享目录，这是既定的重复。

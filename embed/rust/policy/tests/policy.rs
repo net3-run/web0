@@ -10,7 +10,7 @@ use std::{
   ptr::{null, null_mut},
 };
 
-use web0_policy::{Ask, Error, Policy, Rule, Site, Why, perm_li};
+use web0_policy::{Ask, Error, Policy, Rule, Site, Why};
 
 /// A page by the parts of its origin.
 fn site<'a>(scheme: &'a str, host: &'a str, port: Option<u16>) -> Site<'a> {
@@ -474,24 +474,6 @@ fn the_first_wrong_rule_is_the_error() {
 }
 
 #[test]
-fn the_vocabulary_takes_every_name_it_has_once() {
-  // The engine looks a name up by halves: the table has to be in order, with
-  // no name twice, or a name in it goes for unknown.
-  let name_li = perm_li();
-  assert!(name_li.is_sorted() && name_li.windows(2).all(|pair| pair[0] != pair[1]));
-  for name in name_li {
-    assert!(
-      Policy::new(&[Rule {
-        origin: "*",
-        allow_li: &[name]
-      }])
-      .is_ok(),
-      "{name}"
-    );
-  }
-}
-
-#[test]
 fn the_error_says_what_is_wrong() {
   assert_eq!(
     error_of("app://pet:x", &[]).to_string(),
@@ -535,7 +517,7 @@ fn a_wildcard_rule_is_trusted() {
 // that the test looks at it the way C++ does.
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct TextIn {
+struct Text {
   at: *const c_char,
   len: usize,
 }
@@ -548,8 +530,8 @@ struct RuleIn {
 
 #[repr(C)]
 struct SiteIn {
-  scheme: TextIn,
-  host: TextIn,
+  scheme: Text,
+  host: Text,
   port: u16,
   opaque: bool,
   fenced: bool,
@@ -563,7 +545,7 @@ unsafe extern "C" {
     error_len: usize,
   ) -> *mut c_void;
   fn web0_policy_free(policy: *mut c_void);
-  fn web0_policy_allows(policy: *const c_void, site: *const SiteIn, name: TextIn) -> bool;
+  fn web0_policy_allows(policy: *const c_void, site: *const SiteIn, name: Text) -> bool;
   fn web0_policy_trusted(policy: *const c_void, site: *const SiteIn) -> bool;
 }
 
@@ -573,8 +555,8 @@ fn c(text: &str) -> CString {
 }
 
 /// The span of a C string.
-fn span(text: &CString) -> TextIn {
-  TextIn {
+fn span(text: &CString) -> Text {
+  Text {
     at: text.as_ptr(),
     len: text.as_bytes().len(),
   }
@@ -663,18 +645,18 @@ fn the_interface_builds_answers_and_says_what_is_wrong() {
     ));
     // A span with no byte is the empty name, which nobody allows. Bytes are
     // named and the pointer is null: no. Text that is not UTF-8: no.
-    let nothing = TextIn { at: null(), len: 0 };
+    let nothing = Text { at: null(), len: 0 };
     assert!(!web0_policy_allows(policy, &site, nothing));
     assert!(!web0_policy_allows(
       policy,
       &site,
-      TextIn { at: null(), len: 4 }
+      Text { at: null(), len: 4 }
     ));
     let mut broken = [u8::MAX as c_char, 0];
     assert!(!web0_policy_allows(
       policy,
       &site,
-      TextIn {
+      Text {
         at: broken.as_mut_ptr(),
         len: 1,
       }
@@ -683,7 +665,7 @@ fn the_interface_builds_answers_and_says_what_is_wrong() {
     assert!(!web0_policy_allows(
       policy,
       &SiteIn {
-        scheme: TextIn {
+        scheme: Text {
           at: broken.as_mut_ptr(),
           len: 1
         },
@@ -694,7 +676,7 @@ fn the_interface_builds_answers_and_says_what_is_wrong() {
     assert!(!web0_policy_allows(
       policy,
       &SiteIn {
-        host: TextIn {
+        host: Text {
           at: broken.as_mut_ptr(),
           len: 1
         },

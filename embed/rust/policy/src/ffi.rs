@@ -17,9 +17,9 @@ use crate::{Ask, Error, Policy, Rule, Site, Why};
 /// A span of UTF-8 text: where it starts and how many bytes it holds.
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub struct TextIn {
-  at: *const c_char,
-  len: usize,
+pub struct Text {
+  pub at: *const c_char,
+  pub len: usize,
 }
 
 /// One rule as the config has it: an origin pattern, and the names it allows
@@ -34,8 +34,8 @@ pub struct RuleIn {
 /// default port of the scheme is one it leaves out, and makes no difference.
 #[repr(C)]
 pub struct SiteIn {
-  scheme: TextIn,
-  host: TextIn,
+  scheme: Text,
+  host: Text,
   port: u16,
   opaque: bool,
   fenced: bool,
@@ -53,7 +53,7 @@ pub struct Handle {
 /// # Safety
 ///
 /// Where `text` has a length, its pointer is that many bytes to read.
-unsafe fn text_of<'a>(text: TextIn) -> Option<&'a str> {
+unsafe fn text_of<'a>(text: Text) -> Option<&'a str> {
   if text.len == 0 {
     return Some("");
   }
@@ -230,7 +230,7 @@ pub unsafe extern "C" fn web0_policy_trusted(policy: *const Handle, site: *const
 pub unsafe extern "C" fn web0_policy_allows(
   policy: *const Handle,
   site: *const SiteIn,
-  name: TextIn,
+  name: Text,
 ) -> bool {
   if policy.is_null() || site.is_null() {
     return false;

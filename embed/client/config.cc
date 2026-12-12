@@ -2,7 +2,6 @@
 
 #include <stddef.h>
 
-#include <algorithm>
 #include <atomic>
 #include <optional>
 #include <string>
@@ -205,36 +204,83 @@ std::vector<std::string> ArgLi(const base::CommandLine& command_line) {
   return arg_li;
 }
 
-// The value of the switch `name`: the one it was given with (`--name=value`),
-// else the argument right after it on the command line (`--name value`),
-// which is taken off `arg_li`. Empty when there is none.
-std::string TakeSwitch(const base::CommandLine& command_line,
-                       std::string_view name,
-                       std::vector<std::string>* arg_li) {
-  // A value is a path or a size, and a path is not always ASCII.
-  std::string value = command_line.GetSwitchValueUTF8(name);
-  if (!value.empty()) {
-    return value;
+// The length of the switch prefix of `text`, 0 where it names no switch: the
+// rule of `base::CommandLine`, which reads the same command line.
+size_t SwitchPrefixLen(std::string_view text) {
+#if BUILDFLAG(IS_WIN)
+  // Windows takes `/name` too.
+  constexpr std::string_view kPrefixLi[] = {"--", "-", "/"};
+#else
+  constexpr std::string_view kPrefixLi[] = {"--", "-"};
+#endif
+  for (const std::string_view prefix : kPrefixLi) {
+    if (text.starts_with(prefix) && text.size() > prefix.size()) {
+      return prefix.size();
+    }
   }
-  const std::string mark = "--" + std::string(name);
+  return 0;
+}
+
+// The value of the switch `name`, where the command line has it: the one it
+// was given with (`--name=value`), else the argument right after it
+// (`--name value`), which is taken off `arg_li`. The last occurrence of the
+// switch counts, as it does for `base::CommandLine`. Nothing where the
+// command line names no such switch; empty where the switch has no value.
+std::optional<std::string> TakeSwitch(std::string_view name,
+                                      std::vector<std::string>* arg_li) {
   const std::vector<std::string>& argv = Argv();
-  for (size_t i = 1; i + 1 < argv.size(); ++i) {
-    // After the terminator every argument names no switch.
-    if (argv[i] == "--") {
-      break;
+  std::optional<std::string> value;
+  // The positions of the values in `arg_li`, removed after the scan so that
+  // a value that reads like another argument takes off only its own place.
+  std::vector<size_t> take_li;
+  // The position the next positional argument takes in `arg_li`.
+  size_t arg_at = 0;
+  bool switches = true;
+  for (size_t i = 1; i < argv.size(); ++i) {
+    const std::string_view arg =
+        base::TrimWhitespaceASCII(argv[i], base::TRIM_ALL);
+    // After the terminator every argument names no switch; a second
+    // terminator is an argument of its own.
+    if (switches && arg == "--") {
+      switches = false;
+      continue;
     }
-    if (argv[i] == mark) {
-      value = argv[i + 1];
-      break;
+    const size_t prefix = switches ? SwitchPrefixLen(arg) : 0;
+    if (prefix == 0) {
+      ++arg_at;
+      continue;
+    }
+    const size_t equals = arg.find('=', prefix);
+    const std::string_view key =
+        arg.substr(prefix, equals == std::string_view::npos
+                               ? std::string_view::npos
+                               : equals - prefix);
+    if (key != name) {
+      continue;
+    }
+    if (equals != std::string_view::npos) {
+      value = std::string(arg.substr(equals + 1));
+      continue;
+    }
+    // A switch with no `=`: the argument right after it is its value where
+    // that argument is one, and not the value of another switch.
+    const std::string_view next =
+        i + 1 < argv.size()
+            ? base::TrimWhitespaceASCII(argv[i + 1], base::TRIM_ALL)
+            : std::string_view();
+    if (i + 1 < argv.size() && next != "--" && SwitchPrefixLen(next) == 0) {
+      value = std::string(next);
+      take_li.push_back(arg_at);
+      ++arg_at;
+      ++i;
+    } else {
+      value = std::string();
     }
   }
-  // What stands next is the value only where it is an argument of its own:
-  // a switch there is none.
-  const auto at = std::find(arg_li->begin(), arg_li->end(), value);
-  if (at == arg_li->end()) {
-    return std::string();
+  for (auto at = take_li.rbegin(); at != take_li.rend(); ++at) {
+    DCHECK_LT(*at, arg_li->size());
+    arg_li->erase(arg_li->begin() + *at);
   }
-  arg_li->erase(at);
   return value;
 }
 
@@ -282,9 +328,8 @@ Config LoadConfig(const base::CommandLine& command_line) {
   // right after it as `--name value`. What is left of the positional
   // arguments is the entry, and what follows a startup script is its own.
   std::vector<std::string> arg_li = ArgLi(command_line);
-  const bool is_test = command_line.HasSwitch(kSwitchTest);
-  const std::string test = TakeSwitch(command_line, kSwitchTest, &arg_li);
-  if (is_test && test.empty()) {
+  const std::optional<std::string> test = TakeSwitch(kSwitchTest, &arg_li);
+  if (test && test->empty()) {
     Fail(&config, "`--test` wants a startup script");
   }
 
@@ -298,9 +343,10 @@ Config LoadConfig(const base::CommandLine& command_line) {
   }
 
   // The command line over the defaults.
-  const std::string size = TakeSwitch(command_line, kSwitchWindowSize, &arg_li);
-  if (!size.empty()) {
-    if (const std::optional<gfx::Size> parsed = SizeOf(size)) {
+  const std::optional<std::string> size =
+      TakeSwitch(kSwitchWindowSize, &arg_li);
+  if (size && !size->empty()) {
+    if (const std::optional<gfx::Size> parsed = SizeOf(*size)) {
       config.window.size = *parsed;
     } else {
       Fail(&config, SizeError("--window-size") + ", written `width,height`");
@@ -311,9 +357,9 @@ Config LoadConfig(const base::CommandLine& command_line) {
 
   // The entry: the test's, the first argument, or the default `main.js`.
   std::string entry;
-  if (!test.empty()) {
+  if (test && !test->empty()) {
     config.test = true;
-    entry = test;
+    entry = *test;
     config.arg_li = std::move(arg_li);
   } else if (!arg_li.empty()) {
     entry = std::move(arg_li.front());

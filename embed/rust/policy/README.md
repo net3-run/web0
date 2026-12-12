@@ -28,7 +28,7 @@ web0 的策略引擎：回答一个页面能不能用某项权限、能不能导
 
 名单里是权限名、`plugin:<模块名>`，或者 `*`。
 
-- 权限名用 Permissions API 的写法，与引擎的 `PermissionType` 一一对应。全部名字用 `perm_li` 取。
+- 权限名用 Permissions API 的写法，与引擎的 `PermissionType` 一一对应。
 - `midi` 与 `midi-sysex` 是两项。引擎默认开着 `BlockMidiByDefault`，`requestMIDIAccess()` 问的是 `midi-sysex`：要放行 MIDI 就写它，只写 `midi` 放不开。
 - `plugin:sysinfo` 是导入一个模块，`plugin:*` 是全部已加载的模块。模块名用小写字母、数字与下划线，以字母或下划线开头。
 - `*` 是全部。
@@ -38,7 +38,7 @@ web0 的策略引擎：回答一个页面能不能用某项权限、能不能导
 ## 使用
 
 ```rust
-use web0_policy::{perm_li, Ask, Policy, Rule, Site};
+use web0_policy::{Ask, Policy, Rule, Site};
 
 // 谁的页面，在那里可以做什么。规则只写允许，没有规则允许的就被拒绝。
 let rule_li = [
@@ -59,11 +59,6 @@ assert!(!policy.allows(site, Ask::Perm("geolocation")));
 // 根域不算自己的子域
 let apex = Site { host: "example.com", ..site };
 assert!(!policy.allows(apex, Ask::Perm("camera")));
-
-// 规则里写得出的每一个权限名
-for name in perm_li() {
-  println!("{name}");
-}
 ```
 
 完整示例在 `examples/rule.rs`。
@@ -75,5 +70,5 @@ for name in perm_li() {
 - `Site`：请求的来源。协议、主机与端口照网址引擎给的写，没有端口是 `None`。它报出协议的默认端口时，引擎当作没有端口。
 - `Ask`：页面所求的东西，一项权限或一个模块。
 - `Error` 与 `Why`：规则写错时的错误，说第几条、哪里不对。
-- `perm_li`：规则里写得出的全部权限名。
+- C 接口：`web0/include/web0_policy.h`，给客户端的 C++ 用。跨 ABI 的文本跨度是 `Text`，与 `web0_cap`、`web0_site` 各有一份同名的定义：`//web0` 下的 crate 不能互相引用，cargo 工作区也不接受没有 `Cargo.toml` 的共享目录，这是既定的重复。
 

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "base/functional/callback.h"
+#include "base/functional/function_ref.h"
 #include "base/timer/timer.h"
 #include "gin/public/isolate_holder.h"
 #include "url/gurl.h"
@@ -166,6 +167,14 @@ class Runtime {
   void Opened(int open_id, OpenWindowResult result);
   // Plugins asked for, on their way to the UI thread.
   void PluginsLoaded(int load_id, PluginLoadResult result);
+  // Settles one promise the UI thread answered, with the error of the call or
+  // the value `value_of` gives the success.
+  void SettlePromise(
+      std::map<int, v8::Global<v8::Object>>& promise_li,
+      int id,
+      std::string_view error,
+      base::FunctionRef<v8::Local<v8::Value>(v8::Isolate*,
+                                            v8::Local<v8::Context>)> value_of);
   static void InitImportMeta(v8::Local<v8::Context> context,
                              v8::Local<v8::Module> module,
                              v8::Local<v8::Object> meta);

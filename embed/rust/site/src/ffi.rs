@@ -25,8 +25,8 @@ const MISSING: i32 = 2;
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Text {
-  at: *const c_char,
-  len: usize,
+  pub at: *const c_char,
+  pub len: usize,
 }
 
 /// The site of the process, for the client to hold.

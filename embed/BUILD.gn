@@ -37,7 +37,11 @@ rust_static_library("policy") {
 
   # The C interface of the engine takes the pointers of the caller.
   allow_unsafe = true
-  visibility = [ ":web0_client" ]
+  visibility = [
+    ":web0_client",
+    # The client unit test builds the config, which compiles a policy.
+    ":web0_client_test",
+  ]
 }
 
 # The capability vocabulary, in Rust (1602): the closed set of names a
@@ -79,7 +83,11 @@ rust_static_library("site") {
 
   # The C interface of the engine takes the pointers of the caller.
   allow_unsafe = true
-  visibility = [ ":web0_client" ]
+  visibility = [
+    ":web0_client",
+    # The client unit test builds the config, which opens a site.
+    ":web0_client_test",
+  ]
 }
 
 # The plugin of the tests (0302): a loadable library that registers two
@@ -99,6 +107,33 @@ loadable_module("web0_plugin_reserved") {
 }
 
 if (is_mac) {
+  # The client without a browser (0209): the command line it reads. The
+  # window and the policy of the config are types of the client, and the site
+  # and the policy engine are the real answers, so the test links both.
+  test("web0_client_test") {
+    sources = [
+      "client/config.cc",
+      "client/config_test.cc",
+      "client/policy.cc",
+      "client/site.cc",
+    ]
+    # The headers of the client name the options of a window and the
+    # vocabulary of the permissions, whose definitions the test does not
+    # link: what it includes stands for types only.
+    check_includes = false
+    deps = [
+      ":policy",
+      ":site",
+      "//base",
+      "//base/test:run_all_unittests",
+      "//testing/gtest",
+      "//third_party/blink/public/common",
+      "//ui/gfx:native_ui_types",
+      "//ui/gfx/geometry:geometry",
+      "//url",
+    ]
+  }
+
   test("web0_plugin_host_test") {
     sources = [
       # The decisions of the lifecycle are plain: the service test covers
