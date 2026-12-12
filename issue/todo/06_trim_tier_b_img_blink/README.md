@@ -2,6 +2,8 @@
 
 本工期通过 `patch/*.js` 处理上游没有现成 GN 开关的模块：图像六格式、五个存储特性、Service Worker、WebRTC/媒体/语音、图形与系统能力、身份与下载与后台任务、外设与传感器、崩溃上报与 Chrome 专属服务，以及 `enable_devtools_frontend`、`enable_spellcheck` 这类设不进 args.gn 的普通赋值开关。补丁常驻，特性开关只翻 `args.gn`。
 
+本组可行性（2026-12-12 甄别）：A 0 / B 0 / C 11 / D 0；十一张卡都改上游 GN/源码或补空实现，验收必须实编链接（设备抽测另有硬件前提，不改变主分类）。
+
 | 编号 | 主题 | 前置依赖 |
 |---|---|---|
 | 0601 | [图像格式原子裁剪 patch/imgDecoder.js](./0601_patch_img_decoder.md) | 0504 |

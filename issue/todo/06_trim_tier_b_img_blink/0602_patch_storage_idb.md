@@ -1,12 +1,21 @@
 # 0602 存储与 IndexedDB 原子裁剪 patch/blinkStorage.js
 
 目标包: patch
-目标文件: ./patch/blinkStorage.js
+目标文件: ./patch/rule/blinkStorage.js, ./patch/lib/ruleRegistry.js
 前置依赖: 0201, 0401
+
+### 甄别记录
+
+2026-12-12 甄别。分类 C（需全量重编）：改 Blink 模块清单、IDL 与 content 依赖，必须过 WebIDL 生成与链接。
+
+- 前提核对：`modules/BUILD.gn` 的 `sub_modules` 是静态列表，`public_deps` 与 `allow_circular_includes_from` 都直接引用它；`bindings/idl_in_modules.gni` 的 `static_idl_files_in_modules` 是静态列表；indexeddb 被 `storage_access/global_storage_access_handle.h`、`buckets/storage_bucket.cc`、`modules_initializer.cc`、`bindings/modules/v8/v8_binding_for_modules.cc` 引用；`content/browser/BUILD.gn` 无条件 public_dep `//content/browser/indexed_db`。
+- 已修：`./patch/blinkStorage.js` → `./patch/rule/blinkStorage.js`，补 registry 登记；规则 id 用 snake_case 前缀 `storage_`。
+- 已修：删掉「其余存储的后端以 rg 清单为准」这种无边界说法，改为按 `content/browser/BUILD.gn` 的 `//content/browser/<x>` 依赖逐条定位，定位不到的存储只裁 Blink 侧并记录。
+- 结论：前提成立，路径与边界已修。
 
 ## 一、闭环目标
 
-`patch/blinkStorage.js` 把 `storage-indexeddb`、`storage-local`、`storage-cookie`、`storage-cache`、`storage-opfs` 拆为原子开关：未启用时从 Blink modules 静态列表、WebIDL 绑定清单与 content 桥接三处同步消失，不生成绑定也不链接后端。
+`patch/rule/blinkStorage.js` 把 `storage-indexeddb`、`storage-local`、`storage-cookie`、`storage-cache`、`storage-opfs` 拆为原子开关：未启用时从 Blink modules 静态列表、WebIDL 绑定清单与 content 桥接三处同步消失，不生成绑定也不链接后端。
 
 ## 二、核心设计与规范要求
 
@@ -23,21 +32,16 @@
 
 ## 四、相对参考路径
 
-- `./engine/src/third_party/blink/renderer/modules/BUILD.gn:56`
-- `./engine/src/third_party/blink/renderer/modules/BUILD.gn:76`
-- `./engine/src/third_party/blink/renderer/modules/BUILD.gn:82`
-- `./engine/src/third_party/blink/renderer/modules/BUILD.gn:104`
-- `./engine/src/third_party/blink/renderer/modules/BUILD.gn:113`
-- `./engine/src/third_party/blink/renderer/modules/BUILD.gn:151`
-- `./engine/src/third_party/blink/renderer/modules/BUILD.gn:222`
-- `./engine/src/third_party/blink/renderer/bindings/idl_in_modules.gni:10`
-- `./engine/src/third_party/blink/renderer/bindings/idl_in_modules.gni:382`
-- `./engine/src/third_party/blink/renderer/bindings/idl_in_modules.gni:790`
-- `./engine/src/content/browser/BUILD.gn:404`
-- `./engine/src/third_party/blink/renderer/modules/buckets/storage_bucket.cc:21`
-- `./engine/src/third_party/blink/renderer/modules/storage_access/global_storage_access_handle.h:15`
-- `./engine/src/third_party/blink/renderer/bindings/modules/v8/v8_binding_for_modules.cc:51`
+- `./engine/src/third_party/blink/renderer/modules/BUILD.gn`（`sub_modules`、`public_deps = sub_modules`、`allow_circular_includes_from = sub_modules`）
+- `./engine/src/third_party/blink/renderer/bindings/idl_in_modules.gni`（`static_idl_files_in_modules`）
+- `./engine/src/content/browser/BUILD.gn`（`//content/browser/indexed_db` 与其余存储后端）
+- `./engine/src/third_party/blink/renderer/modules/buckets/storage_bucket.cc`（`idb_factory.h`）
+- `./engine/src/third_party/blink/renderer/modules/storage_access/global_storage_access_handle.h`（`idb_factory.h`）
+- `./engine/src/third_party/blink/renderer/bindings/modules/v8/v8_binding_for_modules.cc`（indexeddb 绑定）
+- `./engine/src/third_party/blink/renderer/modules/modules_initializer.cc`（`inspector_indexed_db_agent.h`）
 
 ## 五、验收标准与执行命令
 
-- 五特性任意组合通过 WebIDL 生成与链接；`bun patch.js --check --root ./engine/src` 零漂移。
+- `preset-minimal` 仅开 `storage-local`：`localStorage` 可用，`indexedDB`、`caches`、`CookieStore`、OPFS 为 undefined；单开 `storage-indexeddb`：IDB 读写事务正常。
+- 五开关抽样组合（全关、单开、preset-standard）编译过 WebIDL 生成与链接；`bun patch.js --check --root ./engine/src` 零漂移。
+- `gn desc engine/out/<build_key> //content/browser:browser deps --all | rg 'indexed_db'` 在 `storage-indexeddb` 关时为空。

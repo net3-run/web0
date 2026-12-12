@@ -1,12 +1,21 @@
 # 0607 WebAuthn、下载与后台任务 patch/blinkIdentity.js
 
 目标包: patch
-目标文件: ./patch/blinkIdentity.js
+目标文件: ./patch/rule/blinkIdentity.js, ./patch/lib/ruleRegistry.js
 前置依赖: 0201, 0603
+
+### 甄别记录
+
+2026-12-12 甄别。分类 C（需全量重编）；`device-bound-session` 的两条参数映射已在 A 层落地。
+
+- 前提核对：五个模块与 content 段都在（`credentialmanagement`、`push_messaging`、`background_sync`、`background_fetch`、`preloading`；`content/browser` 的 webauth/download/push_messaging/background_sync/background_fetch/preloading 源与依赖）；`content/browser/BUILD.gn` 无条件挂 `//components/webauthn/core/browser`、`//components/download/*`、`//device/fido`。
+- 前提核对：`enable_device_bound_sessions`（`net/features.gni`）与 `enable_bound_session_credentials`（`components/signin/features.gni`）都是 `declare_args`，桌面默认 true；`script/lib/featureTable.js` 已写两条。
+- 已修：`./patch/blinkIdentity.js` → `./patch/rule/blinkIdentity.js`，补 registry 登记；写明两条参数分属 net 与 components/signin 两个 gni，不是同一文件。
+- 结论：前提成立，路径已修。
 
 ## 一、闭环目标
 
-`patch/blinkIdentity.js` 拆五个此前无条件编入的 Tier B 特性：`webauthn`、`download`、`push`、`background-sync`、`prerender`。它们在 Blink 侧各是一个 `sub_modules` 条目，在 `content/browser` 侧各是一段 sources 加一条依赖，上游都没有开关。
+`patch/rule/blinkIdentity.js` 拆五个此前无条件编入的 Tier B 特性：`webauthn`、`download`、`push`、`background-sync`、`prerender`。它们在 Blink 侧各是一个 `sub_modules` 条目，在 `content/browser` 侧各是一段 sources 加一条依赖，上游都没有开关。
 
 ## 二、核心设计与规范要求
 
@@ -16,7 +25,7 @@
 4. `push` 与 `background-sync`：都建立在 Service Worker 上，特性表里两者都依赖 `service-worker`。收走 `content/browser/push_messaging`、`background_sync`、`background_fetch` 与三个模块。推送需要推送服务，后台同步会让 Service Worker 在后台联网，默认都不开。
 5. `prerender`：收走 `content/browser/preloading`。页面里的 speculation rules 解析留在 core，裁掉后端后预加载不发生，省下的内存与后台请求在验收时量化。
 6. 特性开关只翻 `args.gn`，补丁常驻；规则状态记 `engine/patch_state.json`。
-7. `device-bound-session`（Device Bound Session Credentials）是 Tier A：`enable_device_bound_sessions` 管网络侧，`enable_bound_session_credentials` 管浏览器侧，两个 `declare_args` 一起翻转，默认在桌面为 true。两条映射已落地（2026-12-08），经真实的 `gn gen` 与 `gn args --list` 核实；零补丁，本卡的补丁模块不处理它，归在这里只因为同属身份能力。
+7. `device-bound-session`（Device Bound Session Credentials）是 Tier A：`enable_device_bound_sessions`（声明在 `net/features.gni`）管网络侧，`enable_bound_session_credentials`（声明在 `components/signin/features.gni`）管浏览器侧，两个 `declare_args` 一起翻转，默认在桌面为 true。两条映射已落地（2026-12-08），经真实的 `gn gen` 与 `gn args --list` 核实；零补丁，本卡的补丁模块不处理它，归在这里只因为同属身份能力。
 
 ## 三、测试
 
@@ -28,22 +37,20 @@
 
 ## 四、相对参考路径
 
-- `./engine/src/third_party/blink/renderer/modules/BUILD.gn:83`
-- `./engine/src/third_party/blink/renderer/modules/BUILD.gn:64`
-- `./engine/src/third_party/blink/renderer/modules/BUILD.gn:65`
-- `./engine/src/third_party/blink/renderer/modules/BUILD.gn:140`
-- `./engine/src/content/browser/BUILD.gn:164`
-- `./engine/src/content/browser/BUILD.gn:214`
-- `./engine/src/content/browser/BUILD.gn:249`
-- `./engine/src/content/browser/webauth/authenticator_environment.cc`
-- `./engine/src/content/browser/download/download_item_utils.cc`
-- `./engine/src/content/browser/push_messaging/push_messaging_context.cc`
-- `./engine/src/content/browser/background_sync/background_sync_context_impl.cc`
-- `./engine/src/content/browser/background_fetch/background_fetch_context.cc`
-- `./engine/src/content/browser/preloading/anchor_element_interaction_browsertest.cc`
-- `./engine/src/net/features.gni:73`
-- `./engine/src/components/signin/features.gni:9`
+- `./engine/src/third_party/blink/renderer/modules/BUILD.gn`（`credentialmanagement`、`push_messaging`、`background_sync`、`background_fetch`）
+- `./engine/src/content/browser/BUILD.gn`（`//components/webauthn/core/browser`、`//components/download/*`、`//device/fido`）
+- `./engine/src/content/browser/webauth/authenticator_environment.cc`（webauth 后端入口）
+- `./engine/src/content/browser/download/download_item_utils.cc`（download 后端入口）
+- `./engine/src/content/browser/push_messaging/push_messaging_context.cc`（push 后端）
+- `./engine/src/content/browser/background_sync/background_sync_context_impl.cc`（background-sync 后端）
+- `./engine/src/content/browser/background_fetch/background_fetch_context.cc`（background-fetch 后端）
+- `./engine/src/content/browser/preloading/`（prerender 后端目录）
+- `./engine/src/net/features.gni`（`enable_device_bound_sessions`）
+- `./engine/src/components/signin/features.gni`（`enable_bound_session_credentials`）
 
 ## 五、验收标准与执行命令
 
-- 五特性在 macOS 完成开关组合编译与功能验证，关闭后的体积差记录归档；`bun patch.js --check --root ./engine/src` 零漂移。
+- 关 `webauthn`：`navigator.credentials` 为 undefined，`nm -m .../web0 | rg 'device::fido'` 为空；开：通行密钥注册与断言各走通一次。
+- 关 `download`：`<a download>` 与 `Content-Disposition: attachment` 不落盘，页面不崩；开：文件落到下载目录。
+- 关 `push`、`background-sync`、`prerender`：对应 API 拒绝或静默，`ServiceWorker` 注册不受影响；五特性的开关组合链接通过，`bun patch.js --check --root ./engine/src` 零漂移。
+- `bun script/gnGen.js --features preset-minimal,device-bound-session --dry-run` 同时输出两条参数；`gnGen.test.js` 覆盖关/开两态。

@@ -2,6 +2,8 @@
 
 本工期攻克耦合最深的部分：`net-http`（运行期 scheme 白名单，编译期剥离 HTTP/TLS 记为长期项）、`http3-quic`（Tier C 补丁，上游无 QUIC 开关）、`svg`、`canvas2d`、Blink core 的 Worker/XSLT/MathML 杂项，以及 `intl-icu` 关闭时的 ICU 数据子集。
 
+本组可行性（2026-12-12 甄别）：A 0 / B 0 / C 6 / D 0；六张卡都深入 `//net`、Blink core 或 ICU 数据构建，必须实编验证；0701 的 `net-http` 机制按核实改正为 URL loader factory 拦截。
+
 | 编号 | 主题 | 前置依赖 |
 |---|---|---|
 | 0701 | [网络栈裁剪 net-http 与 http3-quic](./0701_net_http_strip.md) | 0205, 0403 |

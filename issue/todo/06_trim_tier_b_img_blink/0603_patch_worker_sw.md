@@ -1,12 +1,21 @@
 # 0603 Service Worker 原子裁剪 patch/blinkWorker.js
 
 目标包: patch
-目标文件: ./patch/blinkWorker.js
+目标文件: ./patch/rule/blinkWorker.js, ./patch/lib/ruleRegistry.js
 前置依赖: 0201, 0401
+
+### 甄别记录
+
+2026-12-12 甄别。分类 C（需全量重编）。
+
+- 前提核对：`modules/service_worker` 在 `sub_modules`；IDL 分散在 background_fetch/background_sync/content_index/cookie_store/notifications 等段；`content/browser/BUILD.gn` 的 `service_worker/` 源文件 107 个、devtools 的 `service_worker_handler`/`service_worker_devtools_*` 源都在；modules 内部引用面（content_index、background_sync、notifications、cookie_store、hid 等）核实。
+- 已修：`./patch/blinkWorker.js` → `./patch/rule/blinkWorker.js`，补 registry 登记。
+- 已修：`exported/web_embedded_worker_impl.cc` 引用的是 `service_worker_global_scope_proxy.h` 与 `public/.../service_worker` 头，不是整个模块；按这几个符号包 guard，不整文件包。
+- 结论：前提成立，路径与符号定位已修。
 
 ## 一、闭环目标
 
-`patch/blinkWorker.js` 把 `service-worker` 拆为原子开关，未启用时整套 Service Worker（离线路由、后台注册、SW 缓存与 devtools handler）不编译。SharedWorker 在 161 已随 Worker 体系收进 Blink core 的 workers 目录（modules 下已无对应目录），`shared-worker` 归 0705；特性表保留 `shared-worker`、`service-worker` 蕴含 `web-worker`。
+`patch/rule/blinkWorker.js` 把 `service-worker` 拆为原子开关，未启用时整套 Service Worker（离线路由、后台注册、SW 缓存与 devtools handler）不编译。SharedWorker 在 161 已随 Worker 体系收进 Blink core 的 workers 目录（modules 下已无对应目录），`shared-worker` 归 0705；特性表保留 `shared-worker`、`service-worker` 蕴含 `web-worker`。
 
 ## 二、核心设计与规范要求
 
@@ -23,13 +32,15 @@
 
 ## 四、相对参考路径
 
-- `./engine/src/third_party/blink/renderer/modules/BUILD.gn:147`
-- `./engine/src/third_party/blink/renderer/bindings/idl_in_modules.gni:45`
-- `./engine/src/third_party/blink/renderer/modules/cache_storage/cache_storage.cc:32`
-- `./engine/src/third_party/blink/renderer/modules/webusb/usb.cc:34`
-- `./engine/src/content/browser/BUILD.gn:918`
-- `./engine/src/content/browser/BUILD.gn:2006`
+- `./engine/src/third_party/blink/renderer/modules/BUILD.gn`（`sub_modules` 的 `service_worker` 条目）
+- `./engine/src/third_party/blink/renderer/bindings/idl_in_modules.gni`（ServiceWorkerGlobalScope/Registration 的扩展 idl）
+- `./engine/src/third_party/blink/renderer/modules/cache_storage/cache_storage.cc`（对 service_worker 的引用）
+- `./engine/src/third_party/blink/renderer/modules/exported/web_embedded_worker_impl.cc`（`service_worker_global_scope_proxy.h`）
+- `./engine/src/third_party/blink/renderer/modules/modules_initializer.cc`（`navigator_service_worker.h`）
+- `./engine/src/content/browser/BUILD.gn`（`service_worker/` 源段与 `devtools/protocol/service_worker_handler`）
 
 ## 五、验收标准与执行命令
 
-- 三构型编译通过，SW 符号在关闭构型中消失；`bun patch.js --check --root ./engine/src` 零漂移。
+- 全关、`web-worker` 单开、`service-worker` 开三种构型：关闭构型下 `navigator.serviceWorker` 为 undefined、注册调用报错；开启构型 SW 注册与 fetch 拦截正常。
+- 链接无未解析符号，`bun patch.js --check --root ./engine/src` 零漂移。
+- `gn desc engine/out/<build_key> //content/browser:browser sources` 在关闭构型里不含 `service_worker/`，`nm -m .../web0 | rg 'ServiceWorkerContext'` 无实现符号。
