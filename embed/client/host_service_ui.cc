@@ -71,6 +71,13 @@ void HostServiceUi::Stop() {
   HostService::Get().SetUi(nullptr);
 }
 
+bool HostServiceUi::OnUiThread() const {
+  // The task of a call planned on the UI thread runs where it stands: the
+  // service releases its lock first, so the task may take it again.
+  return alive_.load(std::memory_order_acquire) &&
+         content::BrowserThread::CurrentlyOn(content::BrowserThread::UI);
+}
+
 bool HostServiceUi::PostToUi(base::OnceClosure task) {
   // A hub that is closed takes nothing: the caller of the service cancels its
   // call instead of waiting for a task that never runs.

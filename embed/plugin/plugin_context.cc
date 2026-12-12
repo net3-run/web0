@@ -511,16 +511,13 @@ PluginContext::PluginContext(v8::Isolate* isolate,
     : isolate_(isolate),
       context_(isolate, context),
       origin_(origin),
-      runner_(runner),
-      kind_(kind),
-      token_hi_(token_hi),
-      token_lo_(token_lo),
+      record_(std::make_shared<ContextRecord>()),
       handle_(isolate),
       buffer_(isolate),
-      async_(std::move(runner),
+      async_(runner,
              base::BindRepeating(&PluginContext::PollFuture,
                                  base::Unretained(this))),
-      channel_(alive_) {
+      channel_(record_->sink.alive) {
   env_.context = this;
   // The channel service runs the calls of the plugin on the sequence of this
   // context, and the wrappers of a type carry its methods (0308).
@@ -530,34 +527,38 @@ PluginContext::PluginContext(v8::Isolate* isolate,
   context->SetAlignedPointerInEmbedderDataV2(kPluginContextSlot, this,
                                              kPluginContextTag);
   // The windows of the plugin know the context from here on: who it is, and
-  // where its events and their drops run (1302). The parameter went into
-  // `async_` above and holds nothing now: the member is the sequence left.
-  HostContext info;
-  info.kind = kind;
-  info.origin = origin.Serialize();
-  info.token_hi = token_hi;
-  info.token_lo = token_lo;
-  info.runner = runner_;
-  info.dispatch = this;
-  info.deliver = &PluginContext::DeliverEvent;
+  // where its events and their drops run (1302).
+  record_->kind = kind;
+  record_->origin = origin.Serialize();
+  record_->token_hi = token_hi;
+  record_->token_lo = token_lo;
+  record_->sink.runner = std::move(runner);
+  record_->sink.dispatch = this;
+  record_->sink.deliver = &PluginContext::DeliverEvent;
   // The startup script is the one receiver of the host channel (1303): the
   // service hands its messages here, on this sequence.
   if (kind == CallerKind::kHost) {
-    info.msg_deliver = &PluginContext::BuiltinMsgDeliver;
+    record_->msg_deliver = &PluginContext::BuiltinMsgDeliver;
   }
-  host_id_ = HostService::Get().RegisterContext(std::move(info));
+  const uint64_t host_id =
+      HostService::Get().RegisterContext(std::move(*record_));
+  // The record the service registered is the one this context keeps: the
+  // registration put the id in it, and the plugin side reads every field from
+  // the same place from here on.
+  record_ = HostService::Get().RecordOf(host_id);
   // A worker has no token of its own: the one window of its origin at the
   // moment it came up is the window it speaks for, and the grant stays what
   // it was. A window that goes away never hands it a capability (1603).
-  if (kind_ == CallerKind::kWorker) {
+  if (record_->kind == CallerKind::kWorker) {
     builtin_grant_ = GrantOfOrigin(origin_.Serialize()).value_or(0);
   }
-  RegisterBuiltinWake(host_id_, this, alive_, runner_);
+  RegisterBuiltinWake(record_->id, this, record_->sink.alive,
+                      record_->sink.runner);
   // The plugin table only changes while no renderer context is alive. The
   // context of the startup script counts for nothing here: it exists as long
   // as the runtime, and `loadPlugin` grows the table until a plugin module
   // binds (1609, 1703).
-  if (kind_ != CallerKind::kHost) {
+  if (record_->kind != CallerKind::kHost) {
     PluginHost::ContextCreated();
   }
 }
@@ -622,7 +623,7 @@ bool PluginContext::AnyBuiltin() const {
   if (!Platform().IsTrustedOrigin(origin_.Serialize())) {
     return false;
   }
-  const uint32_t caller = CallerBitsOf(kind_);
+  const uint32_t caller = CallerBitsOf(record_->kind);
   if (caller == 0) {
     return false;
   }
@@ -640,13 +641,13 @@ bool PluginContext::AnyBuiltin() const {
 }
 
 uint32_t PluginContext::BuiltinGrant() const {
-  switch (kind_) {
+  switch (record_->kind) {
     case CallerKind::kHost:
       return Platform().AllCap();
     case CallerKind::kPage:
       // The UI thread published the grant under the token of the main frame;
       // a missing entry is no capability at all, never a default.
-      return GrantOfToken(token_hi_, token_lo_).value_or(0);
+      return GrantOfToken(record_->token_hi, record_->token_lo).value_or(0);
     case CallerKind::kWorker: {
       // A worker has no token: the grant it resolved when the context came up
       // is the one it keeps, so a same-origin window that closes never hands
@@ -711,7 +712,7 @@ bool PluginContext::Install() {
 }
 
 void PluginContext::Release() {
-  if (closed_) {
+  if (record_->closed) {
     return;
   }
   if (context_.IsEmpty()) {
@@ -726,23 +727,22 @@ void PluginContext::Release() {
 }
 
 void PluginContext::Close(v8::Isolate* isolate) {
-  if (closed_) {
+  if (record_->closed) {
     return;
   }
-  closed_ = true;
+  record_->closed = true;
   // The builtin calls and events go first, before the service drops them:
   // the flag stops a waker that runs after the context, and the promises and
   // the functions of the page are let go on this thread.
-  alive_->store(false, std::memory_order_release);
-  if (host_id_ != 0) {
-    UnregisterBuiltinWake(host_id_);
+  record_->sink.alive->store(false, std::memory_order_release);
+  if (record_->id != 0) {
+    UnregisterBuiltinWake(record_->id);
   }
   for (auto& [token, call] : builtin_call_li_) {
     call.resolver.Reset();
   }
   builtin_call_li_.clear();
   for (BuiltinEvent* event : builtin_event_li_) {
-    event->self = nullptr;
     event->fn.Reset();
   }
   builtin_event_li_.clear();
@@ -751,7 +751,6 @@ void PluginContext::Close(v8::Isolate* isolate) {
   // (1303). The messages of this context that wait in the service go with
   // the UnregisterContext below.
   for (BuiltinMsg* sub : msg_sub_li_) {
-    sub->self = nullptr;
     sub->fn.Reset();
     delete sub;
   }
@@ -759,9 +758,9 @@ void PluginContext::Close(v8::Isolate* isolate) {
   // The calls of the windows and their subscriptions go first: the service
   // cancels every token and drops the callback data on this thread, where a
   // value of the plugin lives (1302).
-  if (host_id_ != 0) {
-    HostService::Get().UnregisterContext(host_id_);
-    host_id_ = 0;
+  if (record_->id != 0) {
+    HostService::Get().UnregisterContext(record_->id);
+    record_->id = 0;
   }
   // The channels of the callbacks go before the futures: the calls that did not
   // run drop their descriptors on this thread, and the functions of the page are
@@ -804,7 +803,7 @@ void PluginContext::Close(v8::Isolate* isolate) {
     context_.Get(isolate)->SetAlignedPointerInEmbedderDataV2(
         kPluginContextSlot, nullptr, kPluginContextTag);
   }
-  if (kind_ != CallerKind::kHost) {
+  if (record_->kind != CallerKind::kHost) {
     PluginHost::ContextDestroyed();
   }
 }
@@ -937,7 +936,7 @@ v8::MaybeLocal<v8::Object> PluginContext::Bind(std::string_view name) {
   // The policy of the pages has no say over the startup script: which plugins
   // its modules import is the `loadPlugin` of the script itself (1609), and
   // the loader of its modules checks that before it binds.
-  if (kind_ != CallerKind::kHost &&
+  if (record_->kind != CallerKind::kHost &&
       !Platform().IsModuleAllowed(origin_.Serialize(), name)) {
     Throw("NotAllowed: " + origin_.Serialize() + " may not import " + key);
     return v8::MaybeLocal<v8::Object>();
@@ -988,7 +987,7 @@ const std::vector<const BuiltinExport*>& PluginContext::ExportsOf(
   }
   return export_li_
       .emplace(module.id,
-               CropBuiltin(module, CallerBitsOf(kind_), BuiltinGrant(),
+               CropBuiltin(module, CallerBitsOf(record_->kind), BuiltinGrant(),
                            BuiltinPlatformOfBuild()))
       .first->second;
 }
@@ -1106,11 +1105,11 @@ void PluginContext::StartBuiltinCall(
   web0_pl_call_t call = {};
   call.abi_version = WEB0_PL_ABI_VERSION;
   call.struct_size = sizeof(call);
-  call.waker.ctx = host_id_;
+  call.waker.ctx = record_->id;
   call.waker.wake = &PluginContext::WakeBuiltin;
   uint64_t token = 0;
   const web0_pl_status_t status =
-      HostService::Get().StartOp(host_id_, std::move(op), &call, &token);
+      HostService::Get().StartOp(record_->id, std::move(op), &call, &token);
   if (status != WEB0_PL_OK) {
     SettleResolver(isolate_, context, resolver,
                    StatusError(isolate_, context, status),
@@ -1170,7 +1169,7 @@ void PluginContext::SettleBuiltinCall(BuiltinCallEntry& call,
 }
 
 void PluginContext::DrainBuiltinCalls() {
-  if (closed_ || host_id_ == 0 || context_.IsEmpty()) {
+  if (record_->closed || record_->id == 0 || context_.IsEmpty()) {
     return;
   }
   v8::Isolate::Scope isolate_scope(isolate_);
@@ -1184,7 +1183,7 @@ void PluginContext::DrainBuiltinCalls() {
   for (auto it = builtin_call_li_.begin(); it != builtin_call_li_.end();) {
     HostResult result;
     const web0_pl_status_t status =
-        HostService::Get().TakeCall(host_id_, it->first, &result);
+        HostService::Get().TakeCall(record_->id, it->first, &result);
     if (status == WEB0_PL_PENDING) {
       ++it;
       continue;
@@ -1382,7 +1381,7 @@ void PluginContext::DeliverBuiltinMsg(v8::Isolate* isolate,
   // callback has its own catch, so one that throws cannot take the others
   // down.
   v8::Local<v8::Value> arg_li[2];
-  if (kind_ == CallerKind::kHost) {
+  if (record_->kind == CallerKind::kHost) {
     arg_li[0] = BuiltinWindowHandle(isolate, context, message.window_id,
                                    message.generation);
   } else {
@@ -1430,7 +1429,7 @@ void PluginContext::BuiltinCall(
     return;
   }
   const std::string_view name = entry->name;
-  const bool host = self->kind_ == CallerKind::kHost;
+  const bool host = self->record_->kind == CallerKind::kHost;
   WindowOp op;
   BuiltinResult result = BuiltinResult::kVoid;
   if (name == "open") {
@@ -1461,7 +1460,7 @@ void PluginContext::BuiltinCall(
     // thread published. The handle is synchronous: no call of the UI thread
     // is behind it (1303).
     const std::optional<int64_t> window_id =
-        GrantWindowOfToken(self->token_hi_, self->token_lo_);
+        GrantWindowOfToken(self->record_->token_hi, self->record_->token_lo);
     if (!window_id) {
       self->ThrowNamed("NoWindow", "the page has no window");
       return;
@@ -1646,7 +1645,7 @@ void PluginContext::BuiltinCall(
     }
     auto* event = new BuiltinEvent();
     event->self = self;
-    event->alive = self->alive_;
+    event->alive = self->record_->sink.alive;
     event->fn.Reset(isolate, info[2].As<v8::Function>());
     HostEventCallback callback;
     callback.data = event;
@@ -1654,7 +1653,7 @@ void PluginContext::BuiltinCall(
     callback.drop = &PluginContext::DropBuiltinEvent;
     uint64_t subscription = 0;
     const web0_pl_status_t status = HostService::Get().Subscribe(
-        self->host_id_, window_id, mask, callback, &subscription);
+        self->record_->id, window_id, mask, callback, &subscription);
     if (status != WEB0_PL_OK) {
       event->self = nullptr;
       event->fn.Reset();
@@ -1681,7 +1680,7 @@ void PluginContext::BuiltinCall(
         return;
       }
     }
-    HostService::Get().Unsubscribe(self->host_id_, id);
+    HostService::Get().Unsubscribe(self->record_->id, id);
     return;
   } else if (name == "onMsg") {
     // The subscription to the messages of the startup script (1303). It
@@ -1696,7 +1695,7 @@ void PluginContext::BuiltinCall(
     }
     auto* sub = new BuiltinMsg();
     sub->self = self;
-    sub->alive = self->alive_;
+    sub->alive = self->record_->sink.alive;
     sub->id = HostService::AllocId();
     sub->channel_li = std::move(channel_li);
     sub->fn.Reset(isolate, info[1].As<v8::Function>());
@@ -1749,7 +1748,7 @@ void PluginContext::BuiltinCall(
     // A window that is gone drops the message on the UI thread: a send is
     // fire and forget, as the `postHost` of a page is (1303). A message the
     // service does not take is the one failure the script hears.
-    if (!HostService::Get().SendToPage(self->host_id_, window_id,
+    if (!HostService::Get().SendToPage(self->record_->id, window_id,
                                        std::move(channel_text),
                                        std::move(bytes))) {
       self->ThrowNamed("StateError",
@@ -1771,7 +1770,7 @@ void PluginContext::BuiltinCall(
     }
     auto* sub = new BuiltinMsg();
     sub->self = self;
-    sub->alive = self->alive_;
+    sub->alive = self->record_->sink.alive;
     sub->id = HostService::AllocId();
     sub->channel_li = std::move(channel_li);
     sub->fn.Reset(isolate, info[1].As<v8::Function>());
@@ -1812,7 +1811,7 @@ void PluginContext::BuiltinCall(
       self->ThrowNamed("RangeError", error);
       return;
     }
-    HostService::Get().PostHostMessage(self->host_id_,
+    HostService::Get().PostHostMessage(self->record_->id,
                                        std::move(channel_text),
                                        std::move(bytes));
     return;
@@ -2017,7 +2016,7 @@ void PluginContext::RunEntry(
 }
 
 void PluginContext::RunChannel(ChannelEntry& entry, ChannelTask& task) {
-  if (closed_) {
+  if (record_->closed) {
     task.Cancel();
     return;
   }
@@ -2133,7 +2132,7 @@ PluginContext::PollResult PluginContext::PollOnce(uint64_t id,
 }
 
 void PluginContext::PollFuture(FutureEntry& entry) {
-  if (closed_ || entry.closed.load(std::memory_order_acquire)) {
+  if (record_->closed || entry.closed.load(std::memory_order_acquire)) {
     return;
   }
   v8::Isolate* isolate = isolate_;

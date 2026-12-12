@@ -28,6 +28,7 @@ class HostServiceUi final : public HostUi,
   HostServiceUi& operator=(const HostServiceUi&) = delete;
 
   // HostUi:
+  bool OnUiThread() const override;
   bool PostToUi(base::OnceClosure task) override;
   bool PostDelayedToUi(base::OnceClosure task, base::TimeDelta delay) override;
   void RunWindowOp(const WindowOp& op, Done done) override;

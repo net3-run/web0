@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "base/functional/callback.h"
@@ -17,6 +18,7 @@
 #include "base/time/time.h"
 #include "web0/include/web0_plugin.h"
 #include "web0/plugin/cap.h"
+#include "web0/plugin/delivery.h"
 #include "web0/plugin/event_kind.h"
 #include "web0/plugin/host_channel.h"
 #include "web0/plugin/window_op.h"
@@ -41,14 +43,6 @@ bool CallerStructOkay(const web0_pl_caller_t* caller);
 bool CallStructOkay(const web0_pl_call_t* call);
 bool ResultStructOkay(const web0_pl_result_t* result);
 
-// What a window is doing, as a snapshot of the UI thread.
-struct HostWindowState {
-  HostRect bounds;
-  int32_t show = WEB0_PL_SHOW_NORMAL;
-  int32_t on_top = 0;
-  int32_t focused = 0;
-};
-
 // What a call answered.
 struct HostResult {
   web0_pl_status_t status = WEB0_PL_OK;
@@ -71,58 +65,7 @@ bool WindowOpWantsShape(const WindowOp& op);
 // subscriber ran its callback, or two seconds had passed, whichever was
 // first: `allowed` is false where one of them prevented the close, and true
 // where nobody did, or where the window has no close subscriber at all.
-using CloseDecided = base::OnceCallback<void(bool allowed)>;
-
-// One event of a window, as the UI thread made it. `title` is the new text of
-// the title bar where the kind is one of a title; `request` names the close
-// ask the event belongs to, where the kind is a close and the subscriber may
-// prevent it.
-struct HostEvent {
-  int32_t kind = WEB0_PL_EVENT_MOVED;
-  int64_t window_id = 0;
-  uint32_t generation = 1;
-  HostWindowState state;
-  std::string title;
-  uint64_t request = 0;
-};
-
-// The callback of a subscription, with the data the host drops once.
-struct HostEventCallback {
-  void* data = nullptr;
-  web0_pl_event_cb_t call = nullptr;
-  web0_pl_drop_t drop = nullptr;
-};
-
-// The V8 side of a context: it delivers one event on the runner of the
-// context. `dispatch` is the PluginContext, which the service never reads.
-using EventDeliverFn = void (*)(void* dispatch,
-                                const HostEventCallback& cb,
-                                const HostEvent& event);
-
-// The most mergeable event deliveries one runtime may have queued at once
-// (1605), across windows and channels. A slot the cap dropped still holds a
-// task that runs and delivers nothing, so it does not count here. A mergeable
-// event that finds the runtime at the cap drops the oldest mergeable event of
-// it; a sequential event never drops.
-inline constexpr size_t kEventDeliverMax = 4096;
-
-// One message between a page and the startup script (1303): who sent it, and
-// what it says. The bytes are a value the sender serialized with the
-// structured clone of V8; the receiver deserializes them on its own thread.
-struct HostMessage {
-  // The window the sender speaks for, 0 where it has none (a worker of an
-  // origin whose window went away).
-  int64_t window_id = 0;
-  uint32_t generation = 0;
-  std::string channel;
-  std::vector<uint8_t> bytes;
-};
-
-// The V8 side of the context of the startup script: it delivers one message
-// of the host channel on the runner of the context. `dispatch` is the
-// receiver's own state, which the service never reads.
-using HostMessageDeliverFn = void (*)(void* dispatch,
-                                      const HostMessage& message);
+using CloseDecided = AskDone;
 
 // The window a caller of the service speaks for, as the UI thread resolved
 // it (1303). `window_id` is 0 where the caller has no live window of its own.
@@ -138,6 +81,11 @@ class HostUi {
   HostUi(const HostUi&) = delete;
   HostUi& operator=(const HostUi&) = delete;
   virtual ~HostUi() = default;
+
+  // Whether the caller is on the thread `PostToUi` hands a task to. A task the
+  // service plans there runs where it stands, once the service lock is gone
+  // (1706).
+  virtual bool OnUiThread() const = 0;
 
   // Posts `task` to the browser UI thread. False where the client is gone.
   virtual bool PostToUi(base::OnceClosure task) = 0;
@@ -175,23 +123,6 @@ class HostUi {
   HostUi() = default;
 };
 
-// What the service knows of a context, from its registration.
-struct HostContext {
-  CallerKind kind = CallerKind::kHost;
-  std::string origin;
-  uint64_t token_hi = 0;
-  uint64_t token_lo = 0;
-  // The sequence of the context: where events and the drops they carry run.
-  scoped_refptr<base::SequencedTaskRunner> runner;
-  // The V8 side of the context, for `deliver`.
-  void* dispatch = nullptr;
-  EventDeliverFn deliver = nullptr;
-  // The receiver of the messages of the host channel (1303): the PluginContext
-  // of the startup script sets it (1703), and a page or a worker leaves it
-  // empty.
-  HostMessageDeliverFn msg_deliver = nullptr;
-};
-
 // The host service of the process: the contexts, the slots of the calls, and
 // the subscriptions to the windows. One for the process, on every thread; the
 // table is guarded by one lock, and the wake of a call runs outside it.
@@ -213,7 +144,9 @@ class HostService {
 
   // The life of a context. The id is of the process and never given twice; 0
   // where the service refused the context.
-  uint64_t RegisterContext(HostContext info);
+  uint64_t RegisterContext(ContextRecord record);
+  // The record of a live context, for the plugin side that keeps it.
+  std::shared_ptr<ContextRecord> RecordOf(uint64_t id) const;
   // Cancels every call and drops every subscription of the context, then
   // forgets it. Called on the thread of the context, before its state goes.
   void UnregisterContext(uint64_t id);
@@ -295,6 +228,9 @@ class HostService {
                   std::vector<uint8_t> bytes);
   // The messages of the host channel that wait, for the tests.
   size_t MessageCount() const;
+  // The messages to the pages that are on their way to the UI thread, for the
+  // tests: zero once the client is gone.
+  size_t SendCount() const;
 
   // One id of the process, from the same space the calls and the
   // subscriptions draw theirs from. The ids of a message subscription of a
@@ -313,6 +249,15 @@ class HostService {
   // latest state and no stale one. The table of `event_kind.h` names them.
   static constexpr int kEventChannelCount = EventChannelCount();
 
+  // A task of the service for the UI thread. The plan is made with `lock_`
+  // held; `task` is there where the caller is on the UI thread already, and
+  // runs outside the lock. An empty task was posted inside the lock, or the
+  // UI side refused it.
+  struct TaskPlan {
+    bool taken = false;
+    base::OnceClosure task;
+  };
+
   // The task of `ui_post`, shared with the UI thread: the arbitration of who
   // frees the block is one compare-and-swap of `state`.
   struct UiCall {
@@ -323,6 +268,18 @@ class HostService {
     web0_pl_drop_t drop = nullptr;
   };
 
+  // The work a cancel owes the threads of the contexts, run after `lock_` is
+  // released.
+  struct Cancel {
+    std::vector<web0_pl_waker_t> wake_li;
+    std::vector<std::pair<uint64_t, AskDone>> decided;
+    std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>,
+                          HostEventCallback>>
+        drop_li;
+    std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>,
+                          std::shared_ptr<UiCall>>>
+        ui_li;
+  };
   // One slot of a call the UI thread fills.
   struct Call {
     enum State : int { kPending = 0, kDone, kCancelled };
@@ -338,55 +295,30 @@ class HostService {
   // channel waits here while one task of that channel is in flight; the
   // sequential kinds go one task each, in order (1605).
   struct Subscription {
-    uint64_t id = 0;
+    uint32_t kind_mask = 0;
     uint64_t context = 0;
     int64_t window_id = 0;
-    uint32_t kind_mask = 0;
     HostEventCallback cb;
     bool active = false;
     // The window closed: `closed` went out, and no other event follows.
     bool closing = false;
-    // The data of the subscription went, once.
-    bool dropped = false;
     std::array<HostEvent, kEventChannelCount> latest{};
     std::array<bool, kEventChannelCount> latest_have{};
-    std::array<bool, kEventChannelCount> posted{};
-    // The order of the task of each channel, and the flag the cap of the
-    // runtime sets: a task of a dropped slot delivers nothing, and its run
-    // only counts the slot out.
-    std::array<uint64_t, kEventChannelCount> posted_seq{};
-    std::array<bool, kEventChannelCount> cap_dropped{};
+    // The order of the slot of each channel, and its ticket: a slot the cap
+    // dropped still holds its task, which delivers nothing.
+    std::array<uint64_t, kEventChannelCount> seq{};
+    std::array<DeliveryBudget::Ticket, kEventChannelCount> ticket;
   };
 
-  // One context, with the flag a task that outlives it reads.
-  struct Context {
-    uint64_t id = 0;
-    HostContext info;
-    std::shared_ptr<std::atomic<bool>> alive;
-    // The event tasks of the context that did not run yet (1605): the
-    // mergeable ones and the sequential ones together, the tombstones of the
-    // cap included.
-    size_t in_flight = 0;
-    // Of those, the slots the cap marked dropped: their task runs and
-    // delivers nothing, so the cap sees in_flight - dropped deliveries.
-    size_t dropped = 0;
-  };
-
-  // One ask of a close the subscribers may prevent (1303). The ask lives
-  // until it was decided; `prevented` is the flag the functions of the
-  // subscribers set, and `pending` counts the subscribers whose callback has
-  // not run yet.
+  // One ask of a close the subscribers may prevent (1303).
   struct CloseRequest {
     int64_t window_id = 0;
     uint32_t generation = 0;
     // The state of the window when the ask was made.
     HostWindowState state;
-    // The flag a prevent() of a subscriber set, and the subscribers whose
-    // callback has not run yet. Both under `lock_`.
-    bool prevented = false;
-    size_t pending = 0;
-    bool decided = false;
-    CloseDecided done;
+    // The verdict, the prevent of a subscriber, and the subscribers whose
+    // callback has not run yet. Under `lock_`.
+    PendingAsk ask;
   };
 
   // One message of the host channel that waits (1303). The entry owns its
@@ -395,6 +327,7 @@ class HostService {
   // out on the runner of the receiver. The window the sender speaks for is
   // 0 until the UI thread resolved it.
   struct PendingHostMessage {
+    DeliveryBudget::Ticket ticket;
     uint64_t sender = 0;
     uint64_t target = 0;
     HostCaller caller;
@@ -404,14 +337,24 @@ class HostService {
     std::vector<uint8_t> bytes;
   };
 
+  // One message of the startup script on its way to a page (1303): the
+  // context that sent it, and the slot it holds until the UI thread ran it.
+  struct Send {
+    uint64_t context = 0;
+    DeliveryBudget::Ticket ticket;
+  };
+
   // Completes the slot `token` with `result`, from the UI thread: the waker of
   // the plugin fires, or a zero waker frees the slot at once.
   static void Complete(uint64_t token, HostResult result);
-  // Posts `task` to the UI thread through `ui`, with `lock_` held: the
-  // entry of the call and the post are one critical section, so a shutdown
-  // that runs between them cannot cancel, drop and then have the post go out.
-  // The post never runs the task on the calling thread.
-  bool PostToUiLocked(HostUi* ui, base::OnceClosure task);
+  // Plans one task for the UI thread, with `lock_` held: the entry of a call
+  // and its post are one critical section, so a shutdown that runs between
+  // them cannot cancel, drop and then have the post go out. A task the UI side
+  // takes inline runs after the lock is released, on the UI thread.
+  TaskPlan PlanToUiLocked(base::OnceClosure task);
+  // Runs the task of a plan, outside the lock: where the caller is on the UI
+  // thread already.
+  static void RunTaskPlan(TaskPlan plan);
   // Takes the block of a `ui_post` that never ran: its drop runs here, once,
   // and the block forgets its data.
   static void CancelUiCall(const std::shared_ptr<UiCall>& ui);
@@ -431,15 +374,14 @@ class HostService {
   // and drops its data on the thread of its context.
   void SubscriptionChecked(uint64_t subscription, bool allowed);
   // Delivers the event of `channel` the subscription has waiting, on its
-  // runner, and counts the task out of the runtime (1605).
-  static void DeliverEvent(uint64_t context,
-                           uint64_t subscription,
-                           int channel);
+  // runner, and counts the task out of the budget (1605).
+  static void DeliverEvent(uint64_t subscription, int channel);
   // Delivers one sequential event on the runner of its subscription: the
-  // events of a sequential kind never merge and never drop (1605).
-  static void DeliverSequential(uint64_t context,
-                                uint64_t subscription,
-                                HostEvent event);
+  // events of a sequential kind never merge and never drop (1605). The ticket
+  // counts the task out when it is gone, where it ran or not.
+  static void DeliverSequential(uint64_t subscription,
+                                HostEvent event,
+                                DeliveryBudget::Ticket ticket);
   // Drops the oldest mergeable event of `context`, with `lock_` held: the
   // runtime is at its cap, and the event the oldest task would have delivered
   // is the one that goes (1605). False where every slot is sequential: the
@@ -462,16 +404,16 @@ class HostService {
 
   // Adds a slot of a call and answers its token, with `lock_` held.
   uint64_t AddCallLocked(uint64_t context, const web0_pl_waker_t& waker);
-  // The registration of the context `id`, with `lock_` held, and the identity
-  // of the caller filled from it: null with `status` saying why where the
-  // service cannot take a call of it. `caller` may be null where the entry
-  // names no identity.
-  const HostContext* BeginLocked(uint64_t id,
-                                 HostCaller* caller,
-                                 web0_pl_status_t* status);
+  // The record of the context `id`, with `lock_` held, and the identity of
+  // the caller filled from it: null with `status` saying why where the service
+  // cannot take a call of it. `caller` may be null where the entry names no
+  // identity.
+  const ContextRecord* BeginLocked(uint64_t id,
+                                   HostCaller* caller,
+                                   web0_pl_status_t* status);
   // Posts `task` for the slot `token` with `lock_` held: the entry and the
   // post are one critical section, and a refused post erases the slot.
-  bool PostCallLocked(uint64_t token, base::OnceClosure task);
+  TaskPlan PostCallLocked(uint64_t token, base::OnceClosure task);
   // The UI host of the moment, for a task that runs on the UI thread.
   HostUi* CurrentUi() const;
   // The tasks of the UI thread: one operation of a window, and one closure of
@@ -485,16 +427,30 @@ class HostService {
   // Delivers one message on the runner of the startup script (1303).
   static void DeliverHostMessage(uint64_t message);
   // Runs one SendMessage of the UI side, where the hub is there (1303).
-  static void RunSendOnUi(int64_t window_id,
+  static void RunSendOnUi(uint64_t send,
+                          int64_t window_id,
                           std::string channel,
                           std::vector<uint8_t> bytes);
-  std::shared_ptr<const Context> FindContext(uint64_t id) const;
+  // Cancels what waits on the context `id`, or on every context where `id` is
+  // 0: the calls hear the state of a client that is gone, the subscriptions
+  // drop their data on their runner, the close asks decide, and the messages
+  // and the sends go. `lock_` is held; the work runs with `Finish`.
+  void CancelLocked(uint64_t id, Cancel* out);
+  // Runs the work a cancel collected, outside `lock_`.
+  static void Finish(Cancel cancel);
+  // Forgets one subscription, with `lock_` held: its ticket and its callback
+  // data go through `out`. A shutdown posts the drop to the runner of the
+  // context; a context that closes drops it where the call runs, its own
+  // sequence.
+  void CancelSubscriptionLocked(uint64_t subscription, bool post, Cancel* out);
+  std::shared_ptr<const ContextRecord> FindContext(uint64_t id) const;
+
   mutable base::Lock lock_;
   HostUi* ui_ = nullptr;
   uint32_t cap_ = 0;
-  std::map<uint64_t, std::shared_ptr<Context>> context_li_;
+  std::map<uint64_t, std::shared_ptr<ContextRecord>> context_li_;
   std::map<uint64_t, Call> call_li_;
-  std::map<uint64_t, Subscription> subscription_li_;
+  EventHub<HostEvent, Subscription> subscription_li_;
   // The asks of a close that wait for their subscribers (1303).
   std::map<uint64_t, CloseRequest> close_li_;
   // The messages of the host channel that wait: from a sender that is
@@ -503,7 +459,13 @@ class HostService {
   std::map<uint64_t, PendingHostMessage> msg_li_;
   // The messages of the startup script that wait for the UI thread (1303):
   // their number is the one the cap of the channel keeps.
-  size_t send_in_flight_ = 0;
+  std::map<uint64_t, Send> send_li_;
+  // The budget of the channel of the host (1303): the messages from a page
+  // and the ones to a page, each side at its cap.
+  scoped_refptr<DeliveryBudget> msg_budget_ =
+      base::MakeRefCounted<DeliveryBudget>(kHostMessageInFlightMax);
+  scoped_refptr<DeliveryBudget> send_budget_ =
+      base::MakeRefCounted<DeliveryBudget>(kHostMessageInFlightMax);
   // The last line about a cap with nothing mergeable to drop, so a page that
   // posts only sequential events does not flood the log.
   base::TimeTicks last_spill_log_;

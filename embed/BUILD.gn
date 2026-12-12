@@ -148,7 +148,6 @@ if (is_mac) {
       # The decisions of the lifecycle are plain: the service test covers
       # them without //content (1604).
       "client/lifecycle.cc",
-      "client/window_write.h",
       "plugin/handle_test.cc",
       "plugin/lifecycle_test.cc",
       "plugin/plugin_host_test.cc",
@@ -294,6 +293,8 @@ source_set("plugin_host") {
     "plugin/grant_table.h",
     "plugin/handle.cc",
     "plugin/handle.h",
+    "plugin/delivery.cc",
+    "plugin/delivery.h",
     "plugin/host_channel.cc",
     "plugin/host_channel.h",
     "plugin/host_service.cc",
@@ -442,7 +443,6 @@ source_set("web0_client") {
     "client/window_create.h",
     "client/window_kind.h",
     "client/window_mgr.cc",
-    "client/window_write.h",
     "client/window_mgr.h",
     "platform/native_window.h",
   ]

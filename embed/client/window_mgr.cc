@@ -109,8 +109,8 @@ WindowManager::~WindowManager() {
   window_li_.clear();
   frame_li_.clear();
   pending_frame_li_.clear();
-  move_li_.clear();
-  bounds_li_.clear();
+  move_li_.Clear();
+  bounds_li_.Clear();
   // The grants of the windows of the client go with it: no renderer reads a
   // window that is no more (1603).
   GrantReset();
@@ -258,7 +258,7 @@ bool WindowManager::MoveTo(int64_t id, const gfx::Point& origin,
   }
   // A write already on its way to the UI thread keeps its turn: this one
   // replaces the value, and every waiter hears the one that lands.
-  if (move_li_[id].Add(origin, std::move(done))) {
+  if (move_li_.Add(id, origin, std::move(done))) {
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(&WindowManager::FlushMove,
                                   weak_factory_.GetWeakPtr(), id));
@@ -275,7 +275,7 @@ bool WindowManager::SetBounds(int64_t id, const gfx::Rect& bounds,
     }
     return false;
   }
-  if (bounds_li_[id].Add(bounds, std::move(done))) {
+  if (bounds_li_.Add(id, bounds, std::move(done))) {
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(&WindowManager::FlushBounds,
                                   weak_factory_.GetWeakPtr(), id));
@@ -285,59 +285,45 @@ bool WindowManager::SetBounds(int64_t id, const gfx::Rect& bounds,
 
 void WindowManager::FlushMove(int64_t id) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  const auto at = move_li_.find(id);
-  if (at == move_li_.end()) {
-    return;
-  }
-  const gfx::Point origin = at->second.value();
-  // The turn goes to its waiters before the apply: a write that comes while
-  // this one runs posts the next turn.
-  std::vector<WindowWrite<gfx::Point>::Done> waiters = at->second.TakeWaiters();
-  Window* window = FindLive(id);
-  if (!window) {
-    move_li_.erase(at);
-    WindowWrite<gfx::Point>::Answer(std::move(waiters), false, gfx::Rect());
-    return;
-  }
-  window->MoveTo(origin);
-  // A turn nobody waits for reads no native window back.
-  gfx::Rect landed;
-  if (!waiters.empty()) {
-    landed = window->content_bounds();
-  }
-  WindowWrite<gfx::Point>::Answer(std::move(waiters), true, landed);
+  move_li_.Flush(id, [this, id](const gfx::Point& origin, bool read_back,
+                                gfx::Rect* landed) {
+    Window* window = FindLive(id);
+    if (!window) {
+      return false;
+    }
+    window->MoveTo(origin);
+    // A turn nobody waits for reads no native window back.
+    if (read_back) {
+      *landed = window->content_bounds();
+    }
+    return true;
+  });
 }
 
 void WindowManager::FlushBounds(int64_t id) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  const auto at = bounds_li_.find(id);
-  if (at == bounds_li_.end()) {
-    return;
-  }
-  gfx::Rect bounds = at->second.value();
-  std::vector<WindowWrite<gfx::Rect>::Done> waiters =
-      at->second.TakeWaiters();
-  Window* window = FindLive(id);
-  if (!window) {
-    bounds_li_.erase(at);
-    WindowWrite<gfx::Rect>::Answer(std::move(waiters), false, gfx::Rect());
-    return;
-  }
-  // The size stays in the range the ask named, the least and the most
-  // included (1303). A platform that cannot put a window somewhere keeps the
-  // origin it has: the size is the part of the write it takes.
-  bounds.set_size(
-      ClampWindowSize(bounds.size(), window->min_size(), window->max_size()));
-  if (!capabilities_.move) {
-    bounds.set_origin(window->content_bounds().origin());
-  }
-  window->SetContentBounds(bounds);
-  // A turn nobody waits for reads no native window back.
-  gfx::Rect landed;
-  if (!waiters.empty()) {
-    landed = window->content_bounds();
-  }
-  WindowWrite<gfx::Rect>::Answer(std::move(waiters), true, landed);
+  bounds_li_.Flush(id, [this, id](const gfx::Rect& asked, bool read_back,
+                                  gfx::Rect* landed) {
+    Window* window = FindLive(id);
+    if (!window) {
+      return false;
+    }
+    // The size stays in the range the ask named, the least and the most
+    // included (1303). A platform that cannot put a window somewhere keeps the
+    // origin it has: the size is the part of the write it takes.
+    gfx::Rect bounds = asked;
+    bounds.set_size(
+        ClampWindowSize(bounds.size(), window->min_size(), window->max_size()));
+    if (!capabilities_.move) {
+      bounds.set_origin(window->content_bounds().origin());
+    }
+    window->SetContentBounds(bounds);
+    // A turn nobody waits for reads no native window back.
+    if (read_back) {
+      *landed = window->content_bounds();
+    }
+    return true;
+  });
 }
 
 bool WindowManager::StartDrag(int64_t id) {
@@ -750,18 +736,8 @@ void WindowManager::Drop(int64_t id, uint32_t generation) {
   // that never committed, is no caller any more (1603).
   ClearGrantsOf(id);
   // A write still queued names a window that is gone: every waiter hears it.
-  if (const auto move = move_li_.find(id); move != move_li_.end()) {
-    std::vector<WindowWrite<gfx::Point>::Done> waiters =
-        move->second.TakeWaiters();
-    move_li_.erase(move);
-    WindowWrite<gfx::Point>::Answer(std::move(waiters), false, gfx::Rect());
-  }
-  if (const auto bounds = bounds_li_.find(id); bounds != bounds_li_.end()) {
-    std::vector<WindowWrite<gfx::Rect>::Done> waiters =
-        bounds->second.TakeWaiters();
-    bounds_li_.erase(bounds);
-    WindowWrite<gfx::Rect>::Answer(std::move(waiters), false, gfx::Rect());
-  }
+  move_li_.Cancel(id);
+  bounds_li_.Cancel(id);
   window.reset();
   const WindowHandle handle{id, generation};
   if (observer_) {

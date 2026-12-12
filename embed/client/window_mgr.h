@@ -19,9 +19,9 @@
 #include "url/origin.h"
 #include "web0/plugin/cap.h"
 #include "web0/client/window_kind.h"
+#include "web0/plugin/delivery.h"
 #include "web0/plugin/event_kind.h"
 #include "web0/plugin/window_op.h"
-#include "web0/client/window_write.h"
 #include "web0/platform/native_window.h"
 
 namespace content {
@@ -137,7 +137,7 @@ class WindowManager {
 
   // One write of the content bounds that is done: the window landed there, or
   // it was gone before the write ran.
-  using WriteDone = base::OnceCallback<void(bool, const gfx::Rect&)>;
+  using WriteDone = web0::WriteDone;
 
   // The content origin, in screen points. The writes of a turn of the loop
   // are one: the last one wins (1301), and every waiter hears the bounds the
@@ -275,9 +275,10 @@ class WindowManager {
   std::map<std::pair<uint64_t, uint64_t>, int64_t> frame_li_;
   // The main frame of a window that is about to commit, until it does.
   std::map<int64_t, PendingFrame> pending_frame_li_;
-  std::map<int64_t, WindowWrite<gfx::Point>> move_li_;
-  std::map<int64_t, WindowWrite<gfx::Rect>> bounds_li_;
-  // Last: the posted drops and moves are bound to it.
+  // The writes of a turn of the loop, one queue per kind: the last value of
+  // the turn wins, and every waiter hears where the window landed (1301).
+  WriteQueue<gfx::Point> move_li_;
+  WriteQueue<gfx::Rect> bounds_li_;  // Last: the posted drops and moves are bound to it.
   base::WeakPtrFactory<WindowManager> weak_factory_{this};
 };
 

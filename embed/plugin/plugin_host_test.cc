@@ -27,7 +27,7 @@
 #include "v8/include/v8-fast-api-calls.h"
 #include "web0/client/lifecycle.h"
 #include "web0/client/window_kind.h"
-#include "web0/client/window_write.h"
+#include "web0/plugin/delivery.h"
 #include "web0/include/web0_cap.h"
 #include "web0/plugin/async_task.h"
 #include "web0/plugin/builtin.h"
@@ -807,6 +807,10 @@ class FakeHostUi : public HostUi {
  public:
   FakeHostUi() : runner_(base::MakeRefCounted<base::TestSimpleTaskRunner>()) {}
 
+  // The thread of a test is not the UI thread: every task is posted, and the
+  // test runs it when it says so.
+  bool OnUiThread() const override { return false; }
+
   bool PostToUi(base::OnceClosure task) override {
     if (refuse_post) {
       return false;
@@ -1054,11 +1058,11 @@ struct CapFixture {
 
   CapFixture() {
     HostService::Get().SetUi(&ui);
-    HostContext info;
+    ContextRecord info;
     info.kind = CallerKind::kPage;
     info.origin = "https://test";
-    info.runner = runner;
-    info.deliver = &RecordDeliver;
+    info.sink.runner = runner;
+    info.sink.deliver = &RecordDeliver;
     id = HostService::Get().RegisterContext(std::move(info));
     DeliveredRecords().clear();
     g_sub_drops = 0;
@@ -1092,13 +1096,13 @@ struct ContextFixture {
   ContextFixture() {
     g_call_wakes = 0;
     HostService::Get().SetUi(&ui);
-    HostContext info;
+    ContextRecord info;
     info.kind = CallerKind::kPage;
     info.origin = "https://test";
     info.token_hi = 1;
     info.token_lo = 2;
-    info.runner = runner;
-    info.deliver = &DeliverToCallback;
+    info.sink.runner = runner;
+    info.sink.deliver = &DeliverToCallback;
     id = HostService::Get().RegisterContext(std::move(info));
     HostService::Get().PublishCapabilities(0);
   }
@@ -1166,16 +1170,16 @@ struct MsgFixture {
     MsgChannel().clear();
     MsgBytes().clear();
     HostService::Get().SetUi(&ui);
-    HostContext page_info;
+    ContextRecord page_info;
     page_info.kind = CallerKind::kPage;
     page_info.origin = "https://test";
     page_info.token_hi = 1;
     page_info.token_lo = 2;
-    page_info.runner = page_runner;
+    page_info.sink.runner = page_runner;
     page = HostService::Get().RegisterContext(std::move(page_info));
-    HostContext host_info;
+    ContextRecord host_info;
     host_info.kind = CallerKind::kHost;
-    host_info.runner = host_runner;
+    host_info.sink.runner = host_runner;
     host_info.msg_deliver = &DeliverHostMessageProbe;
     host = HostService::Get().RegisterContext(std::move(host_info));
     HostService::Get().PublishCapabilities(0);
@@ -1328,10 +1332,10 @@ TEST(HostService, AShutdownWhileAPostIsUnderWayDropsOnceAndAnswersState) {
   scoped_refptr<base::TestSimpleTaskRunner> runner =
       base::MakeRefCounted<base::TestSimpleTaskRunner>();
   HostService::Get().SetUi(&ui);
-  HostContext info;
+  ContextRecord info;
   info.kind = CallerKind::kPage;
   info.origin = "https://test";
-  info.runner = runner;
+  info.sink.runner = runner;
   const uint64_t id = HostService::Get().RegisterContext(std::move(info));
   g_call_wakes = 0;
   g_ui_runs = 0;
@@ -1366,6 +1370,48 @@ TEST(HostService, AShutdownWhileAPostIsUnderWayDropsOnceAndAnswersState) {
   EXPECT_EQ(g_ui_drops, 0);
   runner->RunPendingTasks();
   EXPECT_EQ(g_ui_drops, 1);
+  HostService::Get().UnregisterContext(id);
+  HostService::Get().SetUi(nullptr);
+}
+
+// The UI side of a test that is the thread of the caller already: a task the
+// service plans runs where it stands, and no post is made.
+class InlineHostUi : public FakeHostUi {
+ public:
+  bool OnUiThread() const override { return true; }
+  bool PostToUi(base::OnceClosure /* task */) override {
+    ++refused;
+    return false;
+  }
+
+  int refused = 0;
+};
+
+TEST(HostService, APlanOnTheUiThreadRunsOutsideTheLock) {
+  InlineHostUi ui;
+  HostService::Get().SetUi(&ui);
+  auto runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  ContextRecord info;
+  info.kind = CallerKind::kPage;
+  info.origin = "https://test";
+  info.sink.runner = runner;
+  info.sink.deliver = &DeliverToCallback;
+  const uint64_t id = HostService::Get().RegisterContext(std::move(info));
+  g_call_wakes = 0;
+  CallFixture call;
+  WindowOp op;
+  op.kind = WindowOpKind::kBoundsGet;
+  op.window_id = 5;
+  uint64_t token = 0;
+  // The operation runs where the call stands, and its answer takes the lock
+  // again: a plan run under the lock would deadlock here (1706).
+  EXPECT_EQ(HostService::Get().StartOp(id, std::move(op), &call.call, &token),
+            WEB0_PL_OK);
+  EXPECT_EQ(ui.ops, 1);
+  EXPECT_EQ(ui.refused, 0);
+  HostResult result;
+  EXPECT_EQ(HostService::Get().TakeCall(id, token, &result), WEB0_PL_OK);
+  EXPECT_EQ(result.window_id, 5);
   HostService::Get().UnregisterContext(id);
   HostService::Get().SetUi(nullptr);
 }
@@ -1601,11 +1647,13 @@ TEST(HostService, TheMessagesToThePagesHaveACapInFlight) {
   // The UI thread holds the cap of the channel: a script in a loop is
   // refused here instead of piling a message per turn (1303).
   EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), kHostMessageInFlightMax);
+  EXPECT_EQ(HostService::Get().SendCount(), kHostMessageInFlightMax);
   EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, "chan",
                                              std::vector<uint8_t>{2}));
   EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), kHostMessageInFlightMax);
   // Every task that ran counts itself out: the next message is taken again.
   fx.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(HostService::Get().SendCount(), 0u);
   EXPECT_EQ(fx.ui.sent, static_cast<int>(kHostMessageInFlightMax));
   EXPECT_TRUE(HostService::Get().SendToPage(fx.host, 5, "chan",
                                             std::vector<uint8_t>{3}));
@@ -1625,6 +1673,9 @@ TEST(HostService, TheCloseOfTheHostTakesItsMessagesWithIt) {
   EXPECT_FALSE(HostService::Get().PostHostMessage(
       fx.page, "chan", std::vector<uint8_t>{1}));
   EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, "chan", {}));
+  // The sends of the context that closed went with it, and the count of the
+  // channel is back to zero.
+  EXPECT_EQ(HostService::Get().SendCount(), 0u);
   fx.ui.runner_->RunPendingTasks();
   fx.host_runner->RunPendingTasks();
   EXPECT_EQ(g_msg_delivered, 0);
@@ -1654,6 +1705,9 @@ TEST(HostService, AShutdownLeavesNoMessageBehind) {
   EXPECT_EQ(HostService::Get().MessageCount(), 0u);
   EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, "chan", {}));
   EXPECT_FALSE(HostService::Get().PostHostMessage(fx.page, "chan", {}));
+  // The shutdown gives the slot of every send back: no count trails behind
+  // the client (1706).
+  EXPECT_EQ(HostService::Get().SendCount(), 0u);
   fx.ui.runner_->RunPendingTasks();
   fx.host_runner->RunPendingTasks();
   EXPECT_EQ(g_msg_delivered, 0);
@@ -1664,11 +1718,11 @@ TEST(HostService, AnEventTheSequenceRefusesLeavesNoSlotWaiting) {
   FakeHostUi ui;
   auto runner = base::MakeRefCounted<OnceRefusingTaskRunner>();
   HostService::Get().SetUi(&ui);
-  HostContext info;
+  ContextRecord info;
   info.kind = CallerKind::kPage;
   info.origin = "https://test";
-  info.runner = runner;
-  info.deliver = &DeliverToCallback;
+  info.sink.runner = runner;
+  info.sink.deliver = &DeliverToCallback;
   const uint64_t id = HostService::Get().RegisterContext(std::move(info));
   g_delivered = 0;
   HostEventCallback cb;
@@ -1700,14 +1754,14 @@ TEST(HostService, AMessageTheScriptRefusesLeavesNoEntry) {
   auto page_runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
   auto host_runner = base::MakeRefCounted<OnceRefusingTaskRunner>();
   HostService::Get().SetUi(&ui);
-  HostContext page_info;
+  ContextRecord page_info;
   page_info.kind = CallerKind::kPage;
   page_info.origin = "https://test";
-  page_info.runner = page_runner;
+  page_info.sink.runner = page_runner;
   const uint64_t page = HostService::Get().RegisterContext(std::move(page_info));
-  HostContext host_info;
+  ContextRecord host_info;
   host_info.kind = CallerKind::kHost;
-  host_info.runner = host_runner;
+  host_info.sink.runner = host_runner;
   host_info.msg_deliver = &DeliverHostMessageProbe;
   const uint64_t host = HostService::Get().RegisterContext(std::move(host_info));
   g_msg_delivered = 0;
@@ -1828,7 +1882,7 @@ TEST(HostService, TheShapeBitsAreChecked) {
 }
 
 TEST(HostService, ACoalescedWriteAnswersEveryWaiterOnce) {
-  WindowWrite<int> write;
+  CoalescedWrite<int> write;
   int first = 0;
   int second = 0;
   const auto count = [](int* n, bool ok, const gfx::Rect& bounds) {
@@ -1840,9 +1894,9 @@ TEST(HostService, ACoalescedWriteAnswersEveryWaiterOnce) {
   EXPECT_TRUE(write.Add(1, base::BindOnce(count, &first)));
   EXPECT_FALSE(write.Add(2, base::BindOnce(count, &second)));
   EXPECT_EQ(write.value(), 2);
-  std::vector<WindowWrite<int>::Done> waiters = write.TakeWaiters();
-  EXPECT_FALSE(write.posted());
-  WindowWrite<int>::Answer(std::move(waiters), true, gfx::Rect(0, 0, 10, 20));
+  std::vector<WriteDone> waiters = write.TakeWaiters();
+  CoalescedWrite<int>::Answer(std::move(waiters), true,
+                              gfx::Rect(0, 0, 10, 20));
   EXPECT_EQ(first, 1);
   EXPECT_EQ(second, 1);
   // A turn of its own starts again after the last one went.
@@ -1855,8 +1909,67 @@ TEST(HostService, ACoalescedWriteAnswersEveryWaiterOnce) {
     }
   };
   EXPECT_FALSE(write.Add(4, base::BindOnce(count_failed, &failed)));
-  WindowWrite<int>::Answer(write.TakeWaiters(), false, gfx::Rect());
+  CoalescedWrite<int>::Answer(write.TakeWaiters(), false, gfx::Rect());
   EXPECT_EQ(failed, 1);
+}
+
+TEST(HostService, AnAskTakesTheFirstVerdictOnce) {
+  PendingAsk ask;
+  ask.AddPending();
+  // A subscriber that prevents the close is the verdict; the last callback
+  // reports back, and the ask decides with it.
+  EXPECT_TRUE(ask.Prevent());
+  EXPECT_TRUE(ask.CallbackDone());
+  bool allowed = true;
+  AskDone done;
+  EXPECT_TRUE(ask.Decide(&allowed, &done));
+  EXPECT_FALSE(allowed);
+  EXPECT_FALSE(done);
+  // A second prevent and a second decision change nothing.
+  EXPECT_FALSE(ask.Prevent());
+  EXPECT_FALSE(ask.Decide(&allowed, &done));
+  // The deadline that came first lets the close go on.
+  PendingAsk timed_out;
+  EXPECT_TRUE(timed_out.Timeout());
+  EXPECT_TRUE(timed_out.Decide(&allowed, &done));
+  EXPECT_TRUE(allowed);
+}
+
+TEST(HostService, AWriteQueueAppliesOneTurnAndCancelsOnClose) {
+  WriteQueue<int> queue;
+  int first = 0;
+  int second = 0;
+  int lost = 0;
+  const auto count = [](int* n, bool ok, const gfx::Rect& bounds) {
+    if (ok && bounds.width() == 10) {
+      ++*n;
+    }
+  };
+  const auto count_lost = [](int* n, bool ok, const gfx::Rect& /* bounds */) {
+    if (!ok) {
+      ++*n;
+    }
+  };
+  // Two windows, one queue each: the first write of a turn posts the turn.
+  EXPECT_TRUE(queue.Add(5, 1, base::BindOnce(count, &first)));
+  EXPECT_TRUE(queue.Add(6, 2, base::BindOnce(count_lost, &lost)));
+  EXPECT_FALSE(queue.Add(5, 3, base::BindOnce(count, &second)));
+  // The turn applies the last value once, and every waiter hears where the
+  // window landed.
+  int applied = 0;
+  queue.Flush(5, [&applied](int value, bool /* read_back */, gfx::Rect* landed) {
+    applied = value;
+    *landed = gfx::Rect(0, 0, 10, 20);
+    return true;
+  });
+  EXPECT_EQ(applied, 3);
+  EXPECT_EQ(first, 1);
+  EXPECT_EQ(second, 1);
+  // A window that is gone answers every waiter of its turn once.
+  queue.Cancel(6);
+  EXPECT_EQ(lost, 1);
+  queue.Cancel(6);
+  EXPECT_EQ(lost, 1);
 }
 
 TEST(HostService, ARefusedSubscriptionPostsNoEventAndDropsOnce) {
@@ -3233,11 +3346,11 @@ TEST(HostService, ACloseAskTheUiRefusesDecidesAtOnce) {
 // marked, as the prevent of a page does.
 TEST(HostService, ACloseAskCarriesItsRequest) {
   ContextFixture fixture;
-  HostContext info;
+  ContextRecord info;
   info.kind = CallerKind::kPage;
   info.origin = "https://test";
-  info.runner = fixture.runner;
-  info.deliver = &DeliverClosePrevent;
+  info.sink.runner = fixture.runner;
+  info.sink.deliver = &DeliverClosePrevent;
   const uint64_t id = HostService::Get().RegisterContext(std::move(info));
   g_close_callbacks = 0;
   g_close_request = 0;

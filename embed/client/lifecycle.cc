@@ -1,5 +1,8 @@
 #include "web0/client/lifecycle.h"
 
+#include <utility>
+#include <vector>
+
 #include "base/no_destructor.h"
 
 namespace web0 {
@@ -17,22 +20,6 @@ KeepAlive& ProcessKeepAlive() {
   // base::NoDestructor refuses to hold, and it needs no destructor of its own.
   static KeepAlive keep_alive;
   return keep_alive;
-}
-
-bool PendingAsk::Answer(bool open) {
-  if (state_ != State::kPending) {
-    return false;
-  }
-  state_ = open ? State::kOpen : State::kBlocked;
-  return true;
-}
-
-bool PendingAsk::Timeout() {
-  if (state_ != State::kPending) {
-    return false;
-  }
-  state_ = State::kTimedOut;
-  return true;
 }
 
 AppEvents::AppEvents() = default;
@@ -53,14 +40,11 @@ void AppEvents::ClearSink() {
   {
     base::AutoLock lock(lock_);
     sink_ = AppEventSink();
-    drop_li.reserve(subscription_li_.size());
-    for (auto& [id, entry] : subscription_li_) {
-      if (!entry.dropped) {
-        entry.dropped = true;
-        drop_li.push_back(entry.cb);
-      }
+    drop_li.reserve(hub_.size());
+    for (auto& [id, entry] : hub_.entry_li()) {
+      drop_li.push_back(entry.cb);
     }
-    subscription_li_.clear();
+    hub_.entry_li().clear();
   }
   // The caller is the thread of the runtime: the functions of the callbacks
   // live on its isolate, and it is still up.
@@ -76,7 +60,7 @@ uint64_t AppEvents::Subscribe(uint32_t kind_mask, const AppEventCallback& cb) {
     return 0;
   }
   const uint64_t id = next_id_++;
-  subscription_li_.emplace(id, Subscription{kind_mask, cb});
+  hub_.Add(id, Subscription{kind_mask, cb});
   return id;
 }
 
@@ -84,13 +68,12 @@ void AppEvents::Unsubscribe(uint64_t subscription) {
   AppEventCallback cb;
   {
     base::AutoLock lock(lock_);
-    const auto at = subscription_li_.find(subscription);
-    if (at == subscription_li_.end() || at->second.dropped) {
+    Subscription* entry = hub_.Find(subscription);
+    if (!entry) {
       return;
     }
-    cb = at->second.cb;
-    at->second.dropped = true;
-    subscription_li_.erase(at);
+    cb = entry->cb;
+    hub_.Remove(subscription);
   }
   // From the thread of the runtime, where the delivery tasks of this
   // subscription run too: one that is queued names the subscription by id and
@@ -103,7 +86,7 @@ void AppEvents::Unsubscribe(uint64_t subscription) {
 bool AppEvents::HasSubscriber(AppEventKind kind) const {
   const uint32_t bit = AppEventBit(kind);
   base::AutoLock lock(lock_);
-  for (const auto& [id, entry] : subscription_li_) {
+  for (const auto& [id, entry] : hub_.entry_li()) {
     if ((entry.kind_mask & bit) != 0) {
       return true;
     }
@@ -113,19 +96,20 @@ bool AppEvents::HasSubscriber(AppEventKind kind) const {
 
 bool AppEvents::Deliver(const AppEventPayload& payload,
                         base::OnceClosure done) {
-  std::vector<std::pair<scoped_refptr<base::SequencedTaskRunner>, uint64_t>>
-      post_li;
+  std::vector<uint64_t> post_li;
+  scoped_refptr<base::SequencedTaskRunner> runner;
   {
     base::AutoLock lock(lock_);
     if (!sink_.runner) {
       return false;
     }
-    const uint32_t bit = AppEventBit(payload.kind);
-    for (const auto& [id, entry] : subscription_li_) {
-      if ((entry.kind_mask & bit) != 0) {
-        post_li.emplace_back(sink_.runner, id);
-      }
-    }
+    runner = sink_.runner;
+    // One traversal: the subscriptions that hear the kind, and whether there
+    // is one at all.
+    hub_.Publish(AppEventBit(payload.kind), payload,
+                 [&post_li](uint64_t id, Subscription&, const auto&) {
+                   post_li.push_back(id);
+                 });
   }
   if (post_li.empty()) {
     // Nobody to wait for: the caller goes on at once, from its own thread.
@@ -139,7 +123,7 @@ bool AppEvents::Deliver(const AppEventPayload& payload,
   // runtime stopped, where they find no subscription and still count.
   auto left = std::make_shared<int>(static_cast<int>(post_li.size()));
   auto done_box = std::make_shared<base::OnceClosure>(std::move(done));
-  for (const auto& [runner, id] : post_li) {
+  for (const uint64_t id : post_li) {
     runner->PostTask(
         FROM_HERE,
         base::BindOnce(&AppEvents::DeliverTask, id, payload, done_box, left));
@@ -154,22 +138,17 @@ void AppEvents::DeliverTask(uint64_t subscription,
                             std::shared_ptr<int> left) {
   AppEvents& events = Get();
   AppEventCallback cb;
-  void* dispatch = nullptr;
-  AppEventSink::DeliverFn deliver = nullptr;
-  std::shared_ptr<std::atomic<bool>> alive;
-
+  AppEventSink sink;
   {
     base::AutoLock lock(events.lock_);
-    const auto at = events.subscription_li_.find(subscription);
-    if (at != events.subscription_li_.end()) {
-      cb = at->second.cb;
-      alive = events.sink_.alive;
-      dispatch = events.sink_.dispatch;
-      deliver = events.sink_.deliver;
+    const Subscription* at = events.hub_.Find(subscription);
+    if (at) {
+      cb = at->cb;
+      sink = events.sink_;
     }
   }
-  if (alive && alive->load(std::memory_order_acquire) && cb.call && deliver) {
-    deliver(dispatch, cb, payload);
+  if (cb.call) {
+    SendOnSink(sink, cb, payload);
   }
   if (--*left == 0 && *done) {
     std::move(*done).Run();
@@ -179,34 +158,28 @@ void AppEvents::DeliverTask(uint64_t subscription,
 uint64_t AppEvents::OpenAsk() {
   base::AutoLock lock(lock_);
   const uint64_t id = next_id_++;
-  ask_li_.emplace(id, PendingAsk());
+  ask_.Open(id);
   return id;
 }
 
 bool AppEvents::AnswerAsk(uint64_t request, bool open) {
   base::AutoLock lock(lock_);
-  const auto at = ask_li_.find(request);
-  return at != ask_li_.end() && at->second.Answer(open);
+  return ask_.Answer(request, open);
 }
 
 bool AppEvents::TimeoutAsk(uint64_t request) {
   base::AutoLock lock(lock_);
-  const auto at = ask_li_.find(request);
-  return at != ask_li_.end() && at->second.Timeout();
+  return ask_.Timeout(request);
 }
 
 std::optional<PendingAsk::State> AppEvents::AskState(uint64_t request) const {
   base::AutoLock lock(lock_);
-  const auto at = ask_li_.find(request);
-  if (at == ask_li_.end()) {
-    return std::nullopt;
-  }
-  return at->second.state();
+  return ask_.State(request);
 }
 
 void AppEvents::CloseAsk(uint64_t request) {
   base::AutoLock lock(lock_);
-  ask_li_.erase(request);
+  ask_.Close(request);
 }
 
 void AppEvents::Reset() {
@@ -214,15 +187,12 @@ void AppEvents::Reset() {
   {
     base::AutoLock lock(lock_);
     sink_ = AppEventSink();
-    drop_li.reserve(subscription_li_.size());
-    for (auto& [id, entry] : subscription_li_) {
-      if (!entry.dropped) {
-        entry.dropped = true;
-        drop_li.push_back(entry.cb);
-      }
+    drop_li.reserve(hub_.size());
+    for (auto& [id, entry] : hub_.entry_li()) {
+      drop_li.push_back(entry.cb);
     }
-    subscription_li_.clear();
-    ask_li_.clear();
+    hub_.entry_li().clear();
+    ask_.Clear();
   }
   // As ClearSink: the data of a subscription goes once, on the thread that
   // calls this, before its isolate does.

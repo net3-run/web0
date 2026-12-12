@@ -1,7 +1,6 @@
 #ifndef WEB0_PLUGIN_PLUGIN_CONTEXT_H_
 #define WEB0_PLUGIN_PLUGIN_CONTEXT_H_
 
-#include <atomic>
 #include <map>
 #include <memory>
 #include <set>
@@ -193,16 +192,16 @@ class PluginContext {
   // The frames own their context through the observer instead.
   void Watch();
 
-  bool is_closed() const { return closed_; }
+  bool is_closed() const { return record_->closed; }
   // The id of this context in the host service, 0 before it registered.
-  uint64_t host_id() const { return host_id_; }
+  uint64_t host_id() const { return record_->id; }
   v8::Local<v8::Context> context() const { return context_.Get(isolate_); }
   v8::Isolate* isolate() const { return isolate_; }
   const url::Origin& origin() const { return origin_; }
   // The sequence of the context, where the channel calls of the plugin run; a
   // context without one answers WEB0_PL_ERR_STATE to a channel call.
   const scoped_refptr<base::SequencedTaskRunner>& runner() const {
-    return runner_;
+    return record_->sink.runner;
   }
 
   // The env of this context, as the plugin sees it, and the group of host
@@ -281,7 +280,7 @@ class PluginContext {
                          const HostMessage& message,
                          v8::Local<v8::Value> data);
   // One message of the host channel on its way to the startup script: the
-  // deliverer of `HostContext::msg_deliver`, with the bytes read back on the
+  // deliverer of `ContextRecord::msg_deliver`, with the bytes read back on the
   // thread of the context (1303).
   static void BuiltinMsgDeliver(void* dispatch, const HostMessage& message);
   // The waker of a builtin call: an id of the process, and one drain on the
@@ -358,17 +357,12 @@ class PluginContext {
   v8::Isolate* isolate_;
   v8::Global<v8::Context> context_;
   url::Origin origin_;
-  // The sequence of the context, and the flag of its life: the futures and the
-  // channels of the plugin wake or read it from any thread.
-  scoped_refptr<base::SequencedTaskRunner> runner_;
-  std::shared_ptr<std::atomic<bool>> alive_ =
-      std::make_shared<std::atomic<bool>>(true);
-  // The identity of the context in the host service: its kind, the token of
-  // its frame or worker, and the id the service answers.
-  CallerKind kind_;
-  uint64_t token_hi_ = 0;
-  uint64_t token_lo_ = 0;
-  uint64_t host_id_ = 0;
+  // What the plugin side knows of the context is the record the host service
+  // holds (1706): its identity, the sequence where its events run, the flag of
+  // its life, and the budget of what it hands to another thread. The record
+  // outlives the registration, so a task that reads a field after the close
+  // reads a value, never a freed context.
+  std::shared_ptr<ContextRecord> record_;
   // The grant of a worker, resolved once when the context is made: the
   // windows of its origin may change while it runs, and a capability it did
   // not have at birth is never gained from a window that went away (1603).
@@ -411,8 +405,6 @@ class PluginContext {
   std::map<BuiltinModuleId, std::vector<const BuiltinExport*>> export_li_;
   // A module of a plugin was bound here (1609).
   bool bound_module_ = false;
-  // A context that let its state go, once.
-  bool closed_ = false;
   // A worker context is kept by the global of its JS context; the callback
   // below lets it go with that context.
   v8::Global<v8::Object> weak_anchor_;

@@ -181,16 +181,13 @@ void BrowserMainParts::AllWindowsClosed() {
 }
 
 void BrowserMainParts::DeliverAllWindowsClosed(base::OnceClosure done) {
-  if (AppEvents::Get().HasSubscriber(AppEventKind::kWindowAllClosed)) {
-    AppEventPayload payload;
-    payload.kind = AppEventKind::kWindowAllClosed;
-    // The callbacks run on the host thread; the closure comes home to the UI
-    // thread once the last of them returned.
-    AppEvents::Get().Deliver(
-        payload, base::BindPostTaskToCurrentDefault(std::move(done)));
-    return;
-  }
-  std::move(done).Run();
+  AppEventPayload payload;
+  payload.kind = AppEventKind::kWindowAllClosed;
+  // The callbacks run on the host thread; the closure comes home to the UI
+  // thread once the last of them returned. With nobody to hear it, it runs
+  // here.
+  AppEvents::Get().Deliver(
+      payload, base::BindPostTaskToCurrentDefault(std::move(done)));
 }
 
 void BrowserMainParts::AfterAllWindowsClosed() {
@@ -229,8 +226,7 @@ void BrowserMainParts::WindowEvent(const WindowEventInfo& event) {
   // The app hears of a page that stopped answering too, with its window in
   // hand: the script may close it, or leave it be. Without a subscriber the
   // client is what 0204 left it (1604).
-  if (event.kind == WindowEventKind::kUnresponsive &&
-      AppEvents::Get().HasSubscriber(AppEventKind::kUnresponsive)) {
+  if (event.kind == WindowEventKind::kUnresponsive) {
     AppEventPayload payload;
     payload.kind = AppEventKind::kUnresponsive;
     payload.window_id = event.window.id;
@@ -370,8 +366,7 @@ void BrowserMainParts::BeginExit(std::optional<int> code, bool ask) {
   // once, and no `before_quit` goes out. A quit of the user, and a window
   // count that fell to zero, ask the script first, where it subscribed and
   // the runtime is up (1604).
-  if (ask && host_ &&
-      AppEvents::Get().HasSubscriber(AppEventKind::kBeforeQuit)) {
+  if (ask && host_) {
     const uint64_t request = AppEvents::Get().OpenAsk();
     quit_ask_ = request;
     AppEventPayload payload;
@@ -379,11 +374,12 @@ void BrowserMainParts::BeginExit(std::optional<int> code, bool ask) {
     payload.request = request;
     quit_timer_ = std::make_unique<base::OneShotTimer>();
     quit_timer_->Start(
-        FROM_HERE, base::Seconds(2),
+        FROM_HERE, kAskTimeout,
         base::BindOnce(&BrowserMainParts::QuitAskTimeoutOnUi, weak_self_));
     // The verdict comes back to this thread once every callback of the
     // script ran; the deadline may be there first, and the first verdict
-    // wins. Nothing on this thread waits.
+    // wins. Nothing on this thread waits. A script that hears nothing leaves
+    // the ask where it is, and the exit goes on.
     AppEvents::Get().Deliver(
         payload, base::BindPostTaskToCurrentDefault(
                      base::BindOnce(&BrowserMainParts::QuitAskDoneOnUi,
@@ -478,7 +474,7 @@ void BrowserMainParts::AskNewWindow(Window* opener,
       request, NewWindowAsk{target_url, opener ? opener->id() : 0});
   auto timer = std::make_unique<base::OneShotTimer>();
   timer->Start(
-      FROM_HERE, base::Seconds(2),
+      FROM_HERE, kAskTimeout,
       base::BindOnce(&BrowserMainParts::NewWindowTimeoutOnUi, parts->weak_self_,
                      request));
   parts->new_window_timer_li_.emplace(request, std::move(timer));
