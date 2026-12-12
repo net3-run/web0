@@ -5,13 +5,17 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "base/functional/bind.h"
 #include "base/functional/callback.h"
+#include "base/location.h"
 #include "base/memory/weak_ptr.h"
 #include "base/run_loop.h"
 #include "base/timer/timer.h"
 #include "content/public/browser/browser_main_parts.h"
+#include "content/public/browser/browser_thread.h"
 #include "url/gurl.h"
 #include "web0/client/host/host_services.h"
 #include "web0/client/host_service_ui.h"
@@ -130,6 +134,28 @@ class BrowserMainParts : public content::BrowserMainParts,
   // `keepAlive(on)` and `exit(code)` of `web0:app`, on the UI thread (1604).
   void KeepAliveOnUi(bool on);
   void ExitOnUi(int code);
+
+  // One service of the host thread: `method` runs on the UI thread with the
+  // arguments of the call, once these parts are there. `closed` answers a
+  // call that finds the client on its way out, where the call has an answer.
+  template <typename... Arg>
+  auto PostToUi(void (BrowserMainParts::*method)(Arg...),
+                base::RepeatingCallback<void(Arg...)> closed = {}) {
+    return base::BindRepeating(
+        [](base::WeakPtr<BrowserMainParts> parts,
+           void (BrowserMainParts::*method)(Arg...),
+           base::RepeatingCallback<void(Arg...)> closed, Arg... arg) {
+          if (!parts.MaybeValid()) {
+            if (closed) {
+              closed.Run(std::move(arg)...);
+            }
+            return;
+          }
+          content::GetUIThreadTaskRunner({})->PostTask(
+              FROM_HERE, base::BindOnce(method, parts, std::move(arg)...));
+        },
+        weak_self_, method, std::move(closed));
+  }
 
   // What every window shares: the storage, the network context, and the one
   // renderer host of the single process.

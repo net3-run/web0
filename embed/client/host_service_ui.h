@@ -57,8 +57,15 @@ class HostServiceUi final : public HostUi,
   friend class base::RefCountedThreadSafe<HostServiceUi>;
   ~HostServiceUi() override;
 
-  // The window the caller speaks for, 0 where there is none.
-  int64_t Resolve(const HostCaller& caller) const;
+  // The window the caller speaks for, as the window manager resolves it.
+  WindowCaller Resolve(const HostCaller& caller) const;
+  // The answer of a write of the bounds, once the window landed there: the
+  // state of the window, or the reason the write found none.
+  static WindowManager::WriteDone BoundsDone(scoped_refptr<HostServiceUi> self,
+                                             int64_t window_id,
+                                             uint32_t generation,
+                                             uint32_t cap,
+                                             Done done);
   // The window a call makes, with the policy of 1602 applied.
   HostResult Create(const WindowOp& op) const;
   // Runs a task the service posted, where the hub is still there.

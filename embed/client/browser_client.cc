@@ -15,6 +15,7 @@
 #include "net/base/isolation_info.h"
 #include "services/network/public/mojom/url_loader_factory.mojom.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+#include "web0/client/browser/plugin_loader.h"
 #include "web0/client/browser_main_parts.h"
 #include "web0/client/config.h"
 #include "web0/client/security.h"
@@ -23,7 +24,6 @@
 #include "web0/client/window.h"
 #include "web0/client/window_mgr.h"
 #include "web0/plugin/plugin_host.h"
-#include "web0/plugin/plugin_loader.h"
 #include "web0/web0_buildflags.h"
 
 namespace web0 {

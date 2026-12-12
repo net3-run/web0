@@ -1,5 +1,5 @@
-#ifndef WEB0_PLUGIN_PLUGIN_FRAME_OBSERVER_H_
-#define WEB0_PLUGIN_PLUGIN_FRAME_OBSERVER_H_
+#ifndef WEB0_CLIENT_RENDERER_PLUGIN_FRAME_OBSERVER_H_
+#define WEB0_CLIENT_RENDERER_PLUGIN_FRAME_OBSERVER_H_
 
 #include <memory>
 
@@ -40,4 +40,4 @@ class PluginFrameObserver : public content::RenderFrameObserver {
 
 }  // namespace web0
 
-#endif  // WEB0_PLUGIN_PLUGIN_FRAME_OBSERVER_H_
+#endif  // WEB0_CLIENT_RENDERER_PLUGIN_FRAME_OBSERVER_H_

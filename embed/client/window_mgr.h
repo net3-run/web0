@@ -20,8 +20,8 @@
 #include "web0/plugin/cap.h"
 #include "web0/client/window_kind.h"
 #include "web0/plugin/event_kind.h"
+#include "web0/plugin/window_op.h"
 #include "web0/client/window_write.h"
-#include "web0/include/web0_plugin.h"
 #include "web0/platform/native_window.h"
 
 namespace content {
@@ -184,6 +184,12 @@ class WindowManager {
   // The windows whose top document committed `origin`.
   std::vector<Window*> FindByOrigin(const url::Origin& origin) const;
 
+  // The window `caller` speaks for, as the UI thread resolves it: the frame
+  // token or the origin names the window, and the document in it now is the
+  // one the caller came from (1302, 1303). A caller with no window of its own
+  // resolves to 0.
+  WindowCaller CallerOf(const HostCaller& caller) const;
+
   const WindowCapabilities& capabilities() const { return capabilities_; }
 
   // Whether `caller` may do `action` to the window `target`. Nothing touches
@@ -221,6 +227,16 @@ class WindowManager {
   void OnMainFrameCommitted(Window* window);
 
  private:
+  // The checks every new window passes, and the shape the platform can make:
+  // one window where the platform has one, no capability for a web window,
+  // `OrdinaryShape` and `ShapeSupported` (1301, 1602).
+  bool Ready(WindowTrust trust,
+             CapSet* cap,
+             const NativeWindowOptions& opt,
+             NativeWindowOptions* shaped) const;
+  // Puts a window in the table, above `parent` where it names one. From here
+  // on `name` and `loadPlugin` of `web0:app` are too late (1606).
+  Window* Add(std::unique_ptr<Window> window, Window* parent);
   // The window `id`, where it is still open: a window on its way out takes no
   // call of the manager (1303).
   Window* FindLive(int64_t id) const;

@@ -1,4 +1,4 @@
-#include "web0/plugin/plugin_frame_observer.h"
+#include "web0/client/renderer/plugin_frame_observer.h"
 
 #include <utility>
 

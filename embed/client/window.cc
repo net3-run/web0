@@ -476,10 +476,12 @@ content::WebContents* Window::AddNewContents(
   const bool has_width = feature.has_width;
   const bool has_height = feature.has_height;
   if (has_width || has_height) {
-    opt.size = gfx::Size(has_width ? ask.width() : opt.size.width(),
-                         has_height ? ask.height() : opt.size.height());
-    opt.size.SetToMax(gfx::Size(kWindowMinWidth, kWindowMinHeight));
-    opt.size.SetToMin(gfx::Size(kWindowMaxWidth, kWindowMaxHeight));
+    const gfx::Size ask_size(
+        has_width ? ask.width() : opt.size.width(),
+        has_height ? ask.height() : opt.size.height());
+    opt.size =
+        ClampWindowSize(ask_size, gfx::Size(kWindowMinWidth, kWindowMinHeight),
+                        gfx::Size(kWindowMaxWidth, kWindowMaxHeight));
   }
   opt.frameless = false;
   opt.fullscreen = false;

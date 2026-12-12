@@ -33,6 +33,7 @@
 #include "web0/plugin/callback.h"
 #include "web0/plugin/event_kind.h"
 #include "web0/plugin/fast_call.h"
+#include "web0/plugin/grant_table.h"
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"

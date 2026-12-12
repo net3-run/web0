@@ -27,12 +27,11 @@
 #include "v8/include/v8-object.h"
 #include "v8/include/v8-primitive.h"
 #include "v8/include/v8-value-serializer.h"
+#include "web0/client/plugin_platform.h"
 #include "web0/platform/native_window.h"
 #include "web0/plugin/cap.h"
-#include "web0/client/config.h"
-#include "web0/client/policy.h"
-#include "web0/client/security.h"
 #include "web0/plugin/event_kind.h"
+#include "web0/plugin/grant_table.h"
 #include "web0/plugin/plugin_env.h"
 #include "web0/plugin/plugin_host.h"
 #include "web0/plugin/status.h"
@@ -41,6 +40,23 @@
 #include "web0/plugin/window_shape.h"
 
 namespace web0 {
+
+namespace {
+
+// The platform of the process, where `Platform()` reads it: the client's own,
+// or the one of a test of the plugin layer. It is set before the first context
+// and lives as long as the process.
+const PluginPlatform* g_platform = nullptr;
+
+}  // namespace
+
+const PluginPlatform& Platform() {
+  return *g_platform;
+}
+
+void SetPlatformForTest(const PluginPlatform* platform) {
+  g_platform = platform;
+}
 
 // The state of one event of a builtin subscription (1603). The host drops it
 // on the thread of the context, once; the function of the page goes there.
@@ -591,8 +607,9 @@ void PluginContext::OnWeakCollected(
 }
 
 bool PluginContext::AnyAllowed() const {
+  const std::string origin = origin_.Serialize();
   for (const Plugin& plugin : PluginHost::Get().plugin_li()) {
-    if (IsModuleAllowed(origin_, plugin.name)) {
+    if (Platform().IsModuleAllowed(origin, plugin.name)) {
       return true;
     }
   }
@@ -602,7 +619,7 @@ bool PluginContext::AnyAllowed() const {
 bool PluginContext::AnyBuiltin() const {
   // A builtin is for a trusted source alone: a web window and a page that a
   // rule trusts for permissions are not the app.
-  if (!IsTrustedOrigin(origin_)) {
+  if (!Platform().IsTrustedOrigin(origin_.Serialize())) {
     return false;
   }
   const uint32_t caller = CallerBitsOf(kind_);
@@ -625,7 +642,7 @@ bool PluginContext::AnyBuiltin() const {
 uint32_t PluginContext::BuiltinGrant() const {
   switch (kind_) {
     case CallerKind::kHost:
-      return AllCap();
+      return Platform().AllCap();
     case CallerKind::kPage:
       // The UI thread published the grant under the token of the main frame;
       // a missing entry is no capability at all, never a default.
@@ -900,7 +917,7 @@ v8::MaybeLocal<v8::Object> PluginContext::Bind(std::string_view name) {
                  "no module of the client named " + key);
       return v8::MaybeLocal<v8::Object>();
     }
-    if (!IsTrustedOrigin(origin_)) {
+    if (!Platform().IsTrustedOrigin(origin_.Serialize())) {
       ThrowNamed("NotAllowed",
                  origin_.Serialize() + " may not use " + key);
       return v8::MaybeLocal<v8::Object>();
@@ -920,7 +937,8 @@ v8::MaybeLocal<v8::Object> PluginContext::Bind(std::string_view name) {
   // The policy of the pages has no say over the startup script: which plugins
   // its modules import is the `loadPlugin` of the script itself (1609), and
   // the loader of its modules checks that before it binds.
-  if (kind_ != CallerKind::kHost && !IsModuleAllowed(origin_, name)) {
+  if (kind_ != CallerKind::kHost &&
+      !Platform().IsModuleAllowed(origin_.Serialize(), name)) {
     Throw("NotAllowed: " + origin_.Serialize() + " may not import " + key);
     return v8::MaybeLocal<v8::Object>();
   }
@@ -1030,7 +1048,7 @@ v8::MaybeLocal<v8::Object> PluginContext::BindBuiltin(
       const std::string name(entry->name);
       if (name == "arg_li") {
         v8::Local<v8::Array> array = v8::Array::New(isolate_);
-        const std::vector<std::string>& arg_li = GetConfig().arg_li;
+        const std::vector<std::string> arg_li = Platform().ArgLi();
         for (size_t at = 0; at < arg_li.size(); ++at) {
           array
               ->Set(context, static_cast<uint32_t>(at),
@@ -1042,13 +1060,13 @@ v8::MaybeLocal<v8::Object> PluginContext::BindBuiltin(
       } else {
         std::string text;
         if (name == "name") {
-          text = ClientName();
+          text = Platform().Name();
         } else if (name == "app_dir") {
-          text = AppDir();
+          text = Platform().AppDir();
         } else if (name == "exe_dir") {
-          text = ExeDir();
+          text = Platform().ExeDir();
         } else if (name == "version") {
-          text = ClientVersion();
+          text = Platform().Version();
         } else {
           Throw("NotAllowed: the page has no " + name);
           return v8::MaybeLocal<v8::Object>();
@@ -1421,7 +1439,7 @@ void PluginContext::BuiltinCall(
     // ones of an application page, cropped by the grant of its window (1602,
     // 1603).
     WindowOp seed;
-    seed.cap = AppPageCap();
+    seed.cap = Platform().AppPageCap();
     seed.caller_cap = self->BuiltinGrant();
     seed.caller_is_host = host;
     std::string error;

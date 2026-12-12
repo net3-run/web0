@@ -15,9 +15,9 @@
 #include "v8/include/v8-context.h"
 #include "v8/include/v8-object.h"
 #include "v8/include/v8-primitive.h"
+#include "web0/client/renderer/plugin_frame_observer.h"
 #include "web0/client/site.h"
 #include "web0/plugin/plugin_context.h"
-#include "web0/plugin/plugin_frame_observer.h"
 #include "web0/plugin/plugin_host.h"
 #include "web0/plugin/v8_util.h"
 

@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "base/environment.h"
 #include "base/files/file_path.h"
@@ -34,9 +35,11 @@
 #include "v8/include/v8-primitive.h"
 #include "v8/include/v8-promise.h"
 #include "v8/include/v8-script.h"
+#include "web0/client/plugin_platform.h"
+#include "web0/plugin/cap.h"
+#include "web0/plugin/grant_table.h"
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"
-#include "web0/plugin/test_policy.h"
 #include "web0/plugin/v8_util.h"
 #include "web0/plugin/window_options.h"
 
@@ -65,6 +68,29 @@ base::FilePath DemoPath() {
       .Append(FILE_PATH_LITERAL("demo"))
       .Append(FILE_PATH_LITERAL("libweb0_demo.dylib"));
 }
+
+// The platform of the test (1704): `app://localhost` is the trusted origin
+// and may import every loaded plugin. The client answers stand in as the
+// strings a page of the client reads.
+class TestPlatform final : public PluginPlatform {
+ public:
+  bool IsTrustedOrigin(std::string_view origin) const override {
+    return origin == "app://localhost";
+  }
+  bool IsModuleAllowed(std::string_view origin,
+                       std::string_view /* module */) const override {
+    return origin == "app://localhost";
+  }
+  uint32_t AllCap() const override { return web0::AllCap(); }
+  uint32_t AppPageCap() const override { return web0::AppPageCap(); }
+  std::vector<std::string> ArgLi() const override { return {}; }
+  std::string Name() const override { return "web0_v8_test"; }
+  std::string AppDir() const override { return {}; }
+  std::string ExeDir() const override { return {}; }
+  std::string Version() const override { return "0"; }
+};
+
+const TestPlatform kTestPlatform;
 
 // One bench of a test: the isolate entered, a context of `app://localhost`
 // with `__web0Bind` installed, and the runner of the context. The members
@@ -183,6 +209,9 @@ class Web0PluginV8Test : public testing::Test {
     if (platform_) {
       return;
     }
+    // The plugin layer reads the client through `Platform()`: the test puts
+    // its own answers in the place of the client's (1704).
+    SetPlatformForTest(&kTestPlatform);
     // `app://localhost` is the origin of the tests, and an origin at all only
     // where `app` is a standard scheme: the client lists it in its content
     // client, and the test lists it here, before anything locks the lists.

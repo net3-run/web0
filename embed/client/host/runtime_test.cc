@@ -24,26 +24,46 @@
 #include "gin/public/isolate_holder.h"
 #include "gin/v8_initializer.h"
 #include "testing/gtest/include/gtest/gtest.h"
-#include "url/origin.h"
 #include "url/url_util.h"
 #include "v8/include/v8-initialization.h"
 #include "web0/client/app_url.h"
 #include "web0/client/config.h"
 #include "web0/client/host/host_services.h"
 #include "web0/client/host/runtime.h"
-#include "web0/client/security.h"
+#include "web0/client/plugin_platform.h"
 #include "web0/client/site.h"
+#include "web0/plugin/cap.h"
 #include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_host.h"
 
 namespace web0 {
 
-// The startup script is the one trusted source of the process. The policy of
-// a page stays the one of the client: the script imports its plugins through
-// `loadPlugin` alone, never through a rule of `allow`.
-bool IsTrustedOrigin(const url::Origin& origin) {
-  return origin.Serialize() == "app://localhost";
-}
+// The platform of the test (1704): the startup script is the one trusted
+// source of the process, and the answers of the client are the ones the config
+// of the test carries. The policy of a page stays out of it: the script
+// imports its plugins through `loadPlugin` alone, never through a rule of
+// `allow`.
+class TestPlatform final : public PluginPlatform {
+ public:
+  bool IsTrustedOrigin(std::string_view origin) const override {
+    return origin == "app://localhost";
+  }
+  bool IsModuleAllowed(std::string_view origin,
+                       std::string_view /* module */) const override {
+    return origin == "app://localhost";
+  }
+  uint32_t AllCap() const override { return web0::AllCap(); }
+  uint32_t AppPageCap() const override { return web0::AppPageCap(); }
+  std::vector<std::string> ArgLi() const override {
+    return GetConfig().arg_li;
+  }
+  std::string Name() const override { return ClientName(); }
+  std::string AppDir() const override { return web0::AppDir(); }
+  std::string ExeDir() const override { return web0::ExeDir(); }
+  std::string Version() const override { return ClientVersion(); }
+};
+
+const TestPlatform kTestPlatform;
 
 namespace host {
 
@@ -59,6 +79,9 @@ struct ScriptRun {
 class RuntimeTest : public testing::Test {
  public:
   static void SetUpTestSuite() {
+    // The plugin layer reads the client through `Platform()`: the test puts
+    // its own answers in the place of the client's (1704).
+    SetPlatformForTest(&kTestPlatform);
     // `app://localhost` is the origin of the tests, and an origin at all only
     // where `app` is a standard scheme: the client lists it in its content
     // client, and the test lists it here, before anything locks the lists.

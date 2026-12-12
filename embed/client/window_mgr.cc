@@ -12,11 +12,12 @@
 #include "base/task/single_thread_task_runner.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
+#include "url/gurl.h"
 #include "web0/client/config.h"
 #include "web0/client/profile.h"
 #include "web0/client/security.h"
 #include "web0/client/window.h"
-#include "web0/plugin/builtin.h"
+#include "web0/plugin/grant_table.h"
 
 namespace web0 {
 
@@ -88,6 +89,13 @@ WindowEventKind KindOf(NativeWindowEvent event) {
   }
 }
 
+// The origin of a caller, as the service named it: empty where the caller has
+// no origin at all.
+url::Origin OriginOf(const HostCaller& caller) {
+  return caller.origin.empty() ? url::Origin()
+                               : url::Origin::Create(GURL(caller.origin));
+}
+
 }  // namespace
 
 WindowManager::WindowManager(Profile* profile, Observer* observer)
@@ -108,48 +116,61 @@ WindowManager::~WindowManager() {
   GrantReset();
 }
 
+bool WindowManager::Ready(WindowTrust trust,
+                          CapSet* cap,
+                          const NativeWindowOptions& opt,
+                          NativeWindowOptions* shaped) const {
+  if (!capabilities_.multi_window && !window_li_.empty()) {
+    LOG(WARNING) << "web0: the platform has one window, and it is there";
+    return false;
+  }
+  // A web window holds nothing, whatever the caller wrote: its page is not
+  // the app's.
+  if (trust == WindowTrust::kWeb) {
+    *cap = kNoCap;
+  }
+  *shaped = OrdinaryShape(trust, opt);
+  return ShapeSupported(capabilities_, *shaped);
+}
+
+Window* WindowManager::Add(std::unique_ptr<Window> window, Window* parent) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  // From here on `name` and `loadPlugin` of `web0:app` are too late (1606).
+  MarkWindowCreated();
+  Window* raw = window.get();
+  window_li_.emplace(raw->id(), std::move(window));
+  if (parent) {
+    // The child stays above its parent, and moves with it, where the
+    // platform has windows that belong together (1303).
+    parent->native()->AddChildWindow(raw->native());
+  }
+  return raw;
+}
+
 Window* WindowManager::Create(const GURL& url,
                               const NativeWindowOptions& opt,
                               WindowTrust trust,
                               CapSet cap,
                               NavPolicy nav) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!capabilities_.multi_window && !window_li_.empty()) {
-    LOG(WARNING) << "web0: the platform has one window, and it is there";
-    return nullptr;
-  }
-  // A web window holds nothing, whatever the caller wrote: its page is not
-  // the app's.
-  if (trust == WindowTrust::kWeb) {
-    cap = kNoCap;
-  }
-  const NativeWindowOptions shaped = OrdinaryShape(trust, opt);
-  if (!ShapeSupported(capabilities_, shaped)) {
+  NativeWindowOptions shaped;
+  if (!Ready(trust, &cap, opt, &shaped)) {
     return nullptr;
   }
   // The window the ask names as its parent must be there: a child without
   // its parent is refused, never quietly re-rooted (1303).
   Window* parent = nullptr;
-  if (opt.parent != 0) {
-    parent = Find(opt.parent);
+  if (shaped.parent != 0) {
+    parent = Find(shaped.parent);
     if (!parent) {
-      LOG(WARNING) << "web0: the parent window " << opt.parent
+      LOG(WARNING) << "web0: the parent window " << shaped.parent
                    << " of the new window is not there";
       return nullptr;
     }
   }
-  // From here on `name` and `loadPlugin` of `web0:app` are too late (1606).
-  MarkWindowCreated();
   const int64_t id = next_id_++;
-  std::unique_ptr<Window> window =
-      Window::Create(this, id, trust, cap, profile_, shaped, nav);
-  Window* raw = window.get();
-  window_li_.emplace(id, std::move(window));
-  if (parent) {
-    // The child stays above its parent, and moves with it, where the
-    // platform has windows that belong together (1303).
-    parent->native()->AddChildWindow(raw->native());
-  }
+  Window* raw =
+      Add(Window::Create(this, id, trust, cap, profile_, shaped, nav), parent);
   // The window is in the table before the first navigation starts, so the
   // navigation policy finds the window it belongs to (1602).
   raw->LoadUrl(url);
@@ -162,27 +183,14 @@ Window* WindowManager::Adopt(std::unique_ptr<content::WebContents> contents,
                              CapSet cap,
                              NavPolicy nav) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!contents) {
+  NativeWindowOptions shaped;
+  if (!Ready(trust, &cap, opt, &shaped)) {
     return nullptr;
   }
-  if (!capabilities_.multi_window && !window_li_.empty()) {
-    LOG(WARNING) << "web0: the platform has one window, and it is there";
-    return nullptr;
-  }
-  if (trust == WindowTrust::kWeb) {
-    cap = kNoCap;
-  }
-  const NativeWindowOptions shaped = OrdinaryShape(trust, opt);
-  if (!ShapeSupported(capabilities_, shaped)) {
-    return nullptr;
-  }
-  MarkWindowCreated();
   const int64_t id = next_id_++;
-  std::unique_ptr<Window> window = Window::Adopt(
-      this, id, trust, cap, std::move(contents), shaped, nav);
-  Window* raw = window.get();
-  window_li_.emplace(id, std::move(window));
-  return raw;
+  return Add(Window::Adopt(this, id, trust, cap, std::move(contents), shaped,
+                           nav),
+             nullptr);
 }
 
 Window* WindowManager::Find(int64_t id) const {
@@ -577,6 +585,54 @@ void WindowManager::PublishFrame(Window* window,
                origin.opaque() ? std::string() : origin.Serialize());
 }
 
+WindowCaller WindowManager::CallerOf(const HostCaller& caller) const {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  WindowCaller who;
+  who.is_host = caller.kind == CallerKind::kHost;
+  // The startup script speaks for the application; its hint is the window it
+  // means, where it names one.
+  if (who.is_host) {
+    who.window_id = caller.window_id;
+    return who;
+  }
+  who.origin = OriginOf(caller);
+  switch (caller.kind) {
+    case CallerKind::kPage: {
+      const int64_t id =
+          FindByFrame(caller.token_hi, caller.token_lo);
+      // The document that is in the window now is the one the context was
+      // made for: a navigation that moved it is another caller.
+      Window* window = FindLive(id);
+      content::WebContents* contents =
+          window ? window->web_contents() : nullptr;
+      content::RenderFrameHost* frame =
+          contents ? contents->GetPrimaryMainFrame() : nullptr;
+      if (!frame || frame->GetLastCommittedOrigin() != who.origin) {
+        LOG(WARNING) << "web0: " << who.origin.Serialize()
+                     << " does not speak for the window " << id;
+        return WindowCaller();
+      }
+      who.window_id = id;
+      return who;
+    }
+    case CallerKind::kWorker: {
+      // A worker has no token the host can see: its origin names the window,
+      // and more than one window of that origin is no window at all.
+      const std::vector<Window*> window_li = FindByOrigin(who.origin);
+      if (window_li.size() != 1) {
+        LOG(WARNING) << "web0: " << who.origin.Serialize() << " names "
+                     << window_li.size() << " windows";
+        return WindowCaller();
+      }
+      who.window_id = window_li.front()->id();
+      return who;
+    }
+    case CallerKind::kHost:
+      break;
+  }
+  return WindowCaller();
+}
+
 bool WindowManager::Allow(const WindowCaller& caller,
                           WindowAction action,
                           int64_t target) const {
@@ -586,24 +642,20 @@ bool WindowManager::Allow(const WindowCaller& caller,
   if (caller.is_host) {
     return true;
   }
-  // A page or a worker acts as the window it belongs to. The identity comes
-  // from the host, never from the arguments of the call (1302). The caller
-  // is the document that is there now: one that was in the window earlier,
-  // a document of another origin, and a window on its way out, is not it.
+  // The caller is the document that is there now: one that was in the window
+  // earlier, a document of another origin, and a window on its way out, is
+  // not it. `CallerOf` resolved the origin and the frame already.
   const Window* own = FindLive(caller.window_id);
   if (!own) {
     LOG(WARNING) << "web0: a call from window " << caller.window_id
                  << ", which is not there";
     return false;
   }
-  content::RenderFrameHost* frame = own->web_contents()
-                                        ? own->web_contents()
-                                              ->GetPrimaryMainFrame()
-                                        : nullptr;
-  if (!frame || frame->GetLastCommittedOrigin() != caller.origin ||
-      !IsTrustedOrigin(caller.origin)) {
+  // A page or a worker acts as the window it belongs to, and only where its
+  // origin is one the client trusts (1602).
+  if (!IsTrustedOrigin(caller.origin)) {
     LOG(WARNING) << "web0: " << caller.origin.Serialize()
-                 << " does not speak for the window " << caller.window_id;
+                 << " is not a trusted origin";
     return false;
   }
   const std::optional<CapSet>& need = CapOf(action);

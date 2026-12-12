@@ -9,7 +9,6 @@
 #include "base/logging.h"
 #include "base/process/process.h"
 #include "base/task/bind_post_task.h"
-#include "base/task/single_thread_task_runner.h"
 #include "build/build_config.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/render_process_host.h"
@@ -21,6 +20,7 @@
 #include "web0/client/file_dialog.h"
 #include "web0/client/host/host_thread.h"
 #include "web0/client/host/prewarm.h"
+#include "web0/client/plugin_platform.h"
 #include "web0/client/profile.h"
 #include "web0/client/site.h"
 #include "web0/client/window.h"
@@ -117,6 +117,10 @@ int BrowserMainParts::PreMainMessageLoopRun() {
   // capability snapshot the plugins read at once.
   host_ui_ = base::MakeRefCounted<HostServiceUi>(window_mgr_.get());
   host_ui_->Start();
+  // The plugin layer reads the client through `PluginPlatform` from here on:
+  // the install comes before the startup script and the first page, which are
+  // the first contexts (1704).
+  InstallPluginPlatform();
 
   // No plugin loads here: the startup script declares the ones the process
   // takes with `loadPlugin` of `web0:app` before its first window (1606).
@@ -274,69 +278,21 @@ void BrowserMainParts::StartHost() {
   // down is dropped by the weak pointer, and the script hears why. The script
   // runs on the host thread: there the pointer is only asked whether it may
   // still be valid, the one question of it that is safe off its sequence.
-  const base::WeakPtr<BrowserMainParts> self = weak_self_;
   host::HostServices services;
-  services.load_plugin = base::BindRepeating(
-      [](base::WeakPtr<BrowserMainParts> parts,
-         const std::vector<std::string>& name_li,
-         host::LoadPluginCallback done) {
-        if (!parts.MaybeValid()) {
-          std::move(done).Run(host::PluginLoadResult{"the client is closing"});
-          return;
-        }
-        content::GetUIThreadTaskRunner({})->PostTask(
-            FROM_HERE,
-            base::BindOnce(
-                &BrowserMainParts::LoadPluginOnUi, parts, name_li,
-                base::BindPostTask(
-                    base::SequencedTaskRunner::GetCurrentDefault(),
-                    std::move(done))));
-      },
-      self);
-  services.update_name = base::BindRepeating(
-      [](base::WeakPtr<BrowserMainParts> parts, const std::string& name) {
-        if (!parts.MaybeValid()) {
-          return;
-        }
-        content::GetUIThreadTaskRunner({})->PostTask(
-            FROM_HERE,
-            base::BindOnce(&BrowserMainParts::UpdateNameOnUi, parts, name));
-      },
-      self);
+  services.load_plugin = PostToUi(
+      &BrowserMainParts::LoadPluginOnUi,
+      base::BindRepeating([](const std::vector<std::string>& /* name_li */,
+                             host::LoadPluginCallback done) {
+        std::move(done).Run(host::PluginLoadResult{"the client is closing"});
+      }));
+  services.update_name = PostToUi(&BrowserMainParts::UpdateNameOnUi);
   // The lifecycle calls of `web0:app` (1604): the keep-alive, the exit, and
   // the answer for a `new_window` ask. One call each, on the UI thread,
   // where the windows and the keep-alive live.
-  services.keep_alive = base::BindRepeating(
-      [](base::WeakPtr<BrowserMainParts> parts, bool on) {
-        if (!parts.MaybeValid()) {
-          return;
-        }
-        content::GetUIThreadTaskRunner({})->PostTask(
-            FROM_HERE,
-            base::BindOnce(&BrowserMainParts::KeepAliveOnUi, parts, on));
-      },
-      self);
-  services.exit_app = base::BindRepeating(
-      [](base::WeakPtr<BrowserMainParts> parts, int code) {
-        if (!parts.MaybeValid()) {
-          return;
-        }
-        content::GetUIThreadTaskRunner({})->PostTask(
-            FROM_HERE, base::BindOnce(&BrowserMainParts::ExitOnUi, parts, code));
-      },
-      self);
-  services.new_window_answer = base::BindRepeating(
-      [](base::WeakPtr<BrowserMainParts> parts, uint64_t request, bool open,
-         WindowOp ask) {
-        if (!parts.MaybeValid()) {
-          return;
-        }
-        content::GetUIThreadTaskRunner({})->PostTask(
-            FROM_HERE,
-            base::BindOnce(&BrowserMainParts::NewWindowAnswerOnUi, parts,
-                           request, open, std::move(ask)));
-      },
-      self);
+  services.keep_alive = PostToUi(&BrowserMainParts::KeepAliveOnUi);
+  services.exit_app = PostToUi(&BrowserMainParts::ExitOnUi);
+  services.new_window_answer =
+      PostToUi(&BrowserMainParts::NewWindowAnswerOnUi);
   host_ = std::make_unique<host::HostThread>(
       config.site.get(), config.start_script, config.arg_li,
       // The script ends on its own thread: the way back is made here, where

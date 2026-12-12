@@ -1,4 +1,4 @@
-#include "web0/plugin/plugin_loader.h"
+#include "web0/client/browser/plugin_loader.h"
 
 #include <algorithm>
 #include <memory>
@@ -33,9 +33,7 @@
 #include "services/network/public/mojom/url_loader.mojom.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "url/gurl.h"
-#include "web0/plugin/cap.h"
-#include "web0/client/policy.h"
-#include "web0/client/security.h"
+#include "web0/client/plugin_platform.h"
 #include "web0/plugin/builtin.h"
 #include "web0/plugin/plugin_host.h"
 
@@ -196,7 +194,7 @@ void PluginLoader::Start(const network::ResourceRequest& request) {
   // the grant of the window crops the exports it brings.
   if (const BuiltinModule* builtin =
           FindBuiltin(module, BuiltinPlatformOfBuild())) {
-    if (!IsTrustedOrigin(*request.request_initiator)) {
+    if (!Platform().IsTrustedOrigin(request.request_initiator->Serialize())) {
       LOG(WARNING) << "web0: the origin "
                    << request.request_initiator->Serialize()
                    << " may not import the module " << module;
@@ -209,7 +207,7 @@ void PluginLoader::Start(const network::ResourceRequest& request) {
     // the grant of its frame. The renderer crops the values with the token of
     // the frame, so a name out of the grant stays undefined (1603).
     std::string source =
-        BuiltinSource(*builtin, kCallerPage | kCallerWorker, AllCap(),
+        BuiltinSource(*builtin, kCallerPage | kCallerWorker, Platform().AllCap(),
                       BuiltinPlatformOfBuild());
     if (source.empty()) {
       Send(404, "text/plain; charset=utf-8",
@@ -220,7 +218,8 @@ void PluginLoader::Start(const network::ResourceRequest& request) {
          base::MakeRefCounted<base::RefCountedString>(std::move(source)), head);
     return;
   }
-  if (!IsModuleAllowed(*request.request_initiator, module)) {
+  if (!Platform().IsModuleAllowed(request.request_initiator->Serialize(),
+                                  module)) {
     LOG(WARNING) << "web0: the policy denies plugin " << module << " to "
                  << request.request_initiator->Serialize();
     Send(403, "text/plain; charset=utf-8",
