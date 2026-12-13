@@ -21,6 +21,7 @@ struct BuiltinModule;
 
 namespace web0::host {
 
+class ModuleCache;
 class Runtime;
 
 // The embedder data slot of the context that holds the ModuleLoader. Slot 0
@@ -34,10 +35,13 @@ inline constexpr int kLoaderSlot = 1;
 // Nothing else outside the site is readable (1601).
 class ModuleLoader {
  public:
+  // `module_cache` is the code cache of the files of the site, shared with the
+  // runtime: the synthetic modules of `web0:` never reach it (1901).
   ModuleLoader(v8::Isolate* isolate,
                v8::Local<v8::Context> context,
                Site* site,
-               Runtime* runtime);
+               Runtime* runtime,
+               ModuleCache* module_cache);
   ModuleLoader(const ModuleLoader&) = delete;
   ModuleLoader& operator=(const ModuleLoader&) = delete;
   ~ModuleLoader();
@@ -115,6 +119,10 @@ class ModuleLoader {
   v8::Global<v8::Context> context_;
   raw_ptr<Site> site_;
   raw_ptr<Runtime> runtime_;
+  // The code cache of the files of the site, from Runtime::Start to its Stop;
+  // nothing where the client has no cache directory (1901). The synthetic
+  // modules never reach it.
+  raw_ptr<ModuleCache> module_cache_;
   absl::flat_hash_map<std::string, Entry> cache_;
   // The evaluations still in flight, by the name of their module: every
   // import of the module waits on one promise.

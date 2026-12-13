@@ -177,6 +177,14 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 
 客户端把启动脚本当 ES 模块跑在 `Web0Host` 线程上，自己的 isolate，不占 UI 线程，也不与任何窗口的页面共用线程。入口的目录就是站点根，模块从 `app://localhost/` 与 `web0:` 读：静态 `import`、动态 `import()`、相对路径、循环依赖与顶层 await 都能用；`import.meta.url` 是模块的网址。运行时的全局是 `console`、`setTimeout`、`setInterval`、`clearTimeout`、`clearInterval` 与 `queueMicrotask`，没有 DOM、`fetch` 或 `TextEncoder`。
 
+模块的编译结果有磁盘缓存，命中时 V8 直接反序列化字节码，不再解析：
+
+- macOS 的目录是 `~/Library/Caches/web0/host-modules/`，Windows 在本地应用数据下的 `web0/Cache/web0/host-modules/`。文件名由源文件的 SHA-1、V8 版本标记与构建键的 SHA-1 组成；文件头另存原始构建键与源哈希，逐项校验。
+- 单个模块的 payload 上限 32 MiB，超过就不读也不写。文件截断、构建不符或 V8 拒绝缓存时回退编译，成功后重写，不改变模块的求值与错误语义。
+- 缓存目录第一次使用时在后台清掉 30 天未读的条目与超过一天的临时文件。
+
+入口加 30 个 `app://localhost/` 模块的夹具，同一台机器上空缓存首次启动与命中缓存的墙钟：P50 115.4 ms 对 112.5 ms，P99 136.3 ms 对 116.9 ms。
+
 启动脚本自己就是应用的配置：应用名、插件清单、权限与初始窗口都由它设置，没有第二份配置文件，也没有全局 `web0`；模块一律用 `import` 导入。
 
 - `console.log` 一行写成 `host: <内容>`；`--test` 时进标准输出，否则进客户端日志。
@@ -199,7 +207,7 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 
 `cap_li` 不写是应用页面的默认集，写成空列表是什么都不给。名单里有拼错的名字，`open` 拒绝并说明是哪一个。调用者给新窗口的能力不能超出自己持有的范围。
 
-应用窗口的顶层导航离开受信任的来源时，按 `nav` 处置：`external` 取消并交给系统浏览器（`http`、`https`、`mailto`、`tel`），`deny` 只取消，`allow` 放行。子 frame 不离开窗口，不在名单里的来源只是拿不到注入。`window.open` 不建窗口，返回 `null`；`http(s)` 的外链交给系统浏览器，其余拒绝。
+应用窗口的顶层导航离开受信任的来源时，按 `nav` 处置：`external` 取消并交给系统浏览器（`http`、`https`、`mailto`、`tel`），`deny` 只取消，`allow` 放行。网页窗口的主 frame 要导航到应用站点时走同一条判定，默认 `external` 取消，只有显式的 `allow` 放行；`app://localhost` 的响应都带 `X-Frame-Options: SAMEORIGIN`，别的来源不能把它嵌进 iframe。子 frame 不离开窗口，不在名单里的来源只是拿不到注入。`window.open` 不建窗口，返回 `null`；`http(s)` 的外链交给系统浏览器，其余拒绝。
 
 拒绝的形态统一：能力不够的调用抛 `name` 为 `NotAllowed` 的 `Error`，冻结之后再声明规则是 `StateError`，宿主侧同时打一行日志。调用者身份由宿主按 frame token 填，页面侧的内置模块见下。这套模型拦的是网页来源误用窗口与应用能力；单进程没有沙箱，渲染器被攻破就是整个进程被攻破，插件也完全是可信的原生代码。
 

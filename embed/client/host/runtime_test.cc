@@ -6,25 +6,34 @@
 // plugins of the process, a module import binds their functions to the
 // context of the script, a name that was not loaded is no module, the table
 // of the plugins does not move after the first module, and the end of the
-// runtime unregisters the context of the plugins.
+// runtime unregisters the context of the plugins. The code cache of the
+// modules of the site (1901): one entry per source, written by a run and read
+// by the run after it.
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "base/base_paths.h"
+#include "base/files/file_enumerator.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/path_service.h"
 #include "base/run_loop.h"
+#include "base/task/thread_pool/thread_pool_instance.h"
 #include "base/test/task_environment.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/url_util.h"
+#include "v8/include/v8-script.h"
 #include "web0/client/app_url.h"
 #include "web0/client/config.h"
 #include "web0/client/host/host_services.h"
+#include "web0/client/host/module_cache.h"
 #include "web0/client/host/runtime.h"
 #include "web0/client/plugin_platform.h"
 #include "web0/client/site.h"
@@ -102,6 +111,11 @@ class RuntimeTest : public testing::Test {
  protected:
   void SetUp() override {
     ASSERT_TRUE(dir_.CreateUniqueTempDir());
+    // The runtime caches the code of the modules of the site under the cache
+    // directory of the user (1901): the test keeps its entries in the
+    // directory of the fixture, which it deletes with the test.
+    ASSERT_TRUE(base::PathService::Override(
+        base::DIR_CACHE, dir_.GetPath().AppendASCII("cache")));
     std::string error;
     std::unique_ptr<Site> site = Site::Open(dir_.GetPath(), &error);
     ASSERT_TRUE(site) << error;
@@ -121,9 +135,32 @@ class RuntimeTest : public testing::Test {
     ASSERT_TRUE(base::PathExists(plugin_path_));
   }
 
+  void TearDown() override {
+    // A write of the cache goes through the pool: no task of a test may still
+    // run after the directory of its fixture is gone.
+    base::ThreadPoolInstance::Get()->FlushForTesting();
+  }
+
   // Runs `source` as the startup script, to its end.
   ScriptRun RunScript(std::string_view source) {
+    WriteMainScript(source);
+    return RunCurrent();
+  }
+
+  // Writes `source` as `main.js` without a run: the entry of a run is read by
+  // the run after it.
+  void WriteMainScript(std::string_view source) {
     EXPECT_TRUE(base::WriteFile(MainScript(), source));
+  }
+
+  // Writes one file of the site beside `main.js`.
+  void WriteSiteFile(std::string_view name, std::string_view bytes) {
+    EXPECT_TRUE(base::WriteFile(dir_.GetPath().AppendASCII(name), bytes));
+  }
+
+  // Runs the `main.js` that is there now: the entry of a run writes the entry
+  // of its cache, and the run after it reads that entry.
+  ScriptRun RunCurrent() {
     ScriptRun run;
     base::RunLoop loop;
     Runtime runtime(GetConfig().site.get(), GetConfig().start_script,
@@ -134,7 +171,6 @@ class RuntimeTest : public testing::Test {
     testing::internal::CaptureStdout();
     runtime.Start();
     loop.Run();
-    run.out = testing::internal::GetCapturedStdout();
     // A load the test held back names the runtime in its callback: it comes
     // back before the runtime stops, and the task it posted runs here.
     for (LoadPluginCallback& done : held_li_) {
@@ -142,9 +178,36 @@ class RuntimeTest : public testing::Test {
     }
     held_li_.clear();
     base::RunLoop().RunUntilIdle();
+    // The stop says the line of the code cache (1901): it is of the run too.
     runtime.Stop();
+    run.out = testing::internal::GetCapturedStdout();
     return run;
   }
+
+  // The entries the cache of the script wrote: `Settle` before reading it, as
+  // the writes go through the pool.
+  base::FilePath CacheDir() const {
+    return dir_.GetPath().AppendASCII("cache").AppendASCII("web0").AppendASCII(
+        "host-modules");
+  }
+
+  std::vector<base::FilePath> CacheFiles() const {
+    std::vector<base::FilePath> path_li;
+    base::FileEnumerator files(CacheDir(), false, base::FileEnumerator::FILES);
+    for (base::FilePath path = files.Next(); !path.empty();
+         path = files.Next()) {
+      path_li.push_back(std::move(path));
+    }
+    return path_li;
+  }
+
+  // Waits for the tasks of the pool, as a test that reads a file must.
+  void Settle() { base::ThreadPoolInstance::Get()->FlushForTesting(); }
+
+  // The key the runtime names the entries of this build by (1901).
+  std::string BuildKey() const { return ClientName() + "/" + ClientVersion(); }
+
+  uint32_t Tag() const { return v8::ScriptCompiler::CachedDataVersionTag(); }
 
  private:
   base::FilePath MainScript() const {
@@ -345,6 +408,246 @@ console.log('INTERVAL', count)
   // An interval that clearInterval names under its own callback is let go
   // after the callback, not under it.
   EXPECT_NE(run.out.find("host: INTERVAL 3"), std::string::npos) << run.out;
+}
+
+// The code cache of the modules of the script (1901): the header of an entry
+// on its own, then the cache the runtime writes and reads.
+
+TEST(ModuleCacheTest, AHeaderOfThisBuildComesBack) {
+  const std::string source = "main.js";
+  ModuleCache::File entry{ModuleCache::DigestOf(base::as_byte_span(source)),
+                          {1, 2, 3}};
+  const std::vector<uint8_t> bytes = ModuleCache::Encode(entry, 7, "web0/a");
+  const std::optional<ModuleCache::File> back =
+      ModuleCache::Decode(base::as_byte_span(bytes), 7, "web0/a");
+  ASSERT_TRUE(back);
+  EXPECT_EQ(entry.source, back->source);
+  EXPECT_EQ(entry.payload, back->payload);
+}
+
+TEST(ModuleCacheTest, AnEntryOfAnotherBuildIsNoEntry) {
+  const std::string source = "main.js";
+  const ModuleCache::File entry{
+      ModuleCache::DigestOf(base::as_byte_span(source)), {1, 2, 3}};
+  const std::vector<uint8_t> bytes = ModuleCache::Encode(entry, 7, "web0/a");
+  const base::span<const uint8_t> span = base::as_byte_span(bytes);
+  // The tag of another V8, and the key of another build, longer or shorter.
+  EXPECT_FALSE(ModuleCache::Decode(span, 8, "web0/a"));
+  EXPECT_FALSE(ModuleCache::Decode(span, 7, "web0/b"));
+  EXPECT_FALSE(ModuleCache::Decode(span, 7, "web0/a-longer"));
+  // The magic and the format of another version.
+  std::vector<uint8_t> other = bytes;
+  other[0] ^= 0xff;
+  EXPECT_FALSE(ModuleCache::Decode(base::as_byte_span(other), 7, "web0/a"));
+  other = bytes;
+  other[4] ^= 0xff;
+  EXPECT_FALSE(ModuleCache::Decode(base::as_byte_span(other), 7, "web0/a"));
+  // A file cut in the header, in the key and at the end of the payload.
+  for (const size_t cut : {size_t{8}, size_t{20}, bytes.size() - 1}) {
+    EXPECT_FALSE(ModuleCache::Decode(span.first(cut), 7, "web0/a")) << cut;
+  }
+}
+
+TEST(ModuleCacheTest, APayloadPastTheLimitIsNoEntry) {
+  const std::string source = "main.js";
+  ModuleCache::File entry{ModuleCache::DigestOf(base::as_byte_span(source)),
+                          {1, 2, 3}};
+  std::vector<uint8_t> bytes = ModuleCache::Encode(entry, 7, "web0/a");
+  // The header says a payload past the limit on the three bytes that are
+  // there: the limit is what refuses the entry, and the test needs no payload
+  // of that size.
+  const uint32_t over = static_cast<uint32_t>(ModuleCache::kPayloadLimit) + 1;
+  const size_t at = bytes.size() - entry.payload.size() - 4;
+  for (size_t byte = 0; byte < 4; ++byte) {
+    bytes[at + byte] = static_cast<uint8_t>(over >> (8 * byte));
+  }
+  EXPECT_FALSE(ModuleCache::Decode(base::as_byte_span(bytes), 7, "web0/a"));
+}
+
+TEST(ModuleCacheTest, TwoWritersOfOnePathLeaveOneWholeEntry) {
+  base::ScopedTempDir dir;
+  ASSERT_TRUE(dir.CreateUniqueTempDir());
+  const base::FilePath path = dir.GetPath().AppendASCII("entry.bin");
+  const std::vector<uint8_t> first(1 << 20, 1);
+  const std::vector<uint8_t> second(1 << 20, 2);
+  // Two writers of one key, each through a temporary of the directory and a
+  // rename: the file that stays is one of the two, never a mixture.
+  std::thread one(&ModuleCache::WriteEntry, path, first);
+  std::thread two(&ModuleCache::WriteEntry, path, second);
+  one.join();
+  two.join();
+  std::string raw;
+  ASSERT_TRUE(base::ReadFileToString(path, &raw));
+  const std::vector<uint8_t> bytes(raw.begin(), raw.end());
+  EXPECT_TRUE(bytes == first || bytes == second);
+  // No temporary is left behind.
+  base::FileEnumerator files(dir.GetPath(), false, base::FileEnumerator::FILES);
+  EXPECT_EQ(path, files.Next());
+  EXPECT_TRUE(files.Next().empty());
+}
+
+TEST_F(RuntimeTest, TheSameSourceReadsItsEntryAgain) {
+  const ScriptRun first = RunScript("console.log('CACHED')");
+  ASSERT_TRUE(first.ok) << first.error;
+  EXPECT_NE(first.out.find("host: CACHED"), std::string::npos) << first.out;
+  EXPECT_NE(first.out.find("module cache: hit 0, miss 1, rejected 0, "
+                           "written 1"),
+            std::string::npos)
+      << first.out;
+  Settle();
+  ASSERT_EQ(1u, CacheFiles().size());
+  const ScriptRun second = RunCurrent();
+  ASSERT_TRUE(second.ok) << second.error;
+  EXPECT_NE(second.out.find("host: CACHED"), std::string::npos) << second.out;
+  EXPECT_NE(second.out.find("module cache: hit 1, miss 0, rejected 0, "
+                            "written 0"),
+            std::string::npos)
+      << second.out;
+}
+
+TEST_F(RuntimeTest, AStaticImportIsCompiledAndCached) {
+  WriteMainScript(R"(
+import { v } from './dep.js'
+console.log('DEP', v)
+)");
+  WriteSiteFile("dep.js", "export const v = 7\n");
+  const ScriptRun first = RunCurrent();
+  ASSERT_TRUE(first.ok) << first.error;
+  EXPECT_NE(first.out.find("host: DEP 7"), std::string::npos) << first.out;
+  // The import of a file is resolved inside the Resolve callback of V8, and
+  // the module it loads takes the same path through the cache as the entry.
+  EXPECT_NE(first.out.find("module cache: hit 0, miss 2, rejected 0, "
+                           "written 2"),
+            std::string::npos)
+      << first.out;
+  Settle();
+  ASSERT_EQ(2u, CacheFiles().size());
+  const ScriptRun second = RunCurrent();
+  ASSERT_TRUE(second.ok) << second.error;
+  EXPECT_NE(second.out.find("host: DEP 7"), std::string::npos) << second.out;
+  EXPECT_NE(second.out.find("module cache: hit 2, miss 0, rejected 0, "
+                            "written 0"),
+            std::string::npos)
+      << second.out;
+}
+
+TEST_F(RuntimeTest, ABrokenEntryIsNoEntry) {
+  const std::string source = "console.log('BROKEN')";
+  WriteMainScript(source);
+  // The header of this build, and bytes that are no code cache of V8.
+  const base::SHA1Digest digest =
+      ModuleCache::DigestOf(base::as_byte_span(source));
+  const ModuleCache::File entry{digest, std::vector<uint8_t>(64, 0)};
+  ASSERT_TRUE(base::CreateDirectory(CacheDir()));
+  ASSERT_TRUE(base::WriteFile(
+      ModuleCache::PathOf(CacheDir(), digest, Tag(), BuildKey()),
+      ModuleCache::Encode(entry, Tag(), BuildKey())));
+  const ScriptRun run = RunCurrent();
+  ASSERT_TRUE(run.ok) << run.error;
+  EXPECT_NE(run.out.find("host: BROKEN"), std::string::npos) << run.out;
+  EXPECT_NE(run.out.find("module cache: hit 0, miss 1, rejected 0, written 1"),
+            std::string::npos)
+      << run.out;
+}
+
+TEST_F(RuntimeTest, AnEntryOfAnotherSourceIsNoEntry) {
+  const std::string source = "console.log('SAME')";
+  ASSERT_TRUE(RunScript(source).ok);
+  Settle();
+  const std::vector<base::FilePath> path_li = CacheFiles();
+  ASSERT_EQ(1u, path_li.size());
+  std::string raw;
+  ASSERT_TRUE(base::ReadFileToString(path_li[0], &raw));
+  const std::optional<ModuleCache::File> entry =
+      ModuleCache::Decode(base::as_byte_span(raw), Tag(), BuildKey());
+  ASSERT_TRUE(entry);
+  // The file of this source, with the header of another one: the payload is
+  // whole and V8 would take it, and the digest of the header is what refuses
+  // it.
+  const base::SHA1Digest digest =
+      ModuleCache::DigestOf(base::as_byte_span(source));
+  const std::string other_source = "console.log('OTHER')";
+  const base::SHA1Digest other =
+      ModuleCache::DigestOf(base::as_byte_span(other_source));
+  const ModuleCache::File swapped{other, entry->payload};
+  ASSERT_TRUE(base::WriteFile(
+      ModuleCache::PathOf(CacheDir(), digest, Tag(), BuildKey()),
+      ModuleCache::Encode(swapped, Tag(), BuildKey())));
+  const ScriptRun run = RunCurrent();
+  ASSERT_TRUE(run.ok) << run.error;
+  EXPECT_NE(run.out.find("host: SAME"), std::string::npos) << run.out;
+  EXPECT_NE(run.out.find("module cache: hit 0, miss 1, rejected 0, written 1"),
+            std::string::npos)
+      << run.out;
+}
+
+TEST_F(RuntimeTest, ACacheOfAnotherSourceIsRejectedAndWrittenAgain) {
+  ASSERT_TRUE(RunScript("console.log('A')").ok);
+  Settle();
+  const std::vector<base::FilePath> path_li = CacheFiles();
+  ASSERT_EQ(1u, path_li.size());
+  std::string raw;
+  ASSERT_TRUE(base::ReadFileToString(path_li[0], &raw));
+  const std::optional<ModuleCache::File> before =
+      ModuleCache::Decode(base::as_byte_span(raw), Tag(), BuildKey());
+  ASSERT_TRUE(before);
+  // The source of the next run under a header that names it, with the payload
+  // of the source before: the header check of the cache and the check of V8
+  // agree on the bytes, and the hash inside them names another source, which
+  // is a rejection, not a miss.
+  const std::string source = "console.log('B')";
+  const base::SHA1Digest digest =
+      ModuleCache::DigestOf(base::as_byte_span(source));
+  ASSERT_TRUE(base::WriteFile(
+      ModuleCache::PathOf(CacheDir(), digest, Tag(), BuildKey()),
+      ModuleCache::Encode({digest, before->payload}, Tag(), BuildKey())));
+
+  const ScriptRun run = RunScript(source);
+  ASSERT_TRUE(run.ok) << run.error;
+  EXPECT_NE(run.out.find("host: B"), std::string::npos) << run.out;
+  EXPECT_NE(run.out.find("module cache: hit 1, miss 0, rejected 1, written 1"),
+            std::string::npos)
+      << run.out;
+  Settle();
+  std::string rewritten;
+  ASSERT_TRUE(base::ReadFileToString(
+      ModuleCache::PathOf(CacheDir(), digest, Tag(), BuildKey()), &rewritten));
+  const std::optional<ModuleCache::File> after =
+      ModuleCache::Decode(base::as_byte_span(rewritten), Tag(), BuildKey());
+  ASSERT_TRUE(after);
+  EXPECT_NE(before->payload, after->payload);
+  // The entry written from the module the compile made is read by the next
+  // run, with nothing to rewrite.
+  const ScriptRun again = RunCurrent();
+  ASSERT_TRUE(again.ok) << again.error;
+  EXPECT_NE(again.out.find("module cache: hit 1, miss 0, rejected 0, "
+                           "written 0"),
+            std::string::npos)
+      << again.out;
+}
+
+TEST_F(RuntimeTest, NoDirectoryCompilesEveryModule) {
+  ASSERT_TRUE(RunScript("console.log('GONE')").ok);
+  Settle();
+  ASSERT_TRUE(base::DeletePathRecursively(CacheDir()));
+  const ScriptRun run = RunCurrent();
+  ASSERT_TRUE(run.ok) << run.error;
+  EXPECT_NE(run.out.find("host: GONE"), std::string::npos) << run.out;
+  EXPECT_NE(run.out.find("module cache: hit 0, miss 1, rejected 0, written 1"),
+            std::string::npos)
+      << run.out;
+}
+
+TEST_F(RuntimeTest, ASyntheticModuleWritesNoFile) {
+  const ScriptRun run = RunScript(R"(
+import { loadPlugin } from 'web0:app'
+console.log('SYNTHETIC', typeof loadPlugin)
+)");
+  ASSERT_TRUE(run.ok) << run.error;
+  Settle();
+  // The entry of the site alone: `web0:app` is a synthetic module, and never
+  // reaches the compiler of a file.
+  EXPECT_EQ(1u, CacheFiles().size());
 }
 
 }  // namespace

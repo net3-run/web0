@@ -76,3 +76,14 @@
 - **核实**：`base::DIR_CACHE` 在 POSIX、macOS、iOS、Android 存在，Windows 的 `base_paths_win.h` 没有该键，需回退 `DIR_LOCAL_APP_DATA`；`base::SHA1Hash` 在 `base/hash/sha1.h`，不需要引入新的第三方哈希依赖。
 - **依赖**：1601（宿主 isolate、`ModuleLoader` 与 `Runtime`）已归档；1801（`embed/rust/core` 合并）已归档，但本卡不改 Rust core，只要求该合并完成后的构建边界稳定。原 1902/1903/1904 及它们的依赖链全部撤销，不再有 `embed/rust/core` 的 FFI 状态机迁移。
 - **不做**：不做页面/插件 isolate 的 code cache，不做 V8 snapshot（2001 的另一条路径），不做跨进程共享缓存，不做缓存加密或签名；用户缓存目录是用户可写的本地加速数据，损坏时只能回退。
+
+### 实现记录（2026-12-13）
+
+- **落盘布局**：`<DIR_CACHE>/web0/host-modules/<源 SHA-1>-<CachedDataVersionTag>-<构建键 SHA-1>.bin`；Windows 无 `DIR_CACHE` 时回退 `DIR_LOCAL_APP_DATA/web0/Cache`，两处都取不到则不建缓存、只编译。文件头为 `W0MC`、格式版本、tag、构建键长度与原始字节、源 SHA-1、payload 长度；解析对每一项校验，payload 长度必须等于文件剩余且不超过 32 MiB。
+- **命中路径两次拷贝**：`ReadFileToString` 读入整文件，`Parse` 只返回 payload 偏移与长度，校验源哈希后一次 `new uint8_t[]` 拷入交给 V8（`BufferOwned`）。没有采用“先 `BufferNotOwned` 做 `CompatibilityCheck` 再拷贝”，因为 `40 + K` 的头长在 `K=10` 时让 payload 落在非指针对齐处，V8 会在 `AlignedCachedData` 里再整段复制一次；现在的顺序是读文件 + 一次拷贝。`rejected` 只在本次真的消费缓存时判定，被拒后照常返回模块并重写条目。
+- **写入与退出**：`CreateCodeCache` 在 isolate 线程生成字节，`ThreadPool` 上写 `<随机名>.tmp` 再原子改名；目录只在首次写前建一次，失败则跳过后续写。任务用 `SKIP_ON_SHUTDOWN`，`Runtime::Stop` 在池仍运行时 `Drain()` 最多等 250 ms，首次启动仍完整落盘，超时则按卡允许丢弃。清理在首次使用时后台跑一遍：`*.bin` 超 30 天未访问、`*.tmp` 超 1 天，各上限 256。
+- **端到端**（`/tmp/web0_1901`，入口 + 30 个文件模块，共 31 个）：空缓存首次 `miss 31, written 31` 且落盘 31 个 `.bin`；第二次 `hit 31, miss 0, written 0`；改一个模块后 `hit 30, miss 1, written 1`；删缓存目录后 `hit 0, miss 31`、脚本输出与退出码不变。
+- **基准**（10 次空缓存 vs 10 次命中，各预热一次，墙钟）：P50 115.4 → 112.5 ms（-2.5%），P99 136.3 → 116.9 ms（-14.2%）；另一轮 107.1 → 100.9 ms。机器负载约 9–10 时 P50 在 -2.5%…+0.9% 间波动，属噪声量级，P99 稳定改善；夹具模块均为一行 `export default N`，编译节省在毫秒以下，墙钟仍由 V8 启动主导。
+- **测试**：`web0_host_test` 19 个用例全过（含静态 import 的二级模块 2 miss → 2 hit、篡改后 `rejected` 重写、删目录、合成模块不落盘、上限与头部各类失配）；`./test.sh` bun 149 / nextest 323 全过；`./sh/clippy.sh` 0；`web0_client_test` 12、`web0_plugin_host_test` 135、`web0_plugin_v8_test` 26 全过；`gn check` OK。
+- **遗留**：仅在 macOS 验证，Windows 的 `DIR_LOCAL_APP_DATA`、`.tmp` 改名与 `ReplaceFile` 分支未编译；旧命名格式的缓存条目失去引用，由 30 天清理回收；30 天清理依赖 atime，`noatime` 挂载下只影响命中率。
+- **文档**：根 `README.mdt` 的启动脚本章节补缓存目录、键、上限、清理策略与上述 P50/P99，`bun x mdt` 重生成，重生成后 diff 为空。

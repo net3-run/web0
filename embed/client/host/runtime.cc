@@ -6,9 +6,14 @@
 #include <utility>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
+#include "base/base_paths.h"
+#include "base/files/file_path.h"
 #include "base/logging.h"
 #include "base/notreached.h"
+#include "base/path_service.h"
 #include "base/task/single_thread_task_runner.h"
+#include "build/build_config.h"
 #include "gin/public/v8_platform.h"
 #include "url/origin.h"
 #include "v8/include/v8-context.h"
@@ -22,6 +27,8 @@
 #include "v8/include/v8-primitive.h"
 #include "v8/include/v8-promise.h"
 #include "v8/include/v8-script.h"
+#include "web0/client/config.h"
+#include "web0/client/host/module_cache.h"
 #include "web0/client/host/module_loader.h"
 #include "web0/client/site.h"
 #include "web0/plugin/plugin_context.h"
@@ -64,6 +71,34 @@ std::string Describe(v8::Isolate* isolate,
 // The one runtime of the process, while it is up: Start sets it, Stop clears
 // it, and the callbacks that carry only a word of data find it here (1601).
 Runtime* g_runtime = nullptr;
+
+// The directory the modules of the script cache their code in (1901): under
+// the cache directory of the user, or under the local application data on
+// Windows, which has no DIR_CACHE key. Empty where the path service names
+// neither; the runtime then compiles every module and caches none.
+base::FilePath ModuleCacheDir() {
+  base::FilePath root;
+#if BUILDFLAG(IS_WIN)
+  if (!base::PathService::Get(base::DIR_LOCAL_APP_DATA, &root)) {
+    return base::FilePath();
+  }
+  root = root.AppendASCII("web0").AppendASCII("Cache");
+#else
+  if (!base::PathService::Get(base::DIR_CACHE, &root)) {
+    return base::FilePath();
+  }
+#endif
+  return root.AppendASCII("web0").AppendASCII("host-modules");
+}
+
+// The build the code cache of the script belongs to: the name and the version
+// of the client. The name is the default one of the build, `web0`, taken
+// before the script can rename the client with `name` of `web0:app`; the
+// source hash of an entry and the source check V8 makes on the bytes keep a
+// renamed client from reading the bytecode of another source.
+std::string ModuleCacheBuildKey() {
+  return absl::StrCat(ClientName(), "/", ClientVersion());
+}
 
 }  // namespace
 
@@ -133,7 +168,16 @@ void Runtime::Start() {
     return;
   }
   context_.Reset(isolate_, context);
-  loader_ = std::make_unique<ModuleLoader>(isolate_, context, site_, this);
+  // The code cache of the modules of the site (1901), shared with the loader
+  // for the length of the runtime: no directory of the path service leaves
+  // every module to the compiler.
+  const base::FilePath cache_dir = ModuleCacheDir();
+  if (!cache_dir.empty()) {
+    module_cache_ =
+        std::make_unique<ModuleCache>(cache_dir, ModuleCacheBuildKey());
+  }
+  loader_ = std::make_unique<ModuleLoader>(isolate_, context, site_, this,
+                                           module_cache_.get());
   // The one context of the plugin side of the script: the caller of the
   // service for every window call of the script, the receiver of the app
   // messages, and the source of `web0:window` and of the plugin modules
@@ -195,6 +239,21 @@ void Runtime::Stop() {
     if (loader_) {
       loader_->Reset();
       loader_.reset();
+    }
+    if (module_cache_) {
+      // The cache takes no new write from here. The writes already posted get
+      // a moment to finish, so the entries of this run are on disk for the
+      // run after; a write the wait misses is dropped at the shutdown of the
+      // pool, and neither kind touches the isolate.
+      module_cache_->Close();
+      module_cache_->Drain();
+      // One line of the counters, for the tests and the benchmarks (1901).
+      if (test_) {
+        Say(module_cache_->Summary(), false, false);
+      } else {
+        VLOG(1) << module_cache_->Summary();
+      }
+      module_cache_.reset();
     }
     context_.Reset();
   }

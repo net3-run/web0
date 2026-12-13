@@ -100,12 +100,15 @@ source_set("client_core") {
 }
 
 # The startup script of the client (1601, 1609): the isolate, its module
-# loader and the thread it runs on. The client and the host test link the same
-# set. Prewarm stays with the client: it names //content/browser.
+# loader, the code cache of the modules it reads (1901) and the thread it runs
+# on. The client and the host test link the same set. Prewarm stays with the
+# client: it names //content/browser.
 source_set("host_runtime") {
   sources = [
     "client/host/host_thread.cc",
     "client/host/host_thread.h",
+    "client/host/module_cache.cc",
+    "client/host/module_cache.h",
     "client/host/module_loader.cc",
     "client/host/module_loader.h",
     "client/host/runtime.cc",

@@ -1,5 +1,6 @@
 #include "web0/client/host/module_loader.h"
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -7,6 +8,8 @@
 #include <vector>
 
 #include "absl/strings/str_cat.h"
+#include "base/containers/span.h"
+#include "base/hash/sha1.h"
 #include "base/memory/ref_counted_memory.h"
 #include "v8/include/v8-container.h"
 #include "v8/include/v8-context.h"
@@ -17,6 +20,7 @@
 #include "v8/include/v8-primitive.h"
 #include "v8/include/v8-promise.h"
 #include "v8/include/v8-script.h"
+#include "web0/client/host/module_cache.h"
 #include "web0/client/host/runtime.h"
 #include "web0/client/site.h"
 #include "web0/include/web0_site.h"
@@ -91,11 +95,13 @@ struct ModuleLoader::ImportState {
 ModuleLoader::ModuleLoader(v8::Isolate* isolate,
                            v8::Local<v8::Context> context,
                            Site* site,
-                           Runtime* runtime)
+                           Runtime* runtime,
+                           ModuleCache* module_cache)
     : isolate_(isolate),
       context_(isolate, context),
       site_(site),
-      runtime_(runtime) {
+      runtime_(runtime),
+      module_cache_(module_cache) {
   context->SetAlignedPointerInEmbedderDataV2(kLoaderSlot, this,
                                              v8::kEmbedderDataTypeTagDefault);
 }
@@ -112,6 +118,7 @@ void ModuleLoader::Reset() {
         kLoaderSlot, nullptr, v8::kEmbedderDataTypeTagDefault);
   }
   cache_.clear();
+  module_cache_ = nullptr;
   context_.Reset();
 }
 
@@ -152,13 +159,37 @@ v8::MaybeLocal<v8::Module> ModuleLoader::Load(const GURL& url) {
            .ToLocal(&source)) {
     return v8::MaybeLocal<v8::Module>();
   }
+  // The bytes of the file, before V8 parses them, name the entry of the code
+  // cache; a file that is not this one is a miss (1901).
+  std::optional<base::SHA1Digest> digest;
+  std::unique_ptr<v8::ScriptCompiler::CachedData> cached;
+  if (module_cache_) {
+    digest = ModuleCache::DigestOf(base::span<const uint8_t>(*bytes));
+    cached = module_cache_->Take(isolate_, *digest);
+  }
   // The name is the URL: it is what an error and import.meta.url show.
   const v8::ScriptOrigin origin(StringOf(isolate_, key), 0, 0, false, -1,
                                 v8::Local<v8::Value>(), false, false, true);
-  v8::ScriptCompiler::Source text(source, origin);
+  // The source owns the cached bytes from here, and V8 consumes them only
+  // with the option that says so.
+  const bool consuming = cached != nullptr;
+  v8::ScriptCompiler::Source text(source, origin, cached.release());
   v8::Local<v8::Module> module;
-  if (!v8::ScriptCompiler::CompileModule(isolate_, &text).ToLocal(&module)) {
+  if (!v8::ScriptCompiler::CompileModule(
+           isolate_, &text,
+           consuming ? v8::ScriptCompiler::kConsumeCodeCache
+                     : v8::ScriptCompiler::kNoCompileOptions)
+           .ToLocal(&module)) {
     return v8::MaybeLocal<v8::Module>();
+  }
+  // V8 refused the bytes, or there were none: the module is compiled, and the
+  // entry is written again from it.
+  const bool rejected = consuming && text.GetCachedData()->rejected;
+  if (digest && (!consuming || rejected)) {
+    if (rejected) {
+      module_cache_->NoteRejected();
+    }
+    module_cache_->Put(*digest, module->GetUnboundModuleScript());
   }
   cache_.emplace(std::move(key),
                  Entry{v8::Global<v8::Module>(isolate_, module)});

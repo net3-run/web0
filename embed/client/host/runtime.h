@@ -26,6 +26,7 @@ class Site;
 
 namespace web0::host {
 
+class ModuleCache;
 class ModuleLoader;
 
 // The startup script of the app: an isolate of its own, on the host thread,
@@ -219,6 +220,11 @@ class Runtime {
   std::atomic<v8::Isolate*> isolate_atomic_{nullptr};
   std::atomic<bool> terminate_requested_{false};
   v8::Global<v8::Context> context_;
+  // The code cache of the modules of the script, from Start to Stop (1901):
+  // nothing where the cache directory of the user is not known. It stands
+  // before the loader, its user, so a destructor without Stop lets the loader
+  // go first.
+  std::unique_ptr<ModuleCache> module_cache_;
   std::unique_ptr<ModuleLoader> loader_;
   int next_id_ = 1;
   // The timers of the script, by the id it holds: a fire, a clear and an add
