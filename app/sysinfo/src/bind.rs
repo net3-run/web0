@@ -308,7 +308,7 @@ fn round_of() -> Result<Arc<Sample>, JsError> {
   if let Some(round) = lock_round().as_ref() {
     return Ok(Arc::clone(round));
   }
-  let round = Arc::new(sampler_of(&mut slot)?.sample());
+  let round = sampler_of(&mut slot)?.sample();
   *lock_round() = Some(Arc::clone(&round));
   Ok(round)
 }
@@ -317,7 +317,7 @@ fn round_of() -> Result<Arc<Sample>, JsError> {
 /// callers build come after the sampler is let go.
 fn sample_round() -> Result<Arc<Sample>, JsError> {
   let mut slot = lock_sampler();
-  let round = Arc::new(sampler_of(&mut slot)?.sample());
+  let round = sampler_of(&mut slot)?.sample();
   *lock_round() = Some(Arc::clone(&round));
   Ok(round)
 }
@@ -630,11 +630,10 @@ fn push_of(kind: Kind, round: &Sample) -> Result<Push, JsError> {
 /// period, and the readings are as fresh as the sampler lets them be.
 fn tick_round() -> Result<Arc<Sample>, JsError> {
   let mut slot = lock_sampler();
-  let Some(sample) = sampler_of(&mut slot)?.sample_ready() else {
+  let Some(round) = sampler_of(&mut slot)?.sample_ready() else {
     drop(slot);
     return round_of();
   };
-  let round = Arc::new(sample);
   *lock_round() = Some(Arc::clone(&round));
   Ok(round)
 }

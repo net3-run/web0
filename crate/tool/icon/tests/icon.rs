@@ -589,3 +589,131 @@ fn the_tray_the_installer_art_and_the_dmg_background_land_where_a_packer_looks()
   installer(&dir, art, art, look()).expect("the installer art again");
   assert_eq!(fs::read(&out).expect("the file"), b"stale");
 }
+
+#[test]
+fn a_set_drawn_twice_rasters_to_the_same_bytes() {
+  // The sizes of a set raster side by side: two parallel runs leave two
+  // directories that agree file for file and byte for byte.
+  let one = tmp("set-parallel-one");
+  let two = tmp("set-parallel-two");
+  let look = look();
+  let art = Art::Logo(&logo());
+  phone(&one, art, look, Fit::Cover, Some(RED)).expect("a phone set");
+  phone(&two, art, look, Fit::Cover, Some(RED)).expect("a phone set");
+  tray(&one, &logo(), look).expect("a tray set");
+  tray(&two, &logo(), look).expect("a tray set");
+  installer(&one, art, art, look).expect("an installer set");
+  installer(&two, art, art, look).expect("an installer set");
+  let name_li = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"]
+    .map(|density| format!("{density}.png"))
+    .into_iter()
+    .chain(
+      [
+        "tray-template.png",
+        "tray-template@2x.png",
+        "tray.ico",
+        "tray-22.png",
+        "tray-48.png",
+        "dmg-background.png",
+        "win-side.bmp",
+        "win-side.png",
+        "win-top.bmp",
+        "win-top.png",
+        "icon-cache.json",
+      ]
+      .map(str::to_string),
+    );
+  for name in name_li {
+    assert_eq!(
+      fs::read(one.join(&name)).expect("a file"),
+      fs::read(two.join(&name)).expect("the file again"),
+      "{name}"
+    );
+  }
+}
+
+/// A straight alpha pixel over another one, the mix the product draws with.
+fn over(under: Rgba<u8>, src: Rgba<u8>) -> Rgba<u8> {
+  let (sa, da) = (src.0[3] as u32, under.0[3] as u32);
+  if sa == 0 {
+    return under;
+  }
+  if sa == 255 || da == 0 {
+    return src;
+  }
+  let inv = 255 - sa;
+  let out_a = sa + (da * inv + 127) / 255;
+  let mix = |under: u8, src: u8| {
+    ((src as u32 * sa + under as u32 * da * inv / 255 + out_a / 2) / out_a) as u8
+  };
+  Rgba([
+    mix(under.0[0], src.0[0]),
+    mix(under.0[1], src.0[1]),
+    mix(under.0[2], src.0[2]),
+    out_a as u8,
+  ])
+}
+
+/// The plain walk of the whole frame the intersection algebra must answer:
+/// every pixel asks the art whether it has one there and mixes, the way the
+/// first implementation walked the canvas.
+fn plain_fit(art: &RgbaImage, frame: Frame) -> RgbaImage {
+  let mut out = match frame.bg {
+    Some(color) => RgbaImage::from_pixel(frame.width, frame.height, color),
+    None => RgbaImage::new(frame.width, frame.height),
+  };
+  let left = (frame.width as i64 - art.width() as i64) / 2;
+  let top = (frame.height as i64 - art.height() as i64) / 2;
+  for (x, y, pixel) in out.enumerate_pixels_mut() {
+    let (sx, sy) = (x as i64 - left, y as i64 - top);
+    if sx < 0 || sy < 0 || sx >= art.width() as i64 || sy >= art.height() as i64 {
+      continue;
+    }
+    *pixel = over(*pixel, *art.get_pixel(sx as u32, sy as u32));
+  }
+  out
+}
+
+#[test]
+fn the_fit_of_the_frame_is_the_plain_per_pixel_mix() {
+  let dir = tmp("fit-reference");
+  let logo = logo();
+  let look = Look::default();
+  // The art a frame is given, at the side `scaled` renders a logo at: contain
+  // takes the smaller side of the frame, cover the larger.
+  let art_of = |frame: Frame| {
+    let side = match frame.fit {
+      Fit::Contain => frame.width.min(frame.height),
+      Fit::Cover => frame.width.max(frame.height),
+    };
+    logo.render(look, side, false).expect("an art")
+  };
+  for (name, frame) in [
+    ("inside", Frame::new(32, 24)),
+    ("exact", Frame::new(16, 16)),
+    ("odd-margin", Frame::new(18, 25)),
+    ("over-x", Frame::cover(8, 12)),
+    ("over-y", Frame::cover(12, 8)),
+    (
+      "background",
+      Frame {
+        bg: Some(RED),
+        ..Frame::cover(10, 33)
+      },
+    ),
+  ] {
+    let path =
+      splash(&dir, &format!("{name}.png"), Art::Logo(&logo), look, frame).expect("a splash");
+    let want = plain_fit(&art_of(frame), frame);
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+      .write_image(
+        want.as_raw(),
+        want.width(),
+        want.height(),
+        ExtendedColorType::Rgba8,
+      )
+      .expect("a png");
+    assert_eq!(fs::read(&path).expect("the file"), bytes, "{name}");
+  }
+}
