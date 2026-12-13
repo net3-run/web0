@@ -110,11 +110,11 @@ PluginContext::PluginContext(v8::Isolate* isolate,
   record_->sink.runner = std::move(runner);
   record_->sink.dispatch = this;
   record_->sink.deliver = &PluginContext::DeliverEvent;
-  // The startup script is the one receiver of the host channel (1303): the
-  // service hands its messages here, on this sequence.
-  if (kind == CallerKind::kHost) {
-    record_->msg_deliver = &PluginContext::BuiltinMsgDeliver;
-  }
+  // Every context carries the receiver of the host channel (1303, 2002): the
+  // service hands a message here, on this sequence — the posts of the pages
+  // to the startup script, the sends of the startup script to the page of
+  // the frame token. A kind a direction does not name is never targeted.
+  record_->msg_deliver = &PluginContext::BuiltinMsgDeliver;
   const uint64_t host_id =
       HostService::Get().RegisterContext(std::move(*record_));
   // The record the service registered is the one this context keeps: the
@@ -264,11 +264,13 @@ bool PluginContext::Install() {
     }
   }
   if (msg) {
-    // The receiver of the messages of the startup script. The attributes are
-    // the ones of `__web0Bind`: a page can call it, but it cannot take it
-    // down, and it does not show in a walk of the global. A page that calls
-    // it reaches the callbacks of its own subscriptions, which is no way to
-    // a message of another window or of the startup script itself (1303).
+    // The receiver of the messages of the startup script (1303, 2002). The
+    // client delivers those through the record of the context, so this is a
+    // way in for the page alone: a page that calls it reaches the callbacks
+    // of its own subscriptions, which is no way to a message of another
+    // window or of the startup script itself. The attributes are the ones of
+    // `__web0Bind`: a page can call it, but it cannot take it down, and it
+    // does not show in a walk of the global.
     v8::Local<v8::Function> msg_fn;
     if (!v8::Function::New(context, &PluginContext::MsgCallback)
              .ToLocal(&msg_fn)) {

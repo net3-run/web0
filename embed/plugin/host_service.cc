@@ -739,17 +739,16 @@ size_t HostService::CallCount() const {
 }
 
 // static
-bool HostService::PostHostMessage(uint64_t context,
-                                  std::string channel,
-                                  std::vector<uint8_t> bytes) {
+bool HostService::PostHostMessage(uint64_t context, HostMessage message) {
   // A channel of absurd length is as much a burden as a body of one: the cap
-  // of a message covers both.
+  // of a message covers the bytes of the wire and the ones of the stores it
+  // moves together (2002).
   std::string error;
-  if (!CheckHostMessage(channel, bytes.size(), &error)) {
+  if (!CheckHostMessage(message.channel, MessageBytes(message), &error)) {
     LOG(WARNING) << "web0: " << error;
     return false;
   }
-  const uint64_t message = AllocId(IdKind::kMessage);
+  const uint64_t id = AllocId(IdKind::kMessage);
   TaskPlan plan;
   {
     base::AutoLock lock(lock_);
@@ -759,7 +758,7 @@ bool HostService::PostHostMessage(uint64_t context,
       return false;
     }
     // The receiver is the one context of the startup script: it is the only
-    // one that carries a deliverer for the channel (1303).
+    // one the posts of the pages go to (1303).
     const auto target = std::find_if(
         context_li_.begin(), context_li_.end(), [](const auto& item) {
           return item.second->kind == CallerKind::kHost &&
@@ -776,7 +775,7 @@ bool HostService::PostHostMessage(uint64_t context,
       LOG(WARNING) << "web0: the host channel is full, a message was dropped";
       return false;
     }
-    PendingHostMessage& entry = msg_li_[message];
+    PendingHostMessage& entry = msg_li_[id];
     entry.ticket = std::move(ticket);
     entry.sender = context;
     entry.target = target->first;
@@ -785,16 +784,17 @@ bool HostService::PostHostMessage(uint64_t context,
     entry.caller.token_hi = at->second->token_hi;
     entry.caller.token_lo = at->second->token_lo;
     entry.caller.origin = at->second->origin;
-    entry.channel = std::move(channel);
-    entry.bytes = std::move(bytes);
+    entry.channel = std::move(message.channel);
+    entry.bytes = std::move(message.bytes);
+    entry.store_li = std::move(message.store_li);
     // The entry and the post of the resolve are one critical section, as the
     // entry of a call and its post are (1302). The message waits here until
     // the resolve looked at it; the sender or the receiver closing takes it
     // out from under the task.
     plan = PlanToUiLocked(
-        base::BindOnce(&HostService::RouteHostMessage, message));
+        base::BindOnce(&HostService::RouteHostMessage, id));
     if (!plan.taken) {
-      msg_li_.erase(message);
+      msg_li_.erase(id);
       return false;
     }
   }
@@ -865,8 +865,7 @@ void HostService::DeliverHostMessage(uint64_t message) {
   // close that lands under the call finds no message to erase (1303).
   HostService& service = Get();
   HostMessage out;
-  void* dispatch = nullptr;
-  HostMessageDeliverFn deliver = nullptr;
+  std::shared_ptr<ContextRecord> record;
   {
     base::AutoLock lock(service.lock_);
     const auto at = service.msg_li_.find(message);
@@ -883,22 +882,69 @@ void HostService::DeliverHostMessage(uint64_t message) {
     out.generation = at->second.generation;
     out.channel = std::move(at->second.channel);
     out.bytes = std::move(at->second.bytes);
-    dispatch = context->second->sink.dispatch;
-    deliver = context->second->msg_deliver;
+    out.store_li = std::move(at->second.store_li);
+    record = context->second;
     service.msg_li_.erase(at);
   }
-  if (deliver) {
-    // The receiver checks its own life, as the deliverer of an event does.
-    deliver(dispatch, out);
+  DeliverOnRunner(std::move(record), std::move(out));
+}
+
+// static
+void HostService::DeliverOnRunner(std::shared_ptr<ContextRecord> record,
+                                  HostMessage message) {
+  // On the runner of the receiver: the deliverer checks its own life, as the
+  // deliverer of an event does (1303, 2002).
+  if (!record->sink.alive->load(std::memory_order_acquire) ||
+      !record->msg_deliver) {
+    return;
   }
+  record->msg_deliver(record->sink.dispatch, message);
+}
+
+// static
+bool HostService::DeliverToPage(uint64_t token_hi,
+                                uint64_t token_lo,
+                                HostMessage message) {
+  // On the UI thread, from the send of the startup script (2002). The page of
+  // the token is the one whose main frame committed it: the context lives on
+  // the thread of the frame, and the delivery is one task for that thread.
+  HostService& service = Get();
+  std::shared_ptr<ContextRecord> record;
+  {
+    base::AutoLock lock(service.lock_);
+    const auto at = std::find_if(
+        service.context_li_.begin(), service.context_li_.end(),
+        [token_hi, token_lo](const auto& item) {
+          const ContextRecord& entry = *item.second;
+          return entry.kind == CallerKind::kPage && entry.sink.runner &&
+                 entry.token_hi == token_hi && entry.token_lo == token_lo;
+        });
+    if (at != service.context_li_.end() &&
+        at->second->sink.alive->load(std::memory_order_acquire)) {
+      record = at->second;
+    }
+  }
+  if (!record) {
+    LOG(WARNING) << "web0: a message of the startup script found no page for "
+                    "its frame";
+    return false;
+  }
+  if (!record->sink.runner->PostTask(
+          FROM_HERE, base::BindOnce(&HostService::DeliverOnRunner, record,
+                                    std::move(message)))) {
+    LOG(WARNING) << "web0: the sequence of a page refused a message";
+    return false;
+  }
+  return true;
 }
 
 bool HostService::SendToPage(uint64_t context,
                              int64_t window_id,
-                             std::string channel,
-                             std::vector<uint8_t> bytes) {
+                             HostMessage message) {
+  // The cap of a message covers the bytes of the wire and the ones of the
+  // stores it moves together (2002).
   std::string error;
-  if (!CheckHostMessage(channel, bytes.size(), &error)) {
+  if (!CheckHostMessage(message.channel, MessageBytes(message), &error)) {
     LOG(WARNING) << "web0: " << error;
     return false;
   }
@@ -928,9 +974,8 @@ bool HostService::SendToPage(uint64_t context,
       return false;
     }
     send_li_.emplace(send, std::move(entry));
-    plan = PlanToUiLocked(base::BindOnce(
-        &HostService::RunSendOnUi, send, window_id, std::move(channel),
-        std::move(bytes)));
+    plan = PlanToUiLocked(base::BindOnce(&HostService::RunSendOnUi, send,
+                                         window_id, std::move(message)));
     if (!plan.taken) {
       send_li_.erase(send);
       return false;
@@ -943,8 +988,7 @@ bool HostService::SendToPage(uint64_t context,
 // static
 void HostService::RunSendOnUi(uint64_t send,
                               int64_t window_id,
-                              std::string channel,
-                              std::vector<uint8_t> bytes) {
+                              HostMessage message) {
   HostService& service = Get();
   HostUi* ui = nullptr;
   {
@@ -956,7 +1000,7 @@ void HostService::RunSendOnUi(uint64_t send,
     ui = service.ui_;
   }
   if (ui) {
-    ui->SendMessage(window_id, channel, bytes);
+    ui->SendMessage(window_id, std::move(message));
   }
   // The ticket of the entry went with the erase: the slot is out.
 }

@@ -21,6 +21,12 @@
 #include "web0/plugin/cap.h"
 #include "web0/plugin/window_op.h"
 
+namespace v8 {
+
+class BackingStore;
+
+}  // namespace v8
+
 // The delivery primitives of the host: the budget a context spends on what it
 // hands to another thread, the coalesced write of a window, the sink and the
 // hub of the events, and the ask one side waits an answer for. The app events
@@ -376,9 +382,13 @@ struct HostEvent {
   uint64_t request = 0;
 };
 
-// One message between a page and the startup script (1303): who sent it, and
-// what it says. The bytes are a value the sender serialized with the
+// One message between a page and the startup script (1303, 2002): who sent
+// it, and what it says. The bytes are a value the sender serialized with the
 // structured clone of V8; the receiver deserializes them on its own thread.
+// The stores are the ArrayBuffers the sender detached, one per transfer id of
+// the bytes: the receiver rebuilds each one over its store, so the memory
+// crosses once and no copy of it rides the wire. The service moves them and
+// reads nothing of them.
 struct HostMessage {
   // The window the sender speaks for, 0 where it has none (a worker of an
   // origin whose window went away).
@@ -386,7 +396,14 @@ struct HostMessage {
   uint32_t generation = 0;
   std::string channel;
   std::vector<uint8_t> bytes;
+  std::vector<std::shared_ptr<v8::BackingStore>> store_li;
 };
+
+// The bytes a message costs the channel: the ones of the wire and the ones
+// of the stores it moves, the one number the caps of the channel check
+// (2002). It lives in the one file of the delivery that names the type of
+// the stores, so a header of the channel stays free of the V8 headers.
+size_t MessageBytes(const HostMessage& message);
 
 // The V8 side of the context of the startup script: it delivers one message
 // of the host channel on the runner of the context. `dispatch` is the
@@ -408,9 +425,10 @@ struct ContextRecord {
   // The side of the context that hears what the host delivers: its sequence,
   // the flag of its life, and the deliverer that enters its V8 side (1302).
   EventSink<HostEventCallback, HostEvent> sink;
-  // The receiver of the messages of the host channel (1303): the PluginContext
-  // of the startup script sets it (1703), and a page or a worker leaves it
-  // empty.
+  // The receiver of the messages of the host channel (1303, 2002): the
+  // PluginContext of every kind sets it, and the service only hands a message
+  // to the kind a direction names — the startup script for the posts of the
+  // pages, the page of the token for the sends of the script.
   HostMessageDeliverFn msg_deliver = nullptr;
   // The events and the messages of the context that wait: the one budget of
   // the context (1605).

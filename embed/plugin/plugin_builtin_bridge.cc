@@ -12,6 +12,7 @@
 #include "base/logging.h"
 #include "base/notreached.h"
 #include "base/task/sequenced_task_runner.h"
+#include "v8/include/v8-array-buffer.h"
 #include "v8/include/v8-container.h"
 #include "v8/include/v8-exception.h"
 #include "v8/include/v8-external.h"
@@ -72,8 +73,8 @@ namespace {
 
 // The delegate of the serializer of a host message (1303). The channel of
 // the messages passes values the structured clone of V8 takes and nothing
-// else: no transfer, no host object, no SharedArrayBuffer. The one thing the
-// delegate has to answer is the refusal, which is a TypeError the page reads.
+// else: no host object, no SharedArrayBuffer. The one thing the delegate has
+// to answer is the refusal, which is a TypeError the page reads.
 class MsgCloneDelegate final : public v8::ValueSerializer::Delegate {
  public:
   void ThrowDataCloneError(v8::Local<v8::String> message) override {
@@ -84,15 +85,28 @@ class MsgCloneDelegate final : public v8::ValueSerializer::Delegate {
 }  // namespace
 
 // The bytes of `value`, as the structured clone of V8 makes them. False where
-// the value cannot go, with the TypeError of the refusal pending (1303).
-bool SerializeMsgValue(v8::Isolate* isolate,
-                       v8::Local<v8::Context> context,
-                       v8::Local<v8::Value> value,
-                       std::vector<uint8_t>* out) {
+// the value cannot go, with the TypeError of the refusal pending (1303). The
+// buffers of `transfer_li` go by their id alone: the wire names each one, and
+// the backing stores go out with the bytes, in the order of the ids (2002).
+// The buffers stay whole here — the caller detaches them, after the service
+// took the message with the stores in it, so a call the cap or the service
+// refuses leaves the sender nothing short of its bytes.
+bool SerializeMsgValue(
+    v8::Isolate* isolate,
+    v8::Local<v8::Context> context,
+    v8::Local<v8::Value> value,
+    const std::vector<v8::Local<v8::ArrayBuffer>>& transfer_li,
+    std::vector<uint8_t>* out,
+    std::vector<std::shared_ptr<v8::BackingStore>>* out_store_li) {
   MsgCloneDelegate delegate;
   v8::ValueSerializer serializer(isolate, &delegate);
+  for (uint32_t at = 0; at < transfer_li.size(); ++at) {
+    serializer.TransferArrayBuffer(at, transfer_li[at]);
+    out_store_li->push_back(transfer_li[at]->GetBackingStore());
+  }
   serializer.WriteHeader();
   if (!serializer.WriteValue(context, value).FromMaybe(false)) {
+    out_store_li->clear();
     return false;
   }
   // The buffer of the serializer goes with the bytes: the copy is the price
@@ -106,14 +120,22 @@ bool SerializeMsgValue(v8::Isolate* isolate,
 
 // The value the bytes of a host message carry, in the context that receives
 // it. False where the bytes are no message of the channel: a message that
-// cannot be read is dropped, never thrown into the page (1303).
-bool DeserializeMsgValue(v8::Isolate* isolate,
-                         v8::Local<v8::Context> context,
-                         const std::vector<uint8_t>& bytes,
-                         v8::Local<v8::Value>* out) {
+// cannot be read is dropped, never thrown into the page (1303). The buffers
+// of `store_li` come back as ArrayBuffers of the receiving isolate, in the
+// order their ids went in (2002).
+bool DeserializeMsgValue(
+    v8::Isolate* isolate,
+    v8::Local<v8::Context> context,
+    const std::vector<uint8_t>& bytes,
+    const std::vector<std::shared_ptr<v8::BackingStore>>& store_li,
+    v8::Local<v8::Value>* out) {
   v8::ValueDeserializer deserializer(isolate, bytes.data(), bytes.size());
   if (!deserializer.ReadHeader(context).FromMaybe(false)) {
     return false;
+  }
+  for (uint32_t at = 0; at < store_li.size(); ++at) {
+    deserializer.TransferArrayBuffer(at,
+                                     v8::ArrayBuffer::New(isolate, store_li[at]));
   }
   return deserializer.ReadValue(context).ToLocal(out);
 }
@@ -458,11 +480,11 @@ void PluginContext::ForgetBuiltinMsg(BuiltinMsg* sub) {
 void PluginContext::MsgCallback(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
   // The hidden receiver of the messages of the host channel (1303), on the
-  // thread of the page. The client calls it with the channel and the bytes
-  // of one message; a page may call it too, which reaches its own callbacks
-  // and nothing else — the bytes carry no way to another window or to a
-  // subscription of another context. What goes wrong on the way is dropped
-  // with a note in the log, never thrown into the page.
+  // thread of the page. The client delivers the messages of the startup
+  // script through the record of the context and never calls this; a page
+  // may call it with the channel and a value of its own, which reaches its
+  // own callbacks and nothing else — the value carries no way to another
+  // window or to a subscription of another context.
   v8::Isolate* isolate = info.GetIsolate();
   v8::TryCatch try_catch(isolate);
   v8::HandleScope handle_scope(isolate);
@@ -471,39 +493,19 @@ void PluginContext::MsgCallback(
   if (!self || self->is_closed()) {
     return;
   }
-  if (info.Length() < 2 || !info[0]->IsString() || !info[1]->IsString()) {
-    LOG(WARNING) << "web0: a message for a page is not a channel and bytes";
+  if (info.Length() < 1 || !info[0]->IsString()) {
+    LOG(WARNING) << "web0: a message for a page is not a channel";
     return;
   }
   v8::String::Utf8Value channel(isolate, info[0]);
-  v8::String::Utf8Value body(isolate, info[1]);
   if (!*channel) {
     return;
   }
-  if (!*body) {
-    LOG(WARNING) << "web0: a message for a page carries a body that is not "
-                    "UTF-8";
-    return;
-  }
-  // The bytes rode as a text of base64, since a script of JavaScript is the
-  // only way into a page from the UI thread. An empty text is no bytes: the
-  // call of `postHost` named no value at all.
   HostMessage message;
-  std::vector<uint8_t> bytes;
-  if (!DecodeHostMessage(std::string_view(*channel, channel.length()),
-                         std::string_view(*body, body.length()),
-                         &message.channel, &bytes)) {
-    LOG(WARNING) << "web0: a message for a page carries bytes that are not "
-                 << "base64";
-    return;
-  }
-  v8::Local<v8::Value> data;
-  if (bytes.empty()) {
-    data = v8::Undefined(isolate);
-  } else if (!DeserializeMsgValue(isolate, context, bytes, &data)) {
-    LOG(WARNING) << "web0: a message for a page carries bytes it cannot read";
-    return;
-  }
+  message.channel.assign(*channel, channel.length());
+  // A call that named no value carries none: the callbacks read undefined.
+  v8::Local<v8::Value> data =
+      info.Length() > 1 ? info[1] : v8::Undefined(isolate).As<v8::Value>();
   self->DeliverBuiltinMsg(isolate, context, message, data);
 }
 
@@ -526,7 +528,8 @@ void PluginContext::BuiltinMsgDeliver(void* dispatch,
   if (message.bytes.empty()) {
     // The page sent no value: the callback reads undefined.
     data = v8::Undefined(isolate);
-  } else if (!DeserializeMsgValue(isolate, context, message.bytes, &data)) {
+  } else if (!DeserializeMsgValue(isolate, context, message.bytes,
+                                  message.store_li, &data)) {
     LOG(WARNING) << "web0: a message of the host channel carries bytes it "
                     "cannot read";
     return;

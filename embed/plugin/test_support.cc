@@ -45,6 +45,11 @@ std::vector<uint8_t>& Bytes() {
   return *bytes;
 }
 
+std::vector<size_t>& StoreSizes() {
+  static base::NoDestructor<std::vector<size_t>> sizes;
+  return *sizes;
+}
+
 std::vector<DeliveredRecord>& Records() {
   static base::NoDestructor<std::vector<DeliveredRecord>> records;
   return *records;
@@ -83,6 +88,9 @@ ContextRecord PageRecord(uint64_t token,
   info.token_lo = token & 0xffffffffu;
   info.sink.runner = std::move(runner);
   info.sink.deliver = &DeliverPageEvent;
+  // The page of a test takes the sends of the startup script the way a page
+  // of the client does, by the token of its main frame (2002).
+  info.msg_deliver = &DeliverHostMessageProbe;
   return info;
 }
 
@@ -130,6 +138,10 @@ std::vector<uint8_t>& MsgBytes() {
   return Bytes();
 }
 
+std::vector<size_t>& MsgStoreSizes() {
+  return StoreSizes();
+}
+
 web0_pl_event_t RawEventOf(const HostEvent& event) {
   web0_pl_event_t raw = {};
   raw.kind = event.kind;
@@ -150,6 +162,10 @@ void DeliverHostMessageProbe(void* /* dispatch */, const HostMessage& message) {
   g_msg_generation = message.generation;
   MsgChannel() = message.channel;
   MsgBytes() = message.bytes;
+  StoreSizes().clear();
+  for (const std::shared_ptr<v8::BackingStore>& store : message.store_li) {
+    StoreSizes().push_back(store ? store->ByteLength() : 0);
+  }
 }
 
 CallFixture::CallFixture() {
@@ -241,13 +257,16 @@ HostSender FakeHostUi::SenderOf(const HostCaller& caller) {
   return HostSender{sender_id, sender_generation};
 }
 
-void FakeHostUi::SendMessage(int64_t window_id,
-                             const std::string& channel,
-                             const std::vector<uint8_t>& bytes) {
+void FakeHostUi::SendMessage(int64_t window_id, HostMessage message) {
   ++sent;
   sent_window = window_id;
-  sent_channel = channel;
-  sent_bytes = bytes;
+  sent_channel = message.channel;
+  sent_bytes = message.bytes;
+  sent_store_sizes.clear();
+  for (const std::shared_ptr<v8::BackingStore>& store : message.store_li) {
+    sent_store_sizes.push_back(store ? store->ByteLength() : 0);
+  }
+  sent_msg = std::move(message);
 }
 
 void FakeHostUi::KeepAliveChanged() {
@@ -280,6 +299,7 @@ HostServiceTest::HostServiceTest(HostUi* in_ui) : host_ui(in_ui ? in_ui : &ui) {
   g_msg_generation = 0;
   MsgChannel().clear();
   MsgBytes().clear();
+  MsgStoreSizes().clear();
   HostService::Get().SetUi(host_ui);
   RegisterPage((uint64_t{1} << 32) | 2, "https://test", page_runner);
   HostService::Get().PublishCapabilities(0);

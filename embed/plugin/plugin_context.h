@@ -53,9 +53,8 @@ struct BuiltinEvent {
 
 // One subscription of the message channel (1303): the channels the page
 // watches, and the function it runs for each. The subscription lives in the
-// context alone: the messages of a page arrive on the thread of the page,
-// through the `__web0Msg` the client installed, and the host service has no
-// part in them.
+// context alone: the messages arrive on the thread of the context, through
+// the deliverer of its record, and the host service has no part in them.
 struct BuiltinMsg {
   PluginContext* self = nullptr;
   std::shared_ptr<std::atomic<bool>> alive;
@@ -163,16 +162,25 @@ int BuiltinEventArgs(v8::Isolate* isolate,
                      v8::Local<v8::Value> (&arg_li)[2]);
 // The bytes of one value of the host channel, as the structured clone of V8
 // makes them, and the value those bytes carry back in the context that
-// receives them (1303). The page and the startup script share both halves:
-// false where the clone refuses the value, with the TypeError pending, and
-// where the bytes are no message of the channel.
+// receives them (1303, 2002). The page and the startup script share both
+// halves: false where the clone refuses the value, with the TypeError
+// pending, and where the bytes are no message of the channel. `transfer_li`
+// names the ArrayBuffers the wire never carries: the serializer writes their
+// ids alone, and their backing stores go out with the bytes for the receiver
+// to rebuild them over. The buffers stay whole here: the call site detaches
+// them once the service took the message, stores included, and a call the
+// cap or the service refuses leaves the sender nothing short of its bytes. A
+// deserialization takes the stores in the order the ids went in.
 bool SerializeMsgValue(v8::Isolate* isolate,
                        v8::Local<v8::Context> context,
                        v8::Local<v8::Value> value,
-                       std::vector<uint8_t>* out);
+                       const std::vector<v8::Local<v8::ArrayBuffer>>& transfer_li,
+                       std::vector<uint8_t>* out,
+                       std::vector<std::shared_ptr<v8::BackingStore>>* out_store_li);
 bool DeserializeMsgValue(v8::Isolate* isolate,
                          v8::Local<v8::Context> context,
                          const std::vector<uint8_t>& bytes,
+                         const std::vector<std::shared_ptr<v8::BackingStore>>& store_li,
                          v8::Local<v8::Value>* out);
 // The names of the channels an `onMsg` or an `onHostMsg` watches: a string,
 // or an array of them. False where one is not a string, or the list is empty.
@@ -356,10 +364,11 @@ class PluginContext {
                                void* data,
                                const web0_pl_event_t* event);
   static void DropBuiltinEvent(void* data);
-  // The hidden receiver of the messages of the host channel (1303): the
-  // global `__web0Msg`, which the client calls with the channel and the
-  // bytes of a message of the startup script. A page may call it too, which
-  // reaches the callbacks of its own subscriptions and nothing else.
+  // The hidden receiver of the messages of the host channel (1303, 2002):
+  // the global `__web0Msg`, which the client installs but never calls — the
+  // client delivers a message through the record of the context instead. A
+  // page may call it with the channel and a value of its own, which reaches
+  // the callbacks of its own subscriptions and nothing else.
   static void MsgCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
   bool Prepare(const Plugin& plugin, std::string_view name);
   void Throw(std::string_view text);

@@ -39,9 +39,7 @@ class HostServiceUi final : public HostUi,
   void RunWindowOp(const WindowOp& op, Done done) override;
   bool CheckWindow(const HostCaller& caller, int64_t window_id) override;
   HostSender SenderOf(const HostCaller& caller) override;
-  void SendMessage(int64_t window_id,
-                   const std::string& channel,
-                   const std::vector<uint8_t>& bytes) override;
+  void SendMessage(int64_t window_id, HostMessage message) override;
   void KeepAliveChanged() override;
 
   // The hub comes up on the UI thread, before the first window: it publishes

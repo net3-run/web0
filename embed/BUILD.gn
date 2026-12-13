@@ -158,6 +158,9 @@ source_set("plugin_test_support") {
   public_deps = [
     ":client_core",
     ":plugin_host",
+    # The stores of a message ride through the fixtures, which read their
+    # length (2002).
+    "//v8",
     "//base",
     "//base/test:test_support",
     "//testing/gtest",
@@ -253,6 +256,9 @@ if (is_mac) {
       ":embed_core",
       ":plugin_context",
       ":plugin_host",
+      # The channel of the host messages runs its V8 halves on the fake UI of
+      # the suite, on the real isolate this test brings (2002).
+      ":plugin_test_support",
       ":v8_env",
       "//base",
       "//base/test:run_all_unittests",

@@ -13,6 +13,7 @@
 #include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
 #include "web0/plugin/cap.h"
+#include "web0/plugin/delivery.h"
 #include "web0/client/file_dialog.h"
 #include "web0/client/window_kind.h"
 #include "web0/plugin/event_kind.h"
@@ -112,11 +113,12 @@ class Window : public content::WebContentsDelegate,
   // Loads `url` in the page of the window.
   void LoadUrl(const GURL& url);
 
-  // Runs one message of the startup script in the page (1303): the call of
-  // `__web0Msg` the client installed, where the window holds `msg:host` and
-  // its frame is live.
-  void SendHostMessage(const std::string& channel,
-                       const std::vector<uint8_t>& bytes);
+  // Delivers one message of the startup script to the page (1303, 2002),
+  // where the window holds `msg:host` and its frame is live and active: the
+  // page whose main frame is this one takes the bytes on the thread of its
+  // own context, and no script of the client runs in it. The message moves
+  // in, stores included.
+  void SendHostMessage(HostMessage message);
 
   // Closes the window; the manager hears of it after. A write of the content
   // area that is queued behind the close answers no window (1302).

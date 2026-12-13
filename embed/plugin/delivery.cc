@@ -2,7 +2,17 @@
 
 #include <utility>
 
+#include "v8/include/v8-array-buffer.h"
+
 namespace web0 {
+
+size_t MessageBytes(const HostMessage& message) {
+  size_t total = message.bytes.size();
+  for (const std::shared_ptr<v8::BackingStore>& store : message.store_li) {
+    total += store ? store->ByteLength() : 0;
+  }
+  return total;
+}
 
 DeliveryBudget::DeliveryBudget(size_t cap) : cap_(cap) {}
 

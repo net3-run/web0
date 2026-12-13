@@ -31,8 +31,10 @@
 // thread through HostUi. The UI thread runs the operation and writes its
 // result into the slot, then wakes the waker of the plugin; the next poll
 // takes the result with `call_take`. Nothing of V8 and nothing of //content
-// is here: the service only knows ids, slots, wakers and task runners, which
-// is what lets the tests run it without a browser.
+// is called here: the service only knows ids, slots, wakers and task
+// runners, which is what lets the tests run it without a browser. The
+// detached stores of a message ride through it as shared pointers, which it
+// moves and never reads (2002).
 
 namespace web0 {
 
@@ -114,11 +116,10 @@ class HostUi {
   virtual HostSender SenderOf(const HostCaller& caller) = 0;
 
   // Delivers one message of the startup script to the page of `window_id`:
-  // the main frame runs the `__web0Msg` the client installed there (1303). A
-  // window that is gone, and a frame that has not committed, drop it.
-  virtual void SendMessage(int64_t window_id,
-                           const std::string& channel,
-                           const std::vector<uint8_t>& bytes) = 0;
+  // the page whose main frame is live takes the bytes on the thread of its
+  // own context (1303, 2002). A window that is gone, and a frame that has not
+  // committed, drop it. The message moves in, stores included.
+  virtual void SendMessage(int64_t window_id, HostMessage message) = 0;
 
   // The global keep-alive of the app may have changed (2003): the service
   // calls this from any thread, outside its lock, and the UI side reads
@@ -234,16 +235,19 @@ class HostService {
   // thread, from the registration of `context`, never from an argument. False
   // where the ask went nowhere: the service does not hold `context`, the
   // startup script is not there, or the channel is full or over its cap.
-  bool PostHostMessage(uint64_t context, std::string channel,
-                       std::vector<uint8_t> bytes);
+  bool PostHostMessage(uint64_t context, HostMessage message);
   // One message of the host channel, from the startup script to the page of
   // `window_id` (1303). Only the context of the startup script may send;
   // false where the ask was refused, the client could not take it, or the
   // messages on their way already fill the channel.
-  bool SendToPage(uint64_t context,
-                  int64_t window_id,
-                  std::string channel,
-                  std::vector<uint8_t> bytes);
+  bool SendToPage(uint64_t context, int64_t window_id, HostMessage message);
+  // The page whose main frame is the token takes the message, on the runner
+  // of its own context (2002). The UI thread calls this from the send of the
+  // startup script, after the checks of the window. False where no live page
+  // of the token is there, or its sequence refused the delivery.
+  static bool DeliverToPage(uint64_t token_hi,
+                            uint64_t token_lo,
+                            HostMessage message);
   // The messages of the host channel that wait, for the tests.
   size_t MessageCount() const;
   // The messages to the pages that are on their way to the UI thread, for the
@@ -334,10 +338,10 @@ class HostService {
   };
 
   // One message of the host channel that waits (1303). The entry owns its
-  // bytes from the sender to the receiver, on no thread in between: it is
-  // erased on the thread that closes the sender or the receiver, and moved
-  // out on the runner of the receiver. The window the sender speaks for is
-  // 0 until the UI thread resolved it.
+  // bytes and its stores from the sender to the receiver, on no thread in
+  // between: it is erased on the thread that closes the sender or the
+  // receiver, and moved out on the runner of the receiver. The window the
+  // sender speaks for is 0 until the UI thread resolved it.
   struct PendingHostMessage {
     DeliveryBudget::Ticket ticket;
     uint64_t sender = 0;
@@ -347,6 +351,7 @@ class HostService {
     uint32_t generation = 0;
     std::string channel;
     std::vector<uint8_t> bytes;
+    std::vector<std::shared_ptr<v8::BackingStore>> store_li;
   };
 
   // One message of the startup script on its way to a page (1303): the
@@ -438,11 +443,13 @@ class HostService {
   static void RouteHostMessage(uint64_t message);
   // Delivers one message on the runner of the startup script (1303).
   static void DeliverHostMessage(uint64_t message);
+  // Hands one message to the V8 side of `record`, on the thread the record
+  // runs on: the deliverer reads it there, where a value of the context
+  // lives. A context that closed drops it (1303, 2002).
+  static void DeliverOnRunner(std::shared_ptr<ContextRecord> record,
+                              HostMessage message);
   // Runs one SendMessage of the UI side, where the hub is there (1303).
-  static void RunSendOnUi(uint64_t send,
-                          int64_t window_id,
-                          std::string channel,
-                          std::vector<uint8_t> bytes);
+  static void RunSendOnUi(uint64_t send, int64_t window_id, HostMessage message);
   // Cancels what waits on the context `id`, or on every context where `id` is
   // 0: the calls hear the state of a client that is gone, the subscriptions
   // drop their data on their runner, the close asks decide, and the messages

@@ -16,6 +16,7 @@
 #include "base/test/test_simple_task_runner.h"
 #include "base/time/time.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "v8/include/v8-array-buffer.h"
 #include "web0/include/web0_plugin.h"
 #include "web0/client/lifecycle.h"
 #include "web0/plugin/delivery.h"
@@ -52,6 +53,7 @@ std::u16string& LastTitle();
 HostRect& LastBounds();
 std::string& MsgChannel();
 std::vector<uint8_t>& MsgBytes();
+std::vector<size_t>& MsgStoreSizes();
 
 // One event of the host as the ABI carries it.
 web0_pl_event_t RawEventOf(const HostEvent& event);
@@ -96,9 +98,7 @@ class FakeHostUi : public HostUi {
   void RunWindowOp(const WindowOp& op, Done done) override;
   bool CheckWindow(const HostCaller& caller, int64_t window_id) override;
   HostSender SenderOf(const HostCaller& caller) override;
-  void SendMessage(int64_t window_id,
-                   const std::string& channel,
-                   const std::vector<uint8_t>& bytes) override;
+  void SendMessage(int64_t window_id, HostMessage message) override;
   void KeepAliveChanged() override;
 
   // Runs the tasks whose delay the test holds, in the order they came.
@@ -117,8 +117,8 @@ class FakeHostUi : public HostUi {
   int64_t last_window = 0;
   HostCaller last_caller;
   WindowOp last_op;
-  // The message channel (1303): who the resolve answers for a sender, and
-  // what the SendMessage of the startup script carried.
+  // The message channel (1303, 2002): who the resolve answers for a sender,
+  // and what the SendMessage of the startup script carried.
   int64_t sender_id = 5;
   uint32_t sender_generation = 7;
   HostCaller last_sender_caller;
@@ -126,6 +126,10 @@ class FakeHostUi : public HostUi {
   int64_t sent_window = 0;
   std::string sent_channel;
   std::vector<uint8_t> sent_bytes;
+  std::vector<size_t> sent_store_sizes;
+  // The message itself, stores included, for a test that hands it on the way
+  // HostServiceUi does (2002).
+  HostMessage sent_msg;
   // The keep-alive edges the service announced (2003): what the app heard,
   // and how often it heard it.
   bool keep_alive_any = false;

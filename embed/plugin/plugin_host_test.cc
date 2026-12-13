@@ -1405,11 +1405,20 @@ TEST(HostService, NoEventFollowsTheCloseOfAWindow) {
   EXPECT_EQ(HostService::Get().SubscriptionCount(), 0u);
 }
 
+// One message of the channel of a test: the channel and the bytes, and no
+// store (2002).
+HostMessage MsgOf(std::string_view channel, std::vector<uint8_t> bytes) {
+  HostMessage message;
+  message.channel = std::string(channel);
+  message.bytes = std::move(bytes);
+  return message;
+}
+
 TEST(HostService, APageMessageFindsNoHostWithoutTheScript) {
   HostServiceTest fixture;
   // One page, no startup script: the message goes nowhere (1303).
   EXPECT_FALSE(HostService::Get().PostHostMessage(
-      fixture.page, "chan", std::vector<uint8_t>{1, 2, 3}));
+      fixture.page, MsgOf("chan", {1, 2, 3})));
   EXPECT_EQ(HostService::Get().MessageCount(), 0u);
   EXPECT_EQ(fixture.ui.runner_->NumPendingTasks(), 0u);
 }
@@ -1419,7 +1428,7 @@ TEST(HostService, APageMessageNamesItsWindowOnTheRunnerOfTheScript) {
   fx.RegisterHost();
   // The message is taken, and waits for the resolve of the UI thread.
   EXPECT_TRUE(HostService::Get().PostHostMessage(
-      fx.page, "chan", std::vector<uint8_t>{3, 1, 4}));
+      fx.page, MsgOf("chan", {3, 1, 4})));
   EXPECT_EQ(HostService::Get().MessageCount(), 1u);
   EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 1u);
   EXPECT_EQ(g_msg_delivered, 0);
@@ -1441,8 +1450,8 @@ TEST(HostService, APageMessageOverTheCapIsRefused) {
   HostServiceTest fx;
   fx.RegisterHost();
   std::vector<uint8_t> big(kHostMessageByteMax + 1, 1);
-  EXPECT_FALSE(HostService::Get().PostHostMessage(fx.page, "chan", big));
-  EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, "chan", big));
+  EXPECT_FALSE(HostService::Get().PostHostMessage(fx.page, MsgOf("chan", big)));
+  EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, MsgOf("chan", big)));
   EXPECT_EQ(HostService::Get().MessageCount(), 0u);
   EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 0u);
 }
@@ -1451,29 +1460,26 @@ TEST(HostService, APageMessageOfAFullChannelLosesTheNewest) {
   HostServiceTest fx;
   fx.RegisterHost();
   for (size_t at = 0; at < kHostMessageInFlightMax; ++at) {
-    ASSERT_TRUE(HostService::Get().PostHostMessage(
-        fx.page, "chan", std::vector<uint8_t>{1}));
+    ASSERT_TRUE(HostService::Get().PostHostMessage(fx.page, MsgOf("chan", {1})));
   }
   EXPECT_EQ(HostService::Get().MessageCount(), kHostMessageInFlightMax);
   // The channel is full: the newest ask goes, the older ones stay (1303).
-  EXPECT_FALSE(HostService::Get().PostHostMessage(
-      fx.page, "chan", std::vector<uint8_t>{2}));
+  EXPECT_FALSE(HostService::Get().PostHostMessage(fx.page, MsgOf("chan", {2})));
   EXPECT_EQ(HostService::Get().MessageCount(), kHostMessageInFlightMax);
   fx.ui.runner_->RunPendingTasks();
   fx.host_runner->RunPendingTasks();
   EXPECT_EQ(g_msg_delivered, static_cast<int>(kHostMessageInFlightMax));
   EXPECT_EQ(HostService::Get().MessageCount(), 0u);
   // The channel drains: the next ask is taken again.
-  EXPECT_TRUE(HostService::Get().PostHostMessage(
-      fx.page, "chan", std::vector<uint8_t>{3}));
+  EXPECT_TRUE(HostService::Get().PostHostMessage(fx.page, MsgOf("chan", {3})));
   EXPECT_EQ(HostService::Get().MessageCount(), 1u);
 }
 
 TEST(HostService, TheScriptSendsOneTaskToOneSendMessage) {
   HostServiceTest fx;
   fx.RegisterHost();
-  EXPECT_TRUE(HostService::Get().SendToPage(
-      fx.host, 5, "chan", std::vector<uint8_t>{9, 8, 7}));
+  EXPECT_TRUE(HostService::Get().SendToPage(fx.host, 5,
+                                            MsgOf("chan", {9, 8, 7})));
   // One ask, one task of the UI thread, and one SendMessage of it (1303).
   EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 1u);
   EXPECT_EQ(fx.ui.sent, 0);
@@ -1482,13 +1488,15 @@ TEST(HostService, TheScriptSendsOneTaskToOneSendMessage) {
   EXPECT_EQ(fx.ui.sent_window, 5);
   EXPECT_EQ(fx.ui.sent_channel, "chan");
   EXPECT_EQ(fx.ui.sent_bytes, std::vector<uint8_t>({9, 8, 7}));
+  // A message that transfers nothing carries no store (2002).
+  EXPECT_TRUE(fx.ui.sent_store_sizes.empty());
   EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 0u);
 }
 
 TEST(HostService, APageCannotSendToAPage) {
   HostServiceTest fx;
   fx.RegisterHost();
-  EXPECT_FALSE(HostService::Get().SendToPage(fx.page, 5, "chan", {}));
+  EXPECT_FALSE(HostService::Get().SendToPage(fx.page, 5, MsgOf("chan", {})));
   EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 0u);
 }
 
@@ -1496,22 +1504,19 @@ TEST(HostService, TheMessagesToThePagesHaveACapInFlight) {
   HostServiceTest fx;
   fx.RegisterHost();
   for (size_t at = 0; at < kHostMessageInFlightMax; ++at) {
-    ASSERT_TRUE(HostService::Get().SendToPage(fx.host, 5, "chan",
-                                              std::vector<uint8_t>{1}));
+    ASSERT_TRUE(HostService::Get().SendToPage(fx.host, 5, MsgOf("chan", {1})));
   }
   // The UI thread holds the cap of the channel: a script in a loop is
   // refused here instead of piling a message per turn (1303).
   EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), kHostMessageInFlightMax);
   EXPECT_EQ(HostService::Get().SendCount(), kHostMessageInFlightMax);
-  EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, "chan",
-                                             std::vector<uint8_t>{2}));
+  EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, MsgOf("chan", {2})));
   EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), kHostMessageInFlightMax);
   // Every task that ran counts itself out: the next message is taken again.
   fx.ui.runner_->RunPendingTasks();
   EXPECT_EQ(HostService::Get().SendCount(), 0u);
   EXPECT_EQ(fx.ui.sent, static_cast<int>(kHostMessageInFlightMax));
-  EXPECT_TRUE(HostService::Get().SendToPage(fx.host, 5, "chan",
-                                            std::vector<uint8_t>{3}));
+  EXPECT_TRUE(HostService::Get().SendToPage(fx.host, 5, MsgOf("chan", {3})));
   EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 1u);
   fx.ui.runner_->RunPendingTasks();
   EXPECT_EQ(fx.ui.sent, static_cast<int>(kHostMessageInFlightMax) + 1);
@@ -1520,15 +1525,13 @@ TEST(HostService, TheMessagesToThePagesHaveACapInFlight) {
 TEST(HostService, TheCloseOfTheHostTakesItsMessagesWithIt) {
   HostServiceTest fx;
   fx.RegisterHost();
-  ASSERT_TRUE(HostService::Get().PostHostMessage(
-      fx.page, "chan", std::vector<uint8_t>{1}));
+  ASSERT_TRUE(HostService::Get().PostHostMessage(fx.page, MsgOf("chan", {1})));
   HostService::Get().UnregisterContext(fx.host);
   // The message that waited went with the receiver, and no ask is taken
   // from now on (1303).
   EXPECT_EQ(HostService::Get().MessageCount(), 0u);
-  EXPECT_FALSE(HostService::Get().PostHostMessage(
-      fx.page, "chan", std::vector<uint8_t>{1}));
-  EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, "chan", {}));
+  EXPECT_FALSE(HostService::Get().PostHostMessage(fx.page, MsgOf("chan", {1})));
+  EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, MsgOf("chan", {})));
   // The sends of the context that closed went with it, and the count of the
   // channel is back to zero.
   EXPECT_EQ(HostService::Get().SendCount(), 0u);
@@ -1541,8 +1544,7 @@ TEST(HostService, TheCloseOfTheHostTakesItsMessagesWithIt) {
 TEST(HostService, TheCloseOfTheSenderTakesItsMessagesWithIt) {
   HostServiceTest fx;
   fx.RegisterHost();
-  ASSERT_TRUE(HostService::Get().PostHostMessage(
-      fx.page, "chan", std::vector<uint8_t>{1}));
+  ASSERT_TRUE(HostService::Get().PostHostMessage(fx.page, MsgOf("chan", {1})));
   HostService::Get().UnregisterContext(fx.page);
   EXPECT_EQ(HostService::Get().MessageCount(), 0u);
   fx.ui.runner_->RunPendingTasks();
@@ -1553,16 +1555,14 @@ TEST(HostService, TheCloseOfTheSenderTakesItsMessagesWithIt) {
 TEST(HostService, AShutdownLeavesNoMessageBehind) {
   HostServiceTest fx;
   fx.RegisterHost();
-  ASSERT_TRUE(HostService::Get().PostHostMessage(
-      fx.page, "chan", std::vector<uint8_t>{1}));
-  ASSERT_TRUE(HostService::Get().SendToPage(
-      fx.host, 5, "chan", std::vector<uint8_t>{2}));
+  ASSERT_TRUE(HostService::Get().PostHostMessage(fx.page, MsgOf("chan", {1})));
+  ASSERT_TRUE(HostService::Get().SendToPage(fx.host, 5, MsgOf("chan", {2})));
   HostService::Get().SetUi(nullptr);
   // The messages that waited are gone, and no ask is taken from now on
   // (1303).
   EXPECT_EQ(HostService::Get().MessageCount(), 0u);
-  EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, "chan", {}));
-  EXPECT_FALSE(HostService::Get().PostHostMessage(fx.page, "chan", {}));
+  EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, MsgOf("chan", {})));
+  EXPECT_FALSE(HostService::Get().PostHostMessage(fx.page, MsgOf("chan", {})));
   // The shutdown gives the slot of every send back: no count trails behind
   // the client (1706).
   EXPECT_EQ(HostService::Get().SendCount(), 0u);
@@ -1570,6 +1570,69 @@ TEST(HostService, AShutdownLeavesNoMessageBehind) {
   fx.host_runner->RunPendingTasks();
   EXPECT_EQ(g_msg_delivered, 0);
   EXPECT_EQ(fx.ui.sent, 0);
+}
+
+TEST(HostService, AMessageTheScriptRefusesLeavesNoEntry) {
+  auto host_runner = base::MakeRefCounted<OnceRefusingTaskRunner>();
+  HostServiceTest fixture;
+  fixture.RegisterHost(host_runner);
+  const uint64_t page = fixture.page;
+  g_msg_delivered = 0;
+  MsgBytes().clear();
+  ASSERT_TRUE(
+      HostService::Get().PostHostMessage(page, MsgOf("chan", {1})));
+  // The resolve takes the message out of the table and posts the delivery;
+  // the sequence of the script refuses that post.
+  host_runner->refuse = true;
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(HostService::Get().MessageCount(), 0u);
+  EXPECT_EQ(host_runner->NumPendingTasks(), 0u);
+  EXPECT_EQ(g_msg_delivered, 0);
+  // The next message goes all the way.
+  ASSERT_TRUE(
+      HostService::Get().PostHostMessage(page, MsgOf("chan", {2})));
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(host_runner->NumPendingTasks(), 1u);
+  host_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 1);
+  EXPECT_EQ(MsgBytes(), std::vector<uint8_t>({2}));
+  host_runner->RunPendingTasks();
+}
+
+TEST(HostService, ThePageOfTheTokenTakesTheSendOnItsOwnThread) {
+  HostServiceTest fx;
+  fx.RegisterHost();
+  // The page the fixture registered speaks for the frame token (1, 2): the
+  // send of the script goes to its sequence, and no resolve of the UI
+  // thread is in between (2002).
+  EXPECT_TRUE(HostService::Get().DeliverToPage(1, 2, MsgOf("chan", {4, 5})));
+  EXPECT_EQ(fx.page_runner->NumPendingTasks(), 1u);
+  EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 0u);
+  EXPECT_EQ(g_msg_delivered, 0);
+  fx.page_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 1);
+  EXPECT_EQ(MsgChannel(), "chan");
+  EXPECT_EQ(MsgBytes(), std::vector<uint8_t>({4, 5}));
+  // A token of no page is a message that goes nowhere.
+  EXPECT_FALSE(HostService::Get().DeliverToPage(9, 9, MsgOf("chan", {})));
+  EXPECT_EQ(fx.page_runner->NumPendingTasks(), 0u);
+}
+
+TEST(HostService, OnlyThePageOfAKindTakesTheSendOfItsToken) {
+  auto runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  HostServiceTest fx;
+  fx.RegisterHost();
+  // The host and the worker of the test carry the token (0, 0) as the page
+  // of this test does: the kind is what tells them apart (2002).
+  fx.RegisterPage(0, "https://test", runner);
+  fx.RegisterWorker("https://test");
+  EXPECT_TRUE(HostService::Get().DeliverToPage(0, 0, MsgOf("chan", {6})));
+  EXPECT_EQ(runner->NumPendingTasks(), 1u);
+  EXPECT_EQ(fx.host_runner->NumPendingTasks(), 0u);
+  EXPECT_EQ(fx.worker_runner->NumPendingTasks(), 0u);
+  runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 1);
+  EXPECT_EQ(MsgBytes(), std::vector<uint8_t>({6}));
 }
 
 TEST(HostService, AnEventTheSequenceRefusesLeavesNoSlotWaiting) {
@@ -1597,33 +1660,6 @@ TEST(HostService, AnEventTheSequenceRefusesLeavesNoSlotWaiting) {
   EXPECT_EQ(runner->NumPendingTasks(), 1u);
   runner->RunPendingTasks();
   EXPECT_EQ(g_delivered, 1);
-}
-
-TEST(HostService, AMessageTheScriptRefusesLeavesNoEntry) {
-  auto host_runner = base::MakeRefCounted<OnceRefusingTaskRunner>();
-  HostServiceTest fixture;
-  fixture.RegisterHost(host_runner);
-  const uint64_t page = fixture.page;
-  g_msg_delivered = 0;
-  MsgBytes().clear();
-  ASSERT_TRUE(HostService::Get().PostHostMessage(page, "chan",
-                                                 std::vector<uint8_t>{1}));
-  // The resolve takes the message out of the table and posts the delivery;
-  // the sequence of the script refuses that post.
-  host_runner->refuse = true;
-  fixture.ui.runner_->RunPendingTasks();
-  EXPECT_EQ(HostService::Get().MessageCount(), 0u);
-  EXPECT_EQ(host_runner->NumPendingTasks(), 0u);
-  EXPECT_EQ(g_msg_delivered, 0);
-  // The next message goes all the way.
-  ASSERT_TRUE(HostService::Get().PostHostMessage(page, "chan",
-                                                 std::vector<uint8_t>{2}));
-  fixture.ui.runner_->RunPendingTasks();
-  EXPECT_EQ(host_runner->NumPendingTasks(), 1u);
-  host_runner->RunPendingTasks();
-  EXPECT_EQ(g_msg_delivered, 1);
-  EXPECT_EQ(MsgBytes(), std::vector<uint8_t>({2}));
-  host_runner->RunPendingTasks();
 }
 
 TEST(HostService, AShortUiTaskIsRefusedBeforeItsFields) {
@@ -2327,13 +2363,6 @@ TEST(PluginBuiltin, TheUrlRuleRefusesANameThatIsNotUtf8) {
   EXPECT_EQ(ModuleOfUrl("web0:app\xe4\xb8\xad"), "app\xe4\xb8\xad");
 }
 
-TEST(PluginHostChannel, TheScriptCarriesTheChannelAsJson) {
-  // The quotes, the backslash and the control characters are the escapes of
-  // JSON, and the bytes ride as base64.
-  EXPECT_EQ(ScriptOfHostMessage("a\"b\\c\n", {1, 2}),
-            "__web0Msg(\"a\\\"b\\\\c\\n\",\"AQI=\")");
-}
-
 TEST(PluginHostChannel, TheCapOfAMessageIsOneRule) {
   std::string error;
   EXPECT_TRUE(CheckHostMessage(std::string(kHostMessageByteMax, 'c'), 0,
@@ -2349,17 +2378,6 @@ TEST(PluginHostChannel, TheCapOfAMessageIsOneRule) {
                        base::NumberToString(kHostMessageByteMax) + " bytes");
 }
 
-TEST(PluginHostChannel, TheBytesComeBackOutOfTheScript) {
-  std::string channel;
-  std::vector<uint8_t> bytes;
-  ASSERT_TRUE(DecodeHostMessage("chan", "AQI=", &channel, &bytes));
-  EXPECT_EQ(channel, "chan");
-  EXPECT_EQ(bytes, std::vector<uint8_t>({1, 2}));
-  // A call that named no value carries no body.
-  ASSERT_TRUE(DecodeHostMessage("chan", "", &channel, &bytes));
-  EXPECT_TRUE(bytes.empty());
-  EXPECT_FALSE(DecodeHostMessage("chan", "!!", &channel, &bytes));
-}
 
 TEST(PluginBuiltin, TheGrantCropsTheExports) {
   const BuiltinModule* window = FindBuiltin("window");

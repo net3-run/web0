@@ -11,7 +11,6 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "content/public/browser/browser_thread.h"
-#include "content/public/browser/render_frame_host.h"
 #include "web0/client/window.h"
 #include "web0/client/window_create.h"
 #include "web0/plugin/cap.h"
@@ -51,11 +50,6 @@ HostServiceUi::~HostServiceUi() = default;
 
 void HostServiceUi::Start() {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  // The client runs the receiver of the messages of the startup script in
-  // its pages, from this thread (`__web0Msg`, 1303). The engine lets an
-  // embedder of the shell class inject JavaScript into the main world only
-  // after one switch of the process, and this client is such an embedder.
-  content::RenderFrameHost::AllowInjectingJavaScript();
   alive_.store(true, std::memory_order_release);
   // The snapshot a plugin reads at once: the UI thread checks again.
   cap_bits_ = PlatformCapBits(manager_->capabilities());
@@ -159,9 +153,7 @@ HostSender HostServiceUi::SenderOf(const HostCaller& caller) {
   return sender;
 }
 
-void HostServiceUi::SendMessage(int64_t window_id,
-                                const std::string& channel,
-                                const std::vector<uint8_t>& bytes) {
+void HostServiceUi::SendMessage(int64_t window_id, HostMessage message) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   if (!manager_) {
     return;
@@ -172,7 +164,7 @@ void HostServiceUi::SendMessage(int64_t window_id,
                  << window_id;
     return;
   }
-  window->SendHostMessage(channel, bytes);
+  window->SendHostMessage(std::move(message));
 }
 
 void HostServiceUi::KeepAliveChanged() {

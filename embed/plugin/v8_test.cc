@@ -39,6 +39,7 @@
 #include "web0/plugin/grant_table.h"
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"
+#include "web0/plugin/test_support.h"
 #include "web0/plugin/v8_util.h"
 #include "web0/plugin/window_options.h"
 
@@ -479,6 +480,338 @@ TEST_F(Web0PluginV8Test, TheMainScriptHearsTheHostMessages) {
   EXPECT_TRUE(host.RunIsTrue("win.off(sub); true"));
 }
 
+// The halves of the message channel on real bytes (2002): the clone of one
+// context reads back in another, the buffers of a transfer list ride as
+// their backing stores, and the cap of the channel counts them with the
+// bytes of the wire.
+
+TEST_F(Web0PluginV8Test, TheCloneCarriesTheShapesOfTheChannel) {
+  std::vector<uint8_t> bytes;
+  std::vector<std::shared_ptr<v8::BackingStore>> store_li;
+  {
+    Bench host(test_isolate(), CallerKind::kHost);
+    v8::Local<v8::Value> value = host.Run(
+        "({m: new Map([['a', 1]]), s: new Set([2, 1]),"
+        " u: new Uint8Array([1, 2, 3]),"
+        " o: {n: {deep: [true, 'x']}}, none: undefined})");
+    ASSERT_TRUE(SerializeMsgValue(host.isolate, host.context, value, {}, &bytes,
+                                  &store_li));
+  }
+  EXPECT_TRUE(store_li.empty());
+  {
+    Bench page(test_isolate());
+    v8::Local<v8::Value> back;
+    ASSERT_TRUE(DeserializeMsgValue(page.isolate, page.context, bytes, store_li,
+                                    &back));
+    ASSERT_TRUE(page.context->Global()
+                    ->Set(page.context, StringOf(page.isolate, "msg"), back)
+                    .FromMaybe(false));
+    EXPECT_TRUE(page.RunIsTrue(
+        "msg.m instanceof Map && msg.m.get('a') === 1"
+        " && msg.s.has(2) && msg.s.size === 2"
+        " && msg.u instanceof Uint8Array && msg.u[2] === 3"
+        " && msg.o.n.deep[0] === true && msg.o.n.deep[1] === 'x'"
+        " && msg.none === undefined"));
+  }
+}
+
+TEST_F(Web0PluginV8Test, AViewOverAMovedBufferReadsBack) {
+  Bench host(test_isolate(), CallerKind::kHost);
+  v8::Local<v8::Value> buffer = host.Run(
+      "globalThis.ab = new Uint8Array([4, 5, 6, 7]).buffer;"
+      " globalThis.v = new Uint8Array(ab, 1, 2); ab");
+  ASSERT_TRUE(buffer->IsArrayBuffer());
+  std::vector<uint8_t> bytes;
+  std::vector<std::shared_ptr<v8::BackingStore>> store_li;
+  ASSERT_TRUE(SerializeMsgValue(host.isolate, host.context, host.Run("v"),
+                                {buffer.As<v8::ArrayBuffer>()}, &bytes,
+                                &store_li));
+  ASSERT_EQ(store_li.size(), 1u);
+  // The detachment is the call site's, after the cap of the channel took the
+  // message: the sender holds no byte from here on, and its views read as
+  // empty (2002).
+  buffer.As<v8::ArrayBuffer>()->Detach(v8::Local<v8::Value>()).Check();
+  EXPECT_TRUE(host.RunIsTrue("ab.byteLength === 0 && v.byteLength === 0"));
+  Bench page(test_isolate());
+  v8::Local<v8::Value> back;
+  ASSERT_TRUE(DeserializeMsgValue(page.isolate, page.context, bytes, store_li,
+                                  &back));
+  ASSERT_TRUE(page.context->Global()
+                  ->Set(page.context, StringOf(page.isolate, "msg"), back)
+                  .FromMaybe(false));
+  EXPECT_TRUE(page.RunIsTrue(
+      "msg instanceof Uint8Array && msg.length === 2 && msg[0] === 5"
+      " && msg.buffer instanceof ArrayBuffer && msg.buffer.byteLength === 4"));
+}
+
+// One message of the channel of a test: the channel and the bytes, and no
+// store (2002).
+HostMessage MsgOf(std::string_view channel, std::vector<uint8_t> bytes) {
+  HostMessage message;
+  message.channel = std::string(channel);
+  message.bytes = std::move(bytes);
+  return message;
+}
+
+TEST_F(Web0PluginV8Test, ATransferListOfWrongBuffersIsRefused) {
+  GrantReset();
+  GrantPublish(0, 0, 7, AppPageCap() | *CapOfName("msg:host"),
+               "app://localhost");
+  Bench page(test_isolate());
+  ASSERT_TRUE(page.RunIsTrue("globalThis.win = __web0Bind('window'); true"));
+  EXPECT_EQ("TypeError",
+            page.RunText("let name = '';"
+                         " try { win.postHost('ch', {}, [{}]); }"
+                         " catch (e) { name = e.name; } name"));
+  // A list that breaks in the middle refuses before anything moved: the
+  // buffers of it stay whole (2002).
+  EXPECT_TRUE(page.RunIsTrue(
+      "const ab = new Uint8Array([9]).buffer;"
+      " let refused = false;"
+      " try { win.postHost('ch', ab, [ab, 1]); } catch (e) {"
+      "   refused = e instanceof TypeError;"
+      " }"
+      " refused && ab.byteLength === 1"));
+  // One store, one id: a buffer named twice is the caller's slip, and the
+  // list refuses it instead of folding the two entries into one (2002).
+  EXPECT_EQ(
+      "the transfer list names each ArrayBuffer once",
+      page.RunText("const ab = new Uint8Array([7]).buffer;"
+                   " let said = '';"
+                   " try { win.postHost('ch', ab, [ab, ab]); }"
+                   " catch (e) { said = e.message; }"
+                   " said || ('kept:' + ab.byteLength)"));
+  // A buffer that went already carries no bytes: the list refuses it, with
+  // its own word for it, never a quiet empty store (2002).
+  EXPECT_EQ(
+      "the transfer list takes ArrayBuffers that still hold their bytes",
+      page.RunText("const gone = new Uint8Array(8).buffer;"
+                   " const fresh = gone.transfer();"
+                   " let said = '';"
+                   " try { win.postHost('ch', gone, [gone]); }"
+                   " catch (e) { said = e.message; }"
+                   " said || ('kept:' + gone.byteLength)"));
+  GrantReset();
+}
+
+TEST_F(Web0PluginV8Test, AMessageTheServiceRefusesMovesNothing) {
+  GrantReset();
+  GrantPublish(0, 0, 7, AppPageCap() | *CapOfName("msg:host"),
+               "app://localhost");
+  Bench page(test_isolate());
+  ASSERT_TRUE(page.RunIsTrue("globalThis.win = __web0Bind('window'); true"));
+  // No startup script is up: the post is refused, the page hears it, and the
+  // buffer of the ask keeps its bytes (2002).
+  EXPECT_TRUE(page.RunIsTrue(
+      "const ab = new Uint8Array(8).buffer;"
+      " let refused = '';"
+      " try { win.postHost('ch', ab, [ab]); } catch (e) { refused = e.name; }"
+      " refused === 'StateError' && ab.byteLength === 8"));
+  Bench host(test_isolate(), CallerKind::kHost);
+  ASSERT_TRUE(host.RunIsTrue("globalThis.win = __web0Bind('window'); true"));
+  // The handle of the window the send names (1303).
+  ASSERT_TRUE(host.context->Global()
+                  ->Set(host.context, StringOf(host.isolate, "hw"),
+                        BuiltinWindowHandle(host.isolate, host.context, 5, 1))
+                  .FromMaybe(false));
+  {
+    HostServiceTest fx;
+    // The benches are the channel of this test; the contexts of the fixture
+    // are not, and the fake hub is the UI side while they run.
+    HostService::Get().UnregisterContext(fx.page);
+    fx.RegisterHost();
+    HostService::Get().SetUi(&fx.ui);
+    // The hub of the test never drains: the channel of the posts fills to
+    // its cap, and the newest ask is the one that goes (1303, 2002). The
+    // bench of the page is the sender of the fill.
+    for (size_t at = 0; at < kHostMessageInFlightMax; ++at) {
+      ASSERT_TRUE(HostService::Get().PostHostMessage(
+          page.plugin->host_id(), MsgOf("chan", {1})));
+    }
+    EXPECT_TRUE(page.RunIsTrue(
+        "const ab = new Uint8Array(8).buffer;"
+        " let refused = '';"
+        " try { win.postHost('ch', ab, [ab]); } catch (e) { refused = e.name; }"
+        " refused === 'StateError' && ab.byteLength === 8"));
+    // The sends to the pages fill their own cap the same way, and a send the
+    // hub does not take moves nothing either (2002).
+    for (size_t at = 0; at < kHostMessageInFlightMax; ++at) {
+      ASSERT_TRUE(HostService::Get().SendToPage(fx.host, 5, MsgOf("chan", {1})));
+    }
+    {
+      // The send of the script runs in its own context, as it does on the
+      // thread of the script.
+      v8::Context::Scope host_scope(host.context);
+      EXPECT_TRUE(host.RunIsTrue(
+          "const ab = new Uint8Array(8).buffer;"
+          " let refused = '';"
+          " try { win.send(hw, 'ch', ab, [ab]); } catch (e) {"
+          "   refused = e.name;"
+          " }"
+          " refused === 'StateError' && ab.byteLength === 8"));
+    }
+  }
+  GrantReset();
+}
+
+TEST_F(Web0PluginV8Test, AnAskTheCapRefusesMovesNothing) {
+  GrantReset();
+  GrantPublish(0, 0, 7, AppPageCap() | *CapOfName("msg:host"),
+               "app://localhost");
+  Bench page(test_isolate());
+  ASSERT_TRUE(page.RunIsTrue("globalThis.win = __web0Bind('window'); true"));
+  // A buffer the cap of the channel refuses leaves its sender whole: the
+  // wire bytes and the store count together, so even the buffer of exactly
+  // the cap is over it with a few bytes of wire, and the RangeError is the
+  // answer with no byte moved (2002).
+  EXPECT_TRUE(page.RunIsTrue(
+      "const ab = new Uint8Array(1048576).buffer;"
+      " let refused = '';"
+      " try { win.postHost('ch', ab, [ab]); } catch (e) { refused = e.name; }"
+      " refused === 'RangeError' && ab.byteLength === 1048576"));
+  GrantReset();
+}
+
+TEST_F(Web0PluginV8Test, ThePageMovesAStoreToTheScript) {
+  GrantReset();
+  GrantPublish(0, 0, 7, AppPageCap() | *CapOfName("msg:host"),
+               "app://localhost");
+  Bench page(test_isolate());
+  ASSERT_TRUE(page.RunIsTrue(
+      "globalThis.win = __web0Bind('window');"
+      " globalThis.ab = new Uint8Array([1, 2, 3]).buffer;"
+      " typeof win.postHost === 'function'"));
+  Bench host(test_isolate(), CallerKind::kHost);
+  ASSERT_TRUE(host.RunIsTrue(
+      "globalThis.win = __web0Bind('window');"
+      " globalThis.heard = null;"
+      " win.onHostMsg(['x'], (from, value) => { globalThis.heard = value; });"
+      " true"));
+  {
+    HostServiceTest fx;
+    // The benches are the channel of this test; the contexts of the fixture
+    // are not, and the fake hub is the UI side while they run.
+    HostService::Get().UnregisterContext(fx.page);
+    HostService::Get().SetUi(&fx.ui);
+    {
+      // The call of the page runs in its own context, as it does on the
+      // thread of the page.
+      v8::Context::Scope page_scope(page.context);
+      EXPECT_TRUE(page.RunIsTrue(
+          "win.postHost('x', ab, [ab]); ab.byteLength === 0"));
+    }
+    fx.ui.runner_->RunPendingTasks();
+    EXPECT_EQ(host.runner->NumPendingTasks(), 1u);
+    host.runner->RunPendingTasks();
+  }
+  {
+    v8::Context::Scope host_scope(host.context);
+    EXPECT_TRUE(host.RunIsTrue(
+        "heard instanceof ArrayBuffer && heard.byteLength === 3"
+        " && new Uint8Array(heard).join(',') === '1,2,3'"));
+  }
+  GrantReset();
+}
+
+TEST_F(Web0PluginV8Test, TheScriptMovesAStoreToThePage) {
+  GrantReset();
+  GrantPublish(0, 0, 7, AppPageCap() | *CapOfName("msg:host"),
+               "app://localhost");
+  Bench page(test_isolate());
+  Bench host(test_isolate(), CallerKind::kHost);
+  ASSERT_TRUE(page.RunIsTrue(
+      "globalThis.win = __web0Bind('window');"
+      " globalThis.heard = null;"
+      " win.onMsg(['x'], (channel, value) => {"
+      "   globalThis.heard = [channel, value];"
+      " });"
+      " true"));
+  ASSERT_TRUE(host.RunIsTrue(
+      "globalThis.win = __web0Bind('window');"
+      " globalThis.ab = new Uint8Array([1, 2, 3]).buffer;"
+      " typeof win.send === 'function'"));
+  // The handle of the window the send names (1303).
+  ASSERT_TRUE(host.context->Global()
+                  ->Set(host.context, StringOf(host.isolate, "hw"),
+                        BuiltinWindowHandle(host.isolate, host.context, 5, 1))
+                  .FromMaybe(false));
+  {
+    HostServiceTest fx;
+    HostService::Get().UnregisterContext(fx.page);
+    HostService::Get().SetUi(&fx.ui);
+    {
+      // The send of the script runs in its own context, as it does on the
+      // thread of the script.
+      v8::Context::Scope host_scope(host.context);
+      EXPECT_TRUE(host.RunIsTrue(
+          "win.send(hw, 'x', ab, [ab]); ab.byteLength === 0"));
+    }
+    // One ask, one task of the UI thread, and the store in it (2002).
+    fx.ui.runner_->RunPendingTasks();
+    ASSERT_EQ(fx.ui.sent, 1);
+    EXPECT_EQ(fx.ui.sent_store_sizes, std::vector<size_t>({3}));
+    // The hub hands the message to the page of the frame token, as the
+    // client does (2002).
+    EXPECT_TRUE(
+        HostService::Get().DeliverToPage(0, 0, std::move(fx.ui.sent_msg)));
+    page.runner->RunPendingTasks();
+  }
+  {
+    v8::Context::Scope page_scope(page.context);
+    EXPECT_TRUE(page.RunIsTrue(
+        "heard[0] === 'x' && heard[1] instanceof ArrayBuffer"
+        " && heard[1].byteLength === 3"
+        " && new Uint8Array(heard[1]).join(',') === '1,2,3'"));
+  }
+  GrantReset();
+}
+
+TEST_F(Web0PluginV8Test, AStoreCountsIntoTheCapOfTheChannel) {
+  HostServiceTest fx;
+  fx.RegisterHost();
+  std::shared_ptr<v8::BackingStore> store(
+      v8::ArrayBuffer::NewBackingStore(
+          test_isolate(), kHostMessageByteMax - 4,
+          v8::BackingStoreInitializationMode::kZeroInitialized,
+          v8::BackingStoreOnFailureMode::kReturnNull));
+  ASSERT_NE(store, nullptr);
+  // The bytes of the wire and the ones of the store count together, so the
+  // two of them at the cap go, and one more byte is refused (2002).
+  {
+    HostMessage message;
+    message.channel = "chan";
+    message.bytes = {1, 2, 3, 4};
+    message.store_li.push_back(store);
+    EXPECT_TRUE(HostService::Get().SendToPage(fx.host, 5, std::move(message)));
+  }
+  fx.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(fx.ui.sent_store_sizes,
+            std::vector<size_t>({kHostMessageByteMax - 4}));
+  {
+    HostMessage message;
+    message.channel = "chan";
+    message.bytes = {1, 2, 3, 4, 5};
+    message.store_li.push_back(store);
+    EXPECT_FALSE(HostService::Get().SendToPage(fx.host, 5, std::move(message)));
+  }
+  // The posts of a page count the same way.
+  std::shared_ptr<v8::BackingStore> full(
+      v8::ArrayBuffer::NewBackingStore(
+          test_isolate(), kHostMessageByteMax,
+          v8::BackingStoreInitializationMode::kZeroInitialized,
+          v8::BackingStoreOnFailureMode::kReturnNull));
+  ASSERT_NE(full, nullptr);
+  {
+    HostMessage message;
+    message.channel = "chan";
+    message.bytes = {1};
+    message.store_li.push_back(full);
+    EXPECT_FALSE(
+        HostService::Get().PostHostMessage(fx.page, std::move(message)));
+  }
+  EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 0u);
+}
+
 TEST_F(Web0PluginV8Test, BorrowReentry) {
   Bench bench(test_isolate());
   // The call holds `counter` for mutation while it runs: the function of the
@@ -532,9 +865,12 @@ TEST_F(Web0PluginV8Test, ChannelRoundTrip) {
 }
 
 TEST_F(Web0PluginV8Test, ChannelClosedAfterContextClose) {
-  // The context of the first bench closes with its channel; the static of
-  // the plugin keeps the id, and the post of the next context reads it as
-  // `Closed` (0308).
+  // The context of the first bench closes with its channel: the close marks
+  // the channel entry `closed` (2401), and the post of the next context
+  // answers `ERR_CLOSED` (0308, callback.cc). The refusal carries no detail
+  // of its own, so the page reads the one default text of `ERR_CLOSED`, the
+  // same on the host (status.h) and the SDK (error.rs): "the resource is
+  // closed".
   {
     Bench bench(test_isolate());
     bench.Run("demo.listen(() => 0)");
@@ -543,7 +879,7 @@ TEST_F(Web0PluginV8Test, ChannelClosedAfterContextClose) {
   v8::Local<v8::Promise> promise = bench.Run("demo.ping(3)").As<v8::Promise>();
   bench.PumpToSettle(promise);
   ASSERT_EQ(v8::Promise::kRejected, promise->State());
-  EXPECT_EQ("the channel is closed",
+  EXPECT_EQ("the resource is closed",
             LocalText(test_isolate(), promise->Result()));
 }
 

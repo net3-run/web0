@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "base/logging.h"
+#include "v8/include/v8-array-buffer.h"
+#include "v8/include/v8-container.h"
 #include "v8/include/v8-exception.h"
 #include "v8/include/v8-external.h"
 #include "v8/include/v8-function.h"
@@ -27,6 +29,75 @@
 namespace web0 {
 
 namespace {
+
+// The transfer list of a send, at `at` of the arguments of the call (2002):
+// the ArrayBuffers the message moves, and nothing of another kind. False with
+// the TypeError pending where the argument is there and is no such list; a
+// getter of the list that threw leaves its own exception the one the caller
+// sees.
+bool TransferLiOf(v8::Local<v8::Context> context,
+                  const v8::FunctionCallbackInfo<v8::Value>& info,
+                  int at,
+                  std::vector<v8::Local<v8::ArrayBuffer>>* out) {
+  v8::Isolate* isolate = info.GetIsolate();
+  if (info.Length() <= at || info[at]->IsUndefined() || info[at]->IsNull()) {
+    return true;
+  }
+  if (!info[at]->IsArray()) {
+    return ThrowType(isolate,
+                     "the transfer list is an array of ArrayBuffer objects");
+  }
+  v8::Local<v8::Array> list = info[at].As<v8::Array>();
+  out->reserve(list->Length());
+  for (uint32_t item = 0; item < list->Length(); ++item) {
+    v8::Local<v8::Value> value;
+    if (!list->Get(context, item).ToLocal(&value)) {
+      // The getter threw: its exception is the one the caller sees.
+      return false;
+    }
+    if (!value->IsArrayBuffer()) {
+      RefuseIfNoPending(isolate, "the transfer list takes ArrayBuffer objects");
+      return false;
+    }
+    v8::Local<v8::ArrayBuffer> buffer = value.As<v8::ArrayBuffer>();
+    // A buffer of no bytes gives none: one that went already refuses, and
+    // the refusal of V8 says so, never a quiet empty store (2002).
+    if (buffer->WasDetached()) {
+      RefuseIfNoPending(
+          isolate,
+          "the transfer list takes ArrayBuffers that still hold their bytes");
+      return false;
+    }
+    if (!buffer->IsDetachable()) {
+      RefuseIfNoPending(
+          isolate,
+          "the transfer list takes ArrayBuffers that can let go of their "
+          "bytes");
+      return false;
+    }
+    // One store, one id: a buffer named twice would carry it twice, so the
+    // list refuses the duplicate (2002).
+    for (const v8::Local<v8::ArrayBuffer>& taken : *out) {
+      if (buffer == taken) {
+        RefuseIfNoPending(isolate,
+                          "the transfer list names each ArrayBuffer once");
+        return false;
+      }
+    }
+    out->push_back(buffer);
+  }
+  return !isolate->HasPendingException();
+}
+
+// Detaches the buffers of a transfer list, once the message is taken: the
+// wire names their ids alone, and from here on the sender holds no byte of
+// them. The call site checked that each buffer lets its bytes go, so this
+// cannot refuse (2002).
+void DetachLiOf(const std::vector<v8::Local<v8::ArrayBuffer>>& transfer_li) {
+  for (v8::Local<v8::ArrayBuffer> buffer : transfer_li) {
+    buffer->Detach(v8::Local<v8::Value>()).Check();
+  }
+}
 
 // Gives the exception a catch of a builtin call holds back to the page when
 // the call is over: alone, the catch would drop it. It is made after the
@@ -327,9 +398,10 @@ void PluginContext::BuiltinCall(
     return;
   } else if (name == "onMsg") {
     // The subscription to the messages of the startup script (1303). It
-    // lives here, outside the host service: the messages of a page arrive on
-    // the thread of the page, through `__web0Msg`, and there is nothing for
-    // the UI thread to check — the page can only hear for itself.
+    // lives here, outside the host service: the messages arrive on the
+    // thread of the page, through the deliverer of its own context, and
+    // there is nothing for the UI thread to check — the page can only hear
+    // for itself.
     std::vector<std::string> channel_li;
     if (info.Length() < 2 || !info[1]->IsFunction() ||
         !ChannelNamesOf(isolate, context, info[0], &channel_li)) {
@@ -347,10 +419,12 @@ void PluginContext::BuiltinCall(
         v8::Number::New(isolate, static_cast<double>(IdNumber(sub->id))));
     return;
   } else if (name == "send") {
-    // `send(win, channel, data)` of the startup script: one message to the
-    // page of a window, over the service the pages post through (1303). The
-    // value goes as the structured clone of V8, and a message that named no
-    // value carries no bytes, which the page reads as undefined.
+    // `send(win, channel, data, transfer_li?)` of the startup script (1303,
+    // 2002): one message to the page of a window, over the service the pages
+    // post through. The value goes as the structured clone of V8, and a
+    // message that named no value carries no bytes, which the page reads as
+    // undefined. The ArrayBuffers of the transfer list ride as their backing
+    // stores: the page rebuilds each one over the same memory.
     if (info.Length() < 2 || !info[1]->IsString()) {
       self->Refuse("send takes the window and the name of a channel");
       return;
@@ -377,27 +451,37 @@ void PluginContext::BuiltinCall(
       self->ThrowNamed("NoWindow", "send takes the handle of a window");
       return;
     }
-    std::vector<uint8_t> bytes;
+    std::vector<v8::Local<v8::ArrayBuffer>> transfer_li;
+    if (!TransferLiOf(context, info, 3, &transfer_li)) {
+      return;
+    }
+    HostMessage message;
+    message.window_id = window_id;
+    message.channel = channel_text;
     if (info.Length() > 2 && !info[2]->IsUndefined() && !info[2]->IsNull()) {
-      if (!SerializeMsgValue(isolate, context, info[2], &bytes)) {
+      if (!SerializeMsgValue(isolate, context, info[2], transfer_li,
+                             &message.bytes, &message.store_li)) {
         // The refusal of the clone left its TypeError: the script reads it.
         return;
       }
     }
-    if (!CheckHostMessage(channel_text, bytes.size(), &error)) {
+    if (!CheckHostMessage(message.channel, MessageBytes(message), &error)) {
+      // The buffers stay whole: an ask the cap refuses moves nothing (2002).
       self->ThrowNamed("RangeError", error);
       return;
     }
     // A window that is gone drops the message on the UI thread: a send is
     // fire and forget, as the `postHost` of a page is (1303). A message the
-    // service does not take is the one failure the script hears.
+    // service does not take is the one failure the script hears, and the one
+    // ask that moves nothing: the detachment comes after the service took
+    // the message, stores included (2002).
     if (!HostService::Get().SendToPage(self->record_->id, window_id,
-                                       std::move(channel_text),
-                                       std::move(bytes))) {
+                                       std::move(message))) {
       self->ThrowNamed("StateError",
                        "the message to the page was not taken");
       return;
     }
+    DetachLiOf(transfer_li);
     return;
   } else if (name == "onHostMsg") {
     // `onHostMsg(channels, cb)` of the startup script: it hears the pages
@@ -422,11 +506,12 @@ void PluginContext::BuiltinCall(
         v8::Number::New(isolate, static_cast<double>(IdNumber(sub->id))));
     return;
   } else if (name == "postHost") {
-    // One message to the startup script (1303). The value goes as the
-    // structured clone of V8: nothing transferable, and a value the clone
-    // refuses is a TypeError. The identity of the window the caller speaks
-    // for is a fact of the UI thread: the service resolves it, the call
-    // names no window.
+    // One message to the startup script (1303, 2002). The value goes as the
+    // structured clone of V8, and the ArrayBuffers of the transfer list ride
+    // as their backing stores, which the script rebuilds over the same
+    // memory. A value the clone refuses is a TypeError. The identity of the
+    // window the caller speaks for is a fact of the UI thread: the service
+    // resolves it, the call names no window.
     if (info.Length() < 1 || !info[0]->IsString()) {
       self->Refuse("postHost takes the name of a channel");
       return;
@@ -443,20 +528,35 @@ void PluginContext::BuiltinCall(
       self->ThrowNamed("RangeError", error);
       return;
     }
-    std::vector<uint8_t> bytes;
+    std::vector<v8::Local<v8::ArrayBuffer>> transfer_li;
+    if (!TransferLiOf(context, info, 2, &transfer_li)) {
+      return;
+    }
+    HostMessage message;
+    message.channel = channel_text;
     if (info.Length() > 1 && !info[1]->IsUndefined() && !info[1]->IsNull()) {
-      if (!SerializeMsgValue(isolate, context, info[1], &bytes)) {
+      if (!SerializeMsgValue(isolate, context, info[1], transfer_li,
+                             &message.bytes, &message.store_li)) {
         // The refusal of the clone left its TypeError: the page reads it.
         return;
       }
     }
-    if (!CheckHostMessage(channel_text, bytes.size(), &error)) {
+    if (!CheckHostMessage(message.channel, MessageBytes(message), &error)) {
+      // The buffers stay whole: an ask the cap refuses moves nothing (2002).
       self->ThrowNamed("RangeError", error);
       return;
     }
-    HostService::Get().PostHostMessage(self->record_->id,
-                                       std::move(channel_text),
-                                       std::move(bytes));
+    // A message the service does not take — no startup script, a full
+    // channel, a client on its way out — is the one failure the page hears,
+    // and the one ask that moves nothing: the detachment comes after the
+    // service took the message, stores included (2002).
+    if (!HostService::Get().PostHostMessage(self->record_->id,
+                                            std::move(message))) {
+      self->ThrowNamed("StateError",
+                       "the message to the script was not taken");
+      return;
+    }
+    DetachLiOf(transfer_li);
     return;
   } else {
     self->Throw("NotAllowed: the module has no " + std::string(name));
