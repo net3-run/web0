@@ -2,7 +2,7 @@
 
 目标包: `embed/client/host`, `embed/client`, `crate/tool/cli`
 目标文件: `embed/client/host/runtime.h`, `embed/client/host/runtime.cc`, `embed/client/host/host_thread.cc`, `embed/client/window_mgr.cc`, `embed/client/browser_main_parts.cc`, `crate/tool/cli/src/cmd/dev.rs`
-前置依赖: 1808, 1903, 2001
+前置依赖: 1808, 2001
 
 ## 一、闭环目标
 
@@ -42,10 +42,11 @@
 
 ### 甄别记录（2026-12-13）
 
-分类 B（功能目标成立，但“`web0 dev` 在 `crate/dev/cdp`”不成立，且依赖 2001 与 1808/1903）。
+分类 B（功能目标成立，但“`web0 dev` 在 `crate/dev/cdp`”不成立，且依赖 2001 与 1808）。
 
 - 前提核对：`embed/client/config.cc`、`main.cc`、`runtime.cc` 无 `--dev`、`ReloadHostScript`、watcher；`Runtime::~Runtime` 只 `holder_.reset()`。`crate/dev/cdp/src/main.rs` 的用法只有 `eval`、`screenshot`、`run`，没有 `dev`；`1407` 明确把 `web0 dev` 放在 `crate/tool/cli/src/cmd/dev.rs`，并复用 `web0_cdp` 的 launch/spec/compare。
 - 已修：目标包从 `crate/dev/cdp` 改为 `crate/tool/cli`，目标文件改到 `crate/tool/cli/src/cmd/dev.rs`；补 `前置依赖 2001`（复用快照）；明确 `--dev` 是编译期开关，删掉运行时兜底。
-- 排序：2001（快照）→ 1808（`runtime.cc` 拆分与容器收敛）→ 1903（`host_service` 状态机迁 Rust）→ 本卡。若 1808 先改完 `Runtime` 的成员表，本卡的清理序列按新成员重写。
-- 与 P18/P19 重叠：1808 拆 `runtime.cc`、1903 迁 `host_service` 都改本卡的热重启路径；本卡不重复它们的容器/状态机改造。
-- 结论：保留但改写，B 类；2001 归档后再认领。
+- 排序：2001（快照）→ 1808（`runtime.cc` 拆分与容器收敛）→ 本卡。若 1808 先改完 `Runtime` 的成员表，本卡的清理序列按新成员重写。
+- 与 P18/P19 重叠：1808 拆 `runtime.cc` 已改本卡的热重启路径；原 P19 的 `host_service` 状态机迁 Rust 已撤销，本卡不重复容器改造。
+- 结论：保留但改写，B 类。
+- **本机阻塞点（2026-12-13）**：依赖 2001 的快照结论（isolate 重建方式）与 1808 的 `Runtime` 成员收口；两者已归档，但 `--dev` 编译期开关、`web0 dev` 与 CDP 重载编排仍未落地，缺可跑的验收夹具，亚 50ms 无法在本机复现。

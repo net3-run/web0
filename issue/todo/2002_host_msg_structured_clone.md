@@ -1,8 +1,8 @@
 # 2002 msg:host 去 Base64 + 脚本投递，补 ArrayBuffer BackingStore 转移
 
-目标包: `embed/plugin`, `embed/client`, `embed/rust/core`
-目标文件: `embed/plugin/host_channel.h`, `embed/plugin/host_channel.cc`（1901 后为 `embed/rust/core/src/host_channel.rs`）, `embed/client/window.cc`, `embed/client/host_service_ui.cc`, `embed/plugin/plugin_context.cc`, `embed/plugin/host_service.cc`
-前置依赖: 1705, 1901, 1903
+目标包: `embed/plugin`, `embed/client`
+目标文件: `embed/plugin/host_channel.h`, `embed/plugin/host_channel.cc`, `embed/client/window.cc`, `embed/client/host_service_ui.cc`, `embed/plugin/plugin_context.cc`, `embed/plugin/host_service.cc`
+前置依赖: 1705, 1303
 
 ## 一、闭环目标
 
@@ -12,7 +12,7 @@
 
 1. **host→page 直接投递字节，删除 Base64 + 脚本**
    - `Window::SendHostMessage` 不再调用 `ScriptOfHostMessage` 与 `ExecuteJavaScript`：把 `(channel, bytes)` 投递到页面所在渲染线程，进入页面 isolate 后调用 `PluginContext` 安装的接收函数，值由 `DeserializeMsgValue` 就地还原。`__web0Msg` 这个全局名可以保留为接收函数本身，但不再由客户端拼接脚本来调用。
-   - 删除 `host_channel.h`/`host_channel.cc` 中的 `ScriptOfHostMessage`、`DecodeHostMessage`、`kCallHead`/`kCallMid`/`kCallTail` 与 `base/base64.h` 依赖；`CheckHostMessage` 与 `kHostMessageByteMax`/`kHostMessageInFlightMax` 留在同一处。1901 已把该文件迁到 Rust 时，删除对应 `host_channel.rs` 的编码函数。
+   - 删除 `host_channel.h`/`host_channel.cc` 中的 `ScriptOfHostMessage`、`DecodeHostMessage`、`kCallHead`/`kCallMid`/`kCallTail` 与 `base/base64.h` 依赖；`CheckHostMessage` 与 `kHostMessageByteMax`/`kHostMessageInFlightMax` 留在同一处。`host_channel.cc` 保持 C++ 单一实现，不预置 Rust 实现。
 2. **零拷贝 `ArrayBuffer` 转移**
    - `send(win, channel, data, transfer_li?)` 与 `postHost(channel, data, transfer_li?)` 增加可选转移列表：对列表中的 `v8::ArrayBuffer`，`GetBackingStore()` 后 `Detach()`，把 `std::shared_ptr<v8::BackingStore>` 随消息跨线程移交给目标 isolate，接收侧用 `v8::ArrayBuffer::New(isolate, store)` 重建。
    - 转移列表里的对象必须是 `ArrayBuffer`；其余类型在调用点抛 `TypeError`，不做静默忽略。
@@ -45,6 +45,7 @@
 
 - 前提核对：1705 已把值改成 V8 Structured Clone，`plugin_context.cc` 的 `SerializeMsgValue`/`DeserializeMsgValue` 在用；page→host 的 `postHost` 已在 `HostService::PostHostMessage` 直接投递 `std::vector<uint8_t>`，不再 Base64。**原卡“JSON + Base64”只对 host→page 成立**：`Window::SendHostMessage`（`embed/client/window.cc`）仍调 `ScriptOfHostMessage` 拼 `__web0Msg("<channel>","<base64>")` 后 `ExecuteJavaScript`。
 - 已修：删掉“废弃 JSON 字符串化”的旧结论；目标文件从 `embed/client/host/runtime.cc` 改为 `embed/client/window.cc`、`embed/client/host_service_ui.cc`、`embed/plugin/host_service.cc`；验收从“零 `__web0Msg`”改为“零 `ScriptOfHostMessage`/Base64/`ExecuteJavaScript` 投递”，因为接收函数本身仍可叫 `__web0Msg`。
-- 排序：1901 先把 `host_channel.cc` 迁到 `embed/rust/core/src/host_channel.rs`，本卡再删其编码函数；若本卡先做，1901 的范围要同步缩小。1901 未归档，故列 B。
-- 与 P18/P19 重叠：1901（host_channel 迁移）、1903（`host_service.cc` 状态机迁移）都与本卡改同一批函数；1903 先做可让本卡只改投递层。
-- 结论：保留但改写，B 类。依赖 1901、1903 归档后再认领。
+- 排序：本卡不再等 `host_channel.cc` 的 Rust 迁移；原 P19 的 1901-1904 方案已撤销，`host_channel.cc` 与 `host_service.cc` 保持 C++ 单一实现。
+- 与 P18/P19 重叠：原 P19 的 `host_channel`/`host_service` 迁移均已撤销，本卡只改投递层；`Window::SendHostMessage` 与 `HostService::PostHostMessage` 是主要落点。
+- 结论：保留但改写，B 类。
+- **本机阻塞点（2026-12-13）**：Rust 侧消息通道未就位——`SerializeMsgValue`/`DeserializeMsgValue` 与 `host_channel.cc` 的编解码仍在 C++，Rust SDK 没有与 `msg:host` 对齐的 structured-clone/字节通道；本卡认领前需先补该通道，否则 host→page 只能继续走脚本注入。

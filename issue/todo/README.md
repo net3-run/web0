@@ -11,8 +11,8 @@
 5. **主脚本、内置模块与能力模型（P16）**：应用以主脚本为入口，它跑在自己的 isolate 与线程上，渲染器预热之后启动，由它创建初始窗口；创建窗口、切形态、拖拽这些函数以 `web0:window` 模块导入到白名单来源，页面不写配置就能用；每次调用带着宿主记下的调用者身份，按窗口被授予的能力放行或拒绝，窗口分应用窗口与网页窗口两类；启动流程、保活与退出顺序、性能规则与度量在这里收口。P13 的 `web0:window` 依赖它，两期交错推进。
 6. **架构收口（P17）**：P16 之后把页面与主脚本两套内置绑定、两套窗口 ask、两套 loader 与消息通道、两套订阅/预算收成一份；状态码、形状、事件、能力、窗口种类各一张表，`WindowOp` 成为唯一 ask，Rust SDK 只留一套公共路径；不新增功能，只删重复与旧入口。
 7. **性能、复杂度与架构深度重构（P18）**：对标 `deno_core` 与 `napi-rs` 全仓审查后，彻底删除 C ABI 向下兼容分支与防御式回退，18 个窗口入口收口为单一 `window_op`；合并 3 个微型嵌入 Rust crate 并统一工作区依赖；消除 Rust SDK 异步双重装箱、`Arc<HostWaker>` 与逐字符串堆分配；补齐 V8 Fast API 与纯标量零宿主查表快路径；全面扁平化 C++ 插件与客户端热路径容器并拆分 2000+ 行巨型单文件。
-8. **C++ 核心状态机与基础设施迁入 Rust（P19）**：将零 V8/Chromium 耦合的 C++ 纯状态机与解析/注册层（`config.cc`、`host_channel.cc`、`grant_table.cc`、`builtin.cc`、`lifecycle.cc`、`host_service.cc`、`plugin_host.cc`，合计约 2,700 行）整体迁入 `embed/rust/core`，与 `crate/tool/cfg` 及 `web0_plugin_sys` 共用单一事实源，C++ 侧仅保留 V8/Blink/Content/原生窗口薄胶水。
-9. **产品架构演进与极致体验（P20）**：消除冷启动 5ms 轮询并引入主脚本 V8 Snapshot；`msg:host` 升级为进程内零拷贝 Structured Clone + `BackingStore` 转移；封死 `TRUST_WEB → app://` 导航升级并补齐插件导出级能力与 `keepAlive` ABI；打通 `static` 模式静态插件注册表与单文件只读资产归档；利用单进程优势实现 `--dev` 亚 50ms 主脚本热重启；固化 Core Builtin 与 Official Plugins 边界并补齐 `web0:app` 路径/深链原语；全仓清零 `web0-cdp` 与 `sysinfo` 残留的 7 处定时轮询与盲睡；优化 `site_loader` 按需流式读取、macOS 拖拽 `setFrameOrigin:`、图标多核并行渲染与截图对比零解码短路。
+8. **启动脚本模块的 V8 Code Cache（P19）**：只为宿主 isolate 的 `app://localhost` ES 模块生成并复用 V8 code cache，按源内容哈希与构建键落盘到用户缓存目录；首次启动编译后写缓存，后续启动用 `CachedData` 反序列化，缓存失效、截断或版本不符时回退编译并重写。不动 `External`、模块引用表、页面/插件 isolate 与 ABI，以冷启动 P50/P99 与缓存命中率验收。
+9. **产品架构演进与极致体验（P20）**：消除冷启动 5ms 轮询并引入主脚本 V8 Snapshot；`msg:host` 升级为进程内零拷贝 Structured Clone + `BackingStore` 转移；封死 `TRUST_WEB → app://` 导航升级并补齐宿主 `keepAlive` ABI；打通 `static` 模式静态插件注册表与单文件只读资产归档；利用单进程优势实现 `--dev` 亚 50ms 主脚本热重启；固化 Core Builtin 与 Official Plugins 边界并补齐 `web0:app` 路径/深链原语；全仓清零 `web0-cdp` 与 `sysinfo` 残留的 7 处定时轮询与盲睡；优化 `site_loader` 按需流式读取、macOS 拖拽 `setFrameOrigin:`、图标多核并行渲染与截图对比零解码短路。
 10. **深层零轮询、单趟流式 I/O 与热路径清零（P21）**：彻底删除 macOS 托盘 250ms `NSTimer` 轮询改为 `Tray::drop` + GCD 主队列事件移除并清零 `pet` 心跳轮询；`ModuleLoader` 扁平化为 `absl::flat_hash_map` 并消除 `ResolveUrl` 双重 `GURL ↔ v8::String` 往返与 `Policy`/`PluginLoader` 重复堆字符串分配；`web0-engine` 打包与拉取升级为单趟流式校验与多核 Zstd/SHA-256；移除 `sysinfo` 采样器内部阻塞 `thread::sleep`、进程表改 $O(N)$ Top-K 选优，`icon/product` 改为交集矩形合成与 `std::thread::scope` 并行渲染。
 11. **Fearless SIMD 数据并行加速（P22）**：在工作区统一引入零 `unsafe` 跨架构 `fearless_simd`，向量化 `web0_icon` 全链路像素管线（解预乘、圆角 SDF 抗锯齿、黑底/白底/Porter-Duff 合成、macOS 模板掩码、RGBA/BGRA/RGB 通道重排与 DIB AND 掩码），并加速 `web0_cdp` 4K 截图无分支比对标红与 `web0_plugin` `retain_latin1` ASCII 快路径。
 12. **跨界热路径、窗口原生层与工具链深度清零（P23）**：`MemoryLoader` 小响应同步直写与 `HEAD` 零管道，macOS `WindowMac` 缓存主屏高度并消除 5 个 ObjC 堆 Block；`window_options` 全面驻留键与 `cap_li` 单趟位掩码解析；`web0_plugin` `Live` 原子直读、消除 `ChannelCall` 双重分配与 `Vec<T>` 64 槽位批量跨界；`patchPlan` 目录级并发 Git 调度与 `pluginBuild` 元数据缓存消除 `sourceTouch` 二次重编。
@@ -20,7 +20,7 @@
 
 ## 工期
 
-共 24 个工期、149 张卡。
+共 24 个工期、146 张卡。
 
 <!-- plan:phase start -->
 | 工期 | 名称 | 卡数 | 待开发 | 进行中 | 待审查 | 已归档 |
@@ -43,7 +43,7 @@
 | P16 | 主脚本、内置模块与能力模型 | 10 | 0 | 0 | 10 | 0 |
 | P17 | 架构收口：单表、单一 DTO 与分层归位 | 9 | 0 | 0 | 9 | 0 |
 | P18 | 性能、复杂度与架构深度重构 | 8 | 0 | 0 | 8 | 0 |
-| P19 | C++ 核心状态机与基础设施迁入 Rust | 4 | 4 | 0 | 0 | 0 |
+| P19 | 启动脚本模块的 V8 Code Cache | 1 | 1 | 0 | 0 | 0 |
 | P20 | 产品架构演进与极致体验 | 10 | 5 | 0 | 5 | 0 |
 | P21 | 深层零轮询、单趟流式 I/O 与热路径清零 | 4 | 1 | 0 | 3 | 0 |
 | P22 | Fearless SIMD 数据并行加速 | 2 | 0 | 0 | 2 | 0 |
