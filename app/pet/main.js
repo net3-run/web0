@@ -2,8 +2,8 @@
 // the first window of the app, puts the tray in the status bar, and answers
 // the page with the settings window, the feed and the exit. The tray is a
 // plugin of the startup script (1609), and it is what keeps the app up while
-// no window is out (1604).
-import { arg_li, exit, keepAlive, loadPlugin, name } from 'web0:app'
+// no window is out (1604, 2003).
+import { arg_li, exit, loadPlugin, name } from 'web0:app'
 import {
   MODE_NORMAL,
   MODE_PET,
@@ -13,7 +13,7 @@ import {
   on,
   onHostMsg,
   open,
-  send,
+  send
 } from 'web0:window'
 
 const SELFTEST = arg_li.includes('--selftest'),
@@ -43,9 +43,8 @@ const SELFTEST = arg_li.includes('--selftest'),
 
 name('web0 pet')
 
-// The pet holds the app: closing every window leaves the process up, and the
-// tray menu ends it (1604).
-keepAlive(true)
+// The tray holds the app: an icon keeps the process up while no window is
+// left, and the tray menu takes the icon out and ends it (2003, 1604).
 
 // A plugin is loaded before any window opens: the startup script names it,
 // and the import binds the functions to the host-side plugin context (1609).
@@ -64,7 +63,7 @@ const pet = await open({
   min_height: PET_MIN,
   x: PET_X,
   y: PET_Y,
-  cap_li: ['win:read', 'win:write', 'win:shape', 'msg:host'],
+  cap_li: ['win:read', 'win:write', 'win:shape', 'msg:host']
 })
 console.log('PET_FIRST_WINDOW', typeof pet, SELFTEST ? 'selftest' : 'live')
 
@@ -91,7 +90,7 @@ const settingsOpen = async () => {
     min_height: PET_MIN,
     x: SETTINGS_X,
     y: SETTINGS_Y,
-    cap_li: ['msg:host'],
+    cap_li: ['msg:host']
   })
   opening = false
   ++settings_open_count
@@ -111,12 +110,15 @@ const settingsOpen = async () => {
     x: SETTINGS_MOVED_X,
     y: SETTINGS_MOVED_Y,
     width: SETTINGS_WIDTH,
-    height: SETTINGS_HEIGHT,
+    height: SETTINGS_HEIGHT
   })
   const b = await bounds(settings_win)
-  console.log('PET_SETTINGS_BOUNDS',
-              b.x === SETTINGS_MOVED_X && b.y === SETTINGS_MOVED_Y,
-              b.width === SETTINGS_WIDTH, JSON.stringify(b))
+  console.log(
+    'PET_SETTINGS_BOUNDS',
+    b.x === SETTINGS_MOVED_X && b.y === SETTINGS_MOVED_Y,
+    b.width === SETTINGS_WIDTH,
+    JSON.stringify(b)
+  )
 }
 
 // The page and the tray ask for the same window: one window at a time.
@@ -147,13 +149,14 @@ const iconBytes = () => {
 }
 
 // One item toggles the passthrough: the mark shows what the menu switched.
-const menuSetTray = () => menuSet(tray_id, [
-  { id: MENU_MODE, title: '鼠标穿透', checked: passthrough },
-  { id: MENU_SETTINGS, title: '设置' },
-  { id: MENU_FEED, title: '喂食' },
-  { separator: true },
-  { id: MENU_QUIT, title: '退出' },
-])
+const menuSetTray = () =>
+  menuSet(tray_id, [
+    { id: MENU_MODE, title: '鼠标穿透', checked: passthrough },
+    { id: MENU_SETTINGS, title: '设置' },
+    { id: MENU_FEED, title: '喂食' },
+    { separator: true },
+    { id: MENU_QUIT, title: '退出' }
+  ])
 
 const modeSet = async (on) => {
   passthrough = on
@@ -211,8 +214,7 @@ const traySetup = async () => {
   await menuSetTray()
   onClick(tray_id, trayClick)
   console.log('PET_TRAY_CREATED', tray_id > 0)
-  console.log('PET_TRAY_MENU', MENU_MODE, MENU_SETTINGS, MENU_FEED,
-              MENU_QUIT)
+  console.log('PET_TRAY_MENU', MENU_MODE, MENU_SETTINGS, MENU_FEED, MENU_QUIT)
 }
 
 onHostMsg('settings', () => {

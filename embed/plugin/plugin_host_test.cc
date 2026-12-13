@@ -1108,6 +1108,49 @@ TEST(HostService, TheCapabilitiesAreASnapshotWithNoTask) {
   EXPECT_EQ(fixture.ui.runner_->NumPendingTasks(), 0u);
 }
 
+TEST(HostService, TheKeepAliveOfAContextLightsOnceAndGoesOutWithIt) {
+  HostServiceTest fixture;
+  EXPECT_FALSE(fixture.ui.keep_alive_any);
+  EXPECT_EQ(fixture.ui.keep_alive_changes, 0);
+  // One context, two demands: the app hears one edge.
+  EXPECT_EQ(HostService::Get().KeepAliveAdd(fixture.page), WEB0_PL_OK);
+  EXPECT_TRUE(fixture.ui.keep_alive_any);
+  EXPECT_EQ(fixture.ui.keep_alive_changes, 1);
+  EXPECT_EQ(HostService::Get().KeepAliveAdd(fixture.page), WEB0_PL_OK);
+  EXPECT_TRUE(fixture.ui.keep_alive_any);
+  EXPECT_EQ(fixture.ui.keep_alive_changes, 1);
+  // One demand left: the app stays up.
+  EXPECT_EQ(HostService::Get().KeepAliveRelease(fixture.page), WEB0_PL_OK);
+  EXPECT_TRUE(fixture.ui.keep_alive_any);
+  EXPECT_EQ(fixture.ui.keep_alive_changes, 1);
+  // The last one: the app hears the way back, once.
+  EXPECT_EQ(HostService::Get().KeepAliveRelease(fixture.page), WEB0_PL_OK);
+  EXPECT_FALSE(fixture.ui.keep_alive_any);
+  EXPECT_EQ(fixture.ui.keep_alive_changes, 2);
+  // A release of no demand is a no-op, not an edge.
+  EXPECT_EQ(HostService::Get().KeepAliveRelease(fixture.page), WEB0_PL_OK);
+  EXPECT_FALSE(fixture.ui.keep_alive_any);
+  EXPECT_EQ(fixture.ui.keep_alive_changes, 2);
+}
+
+TEST(HostService, TheCloseOfAContextGivesItsKeepAliveBack) {
+  HostServiceTest fixture;
+  const uint64_t page = fixture.page;
+  EXPECT_EQ(HostService::Get().KeepAliveAdd(page), WEB0_PL_OK);
+  EXPECT_EQ(HostService::Get().KeepAliveAdd(page), WEB0_PL_OK);
+  EXPECT_TRUE(fixture.ui.keep_alive_any);
+  HostService::Get().UnregisterContext(page);
+  fixture.page = 0;
+  // The context went with its demands: the app hears the way back once.
+  EXPECT_FALSE(fixture.ui.keep_alive_any);
+  EXPECT_EQ(fixture.ui.keep_alive_changes, 2);
+  // A context the service does not hold names nothing to add or release.
+  EXPECT_EQ(HostService::Get().KeepAliveAdd(page), WEB0_PL_ERR_CLOSED);
+  EXPECT_EQ(HostService::Get().KeepAliveRelease(page), WEB0_PL_ERR_CLOSED);
+  EXPECT_FALSE(fixture.ui.keep_alive_any);
+  EXPECT_EQ(fixture.ui.keep_alive_changes, 2);
+}
+
 TEST(HostService, ASubscriptionDeliversEventsAndDropsOnce) {
   HostServiceTest fixture;
   g_sub_drops = 0;

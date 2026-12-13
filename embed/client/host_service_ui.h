@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/time/time.h"
 #include "base/memory/ref_counted.h"
@@ -23,7 +24,11 @@ namespace web0 {
 class HostServiceUi final : public HostUi,
                             public base::RefCountedThreadSafe<HostServiceUi> {
  public:
-  explicit HostServiceUi(WindowManager* manager);
+  // The keep-alive of the tray, on the UI thread (2003): the service woke the
+  // hub, and the parts of the browser read the count themselves.
+  using KeepAliveFn = base::RepeatingCallback<void()>;
+
+  HostServiceUi(WindowManager* manager, KeepAliveFn keep_alive);
   HostServiceUi(const HostServiceUi&) = delete;
   HostServiceUi& operator=(const HostServiceUi&) = delete;
 
@@ -37,6 +42,7 @@ class HostServiceUi final : public HostUi,
   void SendMessage(int64_t window_id,
                    const std::string& channel,
                    const std::vector<uint8_t>& bytes) override;
+  void KeepAliveChanged() override;
 
   // The hub comes up on the UI thread, before the first window: it publishes
   // the capability snapshot and becomes the UI side of the service.
@@ -77,6 +83,8 @@ class HostServiceUi final : public HostUi,
   // The capabilities of the platform, as the bits of WEB0_PL_WINCAP_*: the
   // snapshot the plugins read at once, and the check of a shape.
   uint32_t cap_bits_ = 0;
+  // The keep-alive of the tray, on the UI thread (2003).
+  KeepAliveFn keep_alive_;
 };
 
 }  // namespace web0

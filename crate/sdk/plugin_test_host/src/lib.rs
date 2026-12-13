@@ -322,6 +322,10 @@ pub struct State {
   /// The calls of `caller_get` since the last reset: a window operation reads
   /// the identity of its context itself.
   pub caller_gets: usize,
+  /// The keep-alive demands of the one context (2003), and the global edge the
+  /// host answered.
+  pub keep_alive: u32,
+  pub keep_alive_any: bool,
 }
 
 pub fn state() -> &'static Mutex<State> {
@@ -2487,6 +2491,49 @@ pub unsafe extern "C" fn fast_env_of(isolate: *mut c_void) -> *mut Env {
   }
 }
 
+/// The keep-alive of the host of the tests (2003): one context, counted as the
+/// service counts it, and closed with `close_context`.
+/// # Safety
+/// The pointers are the ones the ABI hands this entry, and they live
+/// for the call.
+pub unsafe extern "C" fn keep_alive_add(_env: *mut Env) -> raw::Status {
+  let mut state = lock_state();
+  if !context_alive(&state) {
+    return raw::ERR_CLOSED;
+  }
+  state.keep_alive += 1;
+  state.keep_alive_any = true;
+  raw::OK
+}
+
+/// # Safety
+/// The pointers are the ones the ABI hands this entry, and they live
+/// for the call.
+pub unsafe extern "C" fn keep_alive_release(_env: *mut Env) -> raw::Status {
+  let mut state = lock_state();
+  if !context_alive(&state) {
+    return raw::ERR_CLOSED;
+  }
+  if state.keep_alive > 0 {
+    state.keep_alive -= 1;
+    state.keep_alive_any = state.keep_alive > 0;
+  }
+  raw::OK
+}
+
+/// Whether the one context of the tests is still open: `close_context` marks
+/// its life block dead.
+fn context_alive(state: &State) -> bool {
+  state.live.is_some_and(|live| {
+    // SAFETY: the block is the one `install` made, and it lives for the
+    // process.
+    unsafe { &*(live as *const FakeLive) }
+      .alive
+      .load(Ordering::SeqCst)
+      != 0
+  })
+}
+
 /// The table of the host of the tests, installed once for the process.
 pub fn install() -> &'static Host {
   static HOST: OnceLock<&'static Host> = OnceLock::new();
@@ -2541,6 +2588,8 @@ pub fn install() -> &'static Host {
       channel_drop: Some(channel_drop),
       add_method: Some(add_method),
       fast_env_of: Some(fast_env_of),
+      keep_alive_add: Some(keep_alive_add),
+      keep_alive_release: Some(keep_alive_release),
     };
     let live = Box::into_raw(Box::new(FakeLive {
       refs: AtomicU32::new(1),
@@ -2599,6 +2648,15 @@ pub fn pinned_count() -> usize {
   lock_state().pin_li.iter().flatten().count()
 }
 
+/// The keep-alive demands the host counts, and whether the app is held.
+pub fn keep_alive_count() -> u32 {
+  lock_state().keep_alive
+}
+
+pub fn keep_alive_any() -> bool {
+  lock_state().keep_alive_any
+}
+
 /// The close of a context: the flag of its life goes down, and the allocations
 /// that were not committed and the pins go, as the host frees them when a
 /// context goes away. The life block stays for the values that still hold a
@@ -2611,6 +2669,9 @@ pub fn close_context() {
     let block = unsafe { &*(live as *const FakeLive) };
     block.alive.store(0, Ordering::SeqCst);
   }
+  // The host drops the demands of the context with it.
+  state.keep_alive = 0;
+  state.keep_alive_any = false;
   for entry in &mut state.pending_li {
     entry.used = false;
     entry.bytes = Vec::new();

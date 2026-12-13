@@ -23,8 +23,9 @@
 //! The icon goes away when the page calls `rm`, when the page loses the
 //! wrapper, or when the context closes: the removal of the wrapper posts the
 //! id of the tray to the main queue of the host, which takes a lost icon out
-//! of the status bar. macOS carries the tray of this version; the other
-//! platforms get the error of `create`.
+//! of the status bar. An icon keeps the application alive while no window is
+//! left (2003), until `rm` or the wrapper goes. macOS carries the tray of this
+//! version; the other platforms get the error of `create`.
 
 pub mod model;
 
@@ -45,7 +46,7 @@ use web0_plugin::{plugin, raw::FnDesc};
 pub mod api {
   use std::sync::{Arc, atomic::Ordering};
 
-  use web0_plugin::{Env, JsError, JsFunction, Own, PinnedBuf, Take, export};
+  use web0_plugin::{Env, JsError, JsFunction, KeepAliveGuard, Own, PinnedBuf, Take, export};
 
   use crate::{
     model::{
@@ -69,6 +70,10 @@ pub mod api {
     pub(crate) core: Arc<Core>,
     /// The id of the tray, as the calls of the desktop name it.
     pub(crate) id: u64,
+    /// The demand that keeps the app up while the icon is there (2003). The
+    /// `rm` gives it back once the icon is out; the drop gives it back with the
+    /// wrapper, and the close of the context drops what is left.
+    keep_alive: Option<KeepAliveGuard>,
   }
 
   impl Drop for Tray {
@@ -110,7 +115,8 @@ pub mod api {
   /// Makes a tray icon, with an optional list of pairs of key and value for
   /// the parts the page writes: the keys are the constants of the module,
   /// and an unknown key goes unnoticed. The platform has to carry a tray,
-  /// and the call runs one round of the UI thread.
+  /// and the call runs one round of the UI thread. The icon is what keeps the
+  /// app alive while no window is left (2003).
   #[export]
   pub async fn create(opt_li: Option<Vec<(u32, String)>>) -> Result<Own<Tray>, JsError> {
     let title = title_of(opt_li.unwrap_or_default());
@@ -123,7 +129,23 @@ pub mod api {
     })
     .await;
     let err = match posted {
-      Ok(Ok(())) => return Ok(Own::new(Tray { core, id })),
+      Ok(Ok(())) => {
+        // The icon is there: the demand goes in before the wrapper exists, and
+        // an icon that cannot keep the app up goes out again.
+        let keep_alive = match KeepAliveGuard::add() {
+          Ok(keep_alive) => keep_alive,
+          Err(err) => {
+            tray_rm(id);
+            platform::icon_rm_post(id);
+            return Err(err.into());
+          }
+        };
+        return Ok(Own::new(Tray {
+          core,
+          id,
+          keep_alive: Some(keep_alive),
+        }));
+      }
       Ok(Err(err)) | Err(err) => err,
     };
     tray_rm(id);
@@ -131,16 +153,22 @@ pub mod api {
   }
 
   /// Removes a tray icon and drops it. The call runs one round of the UI
-  /// thread, and the icon is out of the status bar when it answers.
+  /// thread, and the icon is out of the status bar when it answers: the demand
+  /// that kept the app up goes with it (2003).
   #[export]
-  pub async fn rm(tray: Take<Tray>) -> Result<(), JsError> {
+  pub async fn rm(mut tray: Take<Tray>) -> Result<(), JsError> {
     let id = tray.id;
     let first = !tray.core.removed.swap(true, Ordering::AcqRel);
+    // The demand outlives the icon by the round below: a wrapper dropped inside
+    // it would give the demand back while the status bar still shows the icon.
+    let keep_alive = tray.keep_alive.take();
     drop(tray);
     if !first {
       return Ok(());
     }
-    Env::run_on_ui(move || platform::icon_rm_by_id(id)).await
+    Env::run_on_ui(move || platform::icon_rm_by_id(id)).await?;
+    drop(keep_alive);
+    Ok(())
   }
 
   /// Sets the image of a tray from RGBA bytes, one pixel 4 bytes, top row

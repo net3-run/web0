@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "web0/plugin/fast_call.h"
+#include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/plugin_host.h"
 
@@ -30,6 +31,22 @@ web0_pl_status_t AddFn(const web0_pl_host_t* /* host */,
 web0_pl_status_t AddObj(const web0_pl_host_t* /* host */,
                         const web0_pl_obj_desc_t* desc) {
   return PluginHost::Get().RegisterObj(desc);
+}
+
+web0_pl_status_t KeepAliveAdd(web0_pl_env_t env) {
+  PluginContext* context = EnvContext(env);
+  if (!context) {
+    return WEB0_PL_ERR_ARG;
+  }
+  return HostService::Get().KeepAliveAdd(context->host_id());
+}
+
+web0_pl_status_t KeepAliveRelease(web0_pl_env_t env) {
+  PluginContext* context = EnvContext(env);
+  if (!context) {
+    return WEB0_PL_ERR_ARG;
+  }
+  return HostService::Get().KeepAliveRelease(context->host_id());
 }
 
 const web0_pl_host_t* PluginHostTable() {
@@ -85,6 +102,8 @@ const web0_pl_host_t* PluginHostTable() {
       .channel_drop = &ChannelDrop,
       .add_method = &AddMethod,
       .fast_env_of = &FastEnvOf,
+      .keep_alive_add = &KeepAliveAdd,
+      .keep_alive_release = &KeepAliveRelease,
     };
   return &table;
 }

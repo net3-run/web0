@@ -129,7 +129,7 @@ thread_local! {
 macro_rules! type_li {
   ($m:ident) => {
     $m! {
-      ("web0_pl_host_t", Host, [abi_version, struct_size, add_fn, add_obj, key_intern, obj_new, obj_get, obj_set, arr_new, arr_get, arr_set, arr_get_batch, arr_set_batch, throw_error, own_new, own_take, borrow, attach, attached, keep, kept, drop_keep, weak_ref, weak_get, drop_weak, create_fn, buf_alloc, buf_commit, buf_abort, buf_new, buf_pin, buf_unpin, buf_live, buf_live_release, buf_live_alive, spawn_blocking, caller_get, window_cap, window_op, ui_post, call_take, call_cancel, value_call, channel_new, channel_call, channel_emit, channel_drop, add_method, fast_env_of]),
+      ("web0_pl_host_t", Host, [abi_version, struct_size, add_fn, add_obj, key_intern, obj_new, obj_get, obj_set, arr_new, arr_get, arr_set, arr_get_batch, arr_set_batch, throw_error, own_new, own_take, borrow, attach, attached, keep, kept, drop_keep, weak_ref, weak_get, drop_weak, create_fn, buf_alloc, buf_commit, buf_abort, buf_new, buf_pin, buf_unpin, buf_live, buf_live_release, buf_live_alive, spawn_blocking, caller_get, window_cap, window_op, ui_post, call_take, call_cancel, value_call, channel_new, channel_call, channel_emit, channel_drop, add_method, fast_env_of, keep_alive_add, keep_alive_release]),
       ("web0_pl_window_op_t", WindowOp, [abi_version, struct_size, kind, window_id, u]),
       ("web0_pl_fn_desc_t", FnDesc, [abi_version, struct_size, name, arg_tag_li, argc, ret_tag, entry, arg_name_li, fast_entry]),
       ("web0_pl_result_t", CallResult, [abi_version, struct_size, status, code, window_id, generation, cap, subscription, state, message]),
@@ -487,6 +487,15 @@ unsafe extern "C" fn fast_env_of(_isolate: *mut c_void) -> *mut Env {
   null_mut()
 }
 
+// The keep-alive of the host of the tests (2003): the table is only read here.
+unsafe extern "C" fn keep_alive_add(_env: *mut Env) -> Status {
+  OK
+}
+
+unsafe extern "C" fn keep_alive_release(_env: *mut Env) -> Status {
+  OK
+}
+
 /// The table of the host as the tests hand it to a plugin.
 const fn host(abi_version: u32, struct_size: u32) -> Host {
   Host {
@@ -539,6 +548,8 @@ const fn host(abi_version: u32, struct_size: u32) -> Host {
     channel_drop: Some(channel_drop),
     add_method: Some(add_method),
     fast_env_of: Some(fast_env_of),
+    keep_alive_add: Some(keep_alive_add),
+    keep_alive_release: Some(keep_alive_release),
   }
 }
 
@@ -740,6 +751,14 @@ fn the_tables_carry_what_the_other_side_needs() {
     },
     Host {
       fast_env_of: None,
+      ..full
+    },
+    Host {
+      keep_alive_add: None,
+      ..full
+    },
+    Host {
+      keep_alive_release: None,
       ..full
     },
   ] {

@@ -99,6 +99,7 @@ class FakeHostUi : public HostUi {
   void SendMessage(int64_t window_id,
                    const std::string& channel,
                    const std::vector<uint8_t>& bytes) override;
+  void KeepAliveChanged() override;
 
   // Runs the tasks whose delay the test holds, in the order they came.
   void RunDelayedTasks();
@@ -125,6 +126,10 @@ class FakeHostUi : public HostUi {
   int64_t sent_window = 0;
   std::string sent_channel;
   std::vector<uint8_t> sent_bytes;
+  // The keep-alive edges the service announced (2003): what the app heard,
+  // and how often it heard it.
+  bool keep_alive_any = false;
+  int keep_alive_changes = 0;
 };
 
 // The UI thread of a test that holds the post of the service until the test

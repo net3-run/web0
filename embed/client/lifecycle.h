@@ -34,8 +34,8 @@ namespace web0 {
 enum class KeepAliveSource : uint32_t {
   // The startup script called `keepAlive(true)` of `web0:app`.
   kScript = 1u << 0,
-  // A tray icon is on the system tray. The tray plugin of a later card adds
-  // and removes this one through its ABI.
+  // A tray icon is on the system tray. The tray plugin adds and removes this
+  // one through the keep-alive entries of its ABI (2003).
   kTray = 1u << 1,
 };
 
@@ -54,9 +54,9 @@ class KeepAlive {
   uint32_t bits_ = 0;
 };
 
-// The keep-alive of the process, on the UI thread. The tray plugin of a later
-// card reaches it from its ABI entry; the startup script does through
-// `keepAlive` of `web0:app` (1604).
+// The keep-alive of the process, on the UI thread. The tray plugin reaches it
+// from the keep-alive entries of its ABI (2003); the startup script does
+// through `keepAlive` of `web0:app` (1604).
 KeepAlive& ProcessKeepAlive();
 
 // One ask the startup script may answer: the `before_quit` of an exit, or the

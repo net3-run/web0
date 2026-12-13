@@ -37,6 +37,10 @@ namespace web0 {
 
 namespace {
 
+// The header of every answer of the site: a page of another origin that frames
+// the app site gets no document to render (2003).
+constexpr std::string_view kFrameHeader = "X-Frame-Options: SAMEORIGIN\r\n";
+
 // `bytes a-b/total`: the range of a file a response brings.
 std::string ContentRangeOf(const net::HttpByteRange& range, uint64_t total) {
   return base::StrCat({"bytes ",
@@ -272,7 +276,8 @@ void SiteLoader::File(const GURL& url, bool head, Read& read) {
           : base::StrCat(
                 {answer.mime(), "; charset=", answer.charset()});
 
-  std::string extra_headers = "Accept-Ranges: bytes\r\n";
+  std::string extra_headers =
+      base::StrCat({kFrameHeader, "Accept-Ranges: bytes\r\n"});
   int status = 200;
   size_t offset = 0;
   size_t len = answer.len();
@@ -317,7 +322,8 @@ void SiteLoader::Directory(const GURL& url) {
 
   auto head = network::mojom::URLResponseHead::New();
   head->headers = net::HttpResponseHeaders::TryToCreate(base::StrCat(
-      {HeadersOf(301, "", 0), "Location: ", target.spec(), "\r\n\r\n"}));
+      {HeadersOf(301, "", 0), kFrameHeader, "Location: ", target.spec(),
+       "\r\n\r\n"}));
   head->encoded_data_length = 0;
   client()->OnReceiveRedirect(info, std::move(head));
 }
@@ -334,6 +340,7 @@ void SiteLoader::Missing(const GURL& url, Read& read) {
   }
   const std::string body = base::StrCat({read.answer->why(), "\n"});
   SendBytes(read.answer->denied() ? 403 : 404, "text/plain; charset=utf-8",
+            kFrameHeader,
             base::MakeRefCounted<base::RefCountedString>(std::move(body)),
             /*head=*/false);
 }
@@ -341,7 +348,8 @@ void SiteLoader::Missing(const GURL& url, Read& read) {
 void SiteLoader::Method() {
   // The site is read, not written: a HEAD is a GET without the body.
   static constexpr std::string_view kBody = "the site serves GET and HEAD\n";
-  SendBytes(405, "text/plain; charset=utf-8", "Allow: GET, HEAD\r\n",
+  SendBytes(405, "text/plain; charset=utf-8",
+            base::StrCat({kFrameHeader, "Allow: GET, HEAD\r\n"}),
             base::MakeRefCounted<base::RefCountedString>(std::string(kBody)),
             /*head=*/false);
 }

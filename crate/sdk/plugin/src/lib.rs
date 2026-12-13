@@ -372,9 +372,9 @@ pub use function::{CallArgs, JsChannel, JsFunction};
 pub use handle::{Js, JsFn, Own, Ref, RefMut, Resource, Take, WeakJs};
 #[cfg(feature = "host")]
 pub use host::{
-  Call, Caller, CallerKind, Mode, Nav, Rect, RunOnUi, Shape, ShowState, Subscription, Trust,
-  Window, WindowCapabilities, WindowChange, WindowEvent, WindowEventKind, WindowId, WindowOptions,
-  WindowState,
+  Call, Caller, CallerKind, KeepAliveGuard, Mode, Nav, Rect, RunOnUi, Shape, ShowState,
+  Subscription, Trust, Window, WindowCapabilities, WindowChange, WindowEvent, WindowEventKind,
+  WindowId, WindowOptions, WindowState,
 };
 pub use name_li::NameLi;
 pub use task::spawn_blocking;
@@ -402,22 +402,22 @@ pub mod raw {
     EVENT_CLOSE, EVENT_CLOSED, EVENT_FOCUSED, EVENT_HIDDEN, EVENT_MOVED, EVENT_READY,
     EVENT_RESIZED, EVENT_SHOWN, EVENT_TITLE, EVENT_UNRESPONSIVE, Entry, Env, ErrKind, Event,
     EventCb, EventKind, FastApiCallbackOptions, FastEntry, FastEnvOf, FastOneByteString, FnDesc,
-    Future, FuturePoll, Handle, Host, Keep, Kept, KeyIntern, MAX_EXTERNAL_BYTES, MODE_FRAMELESS,
-    MODE_FULLSCREEN, MODE_NORMAL, MODE_PET, MODE_TOOL, MODE_TRANSPARENT, Mode, NAV_ALLOW, NAV_DENY,
-    NAV_EXTERNAL, Nav, OK, ObjDesc, ObjGet, ObjNew, ObjSet, OwnNew, OwnTake, PENDING, Plugin, Rect,
-    Register, Release, SHAPE_ACCEPT_EVENTS, SHAPE_DECORATED, SHAPE_FOCUSABLE, SHAPE_FORWARD_MOUSE,
-    SHAPE_FRAMELESS, SHAPE_FULLSCREEN, SHAPE_ON_TOP, SHAPE_RESIZABLE, SHAPE_TRANSPARENT,
-    SHOW_FULLSCREEN, SHOW_MAXIMIZED, SHOW_MINIMIZED, SHOW_NORMAL, Show, Slot, SlotU, SpawnBlocking,
-    Status, Str, TAG_BOOL, TAG_BUF, TAG_BUF_MUT, TAG_F64, TAG_FN, TAG_FUTURE, TAG_I32, TAG_I64,
-    TAG_NONE, TAG_PTR, TAG_RES, TAG_STR, TAG_U32, TAG_U64, TAG_VALUE, THROW, TRUST_APP, TRUST_WEB,
-    Tag, ThrowError, Trust, UiPost, UiRun, UiTask, Value, ValueCall, WIN_BOUNDS_GET,
-    WIN_BOUNDS_SET, WIN_CLOSE, WIN_CREATE, WIN_DRAG, WIN_FOCUS, WIN_HIDE, WIN_IGNORE_MOUSE,
-    WIN_MAXIMIZE, WIN_MINIMIZE, WIN_MOVE, WIN_OFF, WIN_ON, WIN_RESTORE, WIN_SET, WIN_SHAPE_SET,
-    WIN_SHOW, WIN_TITLE_GET, WIN_TITLE_SET, WINCAP_DRAG, WINCAP_FORWARD_MOUSE, WINCAP_FRAMELESS,
-    WINCAP_IGNORE_MOUSE, WINCAP_LIVE_SHAPE, WINCAP_MOVE, WINCAP_MULTI_WINDOW, WINCAP_ON_TOP,
-    WINCAP_SHOW_HIDE, WINCAP_SKIP_TASKBAR, WINCAP_TRANSPARENT, WINCAP_TRAY, Waker, WeakGet,
-    WeakRef, WindowCap, WindowChange, WindowIgnoreMouse, WindowKind, WindowMove, WindowOn,
-    WindowOp, WindowOpFn, WindowOpU, WindowOptions, WindowShape, WindowState, abi_check,
-    host_check, plugin_check,
+    Future, FuturePoll, Handle, Host, Keep, KeepAliveAdd, KeepAliveRelease, Kept, KeyIntern,
+    MAX_EXTERNAL_BYTES, MODE_FRAMELESS, MODE_FULLSCREEN, MODE_NORMAL, MODE_PET, MODE_TOOL,
+    MODE_TRANSPARENT, Mode, NAV_ALLOW, NAV_DENY, NAV_EXTERNAL, Nav, OK, ObjDesc, ObjGet, ObjNew,
+    ObjSet, OwnNew, OwnTake, PENDING, Plugin, Rect, Register, Release, SHAPE_ACCEPT_EVENTS,
+    SHAPE_DECORATED, SHAPE_FOCUSABLE, SHAPE_FORWARD_MOUSE, SHAPE_FRAMELESS, SHAPE_FULLSCREEN,
+    SHAPE_ON_TOP, SHAPE_RESIZABLE, SHAPE_TRANSPARENT, SHOW_FULLSCREEN, SHOW_MAXIMIZED,
+    SHOW_MINIMIZED, SHOW_NORMAL, Show, Slot, SlotU, SpawnBlocking, Status, Str, TAG_BOOL, TAG_BUF,
+    TAG_BUF_MUT, TAG_F64, TAG_FN, TAG_FUTURE, TAG_I32, TAG_I64, TAG_NONE, TAG_PTR, TAG_RES,
+    TAG_STR, TAG_U32, TAG_U64, TAG_VALUE, THROW, TRUST_APP, TRUST_WEB, Tag, ThrowError, Trust,
+    UiPost, UiRun, UiTask, Value, ValueCall, WIN_BOUNDS_GET, WIN_BOUNDS_SET, WIN_CLOSE, WIN_CREATE,
+    WIN_DRAG, WIN_FOCUS, WIN_HIDE, WIN_IGNORE_MOUSE, WIN_MAXIMIZE, WIN_MINIMIZE, WIN_MOVE, WIN_OFF,
+    WIN_ON, WIN_RESTORE, WIN_SET, WIN_SHAPE_SET, WIN_SHOW, WIN_TITLE_GET, WIN_TITLE_SET,
+    WINCAP_DRAG, WINCAP_FORWARD_MOUSE, WINCAP_FRAMELESS, WINCAP_IGNORE_MOUSE, WINCAP_LIVE_SHAPE,
+    WINCAP_MOVE, WINCAP_MULTI_WINDOW, WINCAP_ON_TOP, WINCAP_SHOW_HIDE, WINCAP_SKIP_TASKBAR,
+    WINCAP_TRANSPARENT, WINCAP_TRAY, Waker, WeakGet, WeakRef, WindowCap, WindowChange,
+    WindowIgnoreMouse, WindowKind, WindowMove, WindowOn, WindowOp, WindowOpFn, WindowOpU,
+    WindowOptions, WindowShape, WindowState, abi_check, host_check, plugin_check,
   };
 }

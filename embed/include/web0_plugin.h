@@ -32,7 +32,7 @@ extern "C" {
 // `struct_size`. Both sides must agree exactly: the version below, and the
 // `sizeof` of the struct this header declares. There is no shorter table and
 // no older version: a struct of another size answers WEB0_PL_ERR_ABI.
-#define WEB0_PL_ABI_VERSION 0x0001000Au
+#define WEB0_PL_ABI_VERSION 0x0001000Bu
 
 typedef int32_t web0_pl_status_t;
 enum {
@@ -375,6 +375,16 @@ typedef void (*web0_pl_channel_drop_t)(uint64_t id);
 // ABI carries the entry: a host that binds a fast template is one of this
 // version.
 typedef web0_pl_env_t (*web0_pl_fast_env_of_t)(void* isolate);
+
+// The keep-alive of the host (2003). A call counts one demand of the context of
+// `env`: the application stays up while no window is left and a demand is
+// there. The host counts the demands of a context, and the close of the context
+// drops the ones that were not released. A context the host does not hold
+// answers WEB0_PL_ERR_CLOSED.
+typedef web0_pl_status_t (*web0_pl_keep_alive_add_t)(web0_pl_env_t env);
+// Gives one demand of the context of `env` back. A release of no demand is a
+// no-op: the host counts what the context asked for, not what the plugin meant.
+typedef web0_pl_status_t (*web0_pl_keep_alive_release_t)(web0_pl_env_t env);
 
 struct web0_pl_host_t;
 typedef struct web0_pl_host_t web0_pl_host_t;
@@ -1075,6 +1085,9 @@ struct web0_pl_host_t {
   web0_pl_add_method_t add_method;
   // The fast call (0307).
   web0_pl_fast_env_of_t fast_env_of;
+  // The keep-alive of the context (2003).
+  web0_pl_keep_alive_add_t keep_alive_add;
+  web0_pl_keep_alive_release_t keep_alive_release;
 };
 
 // Hands the functions and the resource types of the plugin to the host.

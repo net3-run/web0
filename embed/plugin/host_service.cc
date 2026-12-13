@@ -251,6 +251,64 @@ uint64_t HostService::RegisterContext(ContextRecord record) {
   return id;
 }
 
+// static
+void HostService::NotifyKeepAlive() {
+  HostService& service = Get();
+  HostUi* ui = nullptr;
+  {
+    base::AutoLock lock(service.lock_);
+    ui = service.ui_;
+  }
+  if (ui) {
+    ui->KeepAliveChanged();
+  }
+}
+
+bool HostService::AnyKeepAlive() const {
+  base::AutoLock lock(lock_);
+  return !keep_alive_li_.empty();
+}
+
+web0_pl_status_t HostService::KeepAliveAdd(uint64_t id) {
+  bool became = false;
+  {
+    base::AutoLock lock(lock_);
+    if (context_li_.find(id) == context_li_.end()) {
+      return WEB0_PL_ERR_CLOSED;
+    }
+    became = keep_alive_li_.empty();
+    ++keep_alive_li_[id];
+  }
+  // The hint says whether this call crossed zero; the UI reads the count
+  // itself, so a change that raced it cannot leave a stale answer (2003).
+  if (became) {
+    NotifyKeepAlive();
+  }
+  return WEB0_PL_OK;
+}
+
+web0_pl_status_t HostService::KeepAliveRelease(uint64_t id) {
+  bool went = false;
+  {
+    base::AutoLock lock(lock_);
+    if (context_li_.find(id) == context_li_.end()) {
+      return WEB0_PL_ERR_CLOSED;
+    }
+    const auto at = keep_alive_li_.find(id);
+    if (at == keep_alive_li_.end()) {
+      return WEB0_PL_OK;
+    }
+    if (--at->second == 0) {
+      keep_alive_li_.erase(at);
+      went = keep_alive_li_.empty();
+    }
+  }
+  if (went) {
+    NotifyKeepAlive();
+  }
+  return WEB0_PL_OK;
+}
+
 std::shared_ptr<ContextRecord> HostService::RecordOf(uint64_t id) const {
   base::AutoLock lock(lock_);
   const auto at = context_li_.find(id);
@@ -259,15 +317,26 @@ std::shared_ptr<ContextRecord> HostService::RecordOf(uint64_t id) const {
 
 void HostService::UnregisterContext(uint64_t id) {
   Cancel cancel;
+  bool keep_alive_went = false;
   {
     base::AutoLock lock(lock_);
     if (context_li_.find(id) == context_li_.end()) {
       return;
     }
+    // The demands of the context go with it: a plugin that closes without its
+    // release does not hold the app up (2003).
+    const auto at = keep_alive_li_.find(id);
+    if (at != keep_alive_li_.end()) {
+      keep_alive_li_.erase(at);
+      keep_alive_went = keep_alive_li_.empty();
+    }
     CancelLocked(id, &cancel);
   }
   // The data of the plugin goes back on the thread that is closing.
   Finish(std::move(cancel));
+  if (keep_alive_went) {
+    NotifyKeepAlive();
+  }
 }
 
 std::shared_ptr<const ContextRecord> HostService::FindContext(

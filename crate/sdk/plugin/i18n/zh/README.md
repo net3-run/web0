@@ -109,7 +109,8 @@ mod api {
 - `run_on_ui(f)` 返回 `RunOnUi<F, R>`：`f` 与结果都要求 `Send + 'static`，UI 线程上没有 V8，也没有宿主调用。
 - 窗口创建与每次操作都在 UI 线程上按能力模型重判：页面只能对自己或被 `win:others` 允许的窗口做事，子集授予、可信来源与 web 窗口的普通形态都不因插件而放宽。平台不支持的形态返回 `Unsupported`，不会静默丢弃。
 - worker 目前只有来源站点，没有公开 token：同源窗口多于一个时按 `NoWindow` 拒绝，由后续补丁补上完整 token。同源子 frame 的上下文用顶层 frame 的 token，所以窗口调用落到它所在的窗口。
-- 窗口入口在宿主表末尾，握手要求版本与整表长度精确相等；不支持这一组的宿主在加载插件时就得到 `ERR_ABI`，插件不会带着半个表运行。
+- `KeepAliveGuard::add()` 记一次当前上下文的保活需求，drop 时归还（2003）。它不实现 `Send`/`Sync`，带 `#[must_use]`，调用不在上下文里或宿主不持有该上下文时返回 `HostError`。窗口全关后只要还有一个 guard，应用就不退出；上下文关闭时宿主把剩余的计数清零，不依赖 drop 执行。
+- 窗口组在宿主表里追加，握手要求版本与整表长度精确相等；不支持这一组的宿主在加载插件时就得到 `ERR_ABI`，插件不会带着半个表运行。
 - `HostError` 带宿主给的消息与数值码，`From<HostError> for JsError` 把它们一起放进 JS 异常。
 
 ## 回调与通道
@@ -310,5 +311,5 @@ mod api {
 插件与宿主只在 ABI 版本与结构长度都相等时握手；不等就拒载，并在日志里打印两边的版本号。
 
 - SDK 版本 `0.1.0`：与仓库工作区同版，见根 `Cargo.toml` 的 `[workspace.package]`。
-- ABI 版本 `0x0001000A`：由 `embed/include/web0_plugin.h` 的 `WEB0_PL_ABI_VERSION` 给出，插件用同一头文件的常量应答。
+- ABI 版本 `0x0001000B`：由 `embed/include/web0_plugin.h` 的 `WEB0_PL_ABI_VERSION` 给出，插件用同一头文件的常量应答。
 - 结构长度是 `sizeof` 出来的字节数：宿主与插件必须用同一版头文件，表不做向下兼容，也没有更短的旧表。

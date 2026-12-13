@@ -120,6 +120,12 @@ class HostUi {
                            const std::string& channel,
                            const std::vector<uint8_t>& bytes) = 0;
 
+  // The global keep-alive of the app may have changed (2003): the service
+  // calls this from any thread, outside its lock, and the UI side reads
+  // `AnyKeepAlive()` on its own thread. The notification carries no value; a
+  // state that changed again before the UI ran must not leave a stale answer.
+  virtual void KeepAliveChanged() = 0;
+
  protected:
   HostUi() = default;
 };
@@ -154,6 +160,17 @@ class HostService {
   // The identity of a context, as `caller_get` answers it. False where the id
   // names no live context.
   bool CallerOf(uint64_t id, HostCaller* out) const;
+
+  // The keep-alive of a context (2003): one demand added, one given back. The
+  // service counts per context and wakes the UI side outside `lock_`; the UI
+  // reads `AnyKeepAlive()` there, so a notification that raced another change
+  // still lands on the authoritative state. A release of no demand is a no-op,
+  // and a context the service does not hold answers WEB0_PL_ERR_CLOSED.
+  web0_pl_status_t KeepAliveAdd(uint64_t id);
+  web0_pl_status_t KeepAliveRelease(uint64_t id);
+  // Whether any context holds a demand right now: the answer the UI side acts
+  // on (2003).
+  bool AnyKeepAlive() const;
 
   // One window operation: the slot is allocated, the UI task posted, and the
   // token answered. `call` may be null for the zero waker.
@@ -439,11 +456,18 @@ class HostService {
   // sequence.
   void CancelSubscriptionLocked(uint64_t subscription, bool post, Cancel* out);
   std::shared_ptr<const ContextRecord> FindContext(uint64_t id) const;
+  // Tells the UI side that the keep-alive may have changed, outside `lock_`:
+  // the UI reads `AnyKeepAlive()` and lights the source from zero to positive,
+  // or puts it out when the count is back at zero.
+  static void NotifyKeepAlive();
 
   mutable base::Lock lock_;
   HostUi* ui_ = nullptr;
   uint32_t cap_ = 0;
   std::map<uint64_t, std::shared_ptr<ContextRecord>> context_li_;
+  // The keep-alive demands of each context (2003): the edge between none and
+  // some is what the app hears.
+  std::map<uint64_t, uint32_t> keep_alive_li_;
   std::map<uint64_t, Call> call_li_;
   EventHub<HostEvent, Subscription> subscription_li_;
   // The asks of a close that wait for their subscribers (1303).

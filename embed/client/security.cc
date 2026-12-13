@@ -20,8 +20,10 @@ namespace web0 {
 
 namespace {
 
-// What a top level navigation of an application window may do when it
-// leaves the trusted origins.
+// What a top level navigation of a window may do: an application window that
+// leaves the trusted origins follows its nav policy, and so does a web window
+// whose main frame names the app site. A page of the web may not turn itself
+// into the app and run with its implicit origin.
 class AppNavigationThrottle : public content::NavigationThrottle {
  public:
   explicit AppNavigationThrottle(content::NavigationThrottleRegistry& registry)
@@ -60,9 +62,16 @@ class AppNavigationThrottle : public content::NavigationThrottle {
                    << navigation_handle()->GetURL().possibly_invalid_spec();
       return CANCEL;
     }
-    if (window->trust() != WindowTrust::kApp) {
-      // A web window loads any URL by definition.
-      return PROCEED;
+    if (window->trust() == WindowTrust::kWeb) {
+      const GURL& url = handle->GetURL();
+      // A web window loads any URL but one of the app site: the implicit
+      // origin of `app://localhost` is not a place a page of the web may
+      // navigate to. The policy of the window decides, as it does for an
+      // application window that leaves the app.
+      if (!Site::IsOrigin(url::Origin::Create(url))) {
+        return PROCEED;
+      }
+      return Leave(window, url);
     }
     const GURL& url = handle->GetURL();
     if (IsTrustedUrl(url)) {
@@ -88,6 +97,11 @@ class AppNavigationThrottle : public content::NavigationThrottle {
         return PROCEED;
       }
     }
+    return Leave(window, url);
+  }
+
+  // What the window does with the URL: the policy its script wrote decides.
+  ThrottleCheckResult Leave(const Window* window, const GURL& url) {
     switch (window->nav()) {
       case NavPolicy::kAllow:
         LOG(WARNING) << "web0: window " << window->id() << " goes to "

@@ -44,7 +44,8 @@ HostResult ErrorOf(web0_pl_status_t status, std::string message = {}) {
 
 }  // namespace
 
-HostServiceUi::HostServiceUi(WindowManager* manager) : manager_(manager) {}
+HostServiceUi::HostServiceUi(WindowManager* manager, KeepAliveFn keep_alive)
+    : manager_(manager), keep_alive_(std::move(keep_alive)) {}
 
 HostServiceUi::~HostServiceUi() = default;
 
@@ -172,6 +173,15 @@ void HostServiceUi::SendMessage(int64_t window_id,
     return;
   }
   window->SendHostMessage(channel, bytes);
+}
+
+void HostServiceUi::KeepAliveChanged() {
+  // The service calls this from the thread of the plugin context; the parts of
+  // the browser hear it on the UI thread and read the count there (2003).
+  if (!alive_.load(std::memory_order_acquire) || !keep_alive_) {
+    return;
+  }
+  keep_alive_.Run();
 }
 
 HostResult HostServiceUi::Create(const WindowOp& op) const {

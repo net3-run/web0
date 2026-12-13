@@ -17,9 +17,10 @@ use web0_plugin::{
   raw::{self, Slot, SlotU},
 };
 use web0_plugin_test_host::{
-  FakeFuture, Promise, Settled, Thrown, Value, buf_word, buffer_of, env, finalize_res, install,
-  key_of, lock_state, none_slot, pending_token, push, res_slot, run_ui_tasks, take_ops, u32_slot,
-  u64_slot, value_of, value_slot, wake_waker,
+  FakeFuture, Promise, Settled, Thrown, Value, buf_word, buffer_of, close_context, env,
+  finalize_res, install, keep_alive_any, keep_alive_count, key_of, lock_state, none_slot,
+  pending_token, push, reopen_context, res_slot, run_ui_tasks, take_ops, u32_slot, u64_slot,
+  value_of, value_slot, wake_waker,
 };
 use web0_plugin_tray::{
   api::__web0_method_li,
@@ -49,6 +50,10 @@ fn serial() -> MutexGuard<'static, ()> {
   state.sub_li.clear();
   state.channel_li.clear();
   state.channel_call_li.clear();
+  // The keep-alive of the one context starts from none: a tray of a test of
+  // before is no reason for this one to stay up.
+  state.keep_alive = 0;
+  state.keep_alive_any = false;
   drop(state);
   guard
 }
@@ -565,7 +570,7 @@ struct TrayOf {
 
 /// Makes one tray, through the entry of the ABI and one round of the UI
 /// thread whose closures the test skips.
-fn tray_of() -> TrayOf {
+fn tray_create() -> TrayOf {
   let at = call_future(fn_of("create"), &[]);
   run_ui_tasks();
   assert_eq!(drain_wakes(), 1, "the create wakes once the round is back");
@@ -580,6 +585,15 @@ fn tray_of() -> TrayOf {
     id: id_of(settled.bits as raw::Value),
     wrapper: settled.bits as raw::Value,
   }
+}
+
+/// The first tray of a test: with no tray before it, the icon is the one
+/// reason the app stays up with no window left (2003).
+fn tray_of() -> TrayOf {
+  let tray = tray_create();
+  assert_eq!(keep_alive_count(), 1, "one icon, one demand");
+  assert!(keep_alive_any(), "the app is held");
+  tray
 }
 
 /// The id of a tray, as the method of the wrapper answers it.
@@ -682,6 +696,9 @@ fn rm_removes_the_tray_and_its_entry() {
     "the rm answers nothing"
   );
   assert_eq!(take_ops(), vec!["ui_post".to_owned()]);
+  // The icon is out and the demand went with it: the app may quit.
+  assert_eq!(keep_alive_count(), 0, "the rm gives the demand back");
+  assert!(!keep_alive_any(), "no demand holds the app after the rm");
   // The tray of the id is gone, and the icon of it follows on the UI
   // thread.
   let after = icon_set(id, &[1, 2, 3, 4]);
@@ -692,6 +709,30 @@ fn rm_removes_the_tray_and_its_entry() {
     thrown.message
   );
   assert!(take_ops().is_empty(), "no round of the UI thread ran");
+}
+
+#[test]
+fn two_trays_of_one_context_hold_two_demands() {
+  let _test = serial();
+  let first = tray_create();
+  assert_eq!(keep_alive_count(), 1, "the first icon is one demand");
+  let second = tray_create();
+  assert_eq!(keep_alive_count(), 2, "the second icon adds one");
+  assert!(keep_alive_any());
+
+  let at = call_future(fn_of("rm"), &[res_slot(first.wrapper)]);
+  run_ui_tasks();
+  assert_eq!(drain_wakes(), 1);
+  resolved_of(at.at);
+  assert_eq!(keep_alive_count(), 1, "one icon is still there");
+  assert!(keep_alive_any(), "one demand holds the app");
+
+  let at = call_future(fn_of("rm"), &[res_slot(second.wrapper)]);
+  run_ui_tasks();
+  assert_eq!(drain_wakes(), 1);
+  resolved_of(at.at);
+  assert_eq!(keep_alive_count(), 0, "the last icon gives its demand back");
+  assert!(!keep_alive_any());
 }
 
 #[test]
@@ -720,6 +761,8 @@ fn a_tray_the_page_lost_goes_without_an_rm() {
   // V8 collected the wrapper: the host calls the drop of the type, and the
   // drop of the tray takes its entry out of the table of the plugin.
   finalize_res(res_count() - 1);
+  assert_eq!(keep_alive_count(), 0, "the drop gives the demand back");
+  assert!(!keep_alive_any());
   let after = icon_set(id, &[1, 2, 3, 4]);
   let thrown = rejected_of(after.at);
   assert!(
@@ -727,6 +770,24 @@ fn a_tray_the_page_lost_goes_without_an_rm() {
     "{}",
     thrown.message
   );
+}
+
+#[test]
+fn the_close_of_a_context_gives_the_tray_demand_back() {
+  let _test = serial();
+  tray_of();
+  // The context goes first: the host drops the demands that are left, and the
+  // drop of the tray after it changes nothing.
+  close_context();
+  assert_eq!(keep_alive_count(), 0, "the close gives the demand back");
+  assert!(!keep_alive_any());
+  finalize_res(res_count() - 1);
+  assert_eq!(
+    keep_alive_count(),
+    0,
+    "a drop after the close changes nothing"
+  );
+  reopen_context();
 }
 
 #[test]

@@ -170,8 +170,28 @@ bool BrowserClient::IsDragAllowedByPolicy(
 mojo::PendingRemote<network::mojom::URLLoaderFactory>
 BrowserClient::CreateNonNetworkNavigationURLLoaderFactory(
     const std::string& scheme,
-    content::FrameTreeNodeId /* frame_tree_node_id */) {
+    content::FrameTreeNodeId frame_tree_node_id) {
   if (scheme != kAppScheme) {
+    return {};
+  }
+  // The throttle refused the navigation already; the loader is the second
+  // gate. A navigation that resolves to no window of the client, and one of a
+  // web window whose script did not write `allow`, gets no factory for the app
+  // scheme. This factory is for navigations alone: the subresources of a page
+  // ask for theirs through the subresource factories, which check the source.
+  content::WebContents* contents =
+      content::WebContents::FromFrameTreeNodeId(frame_tree_node_id);
+  WindowManager* windows = BrowserMainParts::WindowTable();
+  const Window* window =
+      windows && contents ? windows->FindByContents(contents) : nullptr;
+  if (!window) {
+    LOG(WARNING) << "web0: the app site is asked for by a page that is not a "
+                    "window";
+    return {};
+  }
+  if (window->trust() == WindowTrust::kWeb &&
+      window->nav() != NavPolicy::kAllow) {
+    LOG(WARNING) << "web0: a web window may not load " << scheme << "://";
     return {};
   }
   if (!HasSite()) {
@@ -290,10 +310,15 @@ void BrowserClient::OpenURL(
     base::OnceCallback<void(content::WebContents*)> callback) {
   // Nothing of //content makes a window of its own. Only the app's own page
   // hands a URL to the system; a remote document or a web window has no
-  // hand-off. The callback says no WebContents came of it.
-  const bool app =
+  // hand-off. The callback says no WebContents came of it. The app site is
+  // not a URL a page opens in a window: an origin that is not the app has no
+  // way to make one.
+  const bool site =
       params.initiator_origin && Site::IsOrigin(*params.initiator_origin);
-  if (app && params.url.SchemeIsHTTPOrHTTPS()) {
+  if (params.url.SchemeIs(kAppScheme) && !site) {
+    LOG(WARNING) << "web0: " << params.url.possibly_invalid_spec()
+                 << " may not be opened as a window";
+  } else if (site && params.url.SchemeIsHTTPOrHTTPS()) {
     OpenInSystemBrowser(params.url);
   } else {
     LOG(INFO) << "web0: no window for " << params.url.possibly_invalid_spec();

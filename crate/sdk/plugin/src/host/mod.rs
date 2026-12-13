@@ -22,6 +22,10 @@
 //! completes after the future went wakes nothing. [`Env::run_on_ui`] runs a
 //! closure of the plugin on the UI thread, where there is no V8 and no host
 //! call, and answers its result on the JS thread.
+//!
+//! [`KeepAliveGuard`] counts one demand of the context it was made in, so a
+//! plugin that holds a tray icon, or another reason to stay up, keeps the app
+//! alive while no window is left.
 
 use core::{
   fmt,
@@ -88,10 +92,12 @@ macro_rules! abi_li {
 }
 
 mod event;
+mod keep_alive;
 mod ui;
 mod window;
 
 pub use event::{Subscription, WindowEvent, WindowEventKind};
+pub use keep_alive::KeepAliveGuard;
 pub use ui::RunOnUi;
 pub use window::{
   Mode, Nav, Rect, Shape, ShowState, Trust, WindowCapabilities, WindowChange, WindowOptions,

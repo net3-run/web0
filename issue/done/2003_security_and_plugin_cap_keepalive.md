@@ -91,3 +91,14 @@
 - **分类 B**：涉及 C++/GN 与 Rust ABI 双侧，本机 macOS 增量构建可验证；旧 ABI 插件与测试假宿主会因 `host_check` 变严而失败，这是 1802“无兼容负担”后的预期，测试宿主与布局探针随卡更新。
 - **改写**：原卡第三项 `#[export(cap = "...")]` 从本卡移除，本卡只覆盖已获批的两项；目标文件补 `host_service.{h,cc}`、`plugin_env.cc`、`web0_plugin.h`、`plugin_sys`、`tray`，并补 `host_service_ui`、`browser_main_parts` 作为 UI 保活边沿的落点；`FnDesc.cap` 与 `plugin_derive` 不再出现。
 - **依赖**：1302 定下“只追加、版本号精确相等”的规则；1307 给出导航收紧与 `X-Frame-Options` 的建议；1802 已删掉兼容探测，因此本次只追加字段并升版，不写短表分支。3 张前置卡都已归档。
+
+### 实现记录（2026-12-13）
+
+- **导航收紧已落地**：`AppNavigationThrottle::Check` 在 `IsInMainFrame` 之后先判 `WindowTrust::kWeb`，目标为应用站点时直接走 `switch (window->nav())`（默认 `kExternal` 外递 / `kDeny` 取消，只有脚本显式 `allow` 放行）；`WillStartRequest` 与 `WillRedirectRequest` 共用该判定，子 frame 仍 `PROCEED`。`browser_client.cc` 的 `CreateNonNetworkNavigationURLLoaderFactory` 改为 fail-closed：解析不到窗口、或 `kWeb` 窗口且 `nav() != kAllow` 时返回空工厂；该工厂只用于导航，子资源走 `RegisterNonNetworkSubresourceURLLoaderFactories` 的来源检查。`OpenURL` 对 `app://` 只接受站点来源的发起者，其余记 WARNING 并交回 `nullptr`。
+- **X-Frame-Options 已落地**：`site_loader.cc` 对 200/206（文件与区间）、301 目录重定向、403/404、405 全部带 `X-Frame-Options: SAMEORIGIN`；`AncestorThrottle` 逐级祖先做同源检查，远程 iframe 与嵌套的 app iframe 都被拦下，子资源请求不受影响。
+- **keepAlive ABI 已落地**：`web0_pl_host_t` 在 `fast_env_of` 之后追加 `keep_alive_add` / `keep_alive_release`，`WEB0_PL_ABI_VERSION` 为 `0x0001000B`，`host_check` 要求两者都在，短表直接 `ERR_ABI`。`plugin_sys` 的 `Host` 尾部同序追加，`layout.rs` 与 `probe.c` 对表。
+- **记账与边沿**：`HostService` 用 `std::map<uint64_t, uint32_t>` 按上下文计数；add 加一、release 减一、减到零删键，未知上下文 `ERR_CLOSED`，多余 release 无操作；`UnregisterContext` 在关闭前清零该上下文的计数。
+- **第一版把边沿值带出锁外投递，审查判定为 P1 并已修**：`KeepAliveChanged` 不再携带布尔值，`HostService::AnyKeepAlive()` 由 UI 线程在 `KeepAliveTrayOnUi` 里现取；并发交错（关闭上下文与另一端 add 竞争）不会再把过期的 `false` 投给 UI 而提前 `MaybeExitOnIdle`，反向的“永远点亮、无法退出”也一并消除。
+- **托盘持有保活**：`crate/sdk/plugin/src/host/keep_alive.rs` 新增 `KeepAliveGuard`（构造 add、Drop release、`!Send/!Sync`、`must_use`）；`Tray` 在 `icon_new` 成功后持有，`rm` 在 `icon_rm_by_id` 完成后释放，`Drop` 由字段兜底。`app/pet/main.js` 删除 `keepAlive(true)`，保活完全来自托盘。
+- **验证**：`./test.sh` bun 149 pass / nextest 323 pass；`./sh/clippy.sh` 0；`web0_plugin_host_test` 135、`web0_client_test` 12、`web0_plugin_v8_test` 26 全过；`cargo test -p web0_plugin_tray -p web0_plugin_test_host` 22 过；`bun script/builtinDoc.js --check` ok；`bun patch.js --check` 26/26；`gn check` 头依赖 OK。
+- **未做**：托盘“关窗不退出 / rm 后恢复退出”的进程级用例没有 GUI 驱动，未伪造；`create` 的 `icon_new` 失败路径在测试宿主没有注入点，代码路径本身不产生计数；loader 对显式 `nav: allow` 仍放行，这是“throttle 第一道、loader 第二道”的解释，若要求连显式 allow 也拿不到应用内容，删掉该条件即可。

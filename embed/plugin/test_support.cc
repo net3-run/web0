@@ -250,6 +250,13 @@ void FakeHostUi::SendMessage(int64_t window_id,
   sent_bytes = bytes;
 }
 
+void FakeHostUi::KeepAliveChanged() {
+  // The UI of a test reads the count the way the client does, on the same
+  // thread, after the service let its lock go.
+  keep_alive_any = HostService::Get().AnyKeepAlive();
+  ++keep_alive_changes;
+}
+
 bool BlockingHostUi::PostToUi(base::OnceClosure task) {
   entered_.Signal();
   release_.Wait();

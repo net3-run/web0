@@ -75,7 +75,9 @@ int main(void) {
       ROW_END(web0_pl_host_t, channel_emit),
       ROW_END(web0_pl_host_t, channel_drop),
       ROW_END(web0_pl_host_t, add_method),
-      ROW_END(web0_pl_host_t, fast_env_of));
+      ROW_END(web0_pl_host_t, fast_env_of),
+      ROW_END(web0_pl_host_t, keep_alive_add),
+      ROW_END(web0_pl_host_t, keep_alive_release));
   ROW(web0_pl_window_op_t,
       ROW_END(web0_pl_window_op_t, abi_version),
       ROW_END(web0_pl_window_op_t, struct_size),

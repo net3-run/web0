@@ -12,7 +12,7 @@ use core::{
 
 /// The ABI this crate was built against. A table of another value, or one of
 /// another length, is refused with [ERR_ABI].
-pub const ABI_VERSION: u32 = 0x0001_000A;
+pub const ABI_VERSION: u32 = 0x0001_000B;
 
 /// The result of a call across the boundary.
 pub type Status = i32;
@@ -740,6 +740,14 @@ pub type Release = unsafe extern "C" fn(env: *mut Env);
 /// and no heap of V8, which the fast call forbids.
 pub type FastEnvOf = unsafe extern "C" fn(isolate: *mut c_void) -> *mut Env;
 
+/// Counts one keep-alive demand of the context of `env`: the app stays up
+/// while no window is left and a demand is there (2003).
+pub type KeepAliveAdd = unsafe extern "C" fn(env: *mut Env) -> Status;
+
+/// Gives one keep-alive demand of the context of `env` back. A release of no
+/// demand is a no-op.
+pub type KeepAliveRelease = unsafe extern "C" fn(env: *mut Env) -> Status;
+
 /// The host takes a box of the type and makes the wrapper object of it.
 pub type OwnNew = unsafe extern "C" fn(
   env: *mut Env,
@@ -896,6 +904,9 @@ pub struct Host {
   pub add_method: Option<AddMethod>,
   /// The fast call (0307).
   pub fast_env_of: Option<FastEnvOf>,
+  /// The keep-alive of the context (2003).
+  pub keep_alive_add: Option<KeepAliveAdd>,
+  pub keep_alive_release: Option<KeepAliveRelease>,
 }
 
 /// What a plugin is. The host allocates `size_of::<Plugin>()` zeroed bytes and
@@ -979,6 +990,8 @@ pub fn host_check(host: &Host) -> Status {
     host.channel_drop.is_some(),
     host.add_method.is_some(),
     host.fast_env_of.is_some(),
+    host.keep_alive_add.is_some(),
+    host.keep_alive_release.is_some(),
   ];
   if !present.iter().all(|entry| *entry) {
     return ERR_ARG;

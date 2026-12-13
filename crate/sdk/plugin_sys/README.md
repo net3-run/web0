@@ -21,7 +21,7 @@ web0 插件接口的 Rust 声明，与头文件 `embed/include/web0_plugin.h` �
 
 ## 版本与握手
 
-ABI 版本是 `0x0001000A`。跨边界的结构都以 `abi_version` 与 `struct_size` 开头；两侧报的版本与本侧声明的 `sizeof` 必须完全相等，握手只有整表通过或整表拒绝，没有更短的旧表，也不逐字段探测。
+ABI 版本是 `0x0001000B`。跨边界的结构都以 `abi_version` 与 `struct_size` 开头；两侧报的版本与本侧声明的 `sizeof` 必须完全相等，握手只有整表通过或整表拒绝，没有更短的旧表，也不逐字段探测。
 
 ```rust
 use web0_plugin_sys::{Host, OK, host_check};
@@ -125,7 +125,7 @@ ArrayBuffer 的字节由 V8 的 sweeper 自己记账，这里不报 `external_si
 - `web0_pl_waker_t { ctx, wake }` 的 `ctx` 是进程内的 id，不是指针；`wake` 可以来自任意线程，已结算或上下文已关闭时是空操作。宿主按 id 查表，同一 future 最多投一个轮询任务：任务先清标记再轮询，轮询期间的唤醒最多再投一个。
 - 上下文关闭时，宿主先关闭异步表（摘掉 id、`drop` 每个未完成的 future、`Reset` resolver），再走插件的 `context_destroyed` 与句柄、字节表；排队中的任务见到关闭就直接返回。第一版的取消只来自上下文销毁，页面丢弃 Promise 不取消任务。
 
-`spawn_blocking(env, desc)` 是宿主表末尾的入口。`web0_pl_blocking_desc_t { abi_version, struct_size, data, run, drop }` 的 `run(data)` 在 `base::ThreadPool` 的 `MayBlock` 任务里跑，线程上没有 `Env`、没有 V8、没有宿主调用；`run` 之后调 `drop(data)`，任务被关停跳过时由绑定对象的析构调它，宿主拒绝投递（`PostTask` 返回 false）时由宿主在调用线程上 `drop` 一次。被丢弃却既不运行也不析构的任务（`WillPostTask` 泄漏）不会 `drop`：插件那块内存泄漏，但不会二次释放。
+`spawn_blocking(env, desc)` 是异步组的入口。`web0_pl_blocking_desc_t { abi_version, struct_size, data, run, drop }` 的 `run(data)` 在 `base::ThreadPool` 的 `MayBlock` 任务里跑，线程上没有 `Env`、没有 V8、没有宿主调用；`run` 之后调 `drop(data)`，任务被关停跳过时由绑定对象的析构调它，宿主拒绝投递（`PostTask` 返回 false）时由宿主在调用线程上 `drop` 一次。被丢弃却既不运行也不析构的任务（`WillPostTask` 泄漏）不会 `drop`：插件那块内存泄漏，但不会二次释放。
 
 ## 窗口与 UI 线程
 
@@ -168,6 +168,8 @@ type WindowOpFn = unsafe extern "C" fn(
 `WIN_ON` 订阅窗口事件，订阅 id 当场返回；事件在上下文的线程上按 `(订阅, 种类)` 合并，最多一个在途任务。`WIN_OFF` 停止订阅并在上下文线程上释放 `data`，恰好一次；窗口关闭先发 `closed` 再清掉订阅。事件种类有 moved、resized、focused、blurred、closed、shown、hidden。
 
 `ui_post(env, caller, task, call, out_token)` 把 `web0_pl_ui_task_t { data, run, drop }` 投到 UI 线程：`run` 不碰 V8、不调宿主，返回的状态进结果；运行超过 16 毫秒记一条日志；`drop` 在 UI 线程（跑过）或 JS 线程（没跑）恰好一次。
+
+宿主表最后是 `keep_alive_add(env)` 与 `keep_alive_release(env)`（2003）：每个调用记一次该上下文的保活需求，释放记一次归还。同一上下文的多次需求按次数记账，归到 0 才熄灭；上下文关闭时宿主把它剩下的需求一次性清零，插件不必先成对释放。全局从没有需求变为有需求、或从有需求变为没有需求时，宿主通知 UI 线程一次；窗口全关后没有保活需求，应用才退出。未知上下文返回 `ERR_CLOSED`，多出来的释放是无操作。SDK 的 `KeepAliveGuard` 在这两个入口之上。
 
 ## 回调、通道与方法
 

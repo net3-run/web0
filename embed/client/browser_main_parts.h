@@ -133,6 +133,10 @@ class BrowserMainParts : public content::BrowserMainParts,
   void NewWindowTimeoutOnUi(uint64_t request);
   // `keepAlive(on)` and `exit(code)` of `web0:app`, on the UI thread (1604).
   void KeepAliveOnUi(bool on);
+  // The tray of a plugin holds the app up, on the UI thread (2003): the host
+  // service wakes this when the count may have changed, and the count itself
+  // is read here.
+  void KeepAliveTrayOnUi();
   void ExitOnUi(int code);
 
   // One service of the host thread: `method` runs on the UI thread with the

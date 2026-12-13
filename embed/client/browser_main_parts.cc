@@ -25,6 +25,7 @@
 #include "web0/client/site.h"
 #include "web0/client/window.h"
 #include "web0/client/window_create.h"
+#include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_host.h"
 
 #if BUILDFLAG(IS_MAC)
@@ -115,7 +116,8 @@ int BrowserMainParts::PreMainMessageLoopRun() {
   // The plugin calls that name a window come here, on this one UI thread
   // (1302). The hub is up before the first context, and it publishes the
   // capability snapshot the plugins read at once.
-  host_ui_ = base::MakeRefCounted<HostServiceUi>(window_mgr_.get());
+  host_ui_ = base::MakeRefCounted<HostServiceUi>(
+      window_mgr_.get(), PostToUi(&BrowserMainParts::KeepAliveTrayOnUi));
   host_ui_->Start();
   // The plugin layer reads the client through `PluginPlatform` from here on:
   // the install comes before the startup script and the first page, which are
@@ -543,6 +545,19 @@ void BrowserMainParts::KeepAliveOnUi(bool on) {
   }
   // The last source gone with no window left ends the app here: the close of
   // the last window happened while a source held it (1604).
+  MaybeExitOnIdle();
+}
+
+void BrowserMainParts::KeepAliveTrayOnUi() {
+  // A tray icon of a plugin keeps the app alive with no window left (2003).
+  // The count is read here, on the thread that acts on it: a notification that
+  // raced another change cannot carry a stale answer. The service holds no UI
+  // lock here, and `MaybeExitOnIdle` takes none.
+  if (HostService::Get().AnyKeepAlive()) {
+    ProcessKeepAlive().Add(KeepAliveSource::kTray);
+  } else {
+    ProcessKeepAlive().Release(KeepAliveSource::kTray);
+  }
   MaybeExitOnIdle();
 }
 
