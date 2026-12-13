@@ -12,7 +12,7 @@
 
 1. macOS 不打补丁。`//content` 的视图层本来就认「没有窗口」：`RenderWidgetHostViewMac::IsHeadless()` 的定义就是视图不在任何 `NSWindow` 里，上游 headless 靠它在 mac 上出图。做法是 `WebContents` 照常创建，原生视图不进窗口，把视图尺寸设成目标尺寸，`WasShown()` 之后渲染器照常提交帧。上了屏却不在可见空间里的窗口会被系统当遮挡，Chromium 节流到不出帧，截到空白；离屏形态不靠窗口可见性，`WasShown()` 由客户端给。
 2. 取像素两条路：客户端自己取走 `RenderWidgetHostView::CopyFromSurface`（只开 `offscreen` 也能截图）；带 `devtools` 时 1504 用 `Page.captureScreenshot`，客户端不加代码。`capture.cc` 负责第一条：等 `CopyFromSurface` 返回 `base::expected` 成功，拿 bitmap，用 `gfx::PNGCodec` 编码写文件。
-3. `--screenshot[=<文件>]`：启动脚本打开窗口后，等主 frame `DidFinishLoad`（`window.cc` 已是 `WebContentsObserver`），再等第一帧读回成功，写 PNG，关窗口，走 1604 的退出顺序，退出码 0。超时默认 10 秒，`--timeout=<毫秒>` 可改；超时把原因写到标准错误，退出码非 0。文件默认 `screenshot.png`。
+3. `--screenshot[=<文件>]`：启动脚本打开窗口后，等主 frame `DocumentOnLoadCompletedInPrimaryMainFrame`（`window.cc` 已是 `WebContentsObserver`，钩子在 `embed/client/window.h:254` 声明；`DidFinishLoad` 不是 `WebContentsObserver` 的钩子，2026-12-13 第二轮甄别改正），再等第一帧读回成功，写 PNG，关窗口，走 1604 的退出顺序，退出码 0。超时默认 10 秒，`--timeout=<毫秒>` 可改；超时把原因写到标准错误，退出码非 0。文件默认 `screenshot.png`。
 4. 尺寸：`--size=<宽>x<高>` 是启动脚本没写 `open({width,height})` 时的默认值；脚本显式写的宽高优先。离屏窗口也进窗口管理器与计数，最后一个关掉主循环才返回；不建 `NSWindow`，所以不进 Dock、任务栏或窗口循环。
 5. 平台接口：`NativeWindowOptions` 增加 `offscreen`；`NativeWindow::Create` 在 macOS 上返回一个不进窗口的实现（持有视图、设置 frame、`WasShown`/`WasHidden` 语义照常），窗口管理器按 `--offscreen` 选它。Linux 走 `--ozone-platform=headless`，在 0803 的平台层接；Windows 的离屏形态在 0903 接。本卡只做 macOS。
 6. 开关登记在 `config.h`/`config.cc`（1501 的同一处，不是 `switch.h`）：`--offscreen`、`--size`、`--screenshot`、`--timeout`。没有 `offscreen` 特性的构建不认这一族，`--offscreen` 报未知开关并非零退出，不悄悄当普通窗口打开。
@@ -49,3 +49,4 @@
 - 依赖现状：0203 已归档，可开工；1501 未完成，`--offscreen` 一族要加在它同一处 `config.cc`，建议 1501 先落；1504 未完成，`--screenshot` 的消费方还没写，但本卡可以独立验收。
 - 修订：目标文件换成 `config.h/cc`、补 `capture.h/cc`；删掉特性表步骤；把 Linux/Windows 的离屏接入留给 0803/0903；补 PNG 编码、超时、写失败与关特性后的符号检查；验收写成三条可执行命令。
 - 顺序：先做 `config.cc` 的开关与 `NativeWindowOptions::offscreen`，再做 mac 的离屏窗口与 `capture.cc`，最后接 `--screenshot` 的等待/超时/退出；1501 的 `devtools` 与 1502 的 `offscreen` 都改 `browser_main_parts`，两个卡不要并行改同一段。
+- **甄别补记（2026-12-13 第二轮）**：全卡事实核过，挂点全部命中（`IsHeadless()` 定义 `render_widget_host_view_mac.mm:2864-2866`、`window_create.cc:168` → `window.cc:233` 的 `NativeWindow::Create`、`web0_offscreen`/`WEB0_OFFSCREEN` 已在 gni、`repack`/`bundle_data` 条件已在 `embed/BUILD.gn`）。两处修订：卡面第 3 条的加载完成钩子由 `DidFinishLoad` 改为 `DocumentOnLoadCompletedInPrimaryMainFrame`（`window.h:254`）；1501 先行落 `config.cc` 开关解析的排序建议维持。验收需带 `offscreen` 特性一次全量重编，小时级，排 1501 之后。

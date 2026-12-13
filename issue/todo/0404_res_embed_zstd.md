@@ -11,7 +11,8 @@
 - 前提核对：headless 的 `InitializeResourceBundle` 仍先 `InitSharedInstanceWithBuffer` 再 `AddDataPackFromBuffer`；`base/i18n/icu_util.h` 只有 `ICU_UTIL_DATA_STATIC` 与 fd 两个入口；`v8_use_external_startup_data` 默认 `!is_ios`（`v8/gni/v8.gni`）。
 - 已落地（本卡之前）：`embed/BUILD.gn` 的 `repack("pak")` 已按 `web0_devtools`/`web0_webrtc` 条件装 devtools 与 webrtc 资源，`bundle_data("web0_resources")` 已按 `icu_use_data_file`/`v8_use_external_startup_data` 决定拷不拷 `icudtl.dat` 与 `snapshot_blob.bin`；本卡只补「全部内嵌」这一半。
 - 已修：`icu_use_data_file` 的默认值不在 DEPS 仓库，就在本检出的 `third_party/icu/config.gni`（默认 true），删掉「同步后核实」的待办。
-- 已修：`./patch/resEmbed.js` → `./patch/rule/resEmbed.js` 并登记 registry；macOS 没有 memfd，ICU 的解压落点写死为 `base::File` 的临时 fd，不再写「memfd/临时文件兜底」。
+- 已修：`./patch/resEmbed.js` → `./patch/rule/resEmbed.js`；macOS 没有 memfd，ICU 的解压落点写死为 `base::File` 的临时 fd，不再写「memfd/临时文件兜底」。
+- **甄别补记（2026-12-13 第二轮）**：`patch/rule/` 现只有 buildMount/contentGn/iosBlink/singleProcess/v8InitHook 五个规则，`resEmbed.js` 不存在、`patch/lib/ruleRegistry.js` 的 `MODULE_LI` 也未登记——上一行「并登记 registry」指的是本卡要做的事，不是已完成事实；认领时勿把它当就绪状态。其余事实核过全部命中（headless 内嵌样板 `headless_content_main_delegate.cc:60/:122-125`、`headless/BUILD.gn:113/:701`、`third_party/icu/config.gni:15`、`v8/gni/v8.gni:48/:336-339`、`embed/BUILD.gn:662-680` 条件拷贝）。验收需内嵌与 `ext-res` 两次全量重编，小时级。
 - 已修：`PakPath()` 在 macOS 只查 bundle 的 `Resources/`（`base::apple::PathForFrameworkBundleResource`），其他平台走 `DIR_ASSETS`；`ext-res` 沿用这两条路径，不加 `--res-dir` 一类新开关（入口即配置，资源目录不是应用配置）。
 - 结论：内容过期已修（前提成立，pak 条件打包已落地）。
 

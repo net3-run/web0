@@ -39,7 +39,7 @@
 - ./engine/src/base/native_library.h:73
 - ./embed/plugin/plugin_host.cc
 - ./crate/sdk/plugin_derive/src/plugin.rs
-- ./embed/include/web0_plugin.h:1187
+- ./embed/include/web0_plugin.h:1118
 
 ## 五、验收标准与执行命令
 
@@ -54,3 +54,4 @@
 - 依赖现状：0203、0302 已归档，本卡可开工；iOS 的 framework 形态依赖 1103，本卡只做 macOS 的 dylib/static 与可执行目标，其它平台的 `else` 分支仍只留 `web0_buildflags`。
 - 修订：目标文件补上 `main.cc`、`plugin_host.h/.cc` 与过程宏 `plugin.rs`（静态注册必须落在这些文件）；把 `web0_pl_static_<名>` 改成与真实入口一致的 `web0_plugin_static_<名>`；把 `link_flag.json` 从「随产物输出」细化为按平台固定并用最小 C 宿主验证；验收写成实际 ninja 目标与两个宿主测试。
 - 顺序：先加 `web0_engine.h`/`engine_entry.cc`/`plugin_host` 静态表/过程宏，再改 GN 目标与 `main.cc`，最后跑三个 ninja 目标与宿主测试；1404 的缓存布局、1405 的静态薄壳都等本卡的产物名与 `link_flag.json` 定稿。
+- **甄别补记（2026-12-13 第二轮）**：全卡事实核过可直接开工：`embed/include/web0_engine.h` 与 `embed/client/engine_entry.cc` 待建属实；`mac_app_bundle("web0")` 在 `embed/BUILD.gn:697`（模板定义 `engine/src/build/config/mac/rules.gni:433`）；`web0_plugin_main` 声明实际在 `embed/include/web0_plugin.h:1118`（卡面原引 `:1187` 系 1806/1808 拆分后行号漂移，已改）；`plugin_derive/src/plugin.rs` 无 `static-plugin` 痕迹属实；静态表挂点 `plugin_host.cc:221/:228` 命中。验收需 `web0:web0_engine`/`web0_engine_static`/`web0` 三目标重编，小时级；本卡是 1405→2004→1406→1407 链的咽喉。

@@ -48,4 +48,4 @@
 - 排序：本卡不再等 `host_channel.cc` 的 Rust 迁移；原 P19 的 1901-1904 方案已撤销，`host_channel.cc` 与 `host_service.cc` 保持 C++ 单一实现。
 - 与 P18/P19 重叠：原 P19 的 `host_channel`/`host_service` 迁移均已撤销，本卡只改投递层；`Window::SendHostMessage` 与 `HostService::PostHostMessage` 是主要落点。
 - 结论：保留但改写，B 类。
-- **本机阻塞点（2026-12-13）**：Rust 侧消息通道未就位——`SerializeMsgValue`/`DeserializeMsgValue` 与 `host_channel.cc` 的编解码仍在 C++，Rust SDK 没有与 `msg:host` 对齐的 structured-clone/字节通道；本卡认领前需先补该通道，否则 host→page 只能继续走脚本注入。
+- **本机阻塞点（2026-12-13 第二轮甄别裁定）**：无。上轮该行「Rust 侧消息通道未就位」为 P19 撤销前的残留表述，与卡内「`host_channel.cc` 保持 C++ 单一实现」「本卡不再等 Rust 迁移」自相矛盾，作废。C++ 全链路核实：host→page 唯一脚本注入点在 `Window::SendHostMessage`（`embed/client/window.cc:188`，`ScriptOfHostMessage` + `ExecuteJavaScript`）；page→host 已是纯字节直投（`HostService::PostHostMessage`，`host_service.cc:742`）；`SerializeMsgValue`/`DeserializeMsgValue` 两侧都在 `embed/plugin/plugin_builtin_bridge.cc:88-119`，页面接收函数 `__web0Msg` 由 `PluginContext::Install` 挂全局（`plugin_context.cc:266-285`），单进程下投递是进程内 task runner 转移，不动 engine；`crate/sdk/*` 与 `embed/rust/core` 对 msg:host 零参与。剩余工作全部落在 C++ embed 层，前置 1705、1303 已归档，随时可认领。
