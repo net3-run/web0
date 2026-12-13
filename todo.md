@@ -57,13 +57,13 @@
 - 最近的按卡提交：`faa305f` 卡片甄别（P19 改为模块 code cache、2003 定案）、`1a3870c` 2003、`97c01fc` 1901；此前 `3dc8acf` 2001、`cdbb32c` 2201/2202、`328c892` 文档修引用、`5784342` 1806 拆分、`270a61e` ABI 文档。更早的 1303/1604/1605/1609/1306 消息通道、事件合并、托盘与宠物演示都在 `done`，细节看各卡与 `git log`。
 - 入口只有主脚本 `.js`/`.mjs`；入口目录就是 `app://localhost/` 的根。主脚本的 `web0:window`、`web0:app` 已能 ESM 导入，页面与 worker 的内置模块在 1603 接上；没有全局 `web0`，没有 `client.json`/`--config`/`web0_conf`。
 - 1609 已落地并归档：`ModuleLoader` 对非内置 `web0:<name>` 合成插件模块，主脚本用 `kHost` `PluginContext` + 白名单，runtime Stop 注销；托盘 crate 的原生对象所有权缺陷（`menuSet` 悬垂弱引用、`rm` 过度释放）已修，registry 持有 `Retained`，多图标压力用例通过。
-- `issue` 现状：`bun tool/issuePlanCheck.js` 146 卡 24 工期 0 错误；`todo` 49、`done` 92、`reviewed` 5。P04 剩 2、P05–P07 全待、P08 剩 2、P09–P11 全待、P12 剩 1、P14 剩 4、P15 剩 3、P20 剩 3，其余已归档。
-- 本轮完成（P17 之后）：P17 9/9、P18 8/8、P19 1901、P20 的 2001/2007–2010/2003/2006、P21 4 张（2104 收官）、P22 2 张、P23 4 张、P24 3 张。要点：窗口 ask/消息通道/订阅收成单一状态机与 `window_op`，ABI 删掉兼容分支，热路径容器全部扁平化；宿主模块 V8 code cache（P50 115.4→112.5 ms，P99 136.3→116.9 ms，31 模块二次启动 100% 命中）；`TRUST_WEB → app://` 导航收紧（NavPolicy + `X-Frame-Options` + loader fail-closed）与宿主 keepAlive ABI（`0x0001000B`，托盘持有 `KeepAliveGuard`，pet 不再用 `keepAlive(true)`）；2006 收口内置/官方插件边界并补 `web0:app` 的 `dir(kind)` 与 macOS `open_url`（OS 目录解析下沉 `embed/platform/`）；2104 采样器零阻塞 + O(N) Top-K、icon 交集合成 + `thread::scope` 并行（金标 32 文件逐字节一致，金标生成 29.5s→15.6s）。
-- 测试现状：`./test.sh` 全绿（bun 149 + cargo 327）；`./sh/clippy.sh` 0；`gn check` OK；`bun patch.js --check` 26/26；`builtinDoc --check` ok；三个 issue 校验 0 错误。
+- `issue` 现状：`bun tool/issuePlanCheck.js` 147 卡 24 工期 0 错误；`todo` 48、`done` 94、`reviewed` 5。P04 剩 2、P05–P07 全待、P08 剩 2、P09–P11 全待、P12 剩 1、P14 剩 4、P15 剩 3、P20 剩 2，其余已归档。
+- 本轮完成（P17 之后）：P17 9/9、P18 8/8、P19 1901、P20 的 2001/2007–2010/2003/2006/2002、P21 4 张（2104 收官）、P22 2 张、P23 4 张、P24 4 张（2404 收官）。要点：窗口 ask/消息通道/订阅收成单一状态机与 `window_op`，ABI 删掉兼容分支，热路径容器全部扁平化；宿主模块 V8 code cache（P50 115.4→112.5 ms，P99 136.3→116.9 ms，31 模块二次启动 100% 命中）；`TRUST_WEB → app://` 导航收紧（NavPolicy + `X-Frame-Options` + loader fail-closed）与宿主 keepAlive ABI（`0x0001000B`，托盘持有 `KeepAliveGuard`，pet 不再用 `keepAlive(true)`）；2006 收口内置/官方插件边界并补 `web0:app` 的 `dir(kind)` 与 macOS `open_url`（OS 目录解析下沉 `embed/platform/`）；2104 采样器零阻塞 + O(N) Top-K、icon 交集合成 + `thread::scope` 并行（金标 32 文件逐字节一致，金标生成 29.5s→15.6s）。
+- 测试现状：`./test.sh` 全绿（bun 149 + cargo 327）；C++ 测试目标 `web0_plugin_host_test` 135/135、`web0_plugin_v8_test` 34/34（此前 `./test.sh` 覆盖不到 C++ 目标，v8_test 的存量失败 `ChannelClosedAfterContextClose` 由 2404 修掉）；`./sh/clippy.sh` 0；`gn check` OK；`bun patch.js --check` 26/26；`builtinDoc --check` ok；三个 issue 校验 0 错误。
 
 ## 2. 待办（按顺序）
 
-1. **P20/P21 剩余卡（2026-12-13 第二轮甄别后）**：2104（A 类纯 Rust）与 2006（前置 2003 已归档）已领入 `ing` 开发；2002 的「Rust 侧通道」阻塞已裁定为 P19 残留并删改，前置齐、增量构建可验，是下轮首张；2005 已拆定客户端侧范围（`web0_dev` 编译期开关 + `ReloadHostScript` + stdin 行协议触发，文件监听与 `web0 dev` 编排归 1407），前置齐可认领；2004 等 1405（又等 1401 引擎三形态重编）；2006 的导出级 cap 示范另立卡待设计定稿。设计细节见各卡末尾的「甄别记录」。
+1. **P20 剩余两张（2026-12-13 第二轮后）**：2006/2104/2002 已归档，2404（v8_test 通道关闭文案对齐）已立案归档；2005 已拆定客户端侧范围（`web0_dev` 编译期开关 + `ReloadHostScript` + stdin 行协议触发，文件监听与 `web0 dev` 编排归 1407）待认领；2004 等 1405（又等 1401 引擎三形态重编，是下个咽喉卡）；2006 的导出级 cap 示范另立卡待设计定稿。设计细节见各卡末尾的「甄别记录」。
 2. **平台与工具链卡**：P04–P12、P14/P15 的剩余需要其他平台、全量重编引擎或 Docker/zigbuild，本机未做；动手前先看卡上前置与计划表。
 3. **`unresponsive` 夹具**：Chromium 只在输入事件等不到 ack 时判定，纯 `--test` 没有输入，20 秒后以 `host: FAIL:no unresponsive event` 退出 1。要验得加 0204 的合成鼠标事件，或留给人工。
 4. **人工验收**：托盘真机图标、全屏/半透明；托盘保活下的进程级退出（关窗不退、rm 后恢复退出）没有 GUI 驱动，集成测试只覆盖到宿主计数与全局状态边沿。
