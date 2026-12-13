@@ -172,6 +172,9 @@ class Runtime {
   static void AppName(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void AppLoadPlugin(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void AppAllow(const v8::FunctionCallbackInfo<v8::Value>& info);
+  // The directory of the OS application `dir` names (2006): one of the kinds
+  // the constants of the module carry, joined with the name of the client.
+  static void AppDirOf(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void AppKeepAlive(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void AppExit(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void AppOn(const v8::FunctionCallbackInfo<v8::Value>& info);

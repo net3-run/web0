@@ -188,6 +188,7 @@ enum class AppEventKind : uint32_t {
   kNewWindow = 2,        // a page asked for a window; the script may open one
   kUnresponsive = 3,     // the page of a window stopped answering
   kError = 4,            // an uncaught error of the startup script itself
+  kOpenUrl = 5,          // the system handed the application a URL (2006)
 };
 
 struct AppEventEntry {
@@ -201,6 +202,7 @@ inline constexpr AppEventEntry kAppEventNameLi[] = {
     {"new_window", AppEventKind::kNewWindow},
     {"unresponsive", AppEventKind::kUnresponsive},
     {"error", AppEventKind::kError},
+    {"open_url", AppEventKind::kOpenUrl},
 };
 
 inline base::span<const AppEventEntry> AppEventNameLi() {

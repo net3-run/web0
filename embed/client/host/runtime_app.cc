@@ -15,6 +15,7 @@
 #include "v8/include/v8-promise.h"
 #include "web0/client/config.h"
 #include "web0/client/host/runtime.h"
+#include "web0/plugin/builtin.h"
 #include "web0/plugin/cap.h"
 #include "web0/plugin/event_kind.h"
 #include "web0/plugin/id.h"
@@ -22,6 +23,7 @@
 #include "web0/plugin/status.h"
 #include "web0/plugin/v8_util.h"
 #include "web0/plugin/window_options.h"
+#include "web0/platform/app_dir.h"
 
 namespace web0::host {
 
@@ -55,11 +57,14 @@ v8::MaybeLocal<v8::Value> Runtime::AppExportOf(
   // The exports of `web0:app` the host answers (1603): a call of the
   // application, the frozen list of the arguments, or a constant of the
   // client. The window module and the plugins never come through here.
-  enum class Value { kNone, kArgLi, kAppDir, kExeDir, kVersion };
+  enum class Value { kNone, kArgLi, kAppDir, kExeDir, kVersion, kDirKind };
   struct Entry {
     std::string_view name;
     v8::FunctionCallback fn;
     Value value;
+    // The kind a constant of the directories carries: the entry names the
+    // number it exports, from the one vocabulary the kinds have (2006).
+    AppDirKind kind = AppDirKind::kData;
   };
   static constexpr Entry kEntryLi[] = {
       {"name", &Runtime::AppName, Value::kNone},
@@ -71,6 +76,13 @@ v8::MaybeLocal<v8::Value> Runtime::AppExportOf(
       {"exit", &Runtime::AppExit, Value::kNone},
       {"on", &Runtime::AppOn, Value::kNone},
       {"off", &Runtime::AppOff, Value::kNone},
+      // The directories of the OS application (2006): the call of the main
+      // script, and the kinds it names.
+      {"dir", &Runtime::AppDirOf, Value::kNone},
+      {"DATA", nullptr, Value::kDirKind, AppDirKind::kData},
+      {"CACHE", nullptr, Value::kDirKind, AppDirKind::kCache},
+      {"CONFIG", nullptr, Value::kDirKind, AppDirKind::kConfig},
+      {"TEMP", nullptr, Value::kDirKind, AppDirKind::kTemp},
       {"arg_li", nullptr, Value::kArgLi},
       {"app_dir", nullptr, Value::kAppDir},
       {"exe_dir", nullptr, Value::kExeDir},
@@ -92,6 +104,11 @@ v8::MaybeLocal<v8::Value> Runtime::AppExportOf(
         return StringOf(isolate_, ExeDir());
       case Value::kVersion:
         return StringOf(isolate_, ClientVersion());
+      case Value::kDirKind:
+        // The number of the kind of the entry itself: the name and the
+        // value align at compile time, with no second table to read (2006).
+        return v8::Number::New(
+            isolate_, static_cast<double>(static_cast<int32_t>(entry.kind)));
       case Value::kNone:
         break;
     }
@@ -237,6 +254,39 @@ void Runtime::AppAllow(const v8::FunctionCallbackInfo<v8::Value>& info) {
   if (!AddPolicyRule(origin, name_li, &error)) {
     ThrowError(isolate, error);
   }
+}
+
+// static
+void Runtime::AppDirOf(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  Runtime* self = Self(info);
+  if (!self) {
+    return;
+  }
+  v8::Isolate* isolate = info.GetIsolate();
+  // The kind is one of the numbers the module exports as `DATA`, `CACHE`,
+  // `CONFIG` and `TEMP` (2006): a number of the script, never a string.
+  if (info.Length() < 1 || !info[0]->IsInt32()) {
+    ThrowType(isolate, "dir takes a kind of the app directories");
+    return;
+  }
+  const BuiltinConstant* kind =
+      FindAppDirKind(info[0]
+                         ->Int32Value(isolate->GetCurrentContext())
+                         .FromMaybe(0));
+  if (!kind) {
+    ThrowType(isolate, "dir takes one of DATA, CACHE, CONFIG, TEMP");
+    return;
+  }
+  // The platform names the domain. One with no domain for the kind yet
+  // answers nothing: the script hears `Unsupported`, never an empty path
+  // (2006).
+  std::string dir;
+  if (!OsDirOf(static_cast<AppDirKind>(kind->value), ClientName(), &dir)) {
+    ThrowNamed(isolate, isolate->GetCurrentContext(), "Unsupported",
+               "the platform has no such directory");
+    return;
+  }
+  info.GetReturnValue().Set(StringOf(isolate, dir));
 }
 
 // static

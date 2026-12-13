@@ -93,9 +93,9 @@ struct BuiltinExport {
   mutable std::atomic<uint32_t> cap_bit{kCapUnresolved};
 };
 
-// A constant of `web0:window` (1303): the name a caller imports, and the
-// number the ABI carries for it. A constant needs no capability, so every
-// context of the module sees it.
+// A constant of a builtin module: the name a caller imports, and the number
+// the module carries for it. A constant needs no capability; the kinds of
+// callers that see one are the ones of its row of the export table.
 struct BuiltinConstant {
   std::string_view name;
   int32_t value;
@@ -103,6 +103,21 @@ struct BuiltinConstant {
 
 // The constant of `web0:window` that `name` names, where there is one.
 const BuiltinConstant* FindWindowConstant(std::string_view name);
+
+// The kinds of the standard directories of the OS application (2006), as
+// `dir` of `web0:app` takes them: the constants `DATA`, `CACHE`, `CONFIG`
+// and `TEMP` export. The main script alone, for the directories of the
+// application are the script's own.
+enum class AppDirKind : int32_t {
+  kData = 0,
+  kCache = 1,
+  kConfig = 2,
+  kTemp = 3,
+};
+
+// The kind of the standard directories that `value` carries, where the
+// vocabulary of `dir` has it.
+const BuiltinConstant* FindAppDirKind(int32_t value);
 
 // One module of the client: where it is available, and the exports before any
 // grant crops them.

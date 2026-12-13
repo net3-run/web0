@@ -106,6 +106,7 @@ TEST(Lifecycle, EventNamesAreAClosedVocabulary) {
       {"new_window", AppEventKind::kNewWindow},
       {"unresponsive", AppEventKind::kUnresponsive},
       {"error", AppEventKind::kError},
+      {"open_url", AppEventKind::kOpenUrl},
   };
   for (const auto& [name, kind] : name_li) {
     ASSERT_TRUE(AppEventOfName(name).has_value()) << name;

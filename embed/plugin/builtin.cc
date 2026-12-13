@@ -124,7 +124,45 @@ constexpr BuiltinExport kAppExportLi[] = {
     // the policy.
     {"loadPlugin", "", kCallerMain},
     {"allow", "", kCallerMain},
+    // The directories of the OS application (2006): `dir` computes one from
+    // the name of the client, and never creates it. The kinds are numbers,
+    // as the constants of `web0:window` are (1303). The main script alone:
+    // the directories of the application are the script's own, and a page
+    // has no use for where the OS keeps them.
+    {"dir", "", kCallerMain},
+    {"DATA", "", kCallerMain},
+    {"CACHE", "", kCallerMain},
+    {"CONFIG", "", kCallerMain},
+    {"TEMP", "", kCallerMain},
 };
+
+// The value of a kind of the standard directories (2006), by its name. The
+// table of the module carries the names; this one carries the numbers.
+constexpr BuiltinConstant kAppDirKindLi[] = {
+    {"DATA", static_cast<int32_t>(AppDirKind::kData)},
+    {"CACHE", static_cast<int32_t>(AppDirKind::kCache)},
+    {"CONFIG", static_cast<int32_t>(AppDirKind::kConfig)},
+    {"TEMP", static_cast<int32_t>(AppDirKind::kTemp)},
+};
+
+constexpr bool DirKindsMatchExports() {
+  for (const BuiltinConstant& kind : kAppDirKindLi) {
+    size_t count = 0;
+    const BuiltinExport* found = nullptr;
+    for (const BuiltinExport& entry : kAppExportLi) {
+      if (kind.name == entry.name) {
+        ++count;
+        found = &entry;
+      }
+    }
+    if (count != 1 || !found || found->cap[0] != '\0' ||
+        found->caller != kCallerMain) {
+      return false;
+    }
+  }
+  return true;
+}
+static_assert(DirKindsMatchExports());
 
 constexpr BuiltinModule kBuiltinModuleLi[] = {
     {"window", BuiltinModuleId::kWindow,
@@ -210,6 +248,15 @@ bool IsBuiltinAvailable(const BuiltinModule& module,
 const BuiltinConstant* FindWindowConstant(std::string_view name) {
   for (const BuiltinConstant& entry : kWindowConstantLi) {
     if (entry.name == name) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+const BuiltinConstant* FindAppDirKind(int32_t value) {
+  for (const BuiltinConstant& entry : kAppDirKindLi) {
+    if (entry.value == value) {
       return &entry;
     }
   }

@@ -23,8 +23,10 @@
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/path_service.h"
 #include "base/run_loop.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool/thread_pool_instance.h"
 #include "base/test/task_environment.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -33,6 +35,7 @@
 #include "web0/client/app_url.h"
 #include "web0/client/config.h"
 #include "web0/client/host/host_services.h"
+#include "web0/client/lifecycle.h"
 #include "web0/client/host/module_cache.h"
 #include "web0/client/host/runtime.h"
 #include "web0/client/plugin_platform.h"
@@ -116,6 +119,13 @@ class RuntimeTest : public testing::Test {
     // directory of the fixture, which it deletes with the test.
     ASSERT_TRUE(base::PathService::Override(
         base::DIR_CACHE, dir_.GetPath().AppendASCII("cache")));
+    // The kinds of the OS directories `dir` names (2006) read the same
+    // overrides: the test names the data and the temp domain of the fixture,
+    // so the paths it answers are the ones of this test alone.
+    ASSERT_TRUE(base::PathService::Override(
+        base::DIR_TEMP, dir_.GetPath().AppendASCII("temp")));
+    ASSERT_TRUE(base::PathService::Override(
+        base::DIR_APP_DATA, dir_.GetPath().AppendASCII("appdata")));
     std::string error;
     std::unique_ptr<Site> site = Site::Open(dir_.GetPath(), &error);
     ASSERT_TRUE(site) << error;
@@ -266,6 +276,22 @@ class RuntimeTest : public testing::Test {
 };
 
 V8Env* RuntimeTest::v8_env_ = nullptr;
+
+// Hands the deep link of the system to the hub from the thread of the test,
+// retrying the task until the subscription of the script is there. A
+// subscriber can only be there with the sink of the runtime up: `Subscribe`
+// answers 0 without one, so the delivery finds the script alive (2006).
+void DeliverLinkWhenUp(scoped_refptr<base::SequencedTaskRunner> runner) {
+  if (!AppEvents::Get().HasSubscriber(AppEventKind::kOpenUrl)) {
+    runner->PostTask(FROM_HERE,
+                     base::BindOnce(&DeliverLinkWhenUp, std::move(runner)));
+    return;
+  }
+  AppEventPayload payload;
+  payload.kind = AppEventKind::kOpenUrl;
+  payload.text = "web0-test://deep/link";
+  AppEvents::Get().Deliver(payload);
+}
 
 TEST_F(RuntimeTest, PluginModuleBindsTheFunctionsOfThePlugin) {
   const int contexts_before = PluginHost::ContextCount();
@@ -648,6 +674,89 @@ console.log('SYNTHETIC', typeof loadPlugin)
   // The entry of the site alone: `web0:app` is a synthetic module, and never
   // reaches the compiler of a file.
   EXPECT_EQ(1u, CacheFiles().size());
+}
+
+// The directories of the OS application (2006): `dir` joins the domain of
+// the OS the kind names with the name of the client, the kinds are numbers
+// the module exports, and `app_dir` stays the root of the site.
+
+TEST_F(RuntimeTest, DirComputesTheKindsOfTheOsApplication) {
+  base::FilePath app_data, cache, temp;
+  ASSERT_TRUE(base::PathService::Get(base::DIR_APP_DATA, &app_data));
+  ASSERT_TRUE(base::PathService::Get(base::DIR_CACHE, &cache));
+  ASSERT_TRUE(base::PathService::Get(base::DIR_TEMP, &temp));
+  const ScriptRun run = RunScript(R"(
+import { dir, DATA, CACHE, CONFIG, TEMP, app_dir } from 'web0:app'
+console.log('KINDS', DATA, CACHE, CONFIG, TEMP)
+console.log('DATA', dir(DATA))
+console.log('CONFIG', dir(CONFIG))
+console.log('CACHE', dir(CACHE))
+console.log('TEMP', dir(TEMP))
+console.log('SITE', app_dir)
+)");
+  ASSERT_TRUE(run.ok) << run.error;
+  EXPECT_NE(run.out.find("host: KINDS 0 1 2 3"), std::string::npos) << run.out;
+  // The settings share the domain of the data; every kind carries the name
+  // of the client, and no directory is created on the way.
+  const std::string name = ClientName();
+  EXPECT_NE(run.out.find("host: DATA " +
+                             app_data.AppendASCII(name).AsUTF8Unsafe()),
+            std::string::npos)
+      << run.out;
+  EXPECT_NE(run.out.find("host: CONFIG " +
+                             app_data.AppendASCII(name).AsUTF8Unsafe()),
+            std::string::npos)
+      << run.out;
+  EXPECT_NE(run.out.find("host: CACHE " + cache.AppendASCII(name).AsUTF8Unsafe()),
+            std::string::npos)
+      << run.out;
+  EXPECT_NE(run.out.find("host: TEMP " + temp.AppendASCII(name).AsUTF8Unsafe()),
+            std::string::npos)
+      << run.out;
+  // `app_dir` is the root of the site, never a directory of the OS.
+  EXPECT_NE(run.out.find("host: SITE " + GetConfig().entry_dir.AsUTF8Unsafe()),
+            std::string::npos)
+      << run.out;
+  EXPECT_FALSE(base::PathExists(app_data.AppendASCII(name)));
+  EXPECT_FALSE(base::PathExists(temp.AppendASCII(name)));
+}
+
+TEST_F(RuntimeTest, DirRefusesAKindOutsideTheVocabulary) {
+  const ScriptRun run = RunScript(R"(
+import { dir } from 'web0:app'
+try {
+  dir(99)
+} catch (err) {
+  console.log('REFUSED', err instanceof TypeError)
+}
+try {
+  dir('DATA')
+} catch (err) {
+  console.log('SHAPE', err instanceof TypeError)
+}
+)");
+  ASSERT_TRUE(run.ok) << run.error;
+  EXPECT_NE(run.out.find("host: REFUSED true"), std::string::npos) << run.out;
+  EXPECT_NE(run.out.find("host: SHAPE true"), std::string::npos) << run.out;
+}
+
+TEST_F(RuntimeTest, OpenUrlDeliversToTheSubscriberOfTheScript) {
+  // The link lands while the script awaits it: the task of this thread
+  // waits for the subscription, delivers once, and the script answers with
+  // the text of the link and ends (2006).
+  DeliverLinkWhenUp(base::SequencedTaskRunner::GetCurrentDefault());
+  const ScriptRun run = RunScript(R"(
+import { on } from 'web0:app'
+await new Promise((done) => {
+  on('open_url', (url) => {
+    console.log('GOT ' + url)
+    done()
+  })
+})
+)");
+  ASSERT_TRUE(run.ok) << run.error;
+  EXPECT_NE(run.out.find("host: GOT web0-test://deep/link"), std::string::npos)
+      << run.out;
 }
 
 }  // namespace

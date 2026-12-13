@@ -92,6 +92,17 @@ void BrowserMainParts::RequestQuitOnUi() {
   BeginExit(std::nullopt, /*ask=*/true);
 }
 
+// static
+void BrowserMainParts::OpenUrlOnUi(const std::string& url) {
+  // The deep link of the system, one event per URL (2006). Only the startup
+  // script subscribes to the app events: the hub delivers on its thread, and
+  // where nobody listens, or the script is not up, the link is nothing.
+  AppEventPayload payload;
+  payload.kind = AppEventKind::kOpenUrl;
+  payload.text = url;
+  AppEvents::Get().Deliver(payload);
+}
+
 void BrowserMainParts::PreCreateMainMessageLoop() {
 #if BUILDFLAG(IS_MAC)
   // The menu bar is what gives ⌘Q, ⌘W and the rest to the pages.
@@ -149,6 +160,8 @@ void BrowserMainParts::WillRunMainMessageLoop(
 #if BUILDFLAG(IS_MAC)
   // The quit of the application closes the windows: the loop ends by itself.
   SetQuitHandler(base::BindRepeating(&BrowserMainParts::RequestQuit));
+  // The deep links of the system go to the script through the hub (2006).
+  SetOpenUrlHandler(base::BindRepeating(&BrowserMainParts::OpenUrlOnUi));
 #endif
 }
 
@@ -586,6 +599,7 @@ void BrowserMainParts::PostMainMessageLoopRun() {
 #if BUILDFLAG(IS_MAC)
   // Before the windows go: nothing is left to quit from while they do.
   SetQuitHandler(base::RepeatingClosure());
+  SetOpenUrlHandler(base::RepeatingCallback<void(const std::string&)>());
 #endif
   // The plugin calls stop before the windows they name: nothing waits for a
   // UI thread that is going (1302).

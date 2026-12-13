@@ -2,6 +2,7 @@
 
 #import <Cocoa/Cocoa.h>
 
+#include <string>
 #include <utility>
 
 #include "base/check.h"
@@ -57,6 +58,19 @@
   return NSTerminateCancel;
 }
 
+- (void)application:(NSApplication*)application
+            openURLs:(NSArray<NSURL*>*)urls {
+  // The deep links of the system (2006): one call per URL, on the main
+  // thread, where the handler hands the rest to the client. Before the loop
+  // runs, and after it ended, there is no handler.
+  for (NSURL* url in urls) {
+    NSString* text = url.absoluteString;
+    if (!web0::OpenUrlHandler().is_null() && text) {
+      web0::OpenUrlHandler().Run(std::string(text.UTF8String));
+    }
+  }
+}
+
 @end
 
 namespace web0 {
@@ -83,6 +97,17 @@ void RegisterApplication() {
 
 void SetQuitHandler(base::RepeatingClosure quit_handler) {
   QuitHandler() = std::move(quit_handler);
+}
+
+base::RepeatingCallback<void(const std::string&)>& OpenUrlHandler() {
+  static base::NoDestructor<base::RepeatingCallback<void(const std::string&)>>
+      handler;
+  return *handler;
+}
+
+void SetOpenUrlHandler(
+    base::RepeatingCallback<void(const std::string&)> open_url_handler) {
+  OpenUrlHandler() = std::move(open_url_handler);
 }
 
 }  // namespace web0

@@ -2042,6 +2042,14 @@ TEST(PluginBuiltin, TheTableNamesTheModulesAndTheirExports) {
   // The startup script keeps the calls of 1606; a page reads constants.
   EXPECT_EQ(ExportOf(*app, "loadPlugin")->caller, kCallerMain);
   EXPECT_EQ(ExportOf(*app, "allow")->caller, kCallerMain);
+  // The directories of the OS application (2006) are the script's own: the
+  // call and the kinds it names are for the main script alone.
+  EXPECT_EQ(ExportOf(*app, "dir")->caller, kCallerMain);
+  EXPECT_EQ(ExportOf(*app, "dir")->CapBit(), 0u);
+  for (const char* name : {"DATA", "CACHE", "CONFIG", "TEMP"}) {
+    EXPECT_EQ(ExportOf(*app, name)->caller, kCallerMain) << name;
+    EXPECT_EQ(ExportOf(*app, name)->CapBit(), 0u) << name;
+  }
   EXPECT_EQ(ExportOf(*app, "name")->caller,
             kCallerMain | kCallerPage | kCallerWorker);
   EXPECT_EQ(ExportOf(*app, "arg_li")->CapBit(), 0u);
@@ -2293,7 +2301,8 @@ TEST(PluginBuiltin, EveryExportHasABinding) {
   ASSERT_NE(app, nullptr);
   for (const BuiltinExport& entry : app->export_li) {
     EXPECT_TRUE(has({"arg_li", "app_dir", "exe_dir", "name", "version",
-                     "keepAlive", "exit", "on", "off", "loadPlugin", "allow"},
+                     "keepAlive", "exit", "on", "off", "loadPlugin", "allow",
+                     "dir", "DATA", "CACHE", "CONFIG", "TEMP"},
                     entry.name))
         << entry.name;
   }
@@ -2423,6 +2432,13 @@ TEST(PluginBuiltin, TheGrantCropsTheExports) {
   EXPECT_TRUE(HasExport(constants, "app_dir"));
   EXPECT_FALSE(HasExport(constants, "loadPlugin"));
   EXPECT_FALSE(HasExport(constants, "allow"));
+  // The directories of the OS application (2006) are the script's own: no
+  // caller of a page or a worker sees the call or the kinds it names.
+  for (const char* name : {"dir", "DATA", "CACHE", "CONFIG", "TEMP"}) {
+    EXPECT_FALSE(HasExport(constants, name)) << name;
+    EXPECT_FALSE(HasExport(CropBuiltin(*app, kCallerWorker, 0, platform), name))
+        << name;
+  }
   // The same mask crops a direct `__web0Bind`: a smaller grant sees less than
   // the source that was made for the larger one.
   const std::vector<const BuiltinExport*> direct =

@@ -24,7 +24,13 @@ test('a name makes the project of the template', async () => {
   expect(code).toBe(0)
   expect(out).toContain('created demo')
   const file_li = await readdir(join(base, 'demo'))
-  expect(file_li.sort()).toEqual(['Cargo.toml', 'main.js', 'src', 'ui'])
+  expect(file_li.sort()).toEqual([
+    'Cargo.toml',
+    'main.js',
+    'src',
+    'tests',
+    'ui'
+  ])
   const cargo = await textOf(join(base, 'demo', 'Cargo.toml'))
   // The project is one of its own and stays out of the workspace it is
   // copied into.
@@ -39,7 +45,15 @@ test('a name makes the project of the template', async () => {
   expect(cargo).toContain(
     'web0_plugin = { path = "' + join(ROOT, 'crate/sdk/plugin') + '" }'
   )
+  // The host of the tests stands beside the SDK: the path of the
+  // dev-dependency rides on the same replacement.
+  expect(cargo).toContain(
+    'web0_plugin_test_host = { path = "' +
+      join(ROOT, 'crate/sdk/plugin') +
+      '/../plugin_test_host" }'
+  )
   expect(cargo).not.toContain('__NAME__')
+  expect(cargo).not.toContain('__SDK_PATH__')
   const main = await textOf(join(base, 'demo', 'main.js'))
   expect(main).toContain("import { loadPlugin } from 'web0:app'")
   expect(main).toContain("loadPlugin(['demo'])")
@@ -48,6 +62,12 @@ test('a name makes the project of the template', async () => {
   expect(page).toContain("from 'web0:demo'")
   const lib = await textOf(join(base, 'demo', 'src', 'lib.rs'))
   expect(lib).toContain('#[plugin(name = "demo")]')
+  // The test of the fake host names the crate the name makes, and carries
+  // no placeholder of the template.
+  const host = await textOf(join(base, 'demo', 'tests', 'host.rs'))
+  expect(host).toContain('use web0_plugin_demo::desc_of;')
+  expect(host).toContain('web0_plugin_demo::web0_plugin_main')
+  expect(host).not.toContain('__NAME__')
 })
 
 test('a bad name and a name of the client fail without a file', async () => {

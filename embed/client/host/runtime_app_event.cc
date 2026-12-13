@@ -187,6 +187,11 @@ void Runtime::DeliverAppEvent(void* dispatch,
       arg_li[0] = error;
       break;
     }
+    case AppEventKind::kOpenUrl:
+      // The URL the system handed the application, as the text the script
+      // reads (2006). There is no ask: the link is a word, not a verdict.
+      arg_li[0] = text_value(payload.text);
+      break;
   }
   entry->fn.Get(isolate)
       ->Call(context, v8::Undefined(isolate), argc, arg_li)

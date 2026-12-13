@@ -62,3 +62,8 @@
 | `off` | — | main |
 | `loadPlugin` | — | main |
 | `allow` | — | main |
+| `dir` | — | main |
+| `DATA` | — | main |
+| `CACHE` | — | main |
+| `CONFIG` | — | main |
+| `TEMP` | — | main |

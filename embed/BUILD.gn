@@ -99,6 +99,22 @@ source_set("client_core") {
   ]
 }
 
+# The directories of the OS application (2006): the interface of the client,
+# the answer of macOS beside the sources of its window system, and a stub of
+# no answer where a platform has no domain for a kind yet.
+source_set("platform_app") {
+  sources = [ "platform/app_dir.h" ]
+  public_deps = [
+    ":plugin_host",
+    "//base",
+  ]
+  if (is_mac) {
+    sources += [ "platform/mac/app_dir.cc" ]
+  } else {
+    sources += [ "platform/app_dir_stub.cc" ]
+  }
+}
+
 # The startup script of the client (1601, 1609): the isolate, its module
 # loader, the code cache of the modules it reads (1901) and the thread it runs
 # on. The client and the host test link the same set. Prewarm stays with the
@@ -119,6 +135,7 @@ source_set("host_runtime") {
   ]
   public_deps = [
     ":client_core",
+    ":platform_app",
     ":plugin_context",
     ":plugin_host",
     # The timers, the promises and the plugins of the runtime are flat tables,

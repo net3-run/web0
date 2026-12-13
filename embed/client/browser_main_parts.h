@@ -51,6 +51,11 @@ class BrowserMainParts : public content::BrowserMainParts,
   // step. Safe from a native callback, as the quit of the application is.
   static void RequestQuit();
 
+  // A URL the system handed the application (2006): one `open_url` event to
+  // the subscribers of the startup script, on the thread the hub delivers
+  // on. Safe from a native callback, as the deep links of the system are.
+  static void OpenUrlOnUi(const std::string& url);
+
   // The windows of the process, for the parts of the client that see only a
   // WebContents: the navigation throttle finds the window that is loading.
   // Null before the first window and after the last.

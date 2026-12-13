@@ -219,9 +219,10 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 - 窗口函数的句柄放在第一个参数，`open(opts)` 是唯一例外：`close(win)`、`show(win)`、`hide(win)`、`move(win, x, y)`、`drag(win)`、`boundsSet(win, rect)`、`shapeSet(win, switches)`、`set(win, changes)`、`title(win[, text])`、`on(win, kind_li, cb)`、`minimize(win)`、`maximize(win)`、`restore(win)`、`focus(win)`，主脚本的 `send(win, channel, data?)` 也一样。页面用同步的 `self()` 取自己的句柄；主脚本没有 `self()`，每个窗口调用都显式传句柄。
 - 窗口句柄是不透明对象：`open(opts)` 与 `self()` 得到的句柄没有可读的窗口 id，句柄可以直接传给模块里的函数。`bounds(win)` 得 `{ x, y, width, height }`，`title(win)` 得标题文本，`title(win, text)` 改标题，其余 Promise 结算为 `undefined`；拒绝是 `name` 为 `NotAllowed`、`NoWindow` 或 `Unsupported` 的 `Error`，消息带窗口与原因。`on(win, kind_li, cb)` 订阅 `moved`/`resized`/`focused`/`blurred`/`closed`/`shown`/`hidden`，以及 `ready`（首个文档加载完成）、`title`（新标题在 `event.title`）、`unresponsive`；订阅 `close` 的回调多收一个 `prevent()` 函数，窗口在全部回调执行完（或两秒后）之前被任何一个 `prevent()` 保住。`off(id)` 停掉订阅。
 - `cap` 是模块导出的冻结对象，是平台能力表的快照：`move`、`drag`、`transparent`、`on_top`、`ignore_mouse`、`forward_mouse`、`live_shape`、`show_hide` 等。`open` 的 opts 用数值常量：`MODE_NORMAL`、`MODE_FRAMELESS`、`MODE_TRANSPARENT`、`MODE_TOOL`、`MODE_PET`、`MODE_FULLSCREEN`、`TRUST_APP`、`TRUST_WEB`、`NAV_EXTERNAL`、`NAV_DENY`、`NAV_ALLOW`；`mode` 展开成形态开关，写出的开关覆盖预设的位，平台做不了的组合创建时拒绝并点名开关。`show: false` 的窗口由脚本在 `ready` 之后自己 `show`。
-- `web0:app` 的导出名单：`arg_li`、`app_dir`、`exe_dir`、`name`、`version`、`keepAlive`、`exit`、`on`、`off`、`loadPlugin`、`allow`。页面与 worker 只见到前五个只读常量（`arg_li` 是冻结数组），生命周期与插件加载的调用只属于主脚本。
+- `web0:app` 的导出名单：`arg_li`、`app_dir`、`exe_dir`、`name`、`version`、`keepAlive`、`exit`、`on`、`off`、`loadPlugin`、`allow`、`dir`、`DATA`、`CACHE`、`CONFIG`、`TEMP`。页面与 worker 只见到前五个只读常量（`arg_li` 是冻结数组），生命周期、插件加载与 OS 目录只属于主脚本。
+- `app_dir` 是站点根，即入口脚本所在目录；OS 的应用目录用 `dir(kind)`：按应用 `name` 拼装，macOS 上 `DATA` 与 `CONFIG` 在 `~/Library/Application Support/<name>`，`CACHE` 在 `~/Library/Caches/<name>`，`TEMP` 在系统临时目录下的 `<name>`。只算路径，不建目录；kind 是数值常量 `DATA`/`CACHE`/`CONFIG`/`TEMP`，写别的值或不是数字当场抛 `TypeError`。
 - 跨源子 frame、fenced frame 与隔离 world 没有内置模块；同源子 frame 用顶层窗口的授权；网页窗口的授权为空，`web0:window` 导入失败。窗口授权是 UI 线程在 main frame 提交前按 frame token 发布的快照，缺失时按无能力处理。
-- 保活、`exit` 与主脚本的 `on` 是 1604；页面与主脚本互发消息用 `send`/`onMsg`/`postHost`/`onHostMsg`（`msg:host`），已在 `web0:window` 里。
+- 保活、`exit` 与主脚本的 `on` 是 1604；`on` 的应用事件有 `before_quit`、`window_all_closed`、`new_window`、`unresponsive`、`error` 与 `open_url`，最后一个是系统递给应用的链接（macOS 用 `open -a <应用> <链接>` 定向投递给本应用），回调拿到链接文本，只有主脚本收得到；启动脚本订阅之前到达的链接不排队，直接丢弃。页面与主脚本互发消息用 `send`/`onMsg`/`postHost`/`onHostMsg`（`msg:host`），已在 `web0:window` 里。
 
 ### 插件
 
