@@ -3,6 +3,7 @@
 
 use std::{
   fs,
+  ops::Range,
   sync::{Arc, OnceLock},
   time::UNIX_EPOCH,
 };
@@ -86,31 +87,6 @@ impl Look {
       bg,
       radius: radius.clamp(0.0, 1.0),
     })
-  }
-
-  /// The box of the logo the icon shows.
-  pub fn crop(self) -> [f32; 4] {
-    self.crop
-  }
-
-  /// The empty margin around the drawing, a share of the side.
-  pub fn pad(self) -> f32 {
-    self.pad
-  }
-
-  /// The colour under the drawing, `None` for transparent.
-  pub fn bg(self) -> Option<Rgba<u8>> {
-    self.bg
-  }
-
-  /// The roundness of the corners, a share of the half side.
-  pub fn radius(self) -> f32 {
-    self.radius
-  }
-
-  /// Whether the pixels under the drawing are opaque everywhere.
-  pub fn is_opaque(self) -> bool {
-    self.bg.is_some() && self.radius <= 0.0
   }
 
   /// The look as the part of a key it decides on: the crop, the margin, the
@@ -265,11 +241,51 @@ impl Logo {
     if side == 0 {
       return Err(Error::Size(side));
     }
-    let mut pixmap = Pixmap::new(side, side).ok_or(Error::Pixmap(side))?;
-    if let Some(bg) = look.bg {
+    self.render_frame(look, side, side, false, None, opaque)
+  }
+
+  /// The logo drawn straight into the frame of a product image, in one pass
+  /// of resvg and one over the pixels. The square of the fit, the smaller
+  /// side of the frame for a drawing kept whole and the larger for one that
+  /// fills it, sits centred in the frame and holds the crop box centred in
+  /// itself, at the scale the square render took, so the box never leaves
+  /// the square and `cover` cuts the square with the frame. The colour of
+  /// the look fills the square before the pass of resvg lays the drawing
+  /// over it; then the rows of the square alone get their alpha
+  /// straightened, their corners cut and, when the frame names a colour,
+  /// themselves laid over it, and what the logo drew outside its box is
+  /// wiped — the pixel an edge of the box crosses mixed by the share of it
+  /// the box covers when the drawing spans across, gone whole when it does
+  /// not. What the square leaves of the frame keeps the colour of the
+  /// frame from the start.
+  pub(crate) fn render_frame(
+    &self,
+    look: Look,
+    width: u32,
+    height: u32,
+    cover: bool,
+    bg: Option<Rgba<u8>>,
+    opaque: bool,
+  ) -> Result<RgbaImage> {
+    let mut pixmap = Pixmap::new(width, height).ok_or(Error::Pixmap(width, height))?;
+    if let Some(bg) = bg {
       pixmap.fill(to_skia(bg));
     }
-    // The crop box in user units, and the square it goes into.
+    // The square of the fit, and where it sits in the frame, the way `fit`
+    // places an image of its side.
+    let side = if cover {
+      width.max(height)
+    } else {
+      width.min(height)
+    };
+    let at = |len: u32| (len as i64 - side as i64) / 2;
+    let (ox, oy) = (at(width), at(height));
+    if let Some(bg) = look.bg {
+      fill_square(&mut pixmap, ox, oy, side, bg);
+    }
+    // The crop box in user units, and the scale that takes it into the
+    // padded square of the fit, one step the square render took: the box
+    // stays in the square, which `cover` lets the frame cut.
     let [x, y, w, h] = look.crop;
     let (left, top) = (x * self.width, y * self.height);
     let (box_w, box_h) = (w * self.width, h * self.height);
@@ -277,14 +293,80 @@ impl Logo {
     let scale = (inner / box_w).min(inner / box_h);
     let drawn_w = box_w * scale;
     let drawn_h = box_h * scale;
-    let transform = Transform::from_translate(
-      (side as f32 - drawn_w) / 2.0 - left * scale,
-      (side as f32 - drawn_h) / 2.0 - top * scale,
-    )
-    .pre_scale(scale, scale);
+    // The square sits at a whole offset of the frame; the offset folds into
+    // the translate of the transform, which rounds at most an ulp of the
+    // sum, a subpixel phase far under a step of coverage.
+    let (bx, by) = (
+      ox as f32 + (side as f32 - drawn_w) / 2.0,
+      oy as f32 + (side as f32 - drawn_h) / 2.0,
+    );
+    let transform =
+      Transform::from_translate(bx - left * scale, by - top * scale).pre_scale(scale, scale);
     render(&self.tree, transform, &mut pixmap.as_mut());
-    let mut img = RgbaImage::from_raw(side, side, pixmap.take()).ok_or(Error::Size(side))?;
-    finish(&mut img, look.radius, opaque, Level::new());
+    // resvg lays the whole SVG down, the frame keeps the box alone: what
+    // the logo draws outside its box goes back to the colour it was laid
+    // on. An edge is crossed in the user units the crop shares live in,
+    // where their roundtrip wanders by an ulp or two and the slack follows
+    // the canvas instead of the scale of the frame; a crossed edge only
+    // trims when the drawing spans across it, holding both sides. The
+    // bounds of the drawing bound the wipe, so a logo that keeps to its
+    // box wipes nothing.
+    let drawing = self.tree.root().abs_stroke_bounding_box();
+    let drawing_u = [
+      drawing.left(),
+      drawing.top(),
+      drawing.right(),
+      drawing.bottom(),
+    ];
+    let box_u = [left, top, left + box_w, top + box_h];
+    let slack = [self.width * SLACK_SHARE, self.height * SLACK_SHARE];
+    let crossed_li = [
+      drawing_u[0] < box_u[0] - slack[0],
+      drawing_u[1] < box_u[1] - slack[1],
+      drawing_u[2] > box_u[2] + slack[0],
+      drawing_u[3] > box_u[3] + slack[1],
+    ];
+    let span_li = [
+      drawing_u[2] > box_u[0] + slack[0],
+      drawing_u[3] > box_u[1] + slack[1],
+      drawing_u[0] < box_u[2] - slack[0],
+      drawing_u[1] < box_u[3] - slack[1],
+    ];
+    let square_px = [
+      ox.max(0),
+      oy.max(0),
+      (ox + side as i64).min(width as i64),
+      (oy + side as i64).min(height as i64),
+    ];
+    let of_x = |u: f32| (u - left) * scale + bx;
+    let of_y = |v: f32| (v - top) * scale + by;
+    wipe_margin(
+      &mut pixmap,
+      square_px,
+      [
+        of_x(drawing_u[0]).floor() as i64,
+        of_y(drawing_u[1]).floor() as i64,
+        of_x(drawing_u[2]).ceil() as i64,
+        of_y(drawing_u[3]).ceil() as i64,
+      ],
+      [bx, by, bx + drawn_w, by + drawn_h],
+      crossed_li,
+      span_li,
+      look.bg.unwrap_or(CLEAR),
+      bg.unwrap_or(CLEAR),
+    );
+    let mut img =
+      RgbaImage::from_raw(width, height, pixmap.take()).ok_or(Error::Pixmap(width, height))?;
+    let half = side as f32 / 2.0;
+    let corner = Corner {
+      x: ox as f32 + half,
+      y: oy as f32 + half,
+      half,
+      r: look.radius * half,
+      inner: half - look.radius * half,
+      round: look.radius > 0.0,
+    };
+    finish(&mut img, corner, opaque, bg, Level::new());
     Ok(img)
   }
 }
@@ -294,17 +376,237 @@ fn to_skia(color: Rgba<u8>) -> Color {
   Color::from_rgba8(r, g, b, a)
 }
 
-/// Turns a premultiplied pixmap into straight alpha, clears what lies outside
-/// the rounded square and, for an opaque icon, lays what is left over black.
-/// `radius` is a share of the half side. The whole work is one pass over the
-/// pixels and no extra buffer.
-fn finish(img: &mut RgbaImage, radius: f32, opaque: bool, level: Level) {
-  let side = img.width() as f32;
-  let half = side / 2.0;
-  let r = radius * half;
-  let inner = half - r;
-  let round = radius > 0.0;
-  dispatch!(level, simd => finish_kernel(simd, img, half, r, inner, round, opaque));
+/// The canvas where nothing was laid: the colour the margins of the frame
+/// go back to when neither the look nor the frame names one.
+const CLEAR: Rgba<u8> = Rgba([0; 4]);
+
+/// The share of the canvas the bounds of a drawing wander within their
+/// roundtrip of the crop through f32: two to the minus 22 of it.
+const SLACK_SHARE: f32 = 1.0 / 4_194_304.0;
+
+/// Paints the rows `row_li` of the canvas between the pixel columns `from`
+/// and `to` with `color`, replacing what lies there.
+fn paint_row_li(
+  canvas: &mut Pixmap,
+  row_li: Range<usize>,
+  from: usize,
+  to: usize,
+  color: Rgba<u8>,
+) {
+  let row_len = canvas.width() as usize * 4;
+  let all = row_len * row_li.start..row_len * row_li.end;
+  for row in canvas.data_mut()[all].chunks_exact_mut(row_len) {
+    for pixel in row[from..to].as_chunks_mut::<4>().0 {
+      *pixel = color.0;
+    }
+  }
+}
+
+/// Fills the square of `side` pixels at `ox`, `oy` of the canvas with
+/// `color`: the colour under the drawing, laid before resvg draws over it.
+/// The colour is opaque, so the fill replaces what lies there. The square
+/// always meets the canvas, `contain` keeps it inside and `cover` keeps
+/// the canvas inside it, so the bands it paints are never empty.
+fn fill_square(canvas: &mut Pixmap, ox: i64, oy: i64, side: u32, color: Rgba<u8>) {
+  let (width, height) = (canvas.width() as i64, canvas.height() as i64);
+  let side = side as i64;
+  let (x0, y0) = (ox.max(0), oy.max(0));
+  let (x1, y1) = ((ox + side).min(width), (oy + side).min(height));
+  paint_row_li(
+    canvas,
+    y0 as usize..y1 as usize,
+    x0 as usize * 4,
+    x1 as usize * 4,
+    color,
+  );
+}
+
+/// Paints the pixel rectangle `[x0, x1) × [y0, y1)` of the canvas with
+/// `color`, replacing what lies there. A rectangle past the canvas, as the
+/// bands of a drawing that stays in its box, paints nothing.
+fn wipe(canvas: &mut Pixmap, x0: i64, y0: i64, x1: i64, y1: i64, color: Rgba<u8>) {
+  let (x0, y0) = (x0.max(0), y0.max(0));
+  let (x1, y1) = (
+    x1.min(canvas.width() as i64),
+    y1.min(canvas.height() as i64),
+  );
+  if x0 >= x1 || y0 >= y1 {
+    return;
+  }
+  paint_row_li(
+    canvas,
+    y0 as usize..y1 as usize,
+    x0 as usize * 4,
+    x1 as usize * 4,
+    color,
+  );
+}
+
+/// Mixes one pixel toward `base` by the share `f` it keeps of itself: the
+/// clip of a pixel the edge of the box crosses, a pixel at a time.
+fn mix_pixel(canvas: &mut Pixmap, x: i64, y: i64, f: f32, base: Rgba<u8>) {
+  let at = (y as usize * canvas.width() as usize + x as usize) * 4;
+  for (channel, base) in canvas.data_mut()[at..at + 4].iter_mut().zip(base.0) {
+    *channel = (*channel as f32 * f + base as f32 * (1.0 - f)).round() as u8;
+  }
+}
+
+/// Wipes what the drawing leaves outside the box it is cropped to: within
+/// the square back to `look`, the colour under the drawing, outside it back
+/// to `frame`, the colour of the frame. resvg lays the whole SVG down, so a
+/// logo that draws past its box would leave it in the frame, and the rows
+/// the pass over the square never touches would keep it raw. An edge marked
+/// crossed wipes the whole pixels of its band, and when the drawing spans
+/// across it mixes the pixel it crosses toward the colour by the share of
+/// it the box covers; an edge the drawing stays within leaves its pixels
+/// alone, and one it crosses without spanning goes into the band whole, so
+/// a logo that fills its box keeps the ones on its edges.
+fn wipe_margin(
+  canvas: &mut Pixmap,
+  square: [i64; 4],
+  drawing: [i64; 4],
+  box_rect: [f32; 4],
+  crossed_li: [bool; 4],
+  span_li: [bool; 4],
+  look: Rgba<u8>,
+  frame: Rgba<u8>,
+) {
+  // The pixel bounds of the drawing, and the rows and columns it shares
+  // with the square.
+  let (rx0, ry0) = (drawing[0].max(square[0]), drawing[1].max(square[1]));
+  let (rx1, ry1) = (drawing[2].min(square[2]), drawing[3].min(square[3]));
+  let (bl, bt, br, bb) = (box_rect[0], box_rect[1], box_rect[2], box_rect[3]);
+  // The margin of the square, the colour of the look under the corners:
+  // a crossed edge wipes the whole pixels of its band, the pixel it
+  // crosses mixing by the share of it the box covers when the drawing
+  // spans across, and going into the band whole when it does not.
+  if crossed_li[0] {
+    let to = if span_li[0] {
+      bl.floor() as i64
+    } else {
+      bl.ceil() as i64
+    };
+    wipe(canvas, rx0, ry0, to, ry1, look);
+    let f = bl.ceil() - bl;
+    let at = bl.floor() as i64;
+    if span_li[0] && f > 0.0 && (rx0..rx1).contains(&at) {
+      for y in ry0..ry1 {
+        mix_pixel(canvas, at, y, f, look);
+      }
+    }
+  }
+  if crossed_li[1] {
+    let to = if span_li[1] {
+      bt.floor() as i64
+    } else {
+      bt.ceil() as i64
+    };
+    wipe(canvas, rx0, ry0, rx1, to, look);
+    let f = bt.ceil() - bt;
+    let at = bt.floor() as i64;
+    if span_li[1] && f > 0.0 && (ry0..ry1).contains(&at) {
+      for x in rx0..rx1 {
+        mix_pixel(canvas, x, at, f, look);
+      }
+    }
+  }
+  if crossed_li[2] {
+    let from = if span_li[2] {
+      br.ceil() as i64
+    } else {
+      br.floor() as i64
+    };
+    wipe(canvas, from, ry0, rx1, ry1, look);
+    let f = br - br.floor();
+    let at = br.floor() as i64;
+    if span_li[2] && f > 0.0 && (rx0..rx1).contains(&at) {
+      for y in ry0..ry1 {
+        mix_pixel(canvas, at, y, f, look);
+      }
+    }
+  }
+  if crossed_li[3] {
+    let from = if span_li[3] {
+      bb.ceil() as i64
+    } else {
+      bb.floor() as i64
+    };
+    wipe(canvas, rx0, from, rx1, ry1, look);
+    let f = bb - bb.floor();
+    let at = bb.floor() as i64;
+    if span_li[3] && f > 0.0 && (ry0..ry1).contains(&at) {
+      for x in rx0..rx1 {
+        mix_pixel(canvas, x, at, f, look);
+      }
+    }
+  }
+  // The frame around the square, which the pass over the rows of the
+  // square never touches: the box holds within the square, so what the
+  // drawing leaves here is past the box altogether.
+  wipe(
+    canvas,
+    drawing[0],
+    drawing[1],
+    drawing[2],
+    square[1].min(drawing[3]),
+    frame,
+  );
+  wipe(
+    canvas,
+    drawing[0],
+    square[3].max(drawing[1]),
+    drawing[2],
+    drawing[3],
+    frame,
+  );
+  wipe(canvas, drawing[0], ry0, square[0].min(rx1), ry1, frame);
+  wipe(canvas, square[2].max(rx0), ry0, drawing[2], ry1, frame);
+}
+
+/// A straight alpha pixel over another one. The frame of a product image
+/// lays its colour under the drawing with it, and so does the PNG path.
+pub(crate) fn over(under: Rgba<u8>, src: Rgba<u8>) -> Rgba<u8> {
+  let (sa, da) = (src.0[3] as u32, under.0[3] as u32);
+  if sa == 0 {
+    return under;
+  }
+  if sa == 255 || da == 0 {
+    return src;
+  }
+  let inv = 255 - sa;
+  let out_a = sa + (da * inv + 127) / 255;
+  let mix = |under: u8, src: u8| {
+    ((src as u32 * sa + under as u32 * da * inv / 255 + out_a / 2) / out_a) as u8
+  };
+  Rgba([
+    mix(under.0[0], src.0[0]),
+    mix(under.0[1], src.0[1]),
+    mix(under.0[2], src.0[2]),
+    out_a as u8,
+  ])
+}
+
+/// The square the corners are cut on: its centre, its half side and the arc
+/// of the corner. One per render, read only.
+#[derive(Clone, Copy)]
+struct Corner {
+  pub(crate) x: f32,
+  pub(crate) y: f32,
+  pub(crate) half: f32,
+  pub(crate) r: f32,
+  pub(crate) inner: f32,
+  pub(crate) round: bool,
+}
+
+/// Straightens the alpha of the premultiplied pixels along the rows of the
+/// square, cuts what lies outside its rounded corners and, for an opaque
+/// icon, lays what is left over black; with a colour of the frame, lays
+/// every pixel of the square over it. The rows of the square alone: what
+/// the square leaves of the frame keeps the colour it was filled with from
+/// the start. The whole work is one pass over the pixels and no extra
+/// buffer.
+fn finish(img: &mut RgbaImage, corner: Corner, opaque: bool, bg: Option<Rgba<u8>>, level: Level) {
+  dispatch!(level, simd => finish_kernel(simd, img, corner, opaque, bg));
 }
 
 /// The alpha of the four pixels of a block, one per channel: byte 3 of each.
@@ -317,31 +619,40 @@ const ALPHA_BIT: u64 = 0b1000_1000;
 fn finish_kernel<S: Simd>(
   simd: S,
   img: &mut RgbaImage,
-  half: f32,
-  r: f32,
-  inner: f32,
-  round: bool,
+  corner: Corner,
   opaque: bool,
+  bg: Option<Rgba<u8>>,
 ) {
+  // The rows of the square alone, which lie wholly in the frame: its centre
+  // sits at a whole offset plus its half side, so the bounds of the rows it
+  // spans come out whole.
   let row_len = img.width() as usize * 4;
-  for (y, row) in img.as_mut().chunks_exact_mut(row_len).enumerate() {
+  let height = img.height() as f32;
+  let from = (corner.y - corner.half).max(0.0) as usize;
+  let to = (corner.y + corner.half).min(height) as usize;
+  let row_li = row_len * from..row_len * to;
+  for (y, row) in img.as_mut()[row_li].chunks_exact_mut(row_len).enumerate() {
+    let y = y + from;
     if opaque {
       let (block_li, tail) = row.as_chunks_mut::<16>();
       for (at, block) in block_li.iter_mut().enumerate() {
         let x = at * 4;
         for (k, pixel) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-          straight(pixel, x + k, y, half, r, inner, round);
+          straight(pixel, x + k, y, &corner);
         }
         over_black(simd, block);
       }
       let x = block_li.len() * 4;
       for (k, pixel) in tail.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        straight(pixel, x + k, y, half, r, inner, round);
+        straight(pixel, x + k, y, &corner);
         over_black_pixel(pixel);
       }
     } else {
       for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        straight(pixel, x, y, half, r, inner, round);
+        straight(pixel, x, y, &corner);
+        if let Some(bg) = bg {
+          *pixel = over(bg, Rgba(*pixel)).0;
+        }
       }
     }
   }
@@ -350,7 +661,7 @@ fn finish_kernel<S: Simd>(
 /// The part of `finish` that has no constant divisor: premultiplication undone
 /// by the alpha of the pixel and the rounded corner.
 #[inline(always)]
-fn straight(pixel: &mut [u8], x: usize, y: usize, half: f32, r: f32, inner: f32, round: bool) {
+fn straight(pixel: &mut [u8; 4], x: usize, y: usize, corner: &Corner) {
   // tiny-skia keeps premultiplied pixels, a PNG wants straight ones.
   let a = pixel[3] as u32;
   if a != 0 && a != 255 {
@@ -358,13 +669,15 @@ fn straight(pixel: &mut [u8], x: usize, y: usize, half: f32, r: f32, inner: f32,
       *channel = ((*channel as u32 * 255 + a / 2) / a) as u8;
     }
   }
-  if round {
-    let dx = ((x as f32 + 0.5) - half).abs();
-    let dy = ((y as f32 + 0.5) - half).abs();
-    if dx > inner && dy > inner {
-      let (ox, oy) = (dx - inner, dy - inner);
+  if corner.round {
+    let dx = ((x as f32 + 0.5) - corner.x).abs();
+    let dy = ((y as f32 + 0.5) - corner.y).abs();
+    // A pixel of the square alone is cut: what the square leaves of the
+    // frame keeps the colour of the frame.
+    if dx > corner.inner && dy > corner.inner && dx <= corner.half && dy <= corner.half {
+      let (ox, oy) = (dx - corner.inner, dy - corner.inner);
       // One pixel of antialiasing along the arc.
-      let cover = (r + 0.5 - (ox * ox + oy * oy).sqrt()).clamp(0.0, 1.0);
+      let cover = (corner.r + 0.5 - (ox * ox + oy * oy).sqrt()).clamp(0.0, 1.0);
       if cover < 1.0 {
         pixel[3] = (a as f32 * cover).round() as u8;
       }
@@ -424,19 +737,11 @@ mod tests {
 
   #[test]
   fn a_crop_a_margin_a_colour_and_a_corner() {
-    let look = Look::new([0.25, 0.25, 0.5, 0.5], 0.1, "ffffff", 0.5).expect("a look");
-    assert_eq!(look.crop(), [0.25, 0.25, 0.5, 0.5]);
-    assert_eq!(look.pad(), 0.1);
-    assert!(look.bg().is_some());
-    assert_eq!(look.radius(), 0.5);
-    assert!(!look.is_opaque());
-    // A corner above the circle is the circle, not an error.
-    assert_eq!(
-      Look::new([0.0, 0.0, 1.0, 1.0], 0.0, "", 7.0)
-        .expect("a clamped corner")
-        .radius(),
-      1.0
-    );
+    Look::new([0.25, 0.25, 0.5, 0.5], 0.1, "ffffff", 0.5).expect("a look");
+    // A corner above the circle is the circle, not an error, and the key
+    // keeps the corner it was clamped to.
+    let round = Look::new([0.0, 0.0, 1.0, 1.0], 0.0, "", 7.0).expect("a clamped corner");
+    assert_eq!(round.key()[20..24], 1.0f32.to_bits().to_le_bytes());
     assert!(matches!(
       Look::new([0.5, 0.5, 0.6, 0.1], 0.0, "", 0.0),
       Err(Error::Crop(_))
@@ -518,36 +823,52 @@ mod tests {
   }
 
   /// The scalar `finish` the dispatched one has to match byte for byte.
-  fn finish_scalar(img: &mut RgbaImage, radius: f32, opaque: bool) {
-    let side = img.width() as f32;
-    let half = side / 2.0;
-    let r = radius * half;
-    let inner = half - r;
-    let round = radius > 0.0;
-    for (x, y, pixel) in img.enumerate_pixels_mut() {
-      let a = pixel.0[3] as u32;
-      if a != 0 && a != 255 {
-        for channel in &mut pixel.0[..3] {
-          *channel = ((*channel as u32 * 255 + a / 2) / a) as u8;
-        }
-      }
-      if round {
-        let dx = ((x as f32 + 0.5) - half).abs();
-        let dy = ((y as f32 + 0.5) - half).abs();
-        if dx > inner && dy > inner {
-          let (ox, oy) = (dx - inner, dy - inner);
-          let cover = (r + 0.5 - (ox * ox + oy * oy).sqrt()).clamp(0.0, 1.0);
-          if cover < 1.0 {
-            pixel.0[3] = (a as f32 * cover).round() as u8;
+  fn finish_scalar(img: &mut RgbaImage, corner: Corner, opaque: bool, bg: Option<Rgba<u8>>) {
+    let row_len = img.width() as usize * 4;
+    let height = img.height() as f32;
+    let from = (corner.y - corner.half).max(0.0) as usize;
+    let to = (corner.y + corner.half).min(height) as usize;
+    let row_li = row_len * from..row_len * to;
+    for (y, row) in img.as_mut()[row_li].chunks_exact_mut(row_len).enumerate() {
+      let y = y + from;
+      for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let a = pixel[3] as u32;
+        if a != 0 && a != 255 {
+          for channel in &mut pixel[..3] {
+            *channel = ((*channel as u32 * 255 + a / 2) / a) as u8;
           }
         }
-      }
-      if opaque {
-        let a = pixel.0[3] as u32;
-        for channel in &mut pixel.0[..3] {
-          *channel = (*channel as u32 * a / 255) as u8;
+        if corner.round {
+          let dx = ((x as f32 + 0.5) - corner.x).abs();
+          let dy = ((y as f32 + 0.5) - corner.y).abs();
+          if dx > corner.inner && dy > corner.inner && dx <= corner.half && dy <= corner.half {
+            let (ox, oy) = (dx - corner.inner, dy - corner.inner);
+            let cover = (corner.r + 0.5 - (ox * ox + oy * oy).sqrt()).clamp(0.0, 1.0);
+            if cover < 1.0 {
+              pixel[3] = (a as f32 * cover).round() as u8;
+            }
+          }
         }
-        pixel.0[3] = 255;
+        if opaque {
+          let a = pixel[3] as u32;
+          for channel in &mut pixel[..3] {
+            *channel = (*channel as u32 * a / 255) as u8;
+          }
+          pixel[3] = 255;
+        } else if let Some(bg) = bg {
+          let (sa, da) = (pixel[3] as u32, bg.0[3] as u32);
+          if sa == 0 {
+            *pixel = bg.0;
+          } else if sa != 255 && da != 0 {
+            let inv = 255 - sa;
+            let out_a = sa + (da * inv + 127) / 255;
+            for (channel, under) in pixel[..3].iter_mut().zip(bg.0) {
+              *channel =
+                ((*channel as u32 * sa + under as u32 * da * inv / 255 + out_a / 2) / out_a) as u8;
+            }
+            pixel[3] = out_a as u8;
+          }
+        }
       }
     }
   }
@@ -570,13 +891,30 @@ mod tests {
           ])
         }),
       ];
-      for (radius, opaque) in [(0.0, false), (0.0, true), (0.5, false), (0.5, true)] {
+      for (radius, opaque, bg) in [
+        (0.0, false, None),
+        (0.0, true, None),
+        (0.5, false, None),
+        (0.5, true, None),
+        // A colour of the frame under the square.
+        (0.5, false, Some(Rgba([255, 0, 0, 255]))),
+        (0.5, false, Some(Rgba([10, 200, 30, 128]))),
+      ] {
+        let half = side as f32 / 2.0;
+        let corner = Corner {
+          x: half,
+          y: half,
+          half,
+          r: radius * half,
+          inner: half - radius * half,
+          round: radius > 0.0,
+        };
         for base in &case_li {
           let mut scalar = base.clone();
-          finish_scalar(&mut scalar, radius, opaque);
+          finish_scalar(&mut scalar, corner, opaque, bg);
           for level in [Level::fallback(), Level::new()] {
             let mut dispatched = base.clone();
-            finish(&mut dispatched, radius, opaque, level);
+            finish(&mut dispatched, corner, opaque, bg, level);
             assert_eq!(
               dispatched.as_raw(),
               scalar.as_raw(),
@@ -601,12 +939,85 @@ mod tests {
       ])
     });
     for (radius, opaque) in [(0.0, true), (0.5, true)] {
+      let half = side as f32 / 2.0;
+      let corner = Corner {
+        x: half,
+        y: half,
+        half,
+        r: radius * half,
+        inner: half - radius * half,
+        round: radius > 0.0,
+      };
       let mut scalar = base.clone();
-      finish_scalar(&mut scalar, radius, opaque);
+      finish_scalar(&mut scalar, corner, opaque, None);
       for level in [Level::fallback(), Level::new()] {
         let mut dispatched = base.clone();
-        finish(&mut dispatched, radius, opaque, level);
+        finish(&mut dispatched, corner, opaque, None, level);
         assert_eq!(dispatched.as_raw(), scalar.as_raw());
+      }
+    }
+  }
+
+  #[test]
+  fn a_square_off_the_centre_touches_its_pixels_alone() {
+    // A square that sits off the centre of the canvas, as the square of a
+    // product frame does: what it leaves of the canvas stays as it is, what
+    // it covers loses its premultiplication and takes the corner and the
+    // colour of the frame.
+    let base = RgbaImage::from_fn(20, 20, |x, y| {
+      Rgba([
+        (x * 37 + y * 53) as u8,
+        (x * 17 + y * 29) as u8,
+        97,
+        ((x * 7 + y * 3) | 3) as u8,
+      ])
+    });
+    for corner in [
+      Corner {
+        x: 10.0,
+        y: 10.0,
+        half: 10.0,
+        r: 5.0,
+        inner: 5.0,
+        round: true,
+      },
+      Corner {
+        x: 12.0,
+        y: 11.0,
+        half: 5.0,
+        r: 2.5,
+        inner: 2.5,
+        round: true,
+      },
+      Corner {
+        x: 9.0,
+        y: 14.0,
+        half: 7.0,
+        r: 7.0,
+        inner: 0.0,
+        round: true,
+      },
+      Corner {
+        x: 6.0,
+        y: 6.0,
+        half: 14.0,
+        r: 4.2,
+        inner: 9.8,
+        round: true,
+      },
+    ] {
+      for bg in [
+        None,
+        Some(Rgba([255, 0, 0, 255])),
+        Some(Rgba([0, 0, 255, 128])),
+      ] {
+        let mut scalar = base.clone();
+        finish_scalar(&mut scalar, corner, false, bg);
+        for level in [Level::fallback(), Level::new()] {
+          let mut dispatched = base.clone();
+          finish(&mut dispatched, corner, false, bg, level);
+          assert_eq!(dispatched.as_raw(), scalar.as_raw());
+        }
       }
     }
   }

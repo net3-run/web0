@@ -19,7 +19,7 @@ use crate::{
   cache::{Cache, hex, key, logo_key, write},
   codec::{bmp, dib, ico, png},
   error::{Error, Result},
-  svg::{Logo, Look},
+  svg::{Logo, Look, over},
 };
 
 /// How an image is fitted into a frame: `Contain` keeps the whole of it,
@@ -36,7 +36,9 @@ pub struct Frame {
   pub width: u32,
   pub height: u32,
   pub fit: Fit,
-  /// The colour under the art.
+  /// The colour under the art. The logo path lays its straightened pixels
+  /// over it, which keeps an opaque colour whole and asks for one: a half
+  /// transparent colour is for the PNG path alone.
   pub bg: Option<Rgba<u8>>,
 }
 
@@ -107,60 +109,31 @@ fn style(fit: Fit, bg: Option<Rgba<u8>>) -> [u8; 5] {
   out
 }
 
-/// The art at the scale of the frame, so that placing it is a copy: a logo is
-/// rendered at the side the fit needs and never resampled, a PNG is resampled
-/// once, with Lanczos.
-fn scaled<'a>(art: Art<'a>, look: Look, frame: Frame) -> Result<Cow<'a, RgbaImage>> {
-  let scale_of = |(w, h): (f32, f32)| {
-    let (sx, sy) = (frame.width as f32 / w, frame.height as f32 / h);
-    match frame.fit {
-      Fit::Contain => sx.min(sy),
-      Fit::Cover => sx.max(sy),
-    }
+/// A PNG at the scale of the frame, so that placing it is a copy: resampled
+/// once, with Lanczos. The logo does not come here: it draws straight into
+/// the frame, in one pass of resvg.
+fn scaled<'a>(png: &'a Png, frame: Frame) -> Result<Cow<'a, RgbaImage>> {
+  let (w, h) = png.img.dimensions();
+  let (sx, sy) = (
+    frame.width as f32 / w as f32,
+    frame.height as f32 / h as f32,
+  );
+  let scale = match frame.fit {
+    Fit::Contain => sx.min(sy),
+    Fit::Cover => sx.max(sy),
   };
-  Ok(match art {
-    Art::Logo(logo) => {
-      // The side the fit needs: as large as the frame takes, and no larger.
-      let side = match frame.fit {
-        Fit::Contain => frame.width.min(frame.height),
-        Fit::Cover => frame.width.max(frame.height),
-      };
-      Cow::Owned(logo.render(look, side, false)?)
-    }
-    Art::Png(png) => {
-      let (w, h) = png.img.dimensions();
-      let scale = scale_of((w as f32, h as f32));
-      if (scale - 1.0).abs() <= f32::EPSILON {
-        return Ok(Cow::Borrowed(&png.img));
-      }
-      // A side can round away to nothing when the frame is far smaller than
-      // the PNG: one pixel is the least there is.
-      let side = |len: u32| ((len as f32 * scale).round() as u32).max(1);
-      Cow::Owned(resize(&png.img, side(w), side(h), FilterType::Lanczos3))
-    }
-  })
-}
-
-/// A straight alpha pixel over another one.
-fn over(under: Rgba<u8>, src: Rgba<u8>) -> Rgba<u8> {
-  let (sa, da) = (src.0[3] as u32, under.0[3] as u32);
-  if sa == 0 {
-    return under;
+  if (scale - 1.0).abs() <= f32::EPSILON {
+    return Ok(Cow::Borrowed(&png.img));
   }
-  if sa == 255 || da == 0 {
-    return src;
-  }
-  let inv = 255 - sa;
-  let out_a = sa + (da * inv + 127) / 255;
-  let mix = |under: u8, src: u8| {
-    ((src as u32 * sa + under as u32 * da * inv / 255 + out_a / 2) / out_a) as u8
-  };
-  Rgba([
-    mix(under.0[0], src.0[0]),
-    mix(under.0[1], src.0[1]),
-    mix(under.0[2], src.0[2]),
-    out_a as u8,
-  ])
+  // A side can round away to nothing when the frame is far smaller than
+  // the PNG: one pixel is the least there is.
+  let side = |len: u32| ((len as f32 * scale).round() as u32).max(1);
+  Ok(Cow::Owned(resize(
+    &png.img,
+    side(w),
+    side(h),
+    FilterType::Lanczos3,
+  )))
 }
 
 /// Lays the art over the frame, its centre on the centre of the frame: what
@@ -202,15 +175,29 @@ fn fit(art: &RgbaImage, frame: Frame) -> RgbaImage {
   out
 }
 
-/// The art in the frame.
+/// The art in the frame. A logo draws straight into the frame: no square in
+/// between, no second pass over the pixels. A PNG keeps its resample and its
+/// place over the frame.
 fn draw(art: Art, look: Look, frame: Frame) -> Result<RgbaImage> {
   // An image buffer of no pixels is a panic in the `image` crate, so a frame
   // with an empty side is turned away first.
   if frame.width == 0 || frame.height == 0 {
     return Err(Error::Frame(frame.width, frame.height));
   }
-  let scaled = scaled(art, look, frame)?;
-  Ok(fit(&scaled, frame))
+  match art {
+    Art::Logo(logo) => logo.render_frame(
+      look,
+      frame.width,
+      frame.height,
+      frame.fit == Fit::Cover,
+      frame.bg,
+      false,
+    ),
+    Art::Png(png) => {
+      let scaled = scaled(png, frame)?;
+      Ok(fit(&scaled, frame))
+    }
+  }
 }
 
 /// Writes `name` in `dir`: the art drawn into the frame.

@@ -25,8 +25,8 @@ pub enum Error {
   Radius(f32),
   #[error("background {0:?} is not RRGGBB")]
   Bg(Box<str>),
-  #[error("a rasterizer turned down {0}x{0}")]
-  Pixmap(u32),
+  #[error("a rasterizer turned down {0}x{1}")]
+  Pixmap(u32, u32),
   #[error("frame {0}x{1} has no pixels")]
   Frame(u32, u32),
 }

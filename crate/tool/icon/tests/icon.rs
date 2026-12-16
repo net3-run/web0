@@ -9,6 +9,10 @@ use std::{
 };
 
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage, codecs::png::PngEncoder};
+use resvg::{
+  tiny_skia::{Color, Pixmap, Transform},
+  usvg::{Options, Tree},
+};
 use web0_icon::{
   Error, Logo, Look,
   platform::{self, LINUX_SIDE_LI, WIN_SIDE_LI},
@@ -34,6 +38,20 @@ const VEIL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height
 /// A logo with a red dot at its centre, for the crop.
 const MARK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
   <rect x="28" y="28" width="8" height="8" fill="#ff0000"/>
+</svg>"##;
+
+/// A logo with the red dot of the crop, a blue dot outside the square of the
+/// fit and a green dot running past the edge of the box.
+const STRAY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+  <rect x="28" y="28" width="8" height="8" fill="#ff0000"/>
+  <rect x="4" y="20" width="8" height="8" fill="#0000ff"/>
+  <rect x="44" y="28" width="8" height="8" fill="#00ff00"/>
+</svg>"##;
+
+/// A logo whose drawing covers the whole canvas: the crop box meets the
+/// bounds of the drawing at a fraction of a pixel.
+const FULL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+  <rect width="64" height="64" fill="#1a73e8"/>
 </svg>"##;
 
 const RED: Rgba<u8> = Rgba([255, 0, 0, 255]);
@@ -654,9 +672,10 @@ fn over(under: Rgba<u8>, src: Rgba<u8>) -> Rgba<u8> {
   ])
 }
 
-/// The plain walk of the whole frame the intersection algebra must answer:
-/// every pixel asks the art whether it has one there and mixes, the way the
-/// first implementation walked the canvas.
+/// The plain walk of the whole frame the single pass has to answer: the square
+/// the look draws, laid over the frame pixel by pixel, the way the two pass
+/// `scaled` + `fit` drew before the logo went straight into the frame. It
+/// stays as the reference the single pass is measured against.
 fn plain_fit(art: &RgbaImage, frame: Frame) -> RgbaImage {
   let mut out = match frame.bg {
     Some(color) => RgbaImage::from_pixel(frame.width, frame.height, color),
@@ -674,46 +693,314 @@ fn plain_fit(art: &RgbaImage, frame: Frame) -> RgbaImage {
   out
 }
 
+/// The pixel as the rasterizer owns it: premultiplied by its own alpha. A
+/// straight pixel of little alpha swings its colour wildly for one step of
+/// coverage, its premultiplied one moves by the coverage alone, so the
+/// passes are compared in the premultiplied pixel.
+fn premultiplied(pixel: Rgba<u8>) -> [u16; 4] {
+  let a = u16::from(pixel.0[3]);
+  [
+    (u16::from(pixel.0[0]) * a + 127) / 255,
+    (u16::from(pixel.0[1]) * a + 127) / 255,
+    (u16::from(pixel.0[2]) * a + 127) / 255,
+    a,
+  ]
+}
+
 #[test]
-fn the_fit_of_the_frame_is_the_plain_per_pixel_mix() {
+fn the_logo_in_the_frame_is_the_two_pass_within_a_cut_arc() {
   let dir = tmp("fit-reference");
   let logo = logo();
-  let look = Look::default();
-  // The art a frame is given, at the side `scaled` renders a logo at: contain
-  // takes the smaller side of the frame, cover the larger.
-  let art_of = |frame: Frame| {
-    let side = match frame.fit {
-      Fit::Contain => frame.width.min(frame.height),
-      Fit::Cover => frame.width.max(frame.height),
-    };
-    logo.render(look, side, false).expect("an art")
-  };
-  for (name, frame) in [
-    ("inside", Frame::new(32, 24)),
-    ("exact", Frame::new(16, 16)),
-    ("odd-margin", Frame::new(18, 25)),
-    ("over-x", Frame::cover(8, 12)),
-    ("over-y", Frame::cover(12, 8)),
+  let plain = Look::default();
+  let looked = look();
+  // The square of the fit the two passes rendered first: contain the smaller
+  // side of the frame, cover the larger. The square is laid by
+  // `old_square`, the way the first implementation laid it, since
+  // `Logo::render` draws straight into its canvas now and would share every
+  // slip of the single pass.
+  let plain_li = (0.0, None, 0.0);
+  let looked_li = (0.1, Some(Rgba([255, 255, 255, 255])), 0.2);
+  for (name, frame, look, li, step) in [
+    // A frame the drawing lies inside: the single pass rasters byte for byte
+    // as the two passes do, the scale and the subpixel placement agree.
+    ("inside", Frame::new(32, 24), plain, plain_li, 0),
+    ("exact", Frame::new(16, 16), plain, plain_li, 0),
+    ("odd-margin", Frame::new(18, 25), plain, plain_li, 0),
+    ("looked", Frame::new(32, 24), looked, looked_li, 0),
+    (
+      "looked-cover",
+      Frame {
+        bg: Some(RED),
+        ..Frame::cover(16, 16)
+      },
+      looked,
+      looked_li,
+      0,
+    ),
+    // A cover frame cuts the drawing at the edge of the canvas, and resvg
+    // antialiases a cut arc differently from a whole one: the rasterizer
+    // clamps the arc to the edge, and the pixels of the edge take the
+    // coverage of the clamped stub. The worst edge pixel misses the two
+    // passes by the 16/255 of the narrow frames and the 30/255 of the
+    // shallow arc of the wide one.
+    ("over-x", Frame::cover(8, 12), plain, plain_li, 16),
+    ("over-y", Frame::cover(12, 8), plain, plain_li, 16),
     (
       "background",
       Frame {
         bg: Some(RED),
         ..Frame::cover(10, 33)
       },
+      plain,
+      plain_li,
+      30,
     ),
   ] {
     let path =
       splash(&dir, &format!("{name}.png"), Art::Logo(&logo), look, frame).expect("a splash");
-    let want = plain_fit(&art_of(frame), frame);
-    let mut bytes = Vec::new();
-    PngEncoder::new(&mut bytes)
-      .write_image(
-        want.as_raw(),
-        want.width(),
-        want.height(),
-        ExtendedColorType::Rgba8,
-      )
-      .expect("a png");
-    assert_eq!(fs::read(&path).expect("the file"), bytes, "{name}");
+    let got = rgba(&path);
+    let (pad, bg, radius) = li;
+    let side = match frame.fit {
+      Fit::Contain => frame.width.min(frame.height),
+      Fit::Cover => frame.width.max(frame.height),
+    };
+    let want = plain_fit(
+      &old_square(LOGO, 256.0, [0.0, 0.0, 1.0, 1.0], pad, bg, radius, side),
+      frame,
+    );
+    assert_eq!(got.dimensions(), want.dimensions(), "{name}");
+    let mut worst = 0u32;
+    for (got, want) in got.pixels().zip(want.pixels()) {
+      let (got, want) = (premultiplied(*got), premultiplied(*want));
+      for (got, want) in got.iter().zip(want) {
+        worst = worst.max(u32::from(got.abs_diff(want)));
+      }
+    }
+    assert!(worst <= step, "{name}: {worst}/255 over the {step}/255");
+  }
+}
+
+#[test]
+fn a_box_that_is_not_square_is_the_two_pass_within_the_square() {
+  let dir = tmp("box-reference");
+  let mark = Logo::parse(MARK).expect("a mark");
+  // A box taller than wide, and one wider than tall: the square of the fit
+  // holds either one whole, at the scale the two passes took from the side
+  // of the square, not from the sides of the frame.
+  let tall = Look::new([0.25, 0.0, 0.5, 1.0], 0.0, "", 0.0).expect("a tall box");
+  let wide = Look::new([0.0, 0.25, 1.0, 0.5], 0.0, "", 0.0).expect("a wide box");
+  let side_of = |frame: Frame| match frame.fit {
+    Fit::Contain => frame.width.min(frame.height),
+    Fit::Cover => frame.width.max(frame.height),
+  };
+  for (name, frame, look, crop) in [
+    (
+      "tall-contain",
+      Frame::new(16, 48),
+      tall,
+      [0.25, 0.0, 0.5, 1.0],
+    ),
+    (
+      "wide-contain",
+      Frame::new(48, 16),
+      wide,
+      [0.0, 0.25, 1.0, 0.5],
+    ),
+    (
+      "tall-cover",
+      Frame::cover(16, 32),
+      tall,
+      [0.25, 0.0, 0.5, 1.0],
+    ),
+  ] {
+    let path =
+      splash(&dir, &format!("{name}.png"), Art::Logo(&mark), look, frame).expect("a splash");
+    let got = rgba(&path);
+    let want = plain_fit(
+      &old_square(MARK, 64.0, crop, 0.0, None, 0.0, side_of(frame)),
+      frame,
+    );
+    assert_eq!(got.as_raw(), want.as_raw(), "{name}");
+  }
+}
+
+#[test]
+fn the_frame_keeps_the_pixels_of_the_box_alone() {
+  let dir = tmp("box-clip");
+  let stray = Logo::parse(STRAY).expect("a stray");
+  // The box of the middle half of the canvas, a margin around it: the red
+  // dot lies in the box, the green one runs past its edge, the blue one
+  // lies outside the square of the fit altogether.
+  let look = Look::new([0.25, 0.25, 0.5, 0.5], 0.1, "", 0.0).expect("a look");
+  let path =
+    splash(&dir, "box.png", Art::Logo(&stray), look, Frame::new(32, 24)).expect("a splash");
+  let img = rgba(&path);
+  // The dot of the box is there, whole.
+  let red = img.get_pixel(15, 10).0;
+  assert_eq!(red, [255, 0, 0, 255], "{red:?}");
+  // The green dot runs past the right edge of the box at 25.6: the pixel
+  // it starts in holds the antialiased edge, at the three quarters of
+  // coverage the 1/4 pixel sampling of the rasterizer gives it, the next
+  // keeps the whole dot, and the pixel the edge crosses keeps the 0.6
+  // share of itself the box covers, 153 of green over nothing. The pixels
+  // past it hold none.
+  let kept = img.get_pixel(23, 10).0;
+  assert_eq!(kept, [0, 255, 0, 192], "{kept:?}");
+  let whole = img.get_pixel(24, 10).0;
+  assert_eq!(whole, [0, 255, 0, 255], "{whole:?}");
+  let mixed = img.get_pixel(25, 10).0;
+  assert_eq!(mixed, [0, 255, 0, 153], "{mixed:?}");
+  for x in [26, 27] {
+    let out = img.get_pixel(x, 10).0;
+    assert_eq!(out[3], 0, "{x}: {out:?}");
+  }
+  // The blue dot outside the square of the fit is gone with the margin of
+  // the frame around the square.
+  let out = img.get_pixel(2, 7).0;
+  assert_eq!(out[3], 0, "{out:?}");
+}
+
+#[test]
+fn an_auto_trim_box_on_a_large_frame_keeps_its_edge_pixels() {
+  // The shares of auto_trim go through f32 and back: on a frame this much
+  // larger than the drawing the roundtrip carries an edge of the box past
+  // the bounds of the drawing by more than a step of coverage, and the
+  // edge pixel of the drawing keeps its content all the same, byte for
+  // byte with the two passes.
+  let svg_text = r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
+    <rect x="254" y="300" width="20" height="20" fill="#1a73e8"/>
+  </svg>"##;
+  let logo = Logo::parse(svg_text).expect("a logo");
+  let crop = logo.auto_trim().expect("a box");
+  let look = Look::new(crop, 0.06, "", 0.0).expect("a look");
+  let dir = tmp("trim-reference");
+  let path = splash(
+    &dir,
+    "trim.png",
+    Art::Logo(&logo),
+    look,
+    Frame::new(1920, 1920),
+  )
+  .expect("a splash");
+  let got = rgba(&path);
+  let want = plain_fit(
+    &old_square(svg_text, 1000.0, crop, 0.06, None, 0.0, 1920),
+    frame_of(1920),
+  );
+  assert_eq!(got.as_raw(), want.as_raw());
+}
+
+fn frame_of(side: u32) -> Frame {
+  Frame::new(side, side)
+}
+
+#[test]
+fn a_drawing_on_one_side_of_the_box_is_wiped_whole() {
+  // The drawing ends at 8.1 of the canvas, inside the pixel the left edge
+  // of the box at 8.3 crosses, and holds nothing on the other side of it:
+  // the pixel goes into the band whole, not by the share of itself past
+  // the box.
+  let svg_text = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+    <rect x="5.2" y="22" width="2.9" height="6" fill="#1a73e8"/>
+  </svg>"##;
+  let logo = Logo::parse(svg_text).expect("a logo");
+  let look = Look::new([0.083, 0.2, 0.45, 0.1], 0.07, "", 0.0).expect("a look");
+  let dir = tmp("one-side");
+  let path = splash(&dir, "one.png", Art::Logo(&logo), look, Frame::new(30, 20)).expect("a splash");
+  let img = rgba(&path);
+  for x in [5, 6] {
+    let out = img.get_pixel(x, 10).0;
+    assert_eq!(out[3], 0, "{x}: {out:?}");
+  }
+}
+
+/// The square of the two passes, out of the rasterizer and the
+/// straightening the single pass replaced: `Logo::render` draws straight
+/// into its canvas now, so the reference of the edge pixels is laid here
+/// the way the first implementation laid it, margins and all.
+fn old_square(
+  logo_text: &str,
+  canvas: f32,
+  crop: [f32; 4],
+  pad: f32,
+  bg: Option<Rgba<u8>>,
+  radius: f32,
+  side: u32,
+) -> RgbaImage {
+  let tree = Tree::from_str(logo_text, &Options::default()).expect("a tree");
+  let mut pixmap = Pixmap::new(side, side).expect("a pixmap");
+  if let Some(bg) = bg {
+    pixmap.fill(to_skia(bg));
+  }
+  let inner = side as f32 * (1.0 - 2.0 * pad);
+  let (box_w, box_h) = (crop[2] * canvas, crop[3] * canvas);
+  let scale = (inner / box_w).min(inner / box_h);
+  let drawn_w = box_w * scale;
+  let drawn_h = box_h * scale;
+  let at = (
+    (side as f32 - drawn_w) / 2.0 - crop[0] * canvas * scale,
+    (side as f32 - drawn_h) / 2.0 - crop[1] * canvas * scale,
+  );
+  resvg::render(
+    &tree,
+    Transform::from_translate(at.0, at.1).pre_scale(scale, scale),
+    &mut pixmap.as_mut(),
+  );
+  let half = side as f32 / 2.0;
+  let (r, inner_r, round) = (radius * half, half - radius * half, radius > 0.0);
+  let mut img = RgbaImage::from_raw(side, side, pixmap.take()).expect("an image");
+  for (x, y, pixel) in img.enumerate_pixels_mut() {
+    let a = pixel.0[3] as u32;
+    if a != 0 && a != 255 {
+      for channel in &mut pixel.0[..3] {
+        *channel = ((*channel as u32 * 255 + a / 2) / a) as u8;
+      }
+    }
+    if round {
+      let dx = ((x as f32 + 0.5) - half).abs();
+      let dy = ((y as f32 + 0.5) - half).abs();
+      if dx > inner_r && dy > inner_r {
+        let (ox, oy) = (dx - inner_r, dy - inner_r);
+        let cover = (r + 0.5 - (ox * ox + oy * oy).sqrt()).clamp(0.0, 1.0);
+        if cover < 1.0 {
+          pixel.0[3] = (a as f32 * cover).round() as u8;
+        }
+      }
+    }
+  }
+  img
+}
+
+fn to_skia(color: Rgba<u8>) -> Color {
+  let [r, g, b, a] = color.0;
+  Color::from_rgba8(r, g, b, a)
+}
+
+#[test]
+fn a_logo_that_fills_its_box_keeps_its_edge_pixels() {
+  let dir = tmp("edge-reference");
+  let full = Logo::parse(FULL).expect("a full logo");
+  // The drawing meets the box at a fraction of a pixel on every edge: the
+  // pixels the edges cross hold content of the box alone, and the frames
+  // keep them byte for byte, the way the two passes drew.
+  let look = Look::new([0.0, 0.0, 1.0, 1.0], 0.06, "", 0.0).expect("a look");
+  for (name, frame) in [
+    ("square", Frame::new(16, 16)),
+    ("contain-wide", Frame::new(32, 20)),
+    ("contain-tall", Frame::new(20, 32)),
+    ("cover", Frame::cover(32, 24)),
+  ] {
+    let side = match frame.fit {
+      Fit::Contain => frame.width.min(frame.height),
+      Fit::Cover => frame.width.max(frame.height),
+    };
+    let path =
+      splash(&dir, &format!("{name}.png"), Art::Logo(&full), look, frame).expect("a splash");
+    let got = rgba(&path);
+    let want = plain_fit(
+      &old_square(FULL, 64.0, [0.0, 0.0, 1.0, 1.0], 0.06, None, 0.0, side),
+      frame,
+    );
+    assert_eq!(got.as_raw(), want.as_raw(), "{name}");
   }
 }

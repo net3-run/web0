@@ -38,7 +38,7 @@ platform::ios("dist/ios/AppIcon.appiconset", &logo, look)?; // 全部槽位与 C
 - `bg`：`icon_bg`，`RRGGBB`，空串表示透明。
 - `radius`：`icon_radius`，圆角，相对半边长的比例，`1` 是整圆；出了 0 到 1 就夹回边界。
 
-渲染时先铺底色，再按 `contain` 把裁切框放进留白后的正方形，最后裁圆角。去预乘、裁圆角与去 alpha 合并为一次遍历像素，不额外分配。
+渲染时先铺底色，再按 `contain` 把裁切框放进留白后的正方形，框以外的图形抹回底色，最后裁圆角。去预乘、裁圆角与去 alpha 合并为一次遍历像素，不额外分配。
 
 图形在画布上只占一小块时，四周的大片留白会跟着进图标。`Logo::auto_trim()` 给出 SVG 实际画了东西的那一块（含描边），当作 `crop` 传给 `Look::new` 就只取这一块；清单里写 `icon_trim: yes` 是同一个效果。
 
@@ -82,7 +82,7 @@ installer("dist/installer", Art::Png(&png), art, look)?;             // dmg 背�
 ## 接口
 
 - `Logo::parse(&str)`：读一份 SVG，`digest()` 给出它的摘要，`auto_trim()` 给出图形的包围盒。
-- `Look::new(crop, pad, bg, radius)`：校验裁切框，越界返回错误；`pad` 不在 0 到 0.5 之间返回错误，`radius` 夹到 0 到 1。字段不公开，用 `crop()`、`pad()`、`bg()`、`radius()` 读；`is_opaque()` 说明底色与圆角是否让四角不透明。
+- `Look::new(crop, pad, bg, radius)`：校验裁切框，越界返回错误；`pad` 不在 0 到 0.5 之间返回错误，`radius` 夹到 0 到 1。
 - `platform::mac/win/linux/android/ios`：写一套图标，返回主文件或产物目录。
 - `product::splash`、`phone`、`tray`、`installer`：见上文；尺寸常量 `DMG` 与 `WIN_BANNER_LI` 是安装器图的像素。
 
