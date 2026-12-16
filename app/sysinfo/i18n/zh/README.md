@@ -65,5 +65,7 @@ cd app/sysinfo/ui && python3 -m http.server 8000
 ## 测试
 
 ```sh
-cargo test -p web0_app_sysinfo
+cargo nextest run -p web0_app_sysinfo
 ```
+
+watch 的调度用例推着调度器的虚拟时钟走：断言的是虚拟时刻下的周期、首批延迟与取消之后不再推送，等待不依赖机器的负载。

@@ -57,9 +57,9 @@
 - 最近的按卡提交：`faa305f` 卡片甄别（P19 改为模块 code cache、2003 定案）、`1a3870c` 2003、`97c01fc` 1901；此前 `3dc8acf` 2001、`cdbb32c` 2201/2202、`328c892` 文档修引用、`5784342` 1806 拆分、`270a61e` ABI 文档。更早的 1303/1604/1605/1609/1306 消息通道、事件合并、托盘与宠物演示都在 `done`，细节看各卡与 `git log`。
 - 入口只有主脚本 `.js`/`.mjs`；入口目录就是 `app://localhost/` 的根。主脚本的 `web0:window`、`web0:app` 已能 ESM 导入，页面与 worker 的内置模块在 1603 接上；没有全局 `web0`，没有 `client.json`/`--config`/`web0_conf`。
 - 1609 已落地并归档：`ModuleLoader` 对非内置 `web0:<name>` 合成插件模块，主脚本用 `kHost` `PluginContext` + 白名单，runtime Stop 注销；托盘 crate 的原生对象所有权缺陷（`menuSet` 悬垂弱引用、`rm` 过度释放）已修，registry 持有 `Retained`，多图标压力用例通过。
-- `issue` 现状：`bun tool/issuePlanCheck.js` 147 卡 24 工期 0 错误；`todo` 48、`done` 94、`reviewed` 5。P04 剩 2、P05–P07 全待、P08 剩 2、P09–P11 全待、P12 剩 1、P14 剩 4、P15 剩 3、P20 剩 2，其余已归档。
+- `issue` 现状：`bun tool/issuePlanCheck.js` 166 卡 25 工期 0 错误；`todo` 65、`done` 96、`reviewed` 5。P04 剩 2、P05–P07 全待（4/11/6）、P08 剩 2、P09–P11 全待（3/4/4）、P12 剩 3、P14 剩 4、P15 剩 3、P20 剩 1、P25 剩 18，其余已归档。
 - 本轮完成（P17 之后）：P17 9/9、P18 8/8、P19 1901、P20 的 2001/2007–2010/2003/2006/2002、P21 4 张（2104 收官）、P22 2 张、P23 4 张、P24 4 张（2404 收官）。要点：窗口 ask/消息通道/订阅收成单一状态机与 `window_op`，ABI 删掉兼容分支，热路径容器全部扁平化；宿主模块 V8 code cache（P50 115.4→112.5 ms，P99 136.3→116.9 ms，31 模块二次启动 100% 命中）；`TRUST_WEB → app://` 导航收紧（NavPolicy + `X-Frame-Options` + loader fail-closed）与宿主 keepAlive ABI（`0x0001000B`，托盘持有 `KeepAliveGuard`，pet 不再用 `keepAlive(true)`）；2006 收口内置/官方插件边界并补 `web0:app` 的 `dir(kind)` 与 macOS `open_url`（OS 目录解析下沉 `embed/platform/`）；2104 采样器零阻塞 + O(N) Top-K、icon 交集合成 + `thread::scope` 并行（金标 32 文件逐字节一致，金标生成 29.5s→15.6s）。
-- 测试现状：`./test.sh` 全绿（bun 149 + cargo 327）；C++ 测试目标 `web0_plugin_host_test` 135/135、`web0_plugin_v8_test` 34/34（此前 `./test.sh` 覆盖不到 C++ 目标，v8_test 的存量失败 `ChannelClosedAfterContextClose` 由 2404 修掉）；`./sh/clippy.sh` 0；`gn check` OK；`bun patch.js --check` 26/26；`builtinDoc --check` ok；三个 issue 校验 0 错误。
+- 测试现状：`./test.sh` 全绿（bun 150 + cargo 327）；本机 `~/.cargo/config.toml` 的 `rustc-wrapper = "kache"` 会让 `web0_plugin_derive` 的 trybuild 用例超时、甚至拿到别的 fixture 的编译结果，绕开它跑 `RUSTC_WRAPPER= ./test.sh`；C++ 测试目标 `web0_plugin_host_test` 135/135、`web0_plugin_v8_test` 34/34（此前 `./test.sh` 覆盖不到 C++ 目标，v8_test 的存量失败 `ChannelClosedAfterContextClose` 由 2404 修掉）；`./sh/clippy.sh` 0；`gn check` OK；`bun patch.js --check` 26/26；`builtinDoc --check` ok；三个 issue 校验 0 错误。
 
 ## 2. 待办（按顺序）
 

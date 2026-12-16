@@ -275,6 +275,10 @@ static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
 /// The round the getters answer from: the last one the sampler read.
 static ROUND: Mutex<Option<Arc<Sample>>> = Mutex::new(None);
 
+/// The header of the host: it was read once, with the sampler it stands with,
+/// and nothing of it changes while the client runs.
+static INFO: OnceLock<Info> = OnceLock::new();
+
 /// The sampler, locked.
 fn lock_sampler() -> MutexGuard<'static, Option<Sampler>> {
   SAMPLER.lock()
@@ -287,13 +291,27 @@ fn lock_round() -> MutexGuard<'static, Option<Arc<Sample>>> {
 
 /// The sampler, made on the first read of the host.
 fn sampler_of(slot: &mut Option<Sampler>) -> Result<&mut Sampler, JsError> {
-  if slot.is_none() {
-    *slot = Some(Sampler::new().map_err(|error| JsError::error(error.to_string()))?);
+  match slot {
+    Some(sampler) => Ok(sampler),
+    None => {
+      let sampler = Sampler::new().map_err(|error| JsError::error(error.to_string()))?;
+      Ok(slot.insert(sampler))
+    }
   }
-  // The branch above filled it when it was empty.
-  slot
-    .as_mut()
-    .ok_or_else(|| JsError::error("the sampler is not read"))
+}
+
+/// The header of the host: the one read with the sampler, and no read of the
+/// host again. The first read of the header makes the sampler with it; the
+/// reads after answer the copy of it, and lock the sampler for nothing.
+fn info_of_host() -> Result<Info, JsError> {
+  if let Some(info) = INFO.get() {
+    return Ok(info.clone());
+  }
+  let mut slot = lock_sampler();
+  let info = info_of(sampler_of(&mut slot)?.info());
+  // A read that raced in set the same readings; the first stands.
+  let _ = INFO.set(info.clone());
+  Ok(info)
 }
 
 /// The round of the getters: the last one read, or a first one read now. The
@@ -458,10 +476,69 @@ fn cpu_of(env: &Env<'_>, round: &Sample) -> Result<CpuBuf, JsError> {
   })
 }
 
-/// Everything of one round, the shares of the cores as a buffer.
-fn all_buf(env: &Env<'_>, round: &Sample) -> Result<AllBuf, JsError> {
-  Ok(AllBuf {
-    cpu_li: cpu_buf(env, &round.cpu_li)?,
+/// Everything of one round but the shares of the cores, which the push of a
+/// watch crosses as numbers and the getter of the buffer as bytes: the rest
+/// of the two whole-round shapes is one build, and each takes it from here.
+struct AllBase {
+  /// The share of the whole machine, 0 to 1.
+  cpu: f64,
+  /// The load averages of the last 1, 5 and 15 minutes; zeros where the
+  /// system has none.
+  load: (f64, f64, f64),
+  /// The memory of the host.
+  memory: Mem,
+  /// The swap of the host.
+  swap: Mem,
+  /// Every disk the host mounts.
+  disk_li: Vec<Disk>,
+  /// Every interface of the network.
+  net_li: Vec<Net>,
+  /// Every sensor of temperature the platform reads.
+  temperature_li: Vec<Temperature>,
+  /// Every fan, which `sysinfo` reads on no platform.
+  fan_li: Vec<Fan>,
+  /// The rows the round keeps for the table.
+  proc_count: u32,
+}
+
+impl AllBase {
+  /// The push of a watch, with the shares of the cores as numbers.
+  fn all(self, cpu_li: Vec<f64>) -> All {
+    All {
+      cpu_li,
+      cpu: self.cpu,
+      load: self.load,
+      memory: self.memory,
+      swap: self.swap,
+      disk_li: self.disk_li,
+      net_li: self.net_li,
+      temperature_li: self.temperature_li,
+      fan_li: self.fan_li,
+      proc_count: self.proc_count,
+    }
+  }
+
+  /// The answer of the getter, with the shares of the cores as the bytes the
+  /// host holds.
+  fn buf(self, env: &Env<'_>, cpu_li: &[f32]) -> Result<AllBuf, JsError> {
+    Ok(AllBuf {
+      cpu_li: cpu_buf(env, cpu_li)?,
+      cpu: self.cpu,
+      load: self.load,
+      memory: self.memory,
+      swap: self.swap,
+      disk_li: self.disk_li,
+      net_li: self.net_li,
+      temperature_li: self.temperature_li,
+      fan_li: self.fan_li,
+      proc_count: self.proc_count,
+    })
+  }
+}
+
+/// The base of the whole-round shapes, from a round.
+fn all_base(round: &Sample) -> AllBase {
+  AllBase {
     cpu: f64::from(round.cpu),
     load: load_of(round),
     memory: mem_of(round.memory),
@@ -471,7 +548,7 @@ fn all_buf(env: &Env<'_>, round: &Sample) -> Result<AllBuf, JsError> {
     temperature_li: temperature_li_of(round),
     fan_li: fan_li(),
     proc_count: proc_count_of(round),
-  })
+  }
 }
 
 /// The rows a round keeps for the table, which the sampler caps.
@@ -598,9 +675,9 @@ impl ToJs for Push {
 /// What one round of a watch pushes, by the kind of the watch.
 fn push_of(kind: Kind, round: &Sample) -> Result<Push, JsError> {
   Ok(match kind {
-    // The header comes from the sampler, read once: the round of the read
-    // before is kept for the getters and nothing more is read for this kind.
-    Kind::Info => Push::Info(with_sampler(|sampler| info_of(sampler.info()))?),
+    // The header comes from the static it was read into once, and nothing
+    // more is read for this kind.
+    Kind::Info => Push::Info(info_of_host()?),
     Kind::Cpu => Push::Cpu(Cpu {
       cpu_li: shares_li(round),
       cpu: f64::from(round.cpu),
@@ -610,18 +687,7 @@ fn push_of(kind: Kind, round: &Sample) -> Result<Push, JsError> {
     Kind::NetLi => Push::NetLi(net_li_of(round)),
     Kind::TemperatureLi => Push::TemperatureLi(temperature_li_of(round)),
     Kind::FanLi => Push::FanLi(fan_li()),
-    Kind::All => Push::All(All {
-      cpu_li: shares_li(round),
-      cpu: f64::from(round.cpu),
-      load: load_of(round),
-      memory: mem_of(round.memory),
-      swap: mem_of(round.swap),
-      disk_li: round.disk_li.iter().map(disk_of).collect(),
-      net_li: net_li_of(round),
-      temperature_li: temperature_li_of(round),
-      fan_li: fan_li(),
-      proc_count: proc_count_of(round),
-    }),
+    Kind::All => Push::All(all_base(round).all(shares_li(round))),
   })
 }
 
@@ -709,6 +775,53 @@ fn sched() -> MutexGuard<'static, Sched> {
 
 static SCHED_CV: Condvar = Condvar::new();
 
+/// The time of the scheduler, in milliseconds: zero counts the real clock,
+/// and any other count is the one a test drives, so the rounds follow the
+/// time the test gives them and not the load of the machine.
+static SCHED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Where the driven time starts: an instant of the real clock, taken when a
+/// test first drives the time, so the rounds of the heap line up with the
+/// driven milliseconds against one line.
+static SCHED_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Whether the time is the one a test drives.
+fn sched_virtual() -> bool {
+  SCHED_MS.load(Ordering::Relaxed) != 0
+}
+
+/// The time the scheduler counts: the real clock where the client runs, and
+/// the epoch plus the driven milliseconds where a test drives them.
+fn sched_now() -> Instant {
+  let ms = SCHED_MS.load(Ordering::Relaxed);
+  if ms == 0 {
+    return Instant::now();
+  }
+  SCHED_EPOCH
+    .get_or_init(Instant::now)
+    .checked_add(Duration::from_millis(ms))
+    .expect("a virtual time a test drove to")
+}
+
+/// Puts the scheduler on the time the tests drive. The tests of the scheduler
+/// alone run this: the client counts the real clock, as it always did.
+pub fn sched_clock_virtual() {
+  // Zero names the real time, so the driven time starts off it.
+  SCHED_MS.store(1, Ordering::Relaxed);
+}
+
+/// Moves the driven time `ms` forward, and wakes the scheduler: the rounds due
+/// in the time moved to push where the test drives the host of the page.
+pub fn sched_clock_advance(ms: u64) {
+  {
+    // The move lands under the lock of the scheduler, so the look the thread
+    // takes at the time never straddles it.
+    let _sched = sched();
+    SCHED_MS.fetch_add(ms, Ordering::Relaxed);
+  }
+  SCHED_CV.notify_one();
+}
+
 /// The id of the next watch. Zero names no watch.
 static WATCH_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -762,7 +875,7 @@ fn push_round(job_li: Vec<(u64, Instant, Kind, Duration, JsChannel)>) {
   }
   // The next round is one period after the round pushed, counted from the end
   // of the read: a slow read does not bunch the rounds up.
-  let now = Instant::now();
+  let now = sched_now();
   // The send holds the table: a watch let go while the round was read takes no
   // push, and the page sees no round after its `unwatch` returned. A push that
   // was on its way before the stop may still reach the page.
@@ -806,7 +919,6 @@ fn sched_run() {
     }
     report_li.retain_mut(|report| report.poll(&mut context).is_pending());
 
-    let now = Instant::now();
     let mut job_li = Vec::new();
     {
       let mut sched = sched();
@@ -815,6 +927,9 @@ fn sched_run() {
         sched.woken = false;
         continue;
       }
+      // The time the thread counts by stands under the lock, so a move of the
+      // driven time lands whole before it or after it, never in between.
+      let now = sched_now();
       while let Some(Reverse((due, id))) = sched.due_li.peek().copied() {
         if due > now {
           break;
@@ -827,12 +942,18 @@ fn sched_run() {
         job_li.push((id, due, watch.kind, watch.period, watch.channel.clone()));
       }
       if job_li.is_empty() {
-        match sched.due_li.peek() {
-          Some(&Reverse((due, _))) => {
-            SCHED_CV.wait_until(&mut sched, due);
-          }
-          None => {
-            SCHED_CV.wait(&mut sched);
+        // The driven time moves only where a test moves it: the thread waits
+        // for the move instead of the wall.
+        if sched_virtual() {
+          SCHED_CV.wait(&mut sched);
+        } else {
+          match sched.due_li.peek() {
+            Some(&Reverse((due, _))) => {
+              SCHED_CV.wait_until(&mut sched, due);
+            }
+            None => {
+              SCHED_CV.wait(&mut sched);
+            }
           }
         }
         continue;
@@ -881,7 +1002,7 @@ fn watch_start(
   }
   let channel = env.channel(&callback)?;
   let id = WATCH_ID.fetch_add(1, Ordering::Relaxed);
-  let due = Instant::now() + period;
+  let due = sched_now() + period;
   let mut sched = sched();
   if !sched.started {
     thread::Builder::new()
@@ -911,15 +1032,15 @@ pub mod api {
   use web0_plugin::{Env, JsError, JsFunction, export};
 
   use super::{
-    AllBuf, CpuBuf, Fan, Info, Memory, Net, Proc, ProcDetail, Temperature, UNAVAILABLE_LI, all_buf,
-    cpu_of, detail_of, info_of, memory_of, net_li_of, proc_li, proc_of, round_of, sample_round,
-    sort_of, temperature_li_of, watch_start, watch_stop, with_round, with_sampler,
+    AllBuf, CpuBuf, Fan, Info, Memory, Net, Proc, ProcDetail, Temperature, UNAVAILABLE_LI,
+    all_base, cpu_of, detail_of, info_of_host, memory_of, net_li_of, proc_li, proc_of, round_of,
+    sample_round, sort_of, temperature_li_of, watch_start, watch_stop, with_round, with_sampler,
   };
 
   /// The system, the kernel, the host and the cpu, read once.
   #[export]
   pub fn info() -> Result<Info, JsError> {
-    with_sampler(|sampler| info_of(sampler.info()))
+    info_of_host()
   }
 
   /// The shares of the cores, as the bytes of a `Float32Array`, with the share
@@ -967,7 +1088,7 @@ pub mod api {
   #[export]
   pub fn all(env: &Env<'_>) -> Result<AllBuf, JsError> {
     let round = sample_round()?;
-    all_buf(env, &round)
+    all_base(&round).buf(env, &round.cpu_li)
   }
 
   /// The table of the last round, in the order of `sort` (`cpu`, `memory`,

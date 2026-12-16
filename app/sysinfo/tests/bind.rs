@@ -2,7 +2,8 @@
 //! runs through its entry with the slots the host fills, and the values it
 //! keeps stay in a table of this process. The host itself is read for real,
 //! so what the tests hold on every machine is the shape of what crosses, as
-//! the test of the sampler does.
+//! the test of the sampler does. The rounds of the watches follow the time
+//! the tests drive, and not the load of the machine.
 
 use core::{ffi::c_void, mem::size_of, ptr};
 use std::{
@@ -12,7 +13,7 @@ use std::{
 };
 
 use web0_app_sysinfo::{
-  bind::{api, web0_plugin_main},
+  bind::{api, sched_clock_advance, sched_clock_virtual, web0_plugin_main},
   sampler::MIN_PERIOD,
 };
 use web0_plugin::raw::{self, Env, Slot, SlotU};
@@ -46,10 +47,16 @@ fn register() {
   });
 }
 
-/// The words the pushes of the watches carried, in the order they ran.
-fn push_word_li() -> MutexGuard<'static, Vec<raw::Value>> {
-  static WORD_LI: Mutex<Vec<raw::Value>> = Mutex::new(Vec::new());
-  WORD_LI.lock().unwrap_or_else(|poison| poison.into_inner())
+/// The pushes of the watches of the tests: the word each carried and the tag
+/// of the watch that took it, in the order they ran.
+fn push_li() -> MutexGuard<'static, Vec<(raw::Value, usize)>> {
+  static PUSH_LI: Mutex<Vec<(raw::Value, usize)>> = Mutex::new(Vec::new());
+  PUSH_LI.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// How many pushes the watch `tag` took.
+fn push_count(tag: usize) -> usize {
+  push_li().iter().filter(|(_, found)| *found == tag).count()
 }
 
 /// The shortest period a watch of the tests takes, in milliseconds.
@@ -77,10 +84,11 @@ fn channel_drop_count(id: u64) -> usize {
     .count()
 }
 
-/// The callback of a watch of the tests: it names the value the push carried.
+/// The callback of a watch of the tests: it names the value the push carried
+/// and the tag of the watch that took it.
 unsafe extern "C" fn on_push(
   _env: *mut Env,
-  _data: *mut c_void,
+  data: *mut c_void,
   arg_li: *const Slot,
   argc: u32,
   _ret: *mut Slot,
@@ -90,45 +98,14 @@ unsafe extern "C" fn on_push(
   }
   let slot = unsafe { &*arg_li };
   if slot.tag == raw::TAG_VALUE {
-    push_word_li().push(unsafe { slot.u.val });
+    push_li().push((unsafe { slot.u.val }, data as usize));
   }
   raw::OK
 }
 
-/// The function of the page that counts the pushes, as an argument of a call.
-fn push_fn_slot() -> Slot {
-  push_slot(on_push)
-}
-
-/// The pushes of the watches of a test, by the tag of the callback that ran,
-/// with the instant it ran.
-fn timed_push_li() -> MutexGuard<'static, Vec<(usize, Instant)>> {
-  static PUSH_LI: Mutex<Vec<(usize, Instant)>> = Mutex::new(Vec::new());
-  PUSH_LI.lock().unwrap_or_else(|poison| poison.into_inner())
-}
-
-/// The callback of a timed watch of the tests: it times the push under its tag.
-unsafe extern "C" fn on_timed_push(
-  _env: *mut Env,
-  data: *mut c_void,
-  _arg_li: *const Slot,
-  argc: u32,
-  _ret: *mut Slot,
-) -> raw::Status {
-  if argc > 0 {
-    timed_push_li().push((data as usize, Instant::now()));
-  }
-  raw::OK
-}
-
-/// The function of the page that times the pushes of the watch `tag`.
-fn timed_fn_slot(tag: usize) -> Slot {
-  push_slot_with(on_timed_push, tag)
-}
-
-/// The function of the page that runs `call`, as an argument of a call.
-fn push_slot(call: PushFn) -> Slot {
-  push_slot_with(call, 0)
+/// The function of the page that counts the pushes of the watch `tag`.
+fn push_fn_slot_with(tag: usize) -> Slot {
+  push_slot_with(on_push, tag)
 }
 
 /// The function of the page that runs `call` with `data`.
@@ -150,9 +127,22 @@ fn push_slot_with(call: PushFn, data: usize) -> Slot {
   }
 }
 
+/// How long a wait looks for a push that must not come: the rounds of the
+/// scheduler follow the time the tests drive, so what is due has run long
+/// before this is out, and the load of the machine gets the rope.
+const QUIET: Duration = Duration::from_millis(100);
+
+/// How long a wait looks for a push that is due: the move of the clock wakes
+/// the scheduler at once, and only the read of the host the first round pays
+/// for can stretch, so the limit ropes the load of the machine and waits out
+/// no round.
+const DUE: Duration = Duration::from_secs(10);
+
 /// Runs the calls of the channels of the host until `done`, for at most
-/// `limit`. The host of the tests runs a call where the test drives it, so the
-/// loop is the sequence of the context here.
+/// `limit` of the real clock. The host of the tests runs a call where the
+/// test drives it, so the loop is the sequence of the context here; the
+/// rounds of the scheduler follow the driven time, so the limit waits out no
+/// round, and only ropes the load of the machine.
 fn drive_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
   let deadline = Instant::now() + limit;
   loop {
@@ -165,26 +155,6 @@ fn drive_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     }
     thread::sleep(Duration::from_millis(5));
   }
-}
-
-/// Runs the calls of the channels of the host for `limit`, as the sequence of
-/// the context does where the test drives it.
-fn drive_for(limit: Duration) {
-  let deadline = Instant::now() + limit;
-  while Instant::now() < deadline {
-    run_channel_calls();
-    thread::sleep(Duration::from_millis(5));
-  }
-  run_channel_calls();
-}
-
-/// The pushes of the timed watch `tag`, in the order they ran.
-fn push_at_li(tag: usize) -> Vec<Instant> {
-  timed_push_li()
-    .iter()
-    .filter(|(found, _)| *found == tag)
-    .map(|(_, at)| *at)
-    .collect()
 }
 
 /// Runs one export of the plugin through its entry, with the slots of the
@@ -499,10 +469,13 @@ fn the_watch_pushes_and_stops_at_unwatch() {
   let _serial = serial();
 
   // The watch pushes the shape of the getter `all`, off the thread of the
-  // page, at the shortest interval the plugin takes.
+  // page, at the shortest interval the plugin takes, on the time the tests
+  // drive. The first push reads the host once; the rounds after it follow the
+  // clock alone.
+  sched_clock_virtual();
   let (status, ret) = call(
     &api::__WEB0_FN_WATCH,
-    &[str_slot("all"), u64_slot(min_ms()), push_fn_slot()],
+    &[str_slot("all"), u64_slot(min_ms()), push_fn_slot_with(0)],
   );
   assert_eq!(status, raw::OK, "{:?}", thrown());
   let Value::U64(id) = answered(&ret) else {
@@ -510,20 +483,21 @@ fn the_watch_pushes_and_stops_at_unwatch() {
   };
   assert!(id > 0);
 
-  // The first push is due one period after the call; the first round of the
-  // host may take the interval of the cpu out.
-  let deadline = Instant::now() + Duration::from_secs(5);
-  while push_word_li().is_empty() && Instant::now() < deadline {
-    thread::sleep(Duration::from_millis(10));
-    run_channel_calls();
-  }
-  assert!(!push_word_li().is_empty(), "a push arrived");
+  // The first push is due one period after the call, and no sooner: a move
+  // that stops one millisecond short drives nothing.
+  sched_clock_advance(min_ms() - 1);
+  assert!(
+    !drive_until(QUIET, || !push_li().is_empty()),
+    "no push came before the first period"
+  );
+  sched_clock_advance(1);
+  assert!(drive_until(DUE, || !push_li().is_empty()), "a push arrived");
 
   // The push of `all` is the shape of the getter: the shares cross as
   // numbers, not as the bytes of a buffer, which stays on the thread of the
   // page.
   run_channel_calls();
-  let word = *push_word_li().last().expect("a push");
+  let word = push_li().last().map(|(word, _)| *word).expect("a push");
   let push = value_of(word).expect("the push of the page");
   let shares = prop_of(&push, "cpu_li").expect("the shares of the push");
   assert!(matches!(shares, Value::Arr(_)));
@@ -538,19 +512,21 @@ fn the_watch_pushes_and_stops_at_unwatch() {
   assert_eq!(status, raw::OK, "{:?}", thrown());
   assert_eq!(answered(&ret), Value::Bool(false));
 
-  // Nothing is pushed after the stop, past the pushes that were on their way.
-  thread::sleep(Duration::from_millis(400));
+  // Nothing is pushed after the stop, past the pushes that were on their way:
+  // the clock moves two virtual seconds on, and no round follows it.
   run_channel_calls();
-  let stopped = push_word_li().len();
-  thread::sleep(Duration::from_millis(400));
-  run_channel_calls();
-  assert_eq!(push_word_li().len(), stopped, "no push after the stop");
+  let stopped = push_li().len();
+  sched_clock_advance(2_000);
+  assert!(
+    !drive_until(QUIET, || push_li().len() > stopped),
+    "no push after the stop"
+  );
 
   // A kind the plugin does not take is a TypeError, and a period under the
   // read interval of the cpu is out of range.
   let (status, _) = call(
     &api::__WEB0_FN_WATCH,
-    &[str_slot("bogus"), u64_slot(min_ms()), push_fn_slot()],
+    &[str_slot("bogus"), u64_slot(min_ms()), push_fn_slot_with(0)],
   );
   assert_eq!(status, raw::THROW);
   let thrown_out = thrown().expect("the kind threw");
@@ -559,7 +535,7 @@ fn the_watch_pushes_and_stops_at_unwatch() {
   for ms in [0, min_ms() - 1] {
     let (status, _) = call(
       &api::__WEB0_FN_WATCH,
-      &[str_slot("all"), u64_slot(ms), push_fn_slot()],
+      &[str_slot("all"), u64_slot(ms), push_fn_slot_with(0)],
     );
     assert_eq!(status, raw::THROW, "{ms} ms was taken");
     let thrown_out = thrown().expect("the period threw");
@@ -571,30 +547,30 @@ fn the_watch_pushes_and_stops_at_unwatch() {
 fn the_getters_answer_while_a_watch_reads_the_host() {
   let _serial = serial();
 
-  // A watch at the shortest period reads the host nearly all the time: every
-  // read waits the interval of the cpu out, and the interval is the period.
+  // A watch at the shortest period reads the host whenever the driven clock
+  // lets the sampler read again: the moves of the clock keep the scheduler
+  // ticking, and a read the sampler takes runs for what the machine takes.
+  sched_clock_virtual();
   let (status, ret) = call(
     &api::__WEB0_FN_WATCH,
-    &[str_slot("all"), u64_slot(min_ms()), push_fn_slot()],
+    &[str_slot("all"), u64_slot(min_ms()), push_fn_slot_with(0)],
   );
   assert_eq!(status, raw::OK, "{:?}", thrown());
   let Value::U64(id) = answered(&ret) else {
     panic!("the watch answers its id");
   };
-  let before = push_word_li().len();
-  let deadline = Instant::now() + Duration::from_secs(5);
-  while push_word_li().len() == before && Instant::now() < deadline {
-    thread::sleep(Duration::from_millis(10));
-    run_channel_calls();
-  }
-  assert!(push_word_li().len() > before, "a push arrived");
+  sched_clock_advance(min_ms());
+  assert!(drive_until(DUE, || push_count(0) >= 1), "a push arrived");
 
   // The getters of the round answer from the round alone, which the read of
   // the watch does not hold: a getter that waited on that read would take the
-  // interval of the cpu per call, and the watch reads at that interval.
+  // read of the host per call, and the moves of the clock keep the watch
+  // reading. The count stands on the wall, for what it measures is the lock,
+  // and not the schedule.
   let started = Instant::now();
   let mut call_count = 0u32;
   while started.elapsed() < Duration::from_millis(300) {
+    sched_clock_advance(min_ms());
     let (status, _) = call(&api::__WEB0_FN_MEMORY, &[]);
     assert_eq!(status, raw::OK, "{:?}", thrown());
     let (status, _) = call(&api::__WEB0_FN_CPU, &[]);
@@ -674,7 +650,7 @@ fn the_watch_lets_its_channel_go_when_it_is_stopped() {
   // stands between the stop and the drop.
   let (status, ret) = call(
     &api::__WEB0_FN_WATCH,
-    &[str_slot("all"), u64_slot(60_000), push_fn_slot()],
+    &[str_slot("all"), u64_slot(60_000), push_fn_slot_with(0)],
   );
   assert_eq!(status, raw::OK, "{:?}", thrown());
   let Value::U64(id) = answered(&ret) else {
@@ -702,22 +678,20 @@ fn the_watch_lets_its_channel_go_when_it_is_stopped() {
 fn the_watches_share_one_scheduler_and_keep_their_periods() {
   let _serial = serial();
 
-  // The first round of the host is the costly one: the watches run after it,
-  // as a page that reads one getter before it watches does.
-  let (status, _) = call(&api::__WEB0_FN_MEMORY, &[]);
-  assert_eq!(status, raw::OK, "{:?}", thrown());
-
-  // Three watches of three periods, on one scheduler: the first round of each
-  // is one period after its call, and the rounds after it keep the period.
+  // Three watches of three periods, on one scheduler and on the time the
+  // tests drive: two virtual seconds hold ten rounds of the shortest watch,
+  // two of the middle and one of the longest, whatever the machine does. The
+  // first round reads the host once; the rounds after it follow the clock
+  // alone.
+  sched_clock_virtual();
   let short = min_ms();
-  let mid = short * 5 / 2;
+  let mid = short * 5;
   let long = short * 10;
-  let started = Instant::now();
   let mut id_li = Vec::new();
   for (tag, ms) in [(0, short), (1, mid), (2, long)] {
     let (status, ret) = call(
       &api::__WEB0_FN_WATCH,
-      &[str_slot("cpu"), u64_slot(ms), timed_fn_slot(tag)],
+      &[str_slot("cpu"), u64_slot(ms), push_fn_slot_with(tag)],
     );
     assert_eq!(status, raw::OK, "{:?}", thrown());
     let Value::U64(id) = answered(&ret) else {
@@ -726,40 +700,53 @@ fn the_watches_share_one_scheduler_and_keep_their_periods() {
     id_li.push(id);
   }
 
-  // Over the first periods of the short watch it pushes more than once, and
-  // the middle one pushes too.
-  drive_for(Duration::from_millis(short) * 10);
-  let short_at = push_at_li(0);
+  // The first round of each is one period after its call, and no sooner: a
+  // move that stops one millisecond short drives nothing.
+  sched_clock_advance(short - 1);
   assert!(
-    short_at.len() >= 2,
-    "the short watch pushed {}",
-    short_at.len()
-  );
-  assert!(
-    short_at.len() <= 12,
-    "the short watch pushed {}",
-    short_at.len()
-  );
-  assert!(!push_at_li(1).is_empty(), "the middle watch pushed");
-
-  // The long watch pushes at its own period, off the same thread.
-  assert!(
-    drive_until(Duration::from_millis(long) + Duration::from_secs(1), || {
-      !push_at_li(2).is_empty()
-    }),
-    "the long watch pushed"
-  );
-  let long_at = push_at_li(2);
-  assert!(
-    long_at[0] - started >= Duration::from_millis(long) * 3 / 4,
-    "the long watch pushed at its period, not at the short one"
+    !drive_until(QUIET, || !push_li().is_empty()),
+    "no watch pushed before its first period"
   );
 
+  // From there, one move of the shortest period drives exactly one round of
+  // it, and the rounds of the others exactly where their periods fall: the
+  // counts stand on the time the test drove, not on the wall.
+  for step in 1..=10usize {
+    sched_clock_advance(short);
+    let (short_want, mid_want, long_want) = (step, step / 5, step / 10);
+    assert!(
+      drive_until(DUE, || {
+        push_count(0) == short_want && push_count(1) == mid_want && push_count(2) == long_want
+      }),
+      "round {step} pushed {}, {} and {}",
+      push_count(0),
+      push_count(1),
+      push_count(2),
+    );
+    // Nothing is on its way: the round ran where the test drove it.
+    run_channel_calls();
+    assert_eq!(push_count(0), short_want, "round {step} kept its period");
+    assert_eq!(push_count(1), mid_want);
+    assert_eq!(push_count(2), long_want);
+  }
+  assert_eq!(push_count(0), 10, "ten rounds to the two virtual seconds");
+  assert_eq!(push_count(1), 2);
+  assert_eq!(push_count(2), 1);
+
+  // `unwatch` takes the rounds with the watch: the clock moves on for ten
+  // long periods, and nothing pushes again.
   for id in id_li {
     let (status, ret) = call(&api::__WEB0_FN_UNWATCH, &[u64_slot(id)]);
     assert_eq!(status, raw::OK, "{:?}", thrown());
     assert_eq!(answered(&ret), Value::Bool(true));
   }
+  run_channel_calls();
+  let stopped = push_li().len();
+  sched_clock_advance(long * 10);
+  assert!(
+    !drive_until(QUIET, || push_li().len() > stopped),
+    "no push after the stop"
+  );
 }
 
 #[test]
@@ -767,33 +754,29 @@ fn the_watch_that_cannot_push_reports_the_error_and_stops() {
   let _serial = serial();
 
   // A push the host refuses ends the watch: the page hears of it through the
-  // channel, in place of the round, and the id names no watch after that.
+  // channel, in place of the round, and the id names no watch after that. The
+  // rounds follow the time the tests drive.
+  sched_clock_virtual();
   let (status, ret) = call(
     &api::__WEB0_FN_WATCH,
-    &[str_slot("fan_li"), u64_slot(min_ms()), push_fn_slot()],
+    &[str_slot("fan_li"), u64_slot(min_ms()), push_fn_slot_with(0)],
   );
   assert_eq!(status, raw::OK, "{:?}", thrown());
   let Value::U64(id) = answered(&ret) else {
     panic!("the watch answers its id");
   };
   let channel = newest_channel_id();
-  let before = push_word_li().len();
-  let deadline = Instant::now() + Duration::from_secs(5);
-  while push_word_li().len() == before && Instant::now() < deadline {
-    thread::sleep(Duration::from_millis(10));
-    run_channel_calls();
-  }
-  assert!(push_word_li().len() > before, "a push arrived");
+  sched_clock_advance(min_ms());
+  assert!(drive_until(DUE, || push_count(0) == 1), "a push arrived");
 
   // The host refuses the next push, and the one after it carries the error.
   lock_state().refuse_emits = 1;
-  let deadline = Instant::now() + Duration::from_secs(5);
-  while push_word_li().len() == before + 1 && Instant::now() < deadline {
-    thread::sleep(Duration::from_millis(10));
-    run_channel_calls();
-  }
-  assert!(push_word_li().len() > before + 1, "the error arrived");
-  let word = *push_word_li().last().expect("the error push");
+  sched_clock_advance(min_ms());
+  assert!(drive_until(DUE, || push_count(0) == 2), "the error arrived");
+  let word = push_li()
+    .last()
+    .map(|(word, _)| *word)
+    .expect("the error push");
   let push = value_of(word).expect("the push of the page");
   match prop_of(&push, "error") {
     Some(Value::Str(error)) => assert!(!error.is_empty(), "the error names itself"),
@@ -830,33 +813,30 @@ fn the_watch_that_cannot_push_leaves_the_table() {
 
   // The page lets the callback of the watch go, as a closed context does: the
   // round after it cannot be pushed, and the watch ends, letting its entry,
-  // its thread and its channel go instead of sleeping on.
+  // its thread and its channel go instead of sleeping on. The rounds follow
+  // the time the tests drive.
+  sched_clock_virtual();
   let (status, ret) = call(
     &api::__WEB0_FN_WATCH,
-    &[str_slot("fan_li"), u64_slot(min_ms()), push_fn_slot()],
+    &[str_slot("fan_li"), u64_slot(min_ms()), push_fn_slot_with(0)],
   );
   assert_eq!(status, raw::OK, "{:?}", thrown());
   let Value::U64(id) = answered(&ret) else {
     panic!("the watch answers its id");
   };
   let channel = newest_channel_id();
-  let before = push_word_li().len();
-  let deadline = Instant::now() + Duration::from_secs(5);
-  while push_word_li().len() == before && Instant::now() < deadline {
-    thread::sleep(Duration::from_millis(10));
-    run_channel_calls();
-  }
-  assert!(push_word_li().len() > before, "a push arrived");
+  sched_clock_advance(min_ms());
+  assert!(drive_until(DUE, || push_count(0) == 1), "a push arrived");
   // The page drops the channel: the push after this one fails.
   unsafe { channel_drop(channel) };
 
   // The watch lets its channel go once more, and takes its entry with it: what
   // is left of the id names no watch.
-  let deadline = Instant::now() + Duration::from_secs(5);
-  while channel_drop_count(channel) < 2 && Instant::now() < deadline {
-    thread::sleep(Duration::from_millis(10));
-  }
-  assert!(channel_drop_count(channel) >= 2, "the watch closed its end");
+  sched_clock_advance(min_ms());
+  assert!(
+    drive_until(DUE, || channel_drop_count(channel) >= 2),
+    "the watch closed its end"
+  );
   let (status, ret) = call(&api::__WEB0_FN_UNWATCH, &[u64_slot(id)]);
   assert_eq!(status, raw::OK, "{:?}", thrown());
   assert_eq!(
