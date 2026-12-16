@@ -414,6 +414,6 @@ fn release_handle(handle: sys::Handle, weak: bool) -> Option<()> {
   let drop = if weak { host.drop_weak } else { host.drop_keep };
   // SAFETY: the env is the one of the call under way, of the context that made
   // the handle.
-  unsafe { drop?(raw, handle) };
+  unsafe { drop(raw, handle) };
   Some(())
 }

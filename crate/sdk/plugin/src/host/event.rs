@@ -95,8 +95,8 @@ impl<'scope> Env<'scope> {
     F: FnMut(&WindowEvent) + 'static,
   {
     let window_op = host_table()
-      .and_then(|host| host.window_op)
-      .ok_or_else(|| JsError::from(HostError::abi()))?;
+      .ok_or_else(|| JsError::from(HostError::abi()))?
+      .window_op;
     let data = Box::into_raw(Box::new(cb));
     let mut subscription: u64 = 0;
     let mut token: sys::CallToken = 0;
@@ -133,8 +133,8 @@ impl<'scope> Env<'scope> {
       return Ok(());
     }
     let window_op = host_table()
-      .and_then(|host| host.window_op)
-      .ok_or_else(|| JsError::from(HostError::abi()))?;
+      .ok_or_else(|| JsError::from(HostError::abi()))?
+      .window_op;
     let op = sys::WindowOp {
       abi_version: sys::ABI_VERSION,
       struct_size: size_of::<sys::WindowOp>() as u32,

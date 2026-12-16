@@ -402,8 +402,8 @@ impl<'scope> Env<'scope> {
   /// The host of this ABI has no capability snapshot.
   pub fn capabilities(&self) -> Result<WindowCapabilities, JsError> {
     let cap = host_table()
-      .and_then(|host| host.window_cap)
-      .ok_or_else(|| JsError::from(HostError::abi()))?;
+      .ok_or_else(|| JsError::from(HostError::abi()))?
+      .window_cap;
     let mut bits = 0;
     // SAFETY: the env is the one of the call, and the bits are local.
     let status = unsafe { cap(self.raw(), &mut bits) };
@@ -539,20 +539,20 @@ impl<T> Drop for Call<T> {
     } else {
       self.env
     };
-    let Some(cancel) = host_table().and_then(|host| host.call_cancel) else {
+    // The cancel lives while a host is in: the drop reads the static and
+    // skips where no host is, for a call that outlived the table of a test.
+    let Some(host) = host_table() else {
       return;
     };
     // SAFETY: the env is the one of the call under way, and the token is the
     // one of this future.
-    unsafe { cancel(env, self.token) };
+    unsafe { (host.call_cancel)(env, self.token) };
   }
 }
 
 /// The identity of the caller of the call under way.
 fn caller_raw(env: *mut sys::Env) -> Result<Caller, HostError> {
-  let get = host_table()
-    .and_then(|host| host.caller_get)
-    .ok_or_else(HostError::abi)?;
+  let get = host_table().ok_or_else(HostError::abi)?.caller_get;
   let mut raw = sys::Caller {
     abi_version: sys::ABI_VERSION,
     struct_size: size_of::<sys::Caller>() as u32,
@@ -575,7 +575,7 @@ fn caller_raw(env: *mut sys::Env) -> Result<Caller, HostError> {
 /// The two calls of a token, where the host of this table has them.
 fn take_call() -> Option<(*mut sys::Env, sys::CallTake)> {
   let env = call_env()?;
-  let take = host_table()?.call_take?;
+  let take = host_table()?.call_take;
   Some((env, take))
 }
 

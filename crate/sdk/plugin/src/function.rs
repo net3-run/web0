@@ -153,7 +153,9 @@ struct ChannelId(u64);
 
 impl Drop for ChannelId {
   fn drop(&mut self) {
-    let Some(channel_drop) = host_table().and_then(|host| host.channel_drop) else {
+    // A channel lives while a host is in: the drop reads the static and skips
+    // where no host is, for a channel that outlived the table of a test.
+    let Some(channel_drop) = host_table().map(|host| host.channel_drop) else {
       return;
     };
     // SAFETY: the id names a channel of the process, and the host takes the
@@ -231,7 +233,7 @@ impl JsChannel {
   where
     A: CallArgs + Send + 'static,
   {
-    let Some(channel_emit) = host_table().and_then(|host| host.channel_emit) else {
+    let Some(channel_emit) = host_table().map(|host| host.channel_emit) else {
       return Err(abi_error());
     };
     // The block is the one of the plugin until the host takes it.
@@ -297,9 +299,7 @@ fn invoke<'scope, A: CallArgs>(
   args: &A,
   ret_tag: sys::Tag,
 ) -> Result<CallOutcome, JsError> {
-  let Some(value_call) = env.host().value_call else {
-    return Err(abi_error());
-  };
+  let value_call = env.host().value_call;
   let mut slot_li = [none_slot(); MAX_CALL_ARG];
   // SAFETY: the slots belong to the call of `env`.
   let argc = unsafe { args.to_slot_li(env, &mut slot_li)? };
@@ -384,9 +384,7 @@ pub(crate) fn channel<'scope>(
   env: &Env<'scope>,
   f: &JsFunction<'scope>,
 ) -> Result<JsChannel, JsError> {
-  let Some(channel_new) = env.host().channel_new else {
-    return Err(abi_error());
-  };
+  let channel_new = env.host().channel_new;
   let slot = function_slot(f.word());
   let mut id = 0u64;
   // SAFETY: the slot is of this call, and the id is local.
@@ -429,6 +427,45 @@ impl<A, R> ChannelState<A, R> {
   }
 }
 
+/// The shell of one run of a channel call (0308): the guard of the table, the
+/// env of the thread of the function, the frame and the arena of the call, and
+/// the call of the function of the page with the arguments of the block, read
+/// as `R`. `None` is `ERR_ARG`, where the table is gone or the host passed no
+/// block of this run.
+///
+/// # Safety
+///
+/// `raw_env` is the env the host passes to the run, and the arguments of
+/// `args` cross to slots of its call.
+unsafe fn with_call_env<A, R>(
+  raw_env: *mut sys::Env,
+  fn_word: sys::Value,
+  args: Option<A>,
+  ret_tag: sys::Tag,
+) -> Option<Result<R, JsError>>
+where
+  A: CallArgs + Send + 'static,
+  R: for<'scope> FromJs<'scope> + Send + 'static,
+{
+  let host = host_table()?;
+  // SAFETY: the host passes the env of the call, and the state of the run is
+  // the one the post of the channel handed over.
+  let env = unsafe { Env::from_raw(raw_env, host) };
+  // The call under way on this thread: a handle the run drops goes with it,
+  // and the bytes of a value it answers live until the host reads the slot.
+  let call = || {
+    let _call = enter_call(raw_env);
+    let _arena = arena::enter();
+    match args {
+      Some(args) => {
+        invoke(&env, fn_word, None, &args, ret_tag).and_then(|outcome| convert(&env, outcome))
+      }
+      None => Err(JsError::error("the call went over already")),
+    }
+  };
+  Some(call())
+}
+
 /// The run of one channel call, on the thread of the function: the arguments
 /// are marshalled here, the call runs here, and the result wakes the future.
 unsafe extern "C" fn call_run<A, R>(
@@ -440,40 +477,29 @@ where
   A: CallArgs + Send + 'static,
   R: for<'scope> FromJs<'scope> + Send + 'static,
 {
-  let Some(host) = host_table() else {
-    return sys::ERR_ARG;
-  };
   if data.is_null() {
     return sys::ERR_ARG;
   }
-  // SAFETY: the host passes the env of the call, and the state `call_async`
-  // handed over, which it frees after this run.
-  let env = unsafe { Env::from_raw(raw_env, host) };
+  // SAFETY: the host holds the state `call_async` handed over, and it frees
+  // it after this run.
   let state = unsafe { &*data.cast::<ChannelState<A, R>>() };
-  // The call under way on this thread: a handle the run drops goes with it, and
-  // the bytes of a value it answers live until the host reads the slot. The
-  // frames go before the wake, which polls the future of the plugin outside
-  // this call.
-  let waker = {
-    let _call = enter_call(raw_env);
-    let _arena = arena::enter();
-    // The arguments leave the state under the lock, and the call runs outside
-    // it: the function of the page may call back into the plugin.
-    let args = state.lock().args.take();
-    let result = match args {
-      Some(args) => {
-        invoke(&env, fn_word, None, &args, R::TAG).and_then(|outcome| convert(&env, outcome))
+  // The arguments leave the state under the lock, and the call runs outside
+  // it: the function of the page may call back into the plugin.
+  let args = state.lock().args.take();
+  let waker = match unsafe { with_call_env::<A, R>(raw_env, fn_word, args, R::TAG) } {
+    Some(result) => {
+      let mut inner = state.lock();
+      inner.result = Some(result);
+      if inner.cancelled {
+        None
+      } else {
+        inner.waker.take()
       }
-      None => Err(JsError::error("the call went over already")),
-    };
-    let mut inner = state.lock();
-    inner.result = Some(result);
-    if inner.cancelled {
-      None
-    } else {
-      inner.waker.take()
     }
+    None => return sys::ERR_ARG,
   };
+  // The frames went before the wake, which polls the future of the plugin
+  // outside this run.
   if let Some(waker) = waker {
     waker.wake();
   }
@@ -531,7 +557,7 @@ where
         run: Some(call_run::<A, R>),
         drop: Some(call_drop::<A, R>),
       };
-      let Some(channel_call) = host_table().and_then(|host| host.channel_call) else {
+      let Some(channel_call) = host_table().map(|host| host.channel_call) else {
         // SAFETY: the host took nothing, and the state came from `into_raw`.
         unsafe { drop(Arc::from_raw(data.cast::<ChannelState<A, R>>())) };
         this.done = true;
@@ -598,26 +624,18 @@ unsafe extern "C" fn emit_run<A>(
 where
   A: CallArgs + Send + 'static,
 {
-  let Some(host) = host_table() else {
-    return sys::ERR_ARG;
-  };
   if data.is_null() {
     return sys::ERR_ARG;
   }
-  // SAFETY: the host passes the env of the call, and the block `emit` handed
-  // over, which it frees after this run.
-  let env = unsafe { Env::from_raw(raw_env, host) };
-  // The call under way on this thread, as the run of an awaited channel call
-  // has it: the bytes and the handles of the call go with it.
-  let _call = enter_call(raw_env);
-  let _arena = arena::enter();
-  let block = unsafe { &mut *data.cast::<EmitCall<A>>() };
-  let Some(args) = block.args.take() else {
+  // SAFETY: the host holds the block `emit` handed over, and it frees it
+  // after this run.
+  let args = unsafe { &mut *data.cast::<EmitCall<A>>() }.args.take();
+  let Some(result) = (unsafe { with_call_env::<A, ()>(raw_env, fn_word, args, sys::TAG_NONE) })
+  else {
     return sys::ERR_ARG;
   };
-  match invoke(&env, fn_word, None, &args, sys::TAG_NONE) {
-    Ok(outcome) if outcome.status == sys::OK => sys::OK,
-    Ok(outcome) => outcome.status,
+  match result {
+    Ok(()) => sys::OK,
     Err(error) if error.is_pending() => sys::THROW,
     Err(_) => sys::ERR_ARG,
   }

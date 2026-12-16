@@ -36,16 +36,24 @@ mod api {
   static MARKED_THREAD: AtomicU64 = AtomicU64::new(0);
   static LAST_ENTRY_THREAD: AtomicU64 = AtomicU64::new(0);
 
+  thread_local! {
+    // The word of the id of this thread: the id is one for the life of the
+    // thread, so the FNV of its text is hashed once, not at every entry.
+    static THREAD_WORD: u64 = {
+      const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+      const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+      let text = format!("{:?}", current().id());
+      let mut word = FNV_OFFSET;
+      for byte in text.as_bytes() {
+        word ^= u64::from(*byte);
+        word = word.wrapping_mul(FNV_PRIME);
+      }
+      word
+    };
+  }
+
   fn thread_word() -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let text = format!("{:?}", current().id());
-    let mut word = FNV_OFFSET;
-    for byte in text.as_bytes() {
-      word ^= u64::from(*byte);
-      word = word.wrapping_mul(FNV_PRIME);
-    }
-    word
+    THREAD_WORD.with(|word| *word)
   }
 
   fn mark_entry() {

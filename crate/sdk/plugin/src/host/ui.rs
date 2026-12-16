@@ -123,7 +123,7 @@ where
         return Poll::Ready(Err(JsError::from(HostError::state())));
       };
       this.env = env;
-      let Some(post) = host_table().and_then(|host| host.ui_post) else {
+      let Some(post) = host_table().map(|host| host.ui_post) else {
         this.done = true;
         return Poll::Ready(Err(JsError::from(HostError::abi())));
       };
@@ -227,12 +227,14 @@ impl<F, R> Drop for RunOnUi<F, R> {
     } else {
       self.env
     };
-    let Some(cancel) = host_table().and_then(|host| host.call_cancel) else {
+    // The cancel lives while a host is in: the drop reads the static and
+    // skips where no host is, for a task that outlived the table of a test.
+    let Some(host) = host_table() else {
       return;
     };
     // SAFETY: the env is the one of the call under way, and the token is the
     // one of this future.
-    unsafe { cancel(env, self.token) };
+    unsafe { (host.call_cancel)(env, self.token) };
   }
 }
 

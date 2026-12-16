@@ -468,9 +468,7 @@ impl Op {
   /// crosses the boundary.
   pub(super) fn start(&self, ctx: u64) -> Result<sys::CallToken, HostError> {
     let env = call_env().ok_or_else(HostError::state)?;
-    let window_op = host_table()
-      .and_then(|host| host.window_op)
-      .ok_or_else(HostError::abi)?;
+    let window_op = host_table().ok_or_else(HostError::abi)?.window_op;
     let call = sys::Call {
       abi_version: sys::ABI_VERSION,
       struct_size: size_of::<sys::Call>() as u32,

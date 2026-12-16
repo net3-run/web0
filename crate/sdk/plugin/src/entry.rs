@@ -245,11 +245,10 @@ unsafe fn throw_fast(opts: *mut sys::FastApiCallbackOptions, error: &JsError) {
 /// the host and the context the host maps the isolate to.
 unsafe fn fast_env(opts: *mut sys::FastApiCallbackOptions) -> Option<Env<'static>> {
   let host = host_table()?;
-  let env_of = host.fast_env_of?;
   // SAFETY: the options are the ones of this call.
   let opts = unsafe { opts.as_ref() }?;
   // SAFETY: the host maps the isolate of a live context to its env.
-  let raw = unsafe { env_of(opts.isolate) };
+  let raw = unsafe { (host.fast_env_of)(opts.isolate) };
   (!raw.is_null()).then(|| unsafe { Env::from_raw(raw, host) })
 }
 
@@ -411,7 +410,8 @@ pub fn arg_error(error: JsError, name: &str, at: &str) -> JsError {
 /// Registers the descriptors of the plugin, one by one: the functions, then the
 /// resource types, then the methods of those types. A method names the
 /// `type_id` of its type, the address of the static of the plugin that names
-/// it.
+/// it. The host calls it with the table `web0_plugin_main` took, and the
+/// entries of that table are the ones of the static.
 ///
 /// # Safety
 ///
@@ -422,37 +422,32 @@ pub unsafe fn register(
   obj_li: &[&'static sys::ObjDesc],
   method_li: &[(usize, &'static sys::FnDesc)],
 ) -> sys::Status {
-  let Some(host) = (unsafe { host.as_ref() }) else {
+  if host.is_null() {
     return sys::ERR_ARG;
-  };
-  let (Some(add_fn), Some(add_obj)) = (host.add_fn, host.add_obj) else {
+  }
+  let Some(table) = host_table() else {
     return sys::ERR_ARG;
   };
   for desc in fn_li {
     // SAFETY: the host takes the descriptor of the plugin, which lives on.
-    let status = unsafe { add_fn(host, *desc) };
+    let status = unsafe { (table.add_fn)(host, *desc) };
     if status != sys::OK {
       return status;
     }
   }
   for desc in obj_li {
     // SAFETY: the host takes the descriptor of the plugin, which lives on.
-    let status = unsafe { add_obj(host, *desc) };
+    let status = unsafe { (table.add_obj)(host, *desc) };
     if status != sys::OK {
       return status;
     }
   }
-  if !method_li.is_empty() {
-    let Some(add_method) = host.add_method else {
-      return sys::ERR_ABI;
-    };
-    for (type_id, desc) in method_li {
-      // SAFETY: the id names the static of the type, and the descriptor of the
-      // method lives on.
-      let status = unsafe { add_method(host, *type_id as *const c_void, *desc) };
-      if status != sys::OK {
-        return status;
-      }
+  for (type_id, desc) in method_li {
+    // SAFETY: the id names the static of the type, and the descriptor of the
+    // method lives on.
+    let status = unsafe { (table.add_method)(host, *type_id as *const c_void, *desc) };
+    if status != sys::OK {
+      return status;
     }
   }
   sys::OK

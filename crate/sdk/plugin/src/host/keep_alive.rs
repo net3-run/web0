@@ -35,9 +35,7 @@ impl KeepAliveGuard {
   /// the host no longer holds the context.
   pub fn add() -> Result<Self, HostError> {
     let env = call_env().ok_or_else(HostError::state)?;
-    let add = host_table()
-      .and_then(|host| host.keep_alive_add)
-      .ok_or_else(HostError::abi)?;
+    let add = host_table().ok_or_else(HostError::abi)?.keep_alive_add;
     // SAFETY: the env is the one of the call under way, and it lives until the
     // entry returns.
     HostError::of_status(unsafe { add(env) })?;
@@ -50,7 +48,9 @@ impl KeepAliveGuard {
 
 impl Drop for KeepAliveGuard {
   fn drop(&mut self) {
-    let Some(release) = host_table().and_then(|host| host.keep_alive_release) else {
+    // A demand lives while a host is in: the drop reads the static and skips
+    // where no host is, for a guard that outlived the table of a test.
+    let Some(host) = host_table() else {
       return;
     };
     // SAFETY: the guard is held by a resource of the context whose env it
@@ -58,6 +58,6 @@ impl Drop for KeepAliveGuard {
     // first clears its demands itself, and the release answers CLOSED, which
     // is expected and dropped here. The guard must never sit in a thread-local
     // or a static that outlives its context: no other place may keep one.
-    let _ = unsafe { release(self.env) };
+    let _ = unsafe { (host.keep_alive_release)(self.env) };
   }
 }

@@ -469,7 +469,8 @@ impl Drop for OwnedBuf {
   }
 }
 
-/// Aborts `token` on the host of `env`: false where the host takes no abort.
+/// Aborts `token` on the host of `env`: false where no host is in, which
+/// leaves the allocation to the close of its context.
 ///
 /// # Safety
 ///
@@ -479,11 +480,8 @@ unsafe fn abort_buf(env: *mut sys::Env, token: u64) -> bool {
   let Some(host) = host_table() else {
     return false;
   };
-  let Some(abort) = host.buf_abort else {
-    return false;
-  };
   // SAFETY: the env and the token are the ones of the context.
-  unsafe { abort(env, token) };
+  unsafe { (host.buf_abort)(env, token) };
   true
 }
 
@@ -605,14 +603,13 @@ impl Drop for PinnedBuf {
     if !self.live.is_alive() {
       return;
     }
+    // A pin lives while a host is in: the drop reads the static and skips
+    // where no host is, for a pin that outlived the table of a test.
     let Some(host) = host_table() else {
-      return;
-    };
-    let Some(unpin) = host.buf_unpin else {
       return;
     };
     // SAFETY: the env is the context of the pin, and the pin is the one this
     // value took.
-    unsafe { unpin(env, pin) };
+    unsafe { (host.buf_unpin)(env, pin) };
   }
 }

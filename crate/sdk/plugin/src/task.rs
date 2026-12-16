@@ -224,9 +224,6 @@ where
   let Some(host) = host_table() else {
     return Err(JsError::error("the host is gone"));
   };
-  let Some(spawn) = host.spawn_blocking else {
-    return Err(JsError::error("the host cannot run work off the thread"));
-  };
   // The host owns one strong reference on OK: the raw pointer leaves this
   // frame, and the future holds the other one to read the result.
   let data = Arc::into_raw(call);
@@ -239,7 +236,7 @@ where
   };
   // SAFETY: the env is the one of the poll, and the descriptor lives for the
   // call; the host takes the block on OK.
-  let status = unsafe { spawn(env, &desc) };
+  let status = unsafe { (host.spawn_blocking)(env, &desc) };
   if status != sys::OK {
     // The host did not take the work: the strong reference is the one of the
     // plugin still, and the closure drops with it.
