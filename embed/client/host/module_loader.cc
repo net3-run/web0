@@ -127,29 +127,16 @@ void ModuleLoader::Forget(ImportState* state) {
   evaluating_.erase(state->key);
 }
 
-v8::MaybeLocal<v8::Module> ModuleLoader::Load(const GURL& url) {
-  if (url.is_valid() && url.SchemeIs(kBuiltinScheme)) {
-    return LoadBuiltin(url);
-  }
-  if (!url.is_valid() || !Site::IsOrigin(url::Origin::Create(url))) {
-    Throw(isolate_,
-          "not a module of app://localhost: " + url.possibly_invalid_spec());
-    return v8::MaybeLocal<v8::Module>();
-  }
-  std::string key = url.spec();
-  auto at = cache_.find(key);
-  if (at != cache_.end()) {
-    return at->second.module.Get(isolate_);
-  }
-
+v8::MaybeLocal<v8::Module> ModuleLoader::CompileSiteModule(const GURL& url) {
   SiteAnswer answer = site_->Read(url.path(), 0, 0, false);
   if (answer.kind() != WEB0_SITE_FILE) {
-    Throw(isolate_, "cannot read " + key + ": " + std::string(answer.why()));
+    Throw(isolate_,
+          "cannot read " + url.spec() + ": " + std::string(answer.why()));
     return v8::MaybeLocal<v8::Module>();
   }
   scoped_refptr<base::RefCountedMemory> bytes = answer.TakeBytes();
   if (!bytes) {
-    Throw(isolate_, "the module could not be read: " + key);
+    Throw(isolate_, "the module could not be read: " + url.spec());
     return v8::MaybeLocal<v8::Module>();
   }
   v8::Local<v8::String> source;
@@ -168,7 +155,7 @@ v8::MaybeLocal<v8::Module> ModuleLoader::Load(const GURL& url) {
     cached = module_cache_->Take(isolate_, *digest);
   }
   // The name is the URL: it is what an error and import.meta.url show.
-  const v8::ScriptOrigin origin(StringOf(isolate_, key), 0, 0, false, -1,
+  const v8::ScriptOrigin origin(StringOf(isolate_, url.spec()), 0, 0, false, -1,
                                 v8::Local<v8::Value>(), false, false, true);
   // The source owns the cached bytes from here, and V8 consumes them only
   // with the option that says so.
@@ -183,7 +170,9 @@ v8::MaybeLocal<v8::Module> ModuleLoader::Load(const GURL& url) {
     return v8::MaybeLocal<v8::Module>();
   }
   // V8 refused the bytes, or there were none: the module is compiled, and the
-  // entry is written again from it.
+  // entry is written again from it. The bytes of the compile go to the disk
+  // cache as a load would leave them, so the compile of the run that follows
+  // hits what a precheck warmed (1901, 2005).
   const bool rejected = consuming && text.GetCachedData()->rejected;
   if (digest && (!consuming || rejected)) {
     if (rejected) {
@@ -191,10 +180,46 @@ v8::MaybeLocal<v8::Module> ModuleLoader::Load(const GURL& url) {
     }
     module_cache_->Put(*digest, module->GetUnboundModuleScript());
   }
+  return module;
+}
+
+v8::MaybeLocal<v8::Module> ModuleLoader::Load(const GURL& url) {
+  if (url.is_valid() && url.SchemeIs(kBuiltinScheme)) {
+    return LoadBuiltin(url);
+  }
+  if (!url.is_valid() || !Site::IsOrigin(url::Origin::Create(url))) {
+    Throw(isolate_,
+          "not a module of app://localhost: " + url.possibly_invalid_spec());
+    return v8::MaybeLocal<v8::Module>();
+  }
+  std::string key = url.spec();
+  auto at = cache_.find(key);
+  if (at != cache_.end()) {
+    return at->second.module.Get(isolate_);
+  }
+  v8::Local<v8::Module> module;
+  if (!CompileSiteModule(url).ToLocal(&module)) {
+    return v8::MaybeLocal<v8::Module>();
+  }
   cache_.emplace(std::move(key),
                  Entry{v8::Global<v8::Module>(isolate_, module)});
   return module;
 }
+
+#if BUILDFLAG(WEB0_DEV)
+v8::MaybeLocal<v8::Module> ModuleLoader::Precheck(const GURL& url) {
+  // The compile of Load, without the table of the run: the bytes of the file
+  // as they are now are compiled, and no entry is added (2005). The cache of
+  // the code stays in, so the compile of the run that follows hits what this
+  // one warmed (1901).
+  if (!url.is_valid() || !Site::IsOrigin(url::Origin::Create(url))) {
+    Throw(isolate_,
+          "not a module of app://localhost: " + url.possibly_invalid_spec());
+    return v8::MaybeLocal<v8::Module>();
+  }
+  return CompileSiteModule(url);
+}
+#endif
 
 v8::MaybeLocal<v8::Module> ModuleLoader::LoadBuiltin(const GURL& url) {
   // `web0:window`, `web0:window/` and `web0://window/` are one module: both

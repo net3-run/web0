@@ -18,9 +18,11 @@
 #include "content/public/browser/browser_thread.h"
 #include "url/gurl.h"
 #include "web0/client/host/host_services.h"
+#include "web0/client/host/runtime.h"
 #include "web0/client/host_service_ui.h"
 #include "web0/client/lifecycle.h"
 #include "web0/client/window_mgr.h"
+#include "web0/web0_buildflags.h"
 
 namespace display {
 class ScopedNativeScreen;
@@ -94,6 +96,10 @@ class BrowserMainParts : public content::BrowserMainParts,
 
   // The renderer is ready: the startup script can have its isolate (1601).
   void StartHost();
+  // The callback of one run of the startup script: a fresh one each time, for
+  // the runtime answers once with it, and the dev build answers with it
+  // again after every reload (2005).
+  host::Runtime::DoneCallback HostDoneCallback();
   // The startup script ended, and what it says is read here: a script that
   // opened no window leaves the app nothing to show.
   void HostDoneOnUi(bool ok, std::string error);
@@ -144,6 +150,25 @@ class BrowserMainParts : public content::BrowserMainParts,
   void KeepAliveTrayOnUi();
   void ExitOnUi(int code);
 
+#if BUILDFLAG(WEB0_DEV)
+  // The `reload` line of the dev build came in (2005), on the UI thread: the
+  // script is interrupted and the entry that would follow is compiled first.
+  // One reload at a time.
+  void ReloadHostOnUi();
+  // The compile answered (2005): false keeps the run that is up and ends the
+  // reload; true releases the keep-alive of the run before — which stopped at
+  // its precheck — voids its window asks and closes its windows, or hands the
+  // rebuild to the host thread at once where there was no window.
+  void OnReloadPrecheckedOnUi(bool ok);
+  // Hands the rebuild of the isolate to the host thread (2005): from the last
+  // window of the run before being gone, or straight from the precheck where
+  // there was no window. kDrain goes in, kHanded comes out.
+  void ReloadHandoffOnUi();
+  // The rebuild returned on the host thread: the run that follows is up
+  // (2005).
+  void OnReloadDoneOnUi();
+#endif
+
   // One service of the host thread: `method` runs on the UI thread with the
   // arguments of the call, once these parts are there. `closed` answers a
   // call that finds the client on its way out, where the call has an answer.
@@ -190,6 +215,16 @@ class BrowserMainParts : public content::BrowserMainParts,
   // The exit flow of 1604 is under way: windows are closing for it, and
   // nothing starts a second one.
   bool quitting_ = false;
+#if BUILDFLAG(WEB0_DEV)
+  // The phases of one reload of the startup script (2005), all event driven:
+  // the line accepted and the precheck on its way (kPrecheck), the compile
+  // passed and the windows of the run before draining (kDrain), the rebuild
+  // on its way to the host thread (kHanded). Only kNone accepts a reload,
+  // the exit on idle waits in the other three, and every exit and shutdown
+  // path ends a reload at kNone.
+  enum class ReloadPhase { kNone, kPrecheck, kDrain, kHanded };
+  ReloadPhase reload_ = ReloadPhase::kNone;
+#endif
   // The `before_quit` ask under way, with its deadline. 0 where there is
   // none.
   uint64_t quit_ask_ = 0;

@@ -13,6 +13,7 @@ web0_flag_li = [
   "WEB0_WASM=$web0_wasm",
   "WEB0_DEVTOOLS=$web0_devtools",
   "WEB0_OFFSCREEN=$web0_offscreen",
+  "WEB0_DEV=$web0_dev",
   "WEB0_NET_HTTP=$web0_net_http",
   "WEB0_HTTP3_QUIC=$web0_http3_quic",
   "WEB0_WEBSOCKET=$web0_websocket",

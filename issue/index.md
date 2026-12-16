@@ -170,6 +170,7 @@ web0/
 | | `wasm` | Tier A + Tier B | `v8_enable_webassembly`，无 TurboFan 时加 `v8_enable_drumbrake`；Blink 的脚本流式加载器无条件引用 V8 的流式编译类，参数关掉后链接失败，`patch/rule/wasmTrim.js` 把引用包进开关 | 0403, 0502 |
 | 开发与自动化 | `devtools` | Tier B | 前端资源包 4.45 MB 随开关进不进 pak，远程调试端口与管道只在这种构建里认；按符号名归属到后端的代码约 1.7 MB，留在产物里 | 0606, 1501 |
 | | `offscreen` | Core | 窗口不上屏照样出帧，`--screenshot` 落盘；macOS 用 `//content` 自带的「视图没有窗口」形态，零补丁 | 1502 |
+| | `dev` | Core | 启动脚本热重启：stdin 行协议触发的 `ReloadHostScript`，全在客户端，引擎二进制零变化；不进预设 | 2005 |
 | 网络协议 | `net-http` | 运行期 | 客户端拒绝 `http(s)` scheme；BoringSSL 是 `//base` 硬依赖，无法编译期剔除 | 0701 |
 | | `http3-quic` | Tier C | `patch/rule/netTrim.js`，上游没有 QUIC 编译开关，WebTransport 随它进退 | 0701 |
 | | `websocket` | Tier A + Tier B | `enable_websockets` 只关 `//net` 传输，Blink API 仍在；DevTools 的 HTTP 处理器无条件用 `net::HttpServer`，参数关掉后链接失败，`patch/rule/websocketTrim.js` 把 `//net` 的服务端源文件挪到开关之外 | 0403 |

@@ -17,6 +17,7 @@
 #include "url/url_constants.h"
 #include "web0/client/clipboard.h"
 #include "web0/client/config.h"
+#include "web0/client/dev_reload.h"
 #include "web0/client/file_dialog.h"
 #include "web0/client/host/host_thread.h"
 #include "web0/client/host/prewarm.h"
@@ -148,6 +149,12 @@ int BrowserMainParts::PreMainMessageLoopRun() {
     exit_code_ = 1;
     quit_requested_ = true;
   }
+#if BUILDFLAG(WEB0_DEV)
+  // The stdin line protocol of the dev build (2005): a `reload` line comes
+  // back to this thread, where the windows and the keep-alive live.
+  StartDevReloadListener(base::BindPostTaskToCurrentDefault(
+      base::BindRepeating(&BrowserMainParts::ReloadHostOnUi, weak_self_)));
+#endif
   return 0;
 }
 
@@ -183,6 +190,28 @@ void BrowserMainParts::WindowClosed(const WindowHandle& window) {
 }
 
 void BrowserMainParts::AllWindowsClosed() {
+#if BUILDFLAG(WEB0_DEV)
+  if (reload_ == ReloadPhase::kDrain) {
+    // The windows of the run before are gone: the rebuild of the isolate is
+    // handed to the host thread here, before any event of the run that
+    // follows (2005). The exit of the application, or a client that is going
+    // away, is what it was: the reload is over, and the quit goes on.
+    if (quitting_ || !host_) {
+      reload_ = ReloadPhase::kNone;
+    } else {
+      ReloadHandoffOnUi();
+      // The last window of the run before is not a `window_all_closed` of
+      // the run that follows, and not a reason to end the client either
+      // (2005).
+      return;
+    }
+  }
+  // kPrecheck keeps the normal path: the compile has not answered yet, and
+  // where it refuses, the run that is up stays and its last window is a
+  // `window_all_closed` of its own. kNone and kHanded are the normal paths
+  // too — the windows of kHanded are already the ones of the run that
+  // follows.
+#endif
   // 1604: the script hears of the last window first, and the keep-alive
   // decides with it. While the exit flow of the application is under way the
   // windows close for it, and nothing starts a second flow.
@@ -221,6 +250,16 @@ void BrowserMainParts::MaybeExitOnIdle() {
   if (quitting_) {
     return;
   }
+#if BUILDFLAG(WEB0_DEV)
+  if (reload_ != ReloadPhase::kNone) {
+    // A reload is under way: the run before has handed its windows in, and
+    // the run that follows has not spoken yet. An exit here would end the
+    // client between the two, on a keep-alive the run before let go of
+    // (2005). HostDoneOnUi, the answer of the precheck and the return of the
+    // rebuild release this.
+    return;
+  }
+#endif
   if (window_mgr_ && !window_mgr_->empty()) {
     return;
   }
@@ -306,28 +345,44 @@ void BrowserMainParts::StartHost() {
       PostToUi(&BrowserMainParts::NewWindowAnswerOnUi);
   host_ = std::make_unique<host::HostThread>(
       config.site.get(), config.start_script, config.arg_li,
-      // The script ends on its own thread: the way back is made here, where
-      // the weak pointer was, and is looked at once the call is on the UI
-      // thread again.
-      base::BindPostTask(content::GetUIThreadTaskRunner({}),
-                         base::BindOnce(&BrowserMainParts::HostDoneOnUi,
-                                        weak_factory_.GetWeakPtr())),
-      config.test, std::move(services));
+      HostDoneCallback(), config.test, std::move(services));
   if (!host_->StartHost()) {
     exit_code_ = 1;
     Quit();
   }
 }
 
+host::Runtime::DoneCallback BrowserMainParts::HostDoneCallback() {
+  // The script ends on its own thread: the way back is made here, where the
+  // weak pointer was, and is looked at once the call is on the UI thread
+  // again. One run answers once, so a reload takes a fresh one (2005).
+  return base::BindPostTask(content::GetUIThreadTaskRunner({}),
+                            base::BindOnce(&BrowserMainParts::HostDoneOnUi,
+                                           weak_factory_.GetWeakPtr()));
+}
+
 void BrowserMainParts::HostDoneOnUi(bool ok, std::string error) {
   if (!ok) {
-    // The entry failed: the process says so, as 1601 has it. No
-    // `before_quit` goes out for a script that never ran, and the windows it
-    // opened before it failed close with the exit (1604).
+    // The entry failed: the process says so, as 1601 has it, whatever a
+    // reload is doing (2005). No `before_quit` goes out for a script that
+    // never ran, and the windows it opened before it failed close with the
+    // exit (1604).
     LOG(ERROR) << "web0: the startup script failed: " << error;
     BeginExit(1, /*ask=*/false);
     return;
   }
+#if BUILDFLAG(WEB0_DEV)
+  if (reload_ == ReloadPhase::kPrecheck || reload_ == ReloadPhase::kDrain) {
+    // The run that answered is the one being replaced: whether the client
+    // goes on is the decision of the run that follows, so the exit on idle
+    // keeps waiting here (2005).
+    return;
+  }
+  // kNone is the plain end of a run; kHanded is the end of the run that
+  // follows, whose rebuild has not returned yet — either way the exit on
+  // idle hears from here on.
+  reload_ = ReloadPhase::kNone;
+#endif
   // A script that opened no window leaves the app nothing to show; a
   // keep-alive source or a window that is there keeps it, as after any last
   // window (1604).
@@ -377,6 +432,13 @@ void BrowserMainParts::BeginExit(std::optional<int> code, bool ask) {
     return;
   }
   quitting_ = true;
+#if BUILDFLAG(WEB0_DEV)
+  // The exit ends whatever reload is under way: the phase goes back to kNone
+  // here and in StopHostOnce, not only where the drain of the windows
+  // reports in (2005). A precheck that is on its way answers into kNone and
+  // is nothing there.
+  reload_ = ReloadPhase::kNone;
+#endif
   // `exit(code)` is the word of the script itself: the windows close at
   // once, and no `before_quit` goes out. A quit of the user, and a window
   // count that fell to zero, ask the script first, where it subscribed and
@@ -580,10 +642,101 @@ void BrowserMainParts::ExitOnUi(int code) {
   BeginExit(code, /*ask=*/false);
 }
 
+#if BUILDFLAG(WEB0_DEV)
+void BrowserMainParts::ReloadHostOnUi() {
+  // One reload at a time — only kNone accepts one — and none while the
+  // client is going away: a reload that finds no host, or an exit flow that
+  // is under way, is nothing (2005).
+  if (quitting_ || reload_ != ReloadPhase::kNone || !host_) {
+    return;
+  }
+  reload_ = ReloadPhase::kPrecheck;
+  // The script stops making calls from here, and the compile of the entry
+  // that would follow waits for no turn of it. The compile runs before
+  // anything of the run that is up is torn down: an entry that does not
+  // compile keeps the client exactly as it was, and says why (2005).
+  host_->InterruptScript();
+  host_->PrecheckHostScript(base::BindPostTaskToCurrentDefault(
+      base::BindOnce(&BrowserMainParts::OnReloadPrecheckedOnUi,
+                     weak_factory_.GetWeakPtr())));
+}
+
+void BrowserMainParts::OnReloadPrecheckedOnUi(bool ok) {
+  // Only the answer to the precheck of the reload under way means anything:
+  // the answer of one whose reload was cancelled on the way, or of a client
+  // that is going away, is nothing (2005).
+  if (reload_ != ReloadPhase::kPrecheck || !host_) {
+    return;
+  }
+  if (!ok) {
+    // The entry does not compile: the run that is up stays, with its windows
+    // and its timers, and the error went out from the host thread already
+    // (2005). The exit on idle runs once here, for the precheck may have
+    // covered a keep-alive let go, or the close of the last window, whose
+    // exit this phase held back.
+    reload_ = ReloadPhase::kNone;
+    MaybeExitOnIdle();
+    return;
+  }
+  // The compile passed, and the run before is already gone with it, on the
+  // host thread: the policy it rewinds is rebuilt there, in the rebuild of
+  // the runtime, where no run can call `name`, `loadPlugin` or `allow`
+  // across the swap (2005).
+  reload_ = ReloadPhase::kDrain;
+  // The keep-alive of the script that is going is its own state on this
+  // thread; the run that follows declares its own (1604). Released once,
+  // here: the run before stopped at its precheck, so no call of it lands
+  // past the answer of that, and the handoff has nothing left to catch
+  // (2005).
+  ProcessKeepAlive().Release(KeepAliveSource::kScript);
+  // A window ask of the run before is void here: its answer would make a
+  // window of a run that is over, and hold the drain for nothing (1604).
+  for (auto& [request, ask] : new_window_li_) {
+    ask.deadline.reset();
+    AppEvents::Get().TimeoutAsk(request);
+    AppEvents::Get().CloseAsk(request);
+  }
+  new_window_li_.clear();
+  if (window_mgr_ && !window_mgr_->empty()) {
+    LOG(INFO) << "web0: reload waits for the windows of the run before to "
+                 "close";
+    window_mgr_->CloseAll();
+    return;
+  }
+  // No window to drain: the rebuild goes straight to the host thread.
+  ReloadHandoffOnUi();
+}
+
+void BrowserMainParts::ReloadHandoffOnUi() {
+  // The windows of the run before are gone (or there were none): the rebuild
+  // of the isolate is on its way to the host thread, before any event of the
+  // run that follows (2005).
+  reload_ = ReloadPhase::kHanded;
+  host_->ReloadHostScript(
+      HostDoneCallback(),
+      base::BindPostTaskToCurrentDefault(base::BindOnce(
+          &BrowserMainParts::OnReloadDoneOnUi, weak_factory_.GetWeakPtr())));
+}
+
+void BrowserMainParts::OnReloadDoneOnUi() {
+  // The rebuild returned on the host thread: the run that follows is up,
+  // with whatever window it opened on the way (2005). No exit on idle runs
+  // from here, as after the first start: a run whose top-level await never
+  // answers and that opened no window holds the client until its own end.
+  if (reload_ == ReloadPhase::kHanded) {
+    reload_ = ReloadPhase::kNone;
+  }
+}
+#endif
+
 void BrowserMainParts::StopHostOnce() {
   if (!host_) {
     return;
   }
+#if BUILDFLAG(WEB0_DEV)
+  // The host goes; whatever reload is under way ends with it (2005).
+  reload_ = ReloadPhase::kNone;
+#endif
   // The timeout path of StopHost ends the process itself.
   host_->StopHost(exit_code_);
   host_.reset();

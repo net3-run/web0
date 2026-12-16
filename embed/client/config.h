@@ -10,6 +10,7 @@
 #include "web0/client/policy.h"
 #include "web0/client/site.h"
 #include "web0/platform/native_window.h"
+#include "web0/web0_buildflags.h"
 
 namespace base {
 class CommandLine;
@@ -98,6 +99,16 @@ std::string ClientVersion();
 // the first window the name is what the pages and the menus already show.
 bool HasWindow();
 void MarkWindowCreated();
+
+#if BUILDFLAG(WEB0_DEV)
+// Rewinds the policy to the state before the first window, in the rebuild of
+// the startup script (2005): the rules the run before declared are its own,
+// and the run that follows starts from the rule the config itself carries,
+// with `name`, `loadPlugin` and `allow` open again as at the first start.
+// From the host thread, between the Stop of the run before and the Start of
+// the one that follows — the one place where no run can call them.
+void ResetPolicyForReload();
+#endif
 
 }  // namespace web0
 

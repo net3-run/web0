@@ -74,6 +74,23 @@ PolicyStore& PolicyTable() {
   return *table;
 }
 
+// The rules the config itself carries (0207): the app origin may import the
+// plugin modules it ships. The startup script adds more with `allow` of
+// `web0:app` (1602), and the reload of 2005 starts from here again.
+std::vector<PolicyRule> BaselineRuleLi() {
+  return {{kAppOrigin, {"plugin:*"}}};
+}
+
+// Publishes `rule_li` compiled as `built` as the table every thread reads,
+// with the rules it came from.
+void PublishPolicy(std::vector<PolicyRule> rule_li,
+                   std::unique_ptr<Policy> built) {
+  PolicyStore& table = PolicyTable();
+  base::AutoLock lock(table.lock);
+  table.policy = std::shared_ptr<const Policy>(std::move(built));
+  table.rule_li = std::move(rule_li);
+}
+
 // Compiles `rule_li` and makes it the table every thread reads, with the
 // rules it came from.
 bool RebuildPolicy(const std::vector<PolicyRule>& rule_li, std::string* error) {
@@ -81,10 +98,7 @@ bool RebuildPolicy(const std::vector<PolicyRule>& rule_li, std::string* error) {
   if (!built) {
     return false;
   }
-  PolicyStore& table = PolicyTable();
-  base::AutoLock lock(table.lock);
-  table.policy = std::shared_ptr<const Policy>(std::move(built));
-  table.rule_li = rule_li;
+  PublishPolicy(rule_li, std::move(built));
   return true;
 }
 
@@ -270,7 +284,7 @@ Config LoadConfig(const base::CommandLine& command_line) {
   // The config no longer carries rules (0207): the startup script declares
   // them with `allow` of `web0:app` (1602). Until then the app's own origin may
   // import the plugin modules it ships, and no page has a browser permission.
-  const std::vector<PolicyRule> rule_li = {{kAppOrigin, {"plugin:*"}}};
+  const std::vector<PolicyRule> rule_li = BaselineRuleLi();
   std::string policy_error;
   if (!RebuildPolicy(rule_li, &policy_error)) {
     Fail(&config, policy_error);
@@ -382,6 +396,29 @@ void MarkWindowCreated() {
   base::AutoLock lock(table.lock);
   table.any_window = true;
 }
+
+#if BUILDFLAG(WEB0_DEV)
+void ResetPolicyForReload() {
+  // The rule the config itself carries (0207): what the run before added with
+  // `allow` is its own, and the run that follows declares its rules again
+  // (2005). The freeze of the first window lifts with the table, so `name`,
+  // `loadPlugin` and `allow` answer as at the first start. The rebuild calls
+  // this on the host thread, between the Stop of the run before and the Start
+  // of the one that follows — no run can call the functions across the swap.
+  // The baseline compiles where the config did, so the build answers for
+  // itself. The table and the freeze go back under one lock: a reader between
+  // two must not see the rules back at the baseline with the freeze of a run
+  // that is over still up (2005).
+  std::vector<PolicyRule> rule_li = BaselineRuleLi();
+  std::string error;
+  std::unique_ptr<Policy> built = Policy::Build(rule_li, &error);
+  PolicyStore& table = PolicyTable();
+  base::AutoLock lock(table.lock);
+  table.policy = std::shared_ptr<const Policy>(std::move(built));
+  table.rule_li = std::move(rule_li);
+  table.any_window = false;
+}
+#endif  // BUILDFLAG(WEB0_DEV)
 
 std::shared_ptr<const Policy> PolicySnapshot() {
   PolicyStore& table = PolicyTable();

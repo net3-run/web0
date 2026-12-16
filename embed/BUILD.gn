@@ -145,6 +145,9 @@ source_set("host_runtime") {
     "//gin",
     "//url",
     "//v8",
+    # The dev build gates `ReloadHostScript` in the headers the client
+    # includes (2005).
+    ":web0_buildflags",
   ]
 }
 
@@ -479,6 +482,9 @@ source_set("web0_client") {
     "client/content_client.h",
     "client/content_main_delegate.cc",
     "client/content_main_delegate.h",
+    # The stdin line protocol of the dev build (2005).
+    "client/dev_reload.cc",
+    "client/dev_reload.h",
     "client/file_dialog.cc",
     "client/file_dialog.h",
     "client/host/prewarm.cc",

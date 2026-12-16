@@ -197,16 +197,22 @@ void Runtime::DeliverAppEvent(void* dispatch,
       ->Call(context, v8::Undefined(isolate), argc, arg_li)
       .IsEmpty();
   if (try_catch.HasCaught()) {
-    if (payload.kind == AppEventKind::kError) {
+    if (!try_catch.CanContinue()) {
+      // The termination of an interrupt, not an error of the script: the
+      // precheck of the reload owns the isolate from here, and a report of
+      // the sentinel would be noise on the output the fixtures read (2005).
+      try_catch.Reset();
+    } else if (payload.kind == AppEventKind::kError) {
       // An error event that throws reports no second error: the log has it.
       LOG(WARNING) << "web0: the error callback of the startup script threw";
+      try_catch.Reset();
     } else {
       // What an app event callback let escape is an uncaught error like any
       // other (1604).
       self->ReportError(
           ErrorPayloadOf(isolate, context, try_catch.Exception()));
+      try_catch.Reset();
     }
-    try_catch.Reset();
   }
   AfterTask(isolate);
 }
@@ -308,9 +314,14 @@ void Runtime::CallWith(const Call& call) {
              arg_li.empty() ? nullptr : arg_li.data())
       .IsEmpty();
   if (try_catch.HasCaught()) {
-    // What a timer let escape is an uncaught error (1604): the `error`
-    // subscribers hear it, or the log has it as before.
-    ReportError(ErrorPayloadOf(isolate_, context, try_catch.Exception()));
+    if (try_catch.CanContinue()) {
+      // What a timer let escape is an uncaught error (1604): the `error`
+      // subscribers hear it, or the log has it as before.
+      ReportError(ErrorPayloadOf(isolate_, context, try_catch.Exception()));
+    }
+    // The exception that says the interrupt took the call reports no error:
+    // the precheck of the reload owns the isolate from here, and the sentinel
+    // stringified would be noise on the output the fixtures read (2005).
     try_catch.Reset();
   }
   // The task is over: a rejection that stayed unhandled goes out now (1604).

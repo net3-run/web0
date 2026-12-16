@@ -92,6 +92,12 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
     // The page renders with no window on the screen: `--offscreen` and
     // `--screenshot` live in the client, upstream is untouched.
     { feature: 'offscreen', tier: TIER_CORE, card_li: ['1502'] },
+    // The dev build of the client (2005): the stdin line protocol and the hot
+    // restart of the startup script, all of it in embed/client. The engine
+    // binary is the same either way, and `web0 dev` of 1407 drives the build
+    // that carries the feature. Like `macos-private-api` it is in the skip
+    // list of gnArg.js: the build key does not change with it.
+    { feature: 'dev', tier: TIER_CORE, card_li: ['2005'] },
     { feature: 'net-http', tier: TIER_RUN, card_li: ['0701'] },
     {
       feature: 'http3-quic',
@@ -555,17 +561,13 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'dbus',
       tier: TIER_A,
       card_li: ['0802'],
-      arg_li: [
-        { name: 'use_dbus', no_os_li: ['mac', 'win', 'android', 'ios'] }
-      ]
+      arg_li: [{ name: 'use_dbus', no_os_li: ['mac', 'win', 'android', 'ios'] }]
     },
     {
       feature: 'udev',
       tier: TIER_A,
       card_li: ['0802'],
-      arg_li: [
-        { name: 'use_udev', no_os_li: ['mac', 'win', 'android', 'ios'] }
-      ]
+      arg_li: [{ name: 'use_udev', no_os_li: ['mac', 'win', 'android', 'ios'] }]
     },
     // `ui/gtk/BUILD.gn` asserts `use_gio` and `use_gtk` defaults to true on
     // Linux: dropping GIO drops GTK with it.

@@ -18,6 +18,7 @@
 #include "v8/include/v8-persistent-handle.h"
 #include "web0/client/host/host_services.h"
 #include "web0/client/lifecycle.h"
+#include "web0/web0_buildflags.h"
 
 namespace web0 {
 class PluginContext;
@@ -49,12 +50,29 @@ class Runtime {
   ~Runtime();
 
   // Creates the isolate and the context and runs the entry. On the thread of
-  // the isolate, once.
+  // the isolate, once per run; the reload of the dev build re-enters it with
+  // Rebuild (2005).
   void Start();
 
   // Lets timers, modules, the context and the isolate go. On the thread of
   // the isolate, before it ends.
   void Stop();
+
+#if BUILDFLAG(WEB0_DEV)
+  // Runs the entry again, on the thread of the isolate (2005): the rebuild
+  // is the one of Start, with the flags and the sink of one run made fresh.
+  // The cleanup and the isolate of the run before went at its precheck, so
+  // there is nothing of it left here to let go. The run that follows answers
+  // `on_done`. Only the dev build has it; nothing else re-enters Start.
+  void Rebuild(DoneCallback on_done);
+  // The compile of the entry of a reload (2005), on the thread of the
+  // isolate, before anything of the run that is up is torn down: nothing of
+  // it runs while the compile is on. A failure keeps the run that is up,
+  // with an error on the output the test mode hears; a pass ends it here —
+  // Stop and the isolate — before `ok` goes back to the caller on the runner
+  // the callback was bound to.
+  void PrecheckReload(base::OnceCallback<void(bool ok)> done);
+#endif
 
   // Interrupts the script wherever it is. Any thread may call it; V8 allows
   // termination from another thread (1601).

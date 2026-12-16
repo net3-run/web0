@@ -11,6 +11,7 @@ declare_args() {
   web0_wasm = false
   web0_devtools = false
   web0_offscreen = false
+  web0_dev = false
   web0_net_http = false
   web0_http3_quic = false
   web0_websocket = false

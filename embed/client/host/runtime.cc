@@ -33,6 +33,7 @@
 #include "web0/client/site.h"
 #include "web0/plugin/plugin_context.h"
 #include "web0/plugin/v8_util.h"
+#include "web0/web0_buildflags.h"
 
 namespace web0::host {
 
@@ -274,6 +275,89 @@ void Runtime::Terminate() {
     isolate->TerminateExecution();
   }
 }
+
+#if BUILDFLAG(WEB0_DEV)
+void Runtime::Rebuild(DoneCallback on_done) {
+  // On the thread of the isolate, as Start and Stop are (2005). The run
+  // before went at its precheck: its cleanup ran there, and its isolate went
+  // with the holder, which was reset there too — a reload runs on, so the
+  // holder goes on the thread that made the isolate, and Start makes the
+  // next one (the snapshot of 2001 was refused; the rebuild is kNormal and
+  // warms from the code cache of 1901). What carries over from here is the
+  // Runtime itself, with the flags that pair the runs made fresh: the
+  // terminate an interrupt asked for named the isolate that is gone, the run
+  // before may have answered already, and the sink carries the life of one
+  // run.
+  terminate_requested_.store(false);
+  done_ = false;
+  on_done_ = std::move(on_done);
+  alive_ = std::make_shared<std::atomic<bool>>(true);
+  // The run that follows declares its own rules: the ones the run before
+  // added with `allow` are its own, and `name`, `loadPlugin` and `allow`
+  // answer as at the first start (2005). This is the one place where no run
+  // can call them — the run before is stopped, the one that follows has not
+  // started — and it is on the thread of the isolate, where the table of the
+  // policy is written from.
+  ResetPolicyForReload();
+  // The counter of the timer ids keeps rising over the runs: an id a run
+  // handed out never names a timer of the run that follows. The timers
+  // themselves went with their table in Stop.
+  Start();
+}
+
+void Runtime::PrecheckReload(base::OnceCallback<void(bool ok)> done) {
+  // On the thread of the isolate (2005). The interrupt of the reload has done
+  // its work by the time this task runs: where it caught the run in the
+  // middle of a call, the terminate took the stack — the termination
+  // exception is uncatchable by JavaScript (it unwinds past the implicit
+  // catch of the module body), so the entry of the run is never rejected and
+  // no `Done` of it comes late; its top level stays abandoned where it stood,
+  // and its timers and event callbacks go on. Where it caught the run between
+  // tasks, the request stays armed on the isolate — there is no API to disarm
+  // it — and tears the next call of the run once, one callback lost. In both
+  // cases nothing of the isolate asks for a cancel here: the sentinel of the
+  // terminate is gone before this runs, and the flag below is the gate of
+  // `keepAlive`, `exit`, `new_window` and `loadPlugin`, no more. No call of
+  // the run can cross the answer: the services of the host and of the plugins
+  // post to the one default sequence of the UI thread, so every call the old
+  // run made lands before the caller hears that the compile passed (2005).
+  bool ok = false;
+  {
+    v8::Isolate::Scope isolate_scope(isolate_);
+    v8::HandleScope handle_scope(isolate_);
+    v8::Local<v8::Context> context = context_.Get(isolate_);
+    // The compile of the API asks for the context the isolate is in: it
+    // enters the current one, and where there is none it reads through a
+    // null — the entry of the run compiles under its own Context::Scope, and
+    // the precheck compiles the same way (2005).
+    v8::Context::Scope context_scope(context);
+    terminate_requested_.store(false);
+    v8::TryCatch try_catch(isolate_);
+    v8::Local<v8::Module> module;
+    if (loader_->Precheck(entry_).ToLocal(&module)) {
+      ok = true;
+    } else {
+      // In the test mode the line goes to the standard output, where the
+      // fixture reads it; everywhere else the log has it.
+      Say("reload refused, the script that is up stays: " +
+              Report(try_catch, context),
+          false, true);
+    }
+  }
+  if (ok) {
+    // The compile said yes: the run that is up ends here, on the thread of
+    // its isolate, before the UI hears of it. Nothing of it runs past this,
+    // and no call of it can land on the UI past the answer of the precheck.
+    // The isolate stays with holder_ only this long: the destructor of this
+    // Runtime would let it go after the loop ended, but a reload runs on, so
+    // the holder goes here, on the thread that made the isolate, and Rebuild
+    // makes the next one.
+    Stop();
+    holder_.reset();
+  }
+  std::move(done).Run(ok);
+}
+#endif
 
 // static
 Runtime* Runtime::Self(const v8::FunctionCallbackInfo<v8::Value>& info) {

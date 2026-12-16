@@ -9,10 +9,12 @@
 
 #include "absl/container/flat_hash_map.h"
 #include "base/memory/raw_ptr.h"
+#include "build/build_config.h"
 #include "url/gurl.h"
 #include "v8/include/v8-forward.h"
 #include "v8/include/v8-isolate.h"
 #include "v8/include/v8-persistent-handle.h"
+#include "web0/web0_buildflags.h"
 
 namespace web0 {
 class Site;
@@ -52,6 +54,15 @@ class ModuleLoader {
   // loaded.
   v8::MaybeLocal<v8::Module> Load(const GURL& url);
 
+#if BUILDFLAG(WEB0_DEV)
+  // The compile of the entry of a reload (2005), from the bytes of the file as
+  // they are now: no lookup in the table of the run, no entry added, nothing
+  // evaluated. The code cache of the site is read the way a load reads it, so
+  // the compile of the run that follows hits what this one warmed. An empty
+  // result has a pending exception that says what is wrong.
+  v8::MaybeLocal<v8::Module> Precheck(const GURL& url);
+#endif
+
   // Evaluates `module` once: the result settles with its namespace, or with
   // its error. A second call while the evaluation runs answers the same
   // promise, and a module already evaluated answers its namespace at once.
@@ -90,6 +101,11 @@ class ModuleLoader {
   // The module of `web0:<name>`: a module of the client, or a plugin the
   // startup script loaded (1609). No file is read.
   v8::MaybeLocal<v8::Module> LoadBuiltin(const GURL& url);
+  // The bytes of the file at `url`, as they are now, compiled: the read, the
+  // code cache of the site and the compile that Load and Precheck share
+  // (1901, 2005). Nothing is kept in the table of the run. An empty result
+  // has a pending exception that says what is wrong.
+  v8::MaybeLocal<v8::Module> CompileSiteModule(const GURL& url);
   // The module of the plugin `name`: the exports are the functions of the
   // plugin an ES module may name (1609).
   v8::MaybeLocal<v8::Module> LoadPluginModule(std::string_view name);
