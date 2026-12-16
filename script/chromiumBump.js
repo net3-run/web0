@@ -15,7 +15,12 @@ import {
   argWarnLi
 } from '../tool/lib/featureCheck.js'
 import { FEATURE_LI, LINK_LI } from './lib/featureTable.js'
-import { OPT_SYNC, OPT_TAG as SYNC_TAG, syncRun } from './lib/syncRun.js'
+import {
+  OPT_REMOTE,
+  OPT_SYNC,
+  OPT_TAG as SYNC_TAG,
+  syncRun
+} from './lib/syncRun.js'
 
 export const OPT_IS_CHECK = 1, // compare and report only, the default
   OPT_IS_SYNC = 2, // bring the tree to the target tag
@@ -25,7 +30,8 @@ export const OPT_IS_CHECK = 1, // compare and report only, the default
 
 const USAGE =
     'usage: ./script/chromiumBump.js [--check-only | --sync] [--build]\n' +
-    '                                [--tag <ver>] [--strict]\n' +
+    '                                [--tag <ver>] [--remote <url>] [--strict]\n' +
+    '--remote is where the sync of --sync fetches the tag from.\n' +
     'an option takes the next argument as its value, or --name=<value>; a value\n' +
     'starting with - is taken only when it is a negative number.',
   SPEC = {
@@ -33,6 +39,7 @@ const USAGE =
     '--sync': [OPT_IS_SYNC, true],
     '--build': [OPT_IS_BUILD, true],
     '--tag': [OPT_TAG],
+    '--remote': [OPT_REMOTE],
     '--strict': [OPT_IS_STRICT, true]
   },
   // The channel API: the newest stable version comes first.
@@ -143,9 +150,11 @@ export const ERR_ARGS = 2, // a bad option or a tag that is not four numbers
     )
     if (is_sync) {
       console.log('\n== sync ==')
+      // The fetch of the tag follows --remote when the line names a source.
       const [code, out] = await syncRun(engine_dir, [
         [OPT_SYNC, true],
-        [SYNC_TAG, target]
+        [SYNC_TAG, target],
+        [OPT_REMOTE, optOf(opt_li, OPT_REMOTE)]
       ])
       if (code !== 0) {
         console.error('✗ [' + ERR_SYNC + '] sync exited ' + code + ': ' + out)

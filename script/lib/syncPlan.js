@@ -38,7 +38,9 @@ export const ERR_OS = 2, // an unknown target_os, or a host that is no build hos
       'target_os = [ ' + os_li.map((os) => '"' + os + '"').join(', ') + ' ]',
       ''
     ].join('\n'),
-  // The five steps of a sync: [title, directory, commands].
+  // The five steps of a sync: [title, directory, commands]. The fetch takes
+  // `remote`, a URL or the name of a remote the tree already has; it stays
+  // origin unless the run names another source for the tag.
   //   fetch: one shallow commit of the tag, no history to download.
   //   sync: --no-history and --delete_unversioned_trees keep the tree small,
   //         --reset drops the patches of patch.js, --nohooks defers the hooks.
@@ -50,7 +52,7 @@ export const ERR_OS = 2, // an unknown target_os, or a host that is no build hos
   //   bootstrap: the python3 and the cipd tools of the depot_tools the sync
   //          brought, without touching its checkout. Until then `gn`,
   //          `gclient` and `ninja` of the tree stop at a missing bootstrap.
-  stepLi = (tag, is_hook) => [
+  stepLi = (tag, is_hook, remote = 'origin') => [
     [
       'fetch the tag',
       'src',
@@ -60,7 +62,7 @@ export const ERR_OS = 2, // an unknown target_os, or a host that is no build hos
           'fetch',
           '--depth=1',
           '--force',
-          'origin',
+          remote,
           '+refs/tags/' + tag + ':refs/tags/' + tag
         ],
         ['git', 'checkout', '--detach', '--force', 'refs/tags/' + tag]

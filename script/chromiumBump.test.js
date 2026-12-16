@@ -28,6 +28,7 @@ import {
   ERR_ARGS,
   ERR_BUILD,
   ERR_DRIFT,
+  ERR_SYNC,
   ERR_VER,
   OPT_IS_BUILD,
   OPT_IS_CHECK,
@@ -39,11 +40,13 @@ import {
   verQuery
 } from './chromiumBump.js'
 import { stepLi } from './lib/syncPlan.js'
+import { OPT_REMOTE } from './lib/syncRun.js'
 
 const tmpMake = testOf('/tmp/web0-bump-'),
   TAG = '161.0.8207.0',
   NEW_TAG = '162.0.8300.0',
   OLD_TAG = '160.0.0.0',
+  GITHUB = 'https://github.com/chromium/chromium.git',
   // An `engine/` and an `embed/` in the shape of the repository, with an
   // empty source tree: no rule of the table is read.
   treeMake = async () => {
@@ -74,9 +77,7 @@ const tmpMake = testOf('/tmp/web0-bump-'),
   bunFake = async (base, fail_text = '') => {
     const bin_dir = join(base, 'bin'),
       log_path = join(base, 'bun.log'),
-      fail_line = fail_text
-        ? '[ "$3" = "' + fail_text + '" ] && exit 3\n'
-        : ''
+      fail_line = fail_text ? '[ "$3" = "' + fail_text + '" ] && exit 3\n' : ''
     await mkdir(bin_dir)
     await write(
       join(bin_dir, 'bun'),
@@ -97,9 +98,9 @@ test('the channel query answers the newest stable or nothing', async () => {
   const answer =
     (body, ok = true) =>
     async () => ({ ok, json: async () => body })
-  expect(
-    await verQuery(answer({ versions: [{ version: NEW_TAG }] }))
-  ).toBe(NEW_TAG)
+  expect(await verQuery(answer({ versions: [{ version: NEW_TAG }] }))).toBe(
+    NEW_TAG
+  )
   // A version that is not four numbers is no version.
   expect(await verQuery(answer({ versions: [{ version: '162.0' }] }))).toBe('')
   expect(await verQuery(answer({}, false))).toBe('')
@@ -158,10 +159,14 @@ test('a tag that is not four numbers and a conflicting mode are argument errors'
   expect(
     (
       await outRun(() =>
-        bumpRun(root_dir, [], [
-          [OPT_IS_CHECK, true],
-          [OPT_IS_SYNC, true]
-        ])
+        bumpRun(
+          root_dir,
+          [],
+          [
+            [OPT_IS_CHECK, true],
+            [OPT_IS_SYNC, true]
+          ]
+        )
       )
     )[0]
   ).toBe(ERR_ARGS)
@@ -197,10 +202,14 @@ test('--strict turns unread arguments into exit 5, the default only warns', asyn
   expect(loose_code).toBe(0)
   expect(loose_li.join('\n')).toContain('! arg never read upstream')
   const [strict_code] = await outRun(() =>
-    bumpRun(root_dir, [], [
-      [OPT_TAG, TAG],
-      [OPT_IS_STRICT, true]
-    ])
+    bumpRun(
+      root_dir,
+      [],
+      [
+        [OPT_TAG, TAG],
+        [OPT_IS_STRICT, true]
+      ]
+    )
   )
   expect(strict_code).toBe(ERR_ARG)
 })
@@ -342,9 +351,7 @@ test('an argument no build file reads is reported, the read one is not', async (
   expect(warn_li).toEqual(['! arg never read upstream: dead: dead_arg'])
   // An implication names a feature the table already listed: one entry.
   expect(
-    argNameLi(feature_li, [
-      { feature: 'on', arg_li: [{ name: 'read_arg' }] }
-    ])
+    argNameLi(feature_li, [{ feature: 'on', arg_li: [{ name: 'read_arg' }] }])
   ).toEqual(['read_arg', 'dead_arg'])
 })
 
@@ -364,10 +371,14 @@ test('--build runs the four presets in order', async () => {
   const [root_dir, base] = await treeMake(),
     log_path = await bunFake(base)
   const [code] = await outRun(() =>
-    bumpRun(root_dir, [], [
-      [OPT_TAG, TAG],
-      [OPT_IS_BUILD, true]
-    ])
+    bumpRun(
+      root_dir,
+      [],
+      [
+        [OPT_TAG, TAG],
+        [OPT_IS_BUILD, true]
+      ]
+    )
   )
   expect(code).toBe(0)
   expect((await read(log_path)).trim().split('\n')).toEqual([
@@ -382,10 +393,14 @@ test('--build stops at the first preset that fails', async () => {
   const [root_dir, base] = await treeMake(),
     log_path = await bunFake(base, 'preset-full')
   const [code] = await outRun(() =>
-    bumpRun(root_dir, [], [
-      [OPT_TAG, TAG],
-      [OPT_IS_BUILD, true]
-    ])
+    bumpRun(
+      root_dir,
+      [],
+      [
+        [OPT_TAG, TAG],
+        [OPT_IS_BUILD, true]
+      ]
+    )
   )
   expect(code).toBe(ERR_BUILD)
   expect((await read(log_path)).trim().split('\n')).toHaveLength(3)
@@ -406,4 +421,57 @@ test('the sync of the bump pins refs/tags/<ver>', () => {
     ],
     ['git', 'checkout', '--detach', '--force', 'refs/tags/' + TAG]
   ])
+  // The remote of the line replaces origin in the fetch only.
+  expect(stepLi(TAG, true, GITHUB)[0][2][0]).toEqual([
+    'git',
+    'fetch',
+    '--depth=1',
+    '--force',
+    GITHUB,
+    '+refs/tags/' + TAG + ':refs/tags/' + TAG
+  ])
+})
+
+test('the sync of the bump fetches the tag from the remote of the line', async () => {
+  const [root_dir, base] = await treeMake(),
+    bin_dir = join(base, 'bin'),
+    depot_dir = join(root_dir, 'engine', 'src', 'third_party', 'depot_tools')
+  await mkdir(bin_dir)
+  await mkdir(depot_dir, { recursive: true })
+  // A git that fails on the first step names the fetch of the bump in its
+  // error, a gclient the run finds in the tree.
+  await write(join(bin_dir, 'git'), '#!/bin/sh\nexit 128\n')
+  await chmod(join(bin_dir, 'git'), 0o755)
+  await write(join(depot_dir, 'gclient'), '#!/bin/sh\nexit 0\n')
+  await chmod(join(depot_dir, 'gclient'), 0o755)
+  process.env.PATH = bin_dir + ':' + process.env.PATH
+  const [code, line_li] = await outRun(() =>
+    bumpRun(
+      root_dir,
+      [],
+      [
+        [OPT_TAG, TAG],
+        [OPT_IS_SYNC, true],
+        [OPT_REMOTE, GITHUB]
+      ]
+    )
+  )
+  expect(code).toBe(ERR_SYNC)
+  expect(line_li.join('\n')).toContain(
+    'git fetch --depth=1 --force ' + GITHUB + ' +refs/tags/' + TAG
+  )
+  // Without --remote the fetch stays on origin of the tree.
+  const [, origin_li] = await outRun(() =>
+    bumpRun(
+      root_dir,
+      [],
+      [
+        [OPT_TAG, TAG],
+        [OPT_IS_SYNC, true]
+      ]
+    )
+  )
+  expect(origin_li.join('\n')).toContain(
+    'git fetch --depth=1 --force origin +refs/tags/' + TAG
+  )
 })

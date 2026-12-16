@@ -28,6 +28,7 @@ import {
 
 const tmpMake = testOf('/tmp/web0-sync-'),
   TAG = '161.0.8207.0',
+  GITHUB = 'https://github.com/chromium/chromium.git',
   HOST_OS = { darwin: 'mac', linux: 'linux', win32: 'win' }[process.platform],
   TITLE_LI = [
     '[1/5] fetch the tag',
@@ -111,6 +112,15 @@ test('a sync is the four steps thorium validated and a bootstrap', () => {
   ])
   // The hooks are the one step a flag can leave out.
   expect(stepLi(TAG, false)[3]).toEqual(['gclient runhooks', '.', []])
+  // The fetch takes the remote of the plan, origin stays the default.
+  expect(stepLi(TAG, true, GITHUB)[0][2][0]).toEqual([
+    'git',
+    'fetch',
+    '--depth=1',
+    '--force',
+    GITHUB,
+    '+refs/tags/' + TAG + ':refs/tags/' + TAG
+  ])
 })
 
 test('the tree must sit on the pinned tag', async () => {
@@ -216,6 +226,18 @@ test('a sync brings the link of the source root back', async () => {
   )
   expect(log.trim().split('\n').at(-1)).toBe('ensure_bootstrap')
   expect(await readlink(link_path)).toBe('../../embed')
+  // A sync fetches the tag from the remote of --remote, the default stays
+  // origin of the tree.
+  expect(log).toContain('git fetch --depth=1 --force origin +refs/tags/' + TAG)
+  await syncRun(engine_dir, [
+    [OPT_SYNC, true],
+    [OPT_REMOTE, GITHUB]
+  ])
+  const more_log = (await read(log_path)).slice(log.length)
+  expect(more_log).toContain(
+    'git fetch --depth=1 --force ' + GITHUB + ' +refs/tags/' + TAG
+  )
+  expect(more_log).not.toContain('force origin')
   // A directory of that name is not ours to remove.
   await rm(link_path)
   await mkdir(link_path)
@@ -353,6 +375,14 @@ test('the command line prints the plan and touches nothing', async () => {
   // --nohooks leaves the title of the hook step without a command.
   const [, hook_out] = await run('--sync', '--dry-run', '--nohooks')
   expect(hook_out).toContain(TITLE_LI[3] + '\n' + TITLE_LI[4])
+  // --remote points the fetch of the tag at another mirror, the origin of
+  // the tree stays where it is.
+  const [, remote_out] = await run('--remote', GITHUB, '--dry-run')
+  expect(remote_out).toContain(
+    '(src) $ git fetch --depth=1 --force ' + GITHUB + ' +refs/tags/' + TAG
+  )
+  expect(remote_out).toContain(gclientText(GITHUB, [HOST_OS]) + '\n')
+  expect(out).toContain('git fetch --depth=1 --force origin +refs/tags/' + TAG)
   // Given twice, the last value of an option wins.
   const [, twice] = await run(
     '--tag',

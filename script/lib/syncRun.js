@@ -69,7 +69,8 @@ export const CHROMIUM_GIT = 'https://atomgit.com/net3/chromium.git',
   OPT_SYNC = 2, // bring the tree to the tag, the dependencies and the hooks
   OPT_TAG = 3, // the release tag, `engine/chromium.ver` by default; it is pinned
   OPT_OS = 4, // extra target_os values of .gclient, comma separated
-  OPT_REMOTE = 5, // git remote of the source tree, `--init` applies it
+  OPT_REMOTE = 5, // where the tag is fetched from; `--init` also points
+  // origin and .gclient of the tree at it
   OPT_IS_HOOK = 6, // false skips `gclient runhooks`
   OPT_IS_DRY = 7, // print `.gclient` and every command, touch nothing
   // Whether HEAD of the source tree is the tag: [0, commit, commit] or
@@ -115,8 +116,16 @@ export const CHROMIUM_GIT = 'https://atomgit.com/net3/chromium.git',
       link_text = LINK_NAME + ' -> ' + LINK_TARGET,
       gclient_path = join(engine_dir, '.gclient'),
       init_li = is_init || is_plan ? await initCmdLi(engine_dir, remote) : [],
+      // The fetch of the tag follows --remote when the run names a source,
+      // origin of the tree stays the default.
       step_li =
-        is_sync || is_plan ? stepLi(tag, optOf(opt_li, OPT_IS_HOOK, true)) : [],
+        is_sync || is_plan
+          ? stepLi(
+              tag,
+              optOf(opt_li, OPT_IS_HOOK, true),
+              optOf(opt_li, OPT_REMOTE)
+            )
+          : [],
       show = ([cmd_li, cwd]) =>
         console.log('(' + cwd + ') $ ' + cmd_li.join(' ')),
       // The tag of `--tag` is pinned only once the tree reached it: a run

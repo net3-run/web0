@@ -74,9 +74,11 @@ bun script/chromiumSync.js --init --sync
 - `--sync`：五步，按 `engine/chromium.ver` 的 tag 浅取，同步依赖，清理残留，跑 hook，初始化树内的 depot_tools；结束时补建软链，`git clean` 会删掉它。
 - `--tag <ver>`：切到另一个发行 tag，并写回 `engine/chromium.ver`。
 - `--target-os <os,...>`：在主机系统之外追加目标平台。
-- `--remote <url>`：源码远端，默认 [AtomGit 上的 net3/chromium](https://atomgit.com/net3/chromium)。
+- `--remote <url>`：取 tag 的源码远端，默认是树的 `origin`（首次是 [AtomGit 上的 net3/chromium](https://atomgit.com/net3/chromium)）。镜像落后上游时换成 [GitHub 上的 chromium/chromium](https://github.com/chromium/chromium) 这样的完整远端，树的 `origin` 不动；带 `--init` 时才同时把 `origin` 与 `engine/.gclient` 指向它。
 - `--nohooks`：同步之后不跑 hook。
 - `--dry-run`：只打印，不动任何文件。
+
+升级内核走 `bun script/chromiumBump.js`，默认只报告：稳定通道的最新版本、补丁有没有漂移、上游的 GN 参数是否都还被读到。`--sync` 把源码树带到目标 tag，目标默认取通道最新的稳定版，`--tag <ver>` 另行指定，同步取 tag 的远端同样用 `--remote` 给；`--build` 接着把四个预设各编一遍；`--strict` 把漂移与没被读到的参数当成错误。钉着的版本比稳定通道还新时不算降级，树停在原地，直到通道追上它。
 
 ## 打补丁
 

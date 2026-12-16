@@ -16,6 +16,8 @@ import {
 const USAGE =
     'usage: ./script/chromiumSync.js [--init] [--sync] [--tag <ver>] [--target-os <os,...>]\n' +
     '                             [--remote <url>] [--nohooks] [--dry-run]\n' +
+    '--remote is where the tag is fetched from; with --init it also points\n' +
+    'the origin of the tree and .gclient at it.\n' +
     'an option takes the next argument as its value, or --name=<value>; a value\n' +
     'starting with - is taken only when it is a negative number.',
   SPEC = {
