@@ -4,7 +4,7 @@
 
 ## 0. 接手须知
 
-- 仓库在 `/Users/z/git/ui/web0`（原 `blink_webview`），远端 `git@atomgit.com:net3/web0.git`；当前分支 `dev`，本轮起点 HEAD `28f4774`。本轮改动已逐卡提交并推送到 `origin/dev`；接手时以 `git log`/`git status` 为准，可能有别的文档进程在改 README。
+- 仓库在 `/Users/z/git/ui/web0`（原 `blink_webview`），远端 `git@atomgit.com:net3/web0.git`；开发分支是 `main`（2026-12-16 起：`dev` 以取 `dev` 树的合并提交 `b9f38d2` 并入 `main` 后删除，直接在 `main` 上提交并推送到 `origin/main`），不再另开长期分支。本轮起点 HEAD `28f4774`。接手时以 `git log`/`git status` 为准，可能有别的文档进程在改 README。
 - 先读 `AGENTS.md`、`issue/index.md`、`issue/todo/README.md`。`issue/` 是设计的唯一来源；卡片状态目录是 `todo`、`ing`、`done`、`reviewed`，`done` 是做完等人审，`reviewed` 才是审查过。
 - `engine/src` 相对上游 tag 只差 26 条补丁（`bun patch.js --check`）；里面的软链是 `engine/src/web0 -> ../../embed`，改 `embed/` 就是改构建输入。
 - 构建键 `161.0.8207.0-aarch64-apple-darwin-9b9d4e316b28`；客户端在 `engine/out/<构建键>/web0.app`，目前只有 macOS 目标。
