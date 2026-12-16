@@ -19,7 +19,7 @@
 3. 静态入口由过程宏生成（`crate/sdk/plugin_derive/src/plugin.rs`）：在插件 crate 打开名为 `static-plugin` 的特性时，除原有 `web0_plugin_main` 外再导出一个 `web0_plugin_static_<插件名>`，函数体转调 `web0_plugin_main`。插件名已限定 `[a-z_][a-z0-9_]*`（0309），直接拼进标识符。用户函数一行不改；插件模板与 `crate/dev/plugin_example` 各加一行 `static-plugin = []`，静态薄壳按名字收集函数指针。
 4. `embed/BUILD.gn` 新增两类目标，与 `web0_client` 共享同一份源码集：
    - `shared_library("web0_engine")`：产出 `libweb0_engine.dylib` / `libweb0_engine.so` / `web0_engine.dll`；用导出清单或 `-fvisibility=hidden` 只留 `web0_engine_run` 与 `web0_engine_version`；资源（pak、ICU 数据、V8 快照）不塞进库，由调用方随包。
-   - `static_library("web0_engine_static")`：`complete_static_lib = true`（`./engine/src/build/config/compiler/BUILD.gn:2493`、`./engine/src/build/config/BUILDCONFIG.gn:603`），把 `//content`、`//v8`、`//skia`、`//web0` 的编译产物合并成自包含归档；iOS 的 framework 形态留 1103。
+   - `static_library("web0_engine_static")`：`complete_static_lib = true`（`./engine/src/build/config/compiler/BUILD.gn:2481`、`./engine/src/build/config/BUILDCONFIG.gn:603`），把 `//content`、`//v8`、`//skia`、`//web0` 的编译产物合并成自包含归档；iOS 的 framework 形态留 1103。
    - 静态归档把平台系统库与链接器标志写进 `link_flag.json`，与归档同目录：macOS 的 `Cocoa`、`Metal`、`QuartzCore`、`Security`、`IOKit` 等 framework，Linux 的 `-ldl -lpthread -lm -lrt`，Windows 的 `user32`、`gdi32`、`ole32`、`shell32`、`advapi32`、`dwmapi` 等。共享库不需要清单，它的依赖在自己的 `LC_LOAD_DYLIB`/`DT_NEEDED` 里。清单按平台固定，用最小 C 宿主链接一次验证，不靠猜。
    - `mac_app_bundle("web0")` 改为链接 `web0_engine_static`（或嵌入 `web0_engine`），bundle 结构与资源不变。
 5. 符号隔离：`web0_engine` 不导出内部 C++ 符号；静态归档允许最终可执行程序用 LTO、`--gc-sections`、`-dead_strip` 做死代码消除。`complete_static_lib` 可能撞上重复的弱符号，遇到时在 GN 目标里剔除冲突的源文件，不改上游。
@@ -35,7 +35,7 @@
 ## 四、相对参考路径
 
 - ./engine/src/build/config/BUILDCONFIG.gn:603
-- ./engine/src/build/config/compiler/BUILD.gn:2493
+- ./engine/src/build/config/compiler/BUILD.gn:2481
 - ./engine/src/base/native_library.h:73
 - ./embed/plugin/plugin_host.cc
 - ./crate/sdk/plugin_derive/src/plugin.rs

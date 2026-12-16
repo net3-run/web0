@@ -357,18 +357,20 @@ test('a failed sync leaves the pinned tag in place', async () => {
 test('the command line prints the plan and touches nothing', async () => {
   const run = (...arg_li) => scriptRun('script/chromiumSync.js', ...arg_li),
     engine_dir = join(ROOT, 'engine'),
+    // The plan of the real tree names the version the tree pins.
+    pinned = (await read(join(engine_dir, 'chromium.ver'))).trim(),
     before_li = (await readdir(engine_dir)).sort(),
     [code, out] = await run('--dry-run')
   expect(code).toBe(0)
   expect(out).toContain(gclientText(CHROMIUM_GIT, [HOST_OS]) + '\n')
   TITLE_LI.forEach((title) => expect(out).toContain(title))
   expect(out).toContain(
-    '(src) $ git fetch --depth=1 --force origin +refs/tags/' + TAG
+    '(src) $ git fetch --depth=1 --force origin +refs/tags/' + pinned
   )
   // Both --init and --sync leave the link in the source root.
   expect(out).toContain('(src) link web0 -> ../../embed')
   expect(out.trim().split('\n').at(-1)).toBe(
-    'plan only: pass --init --sync to bring the tree to ' + TAG
+    'plan only: pass --init --sync to bring the tree to ' + pinned
   )
   // A bare run is the same plan.
   expect(await run()).toEqual([code, out])
@@ -379,10 +381,12 @@ test('the command line prints the plan and touches nothing', async () => {
   // the tree stays where it is.
   const [, remote_out] = await run('--remote', GITHUB, '--dry-run')
   expect(remote_out).toContain(
-    '(src) $ git fetch --depth=1 --force ' + GITHUB + ' +refs/tags/' + TAG
+    '(src) $ git fetch --depth=1 --force ' + GITHUB + ' +refs/tags/' + pinned
   )
   expect(remote_out).toContain(gclientText(GITHUB, [HOST_OS]) + '\n')
-  expect(out).toContain('git fetch --depth=1 --force origin +refs/tags/' + TAG)
+  expect(out).toContain(
+    'git fetch --depth=1 --force origin +refs/tags/' + pinned
+  )
   // Given twice, the last value of an option wins.
   const [, twice] = await run(
     '--tag',
@@ -399,7 +403,7 @@ test('the command line prints the plan and touches nothing', async () => {
     await run('--bogus')
   ]).toEqual([
     before_li,
-    TAG + '\n',
+    pinned + '\n',
     [1, expect.stringContaining('unknown option: --bogus')]
   ])
 })

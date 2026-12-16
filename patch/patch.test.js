@@ -117,14 +117,6 @@ const tmpMake = testOf('/tmp/web0-patch-'),
     '  }',
     '}',
     '',
-    'if (is_mac) {',
-    '  # On CQ, run the Traffic Annotation Auditor when a change affects one of these',
-    '  # targets.',
-    '  group("traffic_annotation_auditor_dependencies") {',
-    '    deps = [ "//chrome" ]',
-    '  }',
-    '}',
-    '',
     'if (is_win) {',
     '  group("chrome_official_builder_no_unittests") {',
     '    deps = [ "//chrome" ]',
@@ -585,16 +577,16 @@ test('the patched state of a file is read in the git repo of its directory', asy
       }
     ],
     fresh = { tag: '', rule_map: {} }
-  expect(
-    stateLi(await patchPlan(rule_li, root_dir, embed_dir, fresh))
-  ).toEqual([ST_NONE])
+  expect(stateLi(await patchPlan(rule_li, root_dir, embed_dir, fresh))).toEqual(
+    [ST_NONE]
+  )
   expect(
     (await patchApply(rule_li, root_dir, embed_dir, state_path, ''))[0]
   ).toBe(0)
   // Without a record, the dirty repo of the file tells the patch is there.
-  expect(
-    stateLi(await patchPlan(rule_li, root_dir, embed_dir, fresh))
-  ).toEqual([ST_DONE])
+  expect(stateLi(await patchPlan(rule_li, root_dir, embed_dir, fresh))).toEqual(
+    [ST_DONE]
+  )
 })
 
 test('ruleState answers the fingerprint of the text it judged', () => {
@@ -1008,7 +1000,6 @@ test('the mount module keeps the Chrome groups out of an embedding build', async
     '                        ((is_chromeos || is_win) && !use_ozone) && root_extra_deps == [])) {',
     'if (is_chromeos && root_extra_deps == []) {',
     'if (is_android && !is_cronet_build && root_extra_deps == []) {',
-    'if (is_mac && root_extra_deps == []) {',
     'if (is_win && root_extra_deps == []) {',
     'if (is_chromeos && root_extra_deps == []) {',
     'if (use_blink && !is_cronet_build && root_extra_deps == []) {',
@@ -1044,7 +1035,7 @@ test('the mount module keeps the Chrome groups out of an embedding build', async
   expect(code).toBe(0)
   expect(await patchCheck(rule_li, root_dir, embed_dir, state_path)).toEqual([
     0,
-    ['patch: 14 rules, unapplied 0, applied 14']
+    ['patch: 13 rules, unapplied 0, applied 13']
   ])
   expect(await patchRevert(root_dir, state_path)).toEqual([0, ['BUILD.gn']])
   expect(await read(join(root_dir, 'BUILD.gn'))).toBe(ROOT_GN)

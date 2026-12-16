@@ -31,5 +31,5 @@
 
 ## 五、验收标准与执行命令
 
-- `ninja -C engine/out/<构建键> web0:web0_host_runtime_test` 全绿，`./test.sh` 全绿。
+- `ninja -C engine/out/<构建键> web0:web0_host_test` 全绿，`./test.sh` 全绿。
 - 分配与解析次数的对比写进实现记录。

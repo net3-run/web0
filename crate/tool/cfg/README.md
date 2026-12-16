@@ -72,7 +72,7 @@ use web0_cfg::{manifest::Manifest, target::Target};
 
 let app = Manifest::parse(text)?;
 let key = app.build_key(Target::MacArm64)?;
-assert!(key.starts_with("161.0.8207.0-aarch64-apple-darwin-"));
+assert!(key.starts_with("160.0.8195.35-aarch64-apple-darwin-"));
 ```
 
 iOS 不能开 JIT。清单里写了 `jit`，或者写了蕴含 JIT 的 `jit-baseline`，`check` 与 `build_key` 都返回错误。

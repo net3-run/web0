@@ -33,7 +33,7 @@
    - `use_thin_lto` 在 official 构建下默认为 true。静态库由宿主做最终链接，归档里的 LTO bitcode 要求宿主配同样的 LTO 链接器，所以 `static` 显式写 `use_thin_lto = false`，产物是普通目标码。
    - `dynamic` 由 GN 做最终链接，写 `use_thin_lto = true`；隐藏符号只导出 `web0_*` 是 `embed/BUILD.gn` 的 config，不是参数。
    - 链接模式就是特性：`--link dynamic` 等于把 `dynamic` 加进特性，两者同开时 `dynamic` 优先。
-8. 平台约束在生成前执行：目标是 iOS 而激活特性含 `jit` 或 `dynamic`，以数值错误码终止，`jit-baseline` 蕴含 `jit` 所以一并被拒。`wasm` 开启而没有 TurboFan（`jit` 关，或 `jit-baseline` 开）时自动加 `v8_enable_drumbrake = true`，否则 `v8/gni/v8.gni:375` 与 `:398` 两条断言失败。
+8. 平台约束在生成前执行：目标是 iOS 而激活特性含 `jit` 或 `dynamic`，以数值错误码终止，`jit-baseline` 蕴含 `jit` 所以一并被拒。`wasm` 开启而没有 TurboFan（`jit` 关，或 `jit-baseline` 开）时自动加 `v8_enable_drumbrake = true`，否则 `v8/gni/v8.gni:370` 与 `:393` 两条断言失败。
 9. `jit` 只写 `v8_enable_lite_mode`，`jit-baseline` 只写 `v8_enable_turbofan = false`；`v8_jitless`、`v8_enable_sparkplug`、`v8_enable_maglev` 由上游推导，生成器从不输出。
 10. 只输出 161 仍存在的参数：`use_jumbo_build` 与 `use_goma` 已移除。写出 `args.gn` 之后做一次真实核对：`gn` 优先取源码树自带的 `engine/src/third_party/depot_tools/gn`，没有再找 `PATH`。先 `gn gen` 输出目录，`gn args --list` 只回答已生成过的目录，而生成本来就是构建的第一步；再取已声明的参数名逐一核对，对不上或 `gn gen` 失败都以数值错误码退出。`web0_*` 除外：它们声明在 `embed/web0.gni`，只有 `embed/BUILD.gn` 导入它。这条核对只回答参数名是否声明；GN 对设了却没有目标读取的参数只在 `gn gen` 的输出里提示第一个，退出码仍是 0，参数有没有生效要用 `gn args --list` 与构建图来验。
 11. 退出码：`1` 未知选项或缺值，`2` 未知目标三元组，`3` 未登记的特性，`4` iOS 拒绝，`5` `gn gen` 失败，或 `gn` 不认可某个参数。
@@ -59,14 +59,14 @@
 ## 四、相对参考路径
 
 - `./engine/src/v8/gni/v8.gni:116`
-- `./engine/src/v8/gni/v8.gni:373`
-- `./engine/src/v8/gni/v8.gni:375`
-- `./engine/src/v8/gni/v8.gni:398`
+- `./engine/src/v8/gni/v8.gni:368`
+- `./engine/src/v8/gni/v8.gni:370`
+- `./engine/src/v8/gni/v8.gni:393`
 - `./engine/src/v8/BUILD.gn:497`
-- `./engine/src/v8/BUILD.gn:745`
+- `./engine/src/v8/BUILD.gn:752`
 - `./engine/src/build/config/compiler/pgo/pgo.gni:26`
 - `./engine/src/build/config/compiler/compiler.gni:91`
-- `./engine/src/build/config/compiler/BUILD.gn:2700`
+- `./engine/src/build/config/compiler/BUILD.gn:2678`
 - `./engine/src/build/toolchain/cc_wrapper.gni:34`
 - `./engine/src/BUILD.gn:69`
 
@@ -74,4 +74,4 @@
 
 - `bun test script/`、`bun test tool/` 全绿，`./test.sh` 全绿。
 - `bun tool/featureMatrixCheck.js` 报错为 `0`。
-- `bun script/gnGen.js --target aarch64-apple-darwin --link static --features preset-minimal --dry-run` 输出完整 `args.gn` 与 `build_key`，其中 `build_key` 是 `161.0.8207.0-aarch64-apple-darwin-static-1e919d12ed29`。
+- `bun script/gnGen.js --target aarch64-apple-darwin --features preset-minimal --dry-run` 输出完整 `args.gn` 与 `build_key`，其中 `build_key` 是 `160.0.8195.35-aarch64-apple-darwin-1e919d12ed29`。

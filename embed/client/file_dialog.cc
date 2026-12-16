@@ -10,7 +10,6 @@
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/memory/ref_counted.h"
-#include "base/no_destructor.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
@@ -223,11 +222,6 @@ class LoggedDialog final : public ui::SelectFileDialog {
 // is off.
 class DialogFactory final : public ui::SelectFileDialogFactory {
  public:
-  DialogFactory() {
-    // The default of the process, as long as this lives.
-    RegisterAsDefault();
-  }
-
   // ui::SelectFileDialogFactory:
   ui::SelectFileDialog* Create(
       ui::SelectFileDialog::Listener* listener,
@@ -244,7 +238,9 @@ class DialogFactory final : public ui::SelectFileDialogFactory {
 }  // namespace
 
 void InstallFileDialog() {
-  static base::NoDestructor<DialogFactory> factory;
+  // The factory of the process from here on: `ui` holds it, and a test puts
+  // its own in front of it for a while.
+  ui::SelectFileDialog::SetFactory(std::make_unique<DialogFactory>());
 }
 
 // static

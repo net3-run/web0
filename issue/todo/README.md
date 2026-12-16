@@ -7,7 +7,7 @@
 1. **工具台与重组（P01）**：工作区、校验工具、Chromium fork 子仓、`patch.js` 与特性生成器是按旧方向建起来的，0106 把工作区重组到新方向。
 2. **macOS 客户端与插件 SDK（P02–P03）**：先在宿主机 macOS 上跑通客户端，即单进程、原生窗口、加载本地文件或网址；再交付插件 C ABI 与 Rust SDK，依次是纯 JS ESM 按需导入、`web0:` 懒绑定、同步直调与元组/驻留键、不透明 GC 句柄与 `v8::Private` 防环、零拷贝缓冲、异步与 `PinnedBuf`、自动快速调用、回调与跨线程通道，最后收尾跨平台构建、JSDoc 存根、`--watch` 热重建与三层测试台。
 3. **分层裁剪（P04–P07）**：Tier A 原生 GN 裁剪与资源内嵌、V8 三档与 Graphite 加 Dawn、Tier B 特征补丁、Tier C 深水区。默认构建像 Chrome，每关一个特性，以行为与体积差验收。
-4. **扩面、窗口、脚手架与收尾（P08–P14）**：Linux、Windows、Android 依次适配；iOS 以真机探针为闸门，无 JIT、去掉两个受授权保护的系统框架、插件做成 framework；P12 完成 Chrome 自动升级、基准台、客户端发布打包与文档收尾；P13 交付内核窗口管理器、UI 线程宿主服务 ABI、以 ESM 导入的 `web0:window` 与 `web0:tray` 插件、跨平台无边框/透明/拖拽及电子宠物端到端演示；P14 交付基于 `clap_args` 与 `serde_nt` 的跨 5 端（10 架构）应用脚手架 CLI、SVG 智能裁剪与图标/产品图生成、`dylib`/`static`/`rebuild` 三模式引擎供给，以及 Docker + `cargo-zigbuild` 交叉编译模板。
+4. **扩面、窗口、脚手架与收尾（P08–P14）**：Linux、Windows、Android 依次适配；iOS 以真机探针为闸门，无 JIT、去掉两个受授权保护的系统框架、插件做成 framework；P12 完成 Chrome 自动升级、基准台、客户端发布打包与文档收尾，并把差链路上的同步做法（按版本预取、分批取包）收进脚本；P13 交付内核窗口管理器、UI 线程宿主服务 ABI、以 ESM 导入的 `web0:window` 与 `web0:tray` 插件、跨平台无边框/透明/拖拽及电子宠物端到端演示；P14 交付基于 `clap_args` 与 `serde_nt` 的跨 5 端（10 架构）应用脚手架 CLI、SVG 智能裁剪与图标/产品图生成、`dylib`/`static`/`rebuild` 三模式引擎供给，以及 Docker + `cargo-zigbuild` 交叉编译模板。
 5. **主脚本、内置模块与能力模型（P16）**：应用以主脚本为入口，它跑在自己的 isolate 与线程上，渲染器预热之后启动，由它创建初始窗口；创建窗口、切形态、拖拽这些函数以 `web0:window` 模块导入到白名单来源，页面不写配置就能用；每次调用带着宿主记下的调用者身份，按窗口被授予的能力放行或拒绝，窗口分应用窗口与网页窗口两类；启动流程、保活与退出顺序、性能规则与度量在这里收口。P13 的 `web0:window` 依赖它，两期交错推进。
 6. **架构收口（P17）**：P16 之后把页面与主脚本两套内置绑定、两套窗口 ask、两套 loader 与消息通道、两套订阅/预算收成一份；状态码、形状、事件、能力、窗口种类各一张表，`WindowOp` 成为唯一 ask，Rust SDK 只留一套公共路径；不新增功能，只删重复与旧入口。
 7. **性能、复杂度与架构深度重构（P18）**：对标 `deno_core` 与 `napi-rs` 全仓审查后，彻底删除 C ABI 向下兼容分支与防御式回退，18 个窗口入口收口为单一 `window_op`；合并 3 个微型嵌入 Rust crate 并统一工作区依赖；消除 Rust SDK 异步双重装箱、`Arc<HostWaker>` 与逐字符串堆分配；补齐 V8 Fast API 与纯标量零宿主查表快路径；全面扁平化 C++ 插件与客户端热路径容器并拆分 2000+ 行巨型单文件。
@@ -21,7 +21,7 @@
 
 ## 工期
 
-共 25 个工期、166 张卡。
+共 25 个工期、167 张卡。
 
 <!-- plan:phase start -->
 | 工期 | 名称 | 卡数 | 待开发 | 进行中 | 待审查 | 已归档 |
@@ -37,7 +37,7 @@
 | P09 | Windows 客户端 | 3 | 3 | 0 | 0 | 0 |
 | P10 | Android 客户端 | 4 | 4 | 0 | 0 | 0 |
 | P11 | iOS 客户端（无 JIT） | 4 | 4 | 0 | 0 | 0 |
-| P12 | 升级、基准与客户端发布 | 4 | 3 | 0 | 1 | 0 |
+| P12 | 升级、基准与客户端发布 | 5 | 4 | 0 | 1 | 0 |
 | P13 | 窗口服务、托盘与跨平台形态 | 7 | 0 | 0 | 7 | 0 |
 | P14 | 应用脚手架、SVG 图标裁剪与跨 5 端 CLI | 8 | 4 | 0 | 4 | 0 |
 | P15 | 参考应用、离屏渲染与 AI 自动化 | 7 | 3 | 0 | 4 | 0 |
@@ -67,7 +67,7 @@
 
 ## 实现参考
 
-- `./engine/src/`：内核源码树，发行 tag `161.0.8207.0`，由 `bun script/chromiumSync.js --init --sync` 拉取；卡片里形如 `./engine/src/<路径>:<行号>` 的引用都对着它。GN 开关、`//content` 的单进程与各平台视图宿主、iOS 对 BrowserEngineKit 的依附点都在这里。
+- `./engine/src/`：内核源码树，发行 tag `160.0.8195.35`，由 `bun script/chromiumSync.js --init --sync` 拉取；卡片里形如 `./engine/src/<路径>:<行号>` 的引用都对着它。GN 开关、`//content` 的单进程与各平台视图宿主、iOS 对 BrowserEngineKit 的依附点都在这里。
 - `./engine/src/v8/`：tag 的 DEPS 钉住的 V8。快速调用、弱回调、外部 backing store 的头文件，以及 `v8_enable_lite_mode`、`v8_enable_drumbrake` 的推导链。
 - `./engine/src/third_party/depot_tools/`：同一次同步带进来的 `gclient`、`gn` 与 `ninja`，版本与 tag 一致。
 - [napi-rs](https://github.com/napi-rs/napi-rs)：插件注册、借用与拥有成对的缓冲类型、外部 backing store 的参考。它没有用 V8 快速调用，异步靠每个插件一份进程级 Tokio。

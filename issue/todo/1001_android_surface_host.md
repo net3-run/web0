@@ -41,8 +41,8 @@ Android（arm64-v8a 与 x86_64）上以 `shared_library("libclient")` 产出 `li
 - `./engine/src/content/browser/renderer_host/compositor_impl_android.cc:287`
 - `./engine/src/content/browser/renderer_host/unbounded_surface_window_android.cc:268`
 - `./engine/src/content/browser/android/selection/magnifier_surface_control.cc:146`
-- `./engine/src/content/public/common/content_switches.cc:649`
-- `./engine/src/content/browser/renderer_host/render_process_host_impl.cc:5281`
+- `./engine/src/content/public/common/content_switches.cc:654`
+- `./engine/src/content/browser/renderer_host/render_process_host_impl.cc:5273`
 - `./engine/src/content/browser/child_process_launcher_helper_android.cc:79-81`
 - `./engine/src/content/renderer/in_process_renderer_thread.cc:30`
 - `./engine/src/content/gpu/in_process_gpu_thread.h:21`

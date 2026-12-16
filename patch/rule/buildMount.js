@@ -49,11 +49,6 @@ export const rule_li = [
     '  # On CQ, run the Traffic Annotation Auditor'
   ),
   aside(
-    'root_auditor_mac',
-    'is_mac',
-    '  # On CQ, run the Traffic Annotation Auditor'
-  ),
-  aside(
     'root_win_builders',
     'is_win',
     '  group("chrome_official_builder_no_unittests") {'

@@ -40,9 +40,9 @@
 
 ## 四、相对参考路径
 
-- `./engine/src/chrome/VERSION:1`
+- `./engine/src/chrome/VERSION:1`（160 树上此行是 `MAJOR=160`；本卡验收记录的 `MAJOR=161` 是 161 同步时的观察）
 - `./engine/src/DEPS:72`
-- `./engine/src/third_party/depot_tools/gclient.py:5573`
+- `./engine/src/third_party/depot_tools/gclient.py:5527`
 - `../git/thorium/gclient`
 - `../git/thorium/chromium_sync.py:174`
 - `../git/thorium/chromium_sync.py:388`

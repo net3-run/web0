@@ -7,10 +7,21 @@
 // all the same — a stderr pipe nobody reads would fill up and hang the
 // client on its next line.
 import { spawn, execSync } from 'node:child_process'
+import { join } from 'node:path'
+import { hostTriple } from '../../lib/host.js'
+import { buildPlan } from '../../script/lib/build.js'
+import { OPT_IS_DRY, featureLi } from '../../script/lib/gnRun.js'
+
+// The client of the default build of this tree, where the build key of the
+// pinned tag puts it; the dev build shares the directory. `WEB0_APP` names
+// another one.
+const [, plan] = await buildPlan(hostTriple(), featureLi([]), [
+  [OPT_IS_DRY, true]
+])
 
 export const APP =
   process.env.WEB0_APP ??
-  '/Users/z/git/ui/web0/engine/out/161.0.8207.0-aarch64-apple-darwin-9b9d4e316b28/web0.app/Contents/MacOS/web0'
+  join(plan.out_dir, 'web0.app', 'Contents', 'MacOS', 'web0')
 
 // What spawnClient answers, by position.
 export const CHILD = 0,

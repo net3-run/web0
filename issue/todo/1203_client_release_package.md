@@ -29,7 +29,7 @@
 
 - ./engine/src/build/config/apple/codesign.py:305
 - ./engine/src/build/config/apple/codesign.py:700
-- ./engine/src/build/config/android/rules.gni:3622
+- ./engine/src/build/config/android/rules.gni:3618
 - ./engine/src/build/android/gyp/bundletool.py
 - ./engine/src/build/config/ios/ios_app_ipa.gni
 - ./engine/src/build/config/ios/package_ipa.py

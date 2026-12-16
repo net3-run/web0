@@ -40,7 +40,7 @@
 - https://github.com/tauri-apps/tauri/blob/dev/crates/tauri-bundler/src/bundle/
 - https://github.com/tauri-apps/tauri/blob/dev/crates/tauri-build/src/lib.rs
 - ./engine/src/build/config/apple/codesign.py:305
-- ./engine/src/build/config/android/rules.gni:3622
+- ./engine/src/build/config/android/rules.gni:3618
 - ./engine/src/build/config/ios/rules.gni:266
 - ./engine/src/build/config/ios/ios_app_ipa.gni
 - ./engine/src/build/config/ios/package_ipa.py

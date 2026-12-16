@@ -10,7 +10,7 @@
 
 ## 二、核心设计与规范要求
 
-1. 范围与挂载：仅 `use_blink = true` 构建可用（`use_blink` 关闭时被 `ios_assert_no_deps` 拦截，`ios/build/config.gni:11`、`:30-31`）。content 的 iOS 视图源文件在 `content/browser/BUILD.gn:2815` 的 `is_ios` 分支编入，iphoneos 部分的取舍按 1101 的补丁结论（`:2837`、`:2856`）。客户端自建 `UIWindow` 与 `UIViewController`：`WebContentsViewIOS::GetNativeView()` 给的是一棵 `UIScrollView`（`content/browser/web_contents/web_contents_view_ios.mm:72-77`，滚动关掉、`autoresizingMask` 宽高自适应），`RenderWidgetHostViewIOS` 的 `RenderWidgetUIView` 是它的子视图（`content/browser/renderer_host/render_widget_host_view_ios.mm:107`，`autoresizingMask` 在 `render_widget_host_view_ios_uiview.mm:135`）。平台层把它加进自己的根视图即可，宽高由 autoresizingMask 跟随；不设 `contentScaleFactor`（上游 iOS 视图没有这一项）。
+1. 范围与挂载：仅 `use_blink = true` 构建可用（`use_blink` 关闭时被 `ios_assert_no_deps` 拦截，`ios/build/config.gni:11`、`:30-31`）。content 的 iOS 视图源文件在 `content/browser/BUILD.gn:2812` 的 `is_ios` 分支编入，iphoneos 部分的取舍按 1101 的补丁结论（`:2834`、`:2852`）。客户端自建 `UIWindow` 与 `UIViewController`：`WebContentsViewIOS::GetNativeView()` 给的是一棵 `UIScrollView`（`content/browser/web_contents/web_contents_view_ios.mm:72-77`，滚动关掉、`autoresizingMask` 宽高自适应），`RenderWidgetHostViewIOS` 的 `RenderWidgetUIView` 是它的子视图（`content/browser/renderer_host/render_widget_host_view_ios.mm:107`，`autoresizingMask` 在 `render_widget_host_view_ios_uiview.mm:135`）。平台层把它加进自己的根视图即可，宽高由 autoresizingMask 跟随；不设 `contentScaleFactor`（上游 iOS 视图没有这一项）。
 2. 平台接口：`embed/client/window.cc` 不分平台，iOS 同样要提供 `embed/platform/native_window.h` 的 `web0::NativeWindow`、`PlatformWindowCapabilities()`、`OpenExternal()` 与 `HandleUnhandledKey()`（调用点 `window.cc:207`、`window_mgr.cc:116`、`security.cc:154`、`window.cc:559`）。唯一视图的 `NativeWindow` 里只有 `Show`/`Hide`/`SetTitle` 有实际动作（标题只记不改），其余为空实现；能力表全为假（`multi_window`、`frameless`、`transparent`、`on_top`、`skip_taskbar`、`ignore_mouse`、`forward_mouse`、`move`、`drag`、`tray`、`show_hide`、`live_shape`）；`OpenExternal` 用 `UIApplication openURL:`，`HandleUnhandledKey` 返回 false。实现与 `client_shell` 放在同一对文件里，移动端只有一个视图，不拆第二个平台文件。
 3. 事件循环：iOS 的 UI 泵是 `MessagePumpCFRunLoop`（`base/message_loop/message_pump.cc:205-210`，注释原话是 native runloop 必需），跑在调用 `ContentMain` 的线程，即 UIKit 主线程；0202 已定客户端拥有消息循环、不换泵。startup tasks 在 iOS 上**同步**跑完：`content/browser/browser_main_loop.cc:1008` 只把 `InterceptMainMessageLoopRun` 塞进 startup tasks，`:1023` 走 `RunAllTasksNow(false)`，与桌面同一条路；`SynchronouslyFlushStartupTasks`（`:1055`）只在 Android 编入，iOS 用不到。引擎 ready 语义因此与桌面一致（1002 第 2 条把 Android 的异步路径单独处理）。
 4. 输入：文本输入走 1101 摘钩子后的 `UIView<UITextInput>` 路径，软键盘、中文输入法与选区手柄沿用 1101 的真机结论；多点触控经 RWHV 的手势链。前后台：`UIApplicationDidEnterBackgroundNotification` 时压内存并停合成，回前台恢复；实现照 `RenderWidgetHostViewIOS` 的可见性接口，不自己维护一套。
@@ -27,9 +27,9 @@
 
 ## 四、相对参考路径
 
-- `./engine/src/content/browser/BUILD.gn:2815`
-- `./engine/src/content/browser/BUILD.gn:2837`
-- `./engine/src/content/browser/BUILD.gn:2856`
+- `./engine/src/content/browser/BUILD.gn:2812`
+- `./engine/src/content/browser/BUILD.gn:2834`
+- `./engine/src/content/browser/BUILD.gn:2852`
 - `./engine/src/content/browser/web_contents/web_contents_view_ios.mm:72-77`
 - `./engine/src/content/browser/renderer_host/render_widget_host_view_ios.mm:107`
 - `./engine/src/content/browser/renderer_host/render_widget_host_view_ios_uiview.mm:135`
