@@ -55,20 +55,30 @@ const // State of an add whose file is neither the template nor a copy of an
       ? JSON.parse(await read(state_path))
       : { tag: '', rule_map: {} },
   // An added file is unapplied while absent and a removed one while present.
-  // Returns [state, text]: the template of an add, the content of a removal.
-  fileState = async (rule, path, embed_dir, record) => {
+  // Returns [state, text]: the content of a removal. The plan has read the
+  // template of an add once and hands over its hash, the template is what
+  // the judgment answers to, and the target is the one file read here.
+  fileState = async (rule, path, record, template_sha) => {
     if (rule.op === OP_REMOVE_FILE)
       return existsSync(path) ? [ST_NONE, await read(path)] : [ST_DONE, '']
-    const template = await read(resolve(embed_dir, rule.from ?? rule.file))
-    if (!existsSync(path)) return [ST_NONE, template]
+    if (!existsSync(path)) return [ST_NONE, '']
     const dest = sha(await read(path))
-    if (dest === sha(template)) return [ST_DONE, template]
+    if (dest === template_sha) return [ST_DONE, '']
     // The template moved on since this rule wrote the file: the new one goes
     // over it and the rules after it on the file run on it again.
-    if (record && record.after !== sha(template)) return [ST_NONE, template]
+    if (record && record.after !== template_sha) return [ST_NONE, '']
     // Neither the template nor the record tells whose file this is: the
     // rules after it on the same file decide once they were judged.
-    return [ST_PENDING, template]
+    return [ST_PENDING, '']
+  },
+  // The lines of a text and the offsets of their first characters, what a
+  // drift report needs to point at lines without splitting the text again.
+  lineSplit = (text) => {
+    const line_li = text.split('\n'),
+      offset_li = [0]
+    for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1))
+      offset_li.push(at + 1)
+    return [line_li, offset_li]
   },
   // Files that differ from HEAD, the paths a checkout carries patches on. A
   // tree outside git has none. Every DEPS repository is a git repo of its
@@ -107,7 +117,7 @@ export const ERR_MIXED = 4, // part of the tree is patched
   //   item_li: one { rule, state, text, hit_li, reason } per rule in rule
   //            order; `text` is what the rule was judged on.
   //   file_map: path -> { orig, text } of every file a rule changed, `orig`
-  //             is null for a file an add rule is about to create.
+  //             is what the run started from, the template of an add.
   //   record_map: the record of each rule applied in this run.
   patchPlan = async (rule_li, root_dir, embed_dir, state) => {
     const item_li = [],
@@ -118,12 +128,7 @@ export const ERR_MIXED = 4, // part of the tree is patched
       const path = resolve(root_dir, rule.file),
         record = state.rule_map[rule.id]
       if (rule.op === OP_REMOVE_FILE) {
-        const [state_code, text] = await fileState(
-          rule,
-          path,
-          embed_dir,
-          record
-        )
+        const [state_code, text] = await fileState(rule, path, record)
         if (state_code === ST_NONE)
           record_map[rule.id] = {
             file: rule.file,
@@ -140,20 +145,22 @@ export const ERR_MIXED = 4, // part of the tree is patched
         continue
       }
       if (rule.op === OP_ADD && !file_map.has(path)) {
-        const [state_code, template] = await fileState(
-          rule,
-          path,
-          embed_dir,
-          record
-        )
+        // The plan reads the template of the add once: its hash is the
+        // baseline the judgment answers to, its text is what the later rules
+        // of the file start from.
+        const template = await read(resolve(embed_dir, rule.from ?? rule.file)),
+          template_sha = sha(template),
+          [state_code] = await fileState(rule, path, record, template_sha)
         if (state_code === ST_NONE) {
           record_map[rule.id] = {
             file: rule.file,
             before: null,
-            after: sha(template)
+            after: template_sha
           }
-          // A later rule may edit the file this one is about to create.
-          file_map.set(path, { orig: null, text: template })
+          // A later rule may edit the file this one is about to create. The
+          // template is what the copy puts down, so a run without a later
+          // edit writes nothing over it.
+          file_map.set(path, { orig: template, text: template })
         }
         item_li.push({
           rule,
@@ -184,7 +191,7 @@ export const ERR_MIXED = 4, // part of the tree is patched
         }
         entry.text = text
       }
-      item_li.push({
+      const item = {
         rule,
         state: state_code,
         text: entry.text,
@@ -193,7 +200,17 @@ export const ERR_MIXED = 4, // part of the tree is patched
         // Where the anchor may have moved to: a drift only points, no rule
         // is rewritten.
         cand_li: state_code === ST_DRIFT ? candLi(entry.text, rule.anchor) : []
-      })
+      }
+      // The report of a drift names lines: the revision is split once and
+      // every rule that drifts on the file shares the split.
+      if (state_code === ST_DRIFT) {
+        const split = entry.split
+        if (split === undefined || split[0] !== entry.text)
+          entry.split = [entry.text, ...lineSplit(entry.text)]
+        item.line_li = entry.split[1]
+        item.offset_li = entry.split[2]
+      }
+      item_li.push(item)
     }
     // An added file that differs from its template is ours when a later rule
     // on the same file is applied; a file no rule was applied to came from
@@ -293,9 +310,7 @@ export const ERR_MIXED = 4, // part of the tree is patched
         )
       )
     await Promise.all(
-      [...added_set].map((file) =>
-        rm(resolve(root_dir, file), { force: true })
-      )
+      [...added_set].map((file) => rm(resolve(root_dir, file), { force: true }))
     )
     // One checkout a repository: git writes the index of a repo, so two
     // checkouts in the same one would contend for its lock. A DEPS checkout
@@ -306,24 +321,18 @@ export const ERR_MIXED = 4, // part of the tree is patched
       const dir = dirname(file)
       dir_map.set(dir, [...(dir_map.get(dir) ?? []), file])
     }
-    const dir_li = await parMap(
-        [...dir_map],
-        GIT_PAR,
-        async ([dir, files]) => {
-          const abs_dir = await realpath(resolve(root_dir, dir)),
-            [code, out] = await cmdRun(
-              ['git', 'rev-parse', '--show-toplevel'],
-              abs_dir
-            ),
-            repo = code === 0 ? out.trim() : abs_dir
-          return [
-            repo,
-            files.map((file) =>
-              relative(repo, join(abs_dir, basename(file)))
-            )
-          ]
-        }
-      ),
+    const dir_li = await parMap([...dir_map], GIT_PAR, async ([dir, files]) => {
+        const abs_dir = await realpath(resolve(root_dir, dir)),
+          [code, out] = await cmdRun(
+            ['git', 'rev-parse', '--show-toplevel'],
+            abs_dir
+          ),
+          repo = code === 0 ? out.trim() : abs_dir
+        return [
+          repo,
+          files.map((file) => relative(repo, join(abs_dir, basename(file))))
+        ]
+      }),
       repo_map = new Map()
     for (const [repo, names] of dir_li)
       repo_map.set(repo, [...(repo_map.get(repo) ?? []), ...names])
@@ -343,12 +352,13 @@ export const ERR_MIXED = 4, // part of the tree is patched
   ERR_UPSTREAM = 6, // a git fetch or diff failed
   // Every file a patch covers: the rules of the table and the ones the state
   // file remembers, each once and sorted, so two runs print the same list.
-  patchFileLi = (rule_li, state) => [
-    ...new Set([
-      ...rule_li.map((rule) => rule.file),
-      ...Object.values(state.rule_map).map((record) => record.file)
-    ])
-  ].sort(),
+  patchFileLi = (rule_li, state) =>
+    [
+      ...new Set([
+        ...rule_li.map((rule) => rule.file),
+        ...Object.values(state.rule_map).map((record) => record.file)
+      ])
+    ].sort(),
   // What upstream changed in the files the patches cover, between `tag` and
   // HEAD. The tags are fetched first: a shallow checkout carries only the
   // one it was synced to. Returns [0, report lines] or [ERR_UPSTREAM, line].

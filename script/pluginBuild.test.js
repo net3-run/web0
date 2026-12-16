@@ -49,6 +49,7 @@ import {
   PLAN_TARGET,
   artName,
   artOs,
+  artifactOf,
   cargoArgv,
   planOf,
   pluginDirOf
@@ -218,8 +219,18 @@ const META = [
 ].join('\n')
 
 test('a record parses into the fields of its kind', () => {
-  const [fn, swap, later, method, send, resource, full, constant, struct, field] =
-    metaParse(META)
+  const [
+    fn,
+    swap,
+    later,
+    method,
+    send,
+    resource,
+    full,
+    constant,
+    struct,
+    field
+  ] = metaParse(META)
   expect(fn[RECORD_KIND]).toBe(KIND_FN)
   expect(fn[FN_RUST_NAME]).toBe('add')
   expect(fn[FN_JS_NAME]).toBe('add')
@@ -632,7 +643,42 @@ test('metadata that names two plugins is a metadata failure', async () => {
   await stubMake(base, 'twoplugin')
   const [code, out] = await run('--manifest-path', dir, ...ARG_TARGET)
   expect(code).toBe(4)
-  expect(out).toContain('the metadata names one, two: one crate holds one plugin')
+  expect(out).toContain(
+    'the metadata names one, two: one crate holds one plugin'
+  )
+})
+
+test('the artifact line is skimmed out of a cargo output with a long message', () => {
+  const line = (reason, file) =>
+      '{"reason":"' +
+      reason +
+      '","manifest_path":"/p/Cargo.toml","target":{"kind":["cdylib"]},"filenames":["' +
+      file +
+      '"]}',
+    // A rendered diagnostic of rustc can be very long: the lines are skimmed
+    // for the reason before they are parsed, and the parse result stays.
+    big = JSON.stringify({
+      reason: 'compiler-message',
+      message: { rendered: 'warning: ' + 'x'.repeat(200000) }
+    })
+  expect(
+    artifactOf(
+      [big, line('compiler-artifact', '/t/debug/libweb0_demo.dylib')].join(
+        '\n'
+      ),
+      '/p/Cargo.toml'
+    )
+  ).toBe('/t/debug/libweb0_demo.dylib')
+  // A line that names the reason but is no JSON is skipped all the same.
+  expect(
+    artifactOf(
+      [
+        '{"reason":"compiler-artifact"',
+        line('compiler-artifact', '/t/lib.so')
+      ].join('\n'),
+      '/p/Cargo.toml'
+    )
+  ).toBe('/t/lib.so')
 })
 
 test('a build without a compiler-artifact line falls back to cargo metadata', async () => {

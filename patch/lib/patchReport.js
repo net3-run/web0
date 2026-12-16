@@ -4,16 +4,21 @@ import { ERR_DRIFT, ST_DRIFT } from './ruleApply.js'
 // their anchor matched and the lines the anchor may have moved to.
 
 const PAD = 3, // context lines before and after a hit
-  // The line a character index of a text sits on.
-  lineNo = (text, index) => text.slice(0, index).split('\n').length,
+  // The line a character index sits on, by the offsets of the line starts.
+  lineNo = (offset_li, index) => {
+    let lo = 0,
+      hi = offset_li.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (offset_li[mid] <= index) lo = mid
+      else hi = mid - 1
+    }
+    return lo + 1
+  },
   // `pad` lines around a hit, `>` marks the lines the hit covers.
-  ctxLi = (text, hit, pad = PAD) => {
-    const line_li = text.split('\n'),
-      from = lineNo(text, hit.index),
-      to =
-        from +
-        text.slice(hit.index, hit.index + hit.length).split('\n').length -
-        1,
+  ctxLi = (line_li, offset_li, hit, pad = PAD) => {
+    const from = lineNo(offset_li, hit.index),
+      to = lineNo(offset_li, hit.index + hit.length),
       first = Math.max(1, from - pad),
       last = Math.min(line_li.length, to + pad),
       width = String(last).length
@@ -43,23 +48,29 @@ export const // Why a rule with an anchor drifted.
   // Lines of the rules of a plan that drifted, empty when none did.
   //   item_li: one { rule, state, text, hit_li, reason, cand_li } per rule in
   //            rule order; `text` is what the rule was judged on, `cand_li`
-  //            the lines its anchor may have moved to.
+  //            the lines its anchor may have moved to, and `line_li` with
+  //            `offset_li` the lines of `text` and the offsets of their
+  //            starts, split once by the plan and shared by the rules.
   reportLi = (item_li) =>
-    item_li.flatMap(({ rule, state, text, hit_li, reason, cand_li = [] }) => {
-      if (state !== ST_DRIFT) return []
-      return [
-        '✗ [' + ERR_DRIFT + '] ' + rule.id + ' ' + rule.file,
-        // A string anchor may hold newlines: quoted it stays on one line.
-        '  anchor ' +
-          (typeof rule.anchor === 'string'
-            ? JSON.stringify(rule.anchor)
-            : String(rule.anchor)),
-        '  ' + reason
-      ].concat(
-        hit_li.flatMap((hit) => ctxLi(text, hit).map((line) => '  ' + line)),
-        cand_li.map(candShow)
-      )
-    }),
+    item_li.flatMap(
+      ({ rule, state, hit_li, reason, cand_li = [], line_li, offset_li }) => {
+        if (state !== ST_DRIFT) return []
+        return [
+          '✗ [' + ERR_DRIFT + '] ' + rule.id + ' ' + rule.file,
+          // A string anchor may hold newlines: quoted it stays on one line.
+          '  anchor ' +
+            (typeof rule.anchor === 'string'
+              ? JSON.stringify(rule.anchor)
+              : String(rule.anchor)),
+          '  ' + reason
+        ].concat(
+          hit_li.flatMap((hit) =>
+            ctxLi(line_li, offset_li, hit).map((line) => '  ' + line)
+          ),
+          cand_li.map(candShow)
+        )
+      }
+    ),
   // Rule ids of a plan in a state.
   ruleIdLi = (item_li, state) =>
     item_li.filter((item) => item.state === state).map((item) => item.rule.id),

@@ -12,15 +12,17 @@ import {
 // Patch modules in the order their rules apply; a module exports `rule_li`.
 // Rules of one file anchor on the result of the rules before them.
 
-// The rule modules of `patch/rule/`, in the order their rules apply.
-const MODULE_LI = [
-    'rule/buildMount.js',
-    'rule/contentGn.js',
-    'rule/iosBlink.js',
-    'rule/singleProcess.js',
-    'rule/v8InitHook.js'
-  ],
-  ID_RE = /^[a-z][a-z0-9_]*$/,
+// The rule modules of `patch/rule/`, in the order their rules apply. Every
+// file of the directory is listed, `patch.test.js` pins the two equal.
+export const MODULE_LI = [
+  'rule/buildMount.js',
+  'rule/contentGn.js',
+  'rule/iosBlink.js',
+  'rule/singleProcess.js',
+  'rule/v8InitHook.js'
+]
+
+const ID_RE = /^[a-z][a-z0-9_]*$/,
   // A build file leaves the tree only when the rule says `force: true`.
   KEEP_EXT_RE = /\.(gni?|grd|grdp|isolate|pydeps)$/,
   ANCHOR_OP_SET = new Set(

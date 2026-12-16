@@ -10,12 +10,7 @@ import { optOf } from '../../lib/arg.js'
 import cmdRun from '../../lib/cmd.js'
 import { hostTriple, tripleLi } from '../../lib/host.js'
 import { docText } from './pluginDoc.js'
-import {
-  metaMerge,
-  metaParse,
-  metaPlugin,
-  metaPluginLi
-} from './pluginMeta.js'
+import { metaMerge, metaParse, metaPlugin, metaPluginLi } from './pluginMeta.js'
 import { NAME_RE } from './pluginName.js'
 
 export const USAGE =
@@ -138,10 +133,12 @@ export const // The artifact format of a Rust target triple, '' where it names n
         ': one crate holds one plugin'
     ]
   },
-  // The cdylib of a compiler-artifact line of the crate built.
+  // The cdylib of a compiler-artifact line of the crate built. The lines are
+  // skimmed for the reason before they are parsed, the text of a
+  // compiler-message can be long.
   artifactOf = (out, manifest) => {
     for (const line of out.split('\n')) {
-      if (!line.startsWith('{')) continue
+      if (!line.includes('compiler-artifact')) continue
       let msg
       try {
         msg = JSON.parse(line)
@@ -188,9 +185,9 @@ export const // The artifact format of a Rust target triple, '' where it names n
     const pkg = (data.packages ?? []).find(
         (pkg) => resolve(pkg.manifest_path) === manifest
       ),
-      lib = (pkg?.targets ?? [])
-        .find((target) => (target.kind ?? []).includes('cdylib'))
-        ?.name,
+      lib = (pkg?.targets ?? []).find((target) =>
+        (target.kind ?? []).includes('cdylib')
+      )?.name,
       target_dir = data.target_directory
     if (!lib || !target_dir) return ''
     // Cargo names the file of the library after the crate, whose `-` is a `_`.

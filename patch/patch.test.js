@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, readFile, rm } from 'node:fs/promises'
+import { chmod, mkdir, readFile, readdir, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { expect, test } from 'bun:test'
 import read from '@1-/read'
@@ -21,7 +21,13 @@ import {
   ST_NONE,
   ruleState
 } from './lib/ruleApply.js'
-import { ERR_RULE, moduleLi, ruleCheck, ruleLi } from './lib/ruleRegistry.js'
+import {
+  ERR_RULE,
+  MODULE_LI,
+  moduleLi,
+  ruleCheck,
+  ruleLi
+} from './lib/ruleRegistry.js'
 import {
   ERR_MIXED,
   patchApply,
@@ -625,6 +631,77 @@ test('ruleCheck refuses a malformed rule and a build file without force', () => 
     [ERR_RULE, 'bad_expect', 'expect must be a positive integer'],
     [ERR_RULE, 'add_late', 'add must be the first rule of its file']
   ])
+})
+
+test('every file of patch/rule is a listed module and no module is gone', async () => {
+  const file_set = new Set(
+      (await readdir(join(ROOT, 'patch/rule'), { withFileTypes: true }))
+        .filter((entry) => entry.isFile() && entry.name.endsWith('.js'))
+        .map((entry) => 'rule/' + entry.name)
+    ),
+    listed_set = new Set(MODULE_LI)
+  // A file the registry misses runs no rule while --check passes, a listed
+  // file that is gone breaks the load. The check is on the sets alone: it
+  // pins neither the order of the files nor that of the rules, the order
+  // stays with MODULE_LI.
+  expect([...file_set].filter((path) => !listed_set.has(path))).toEqual([])
+  expect([...listed_set].filter((path) => !file_set.has(path))).toEqual([])
+})
+
+test('an add without a later edit puts its file down once', async () => {
+  const { root_dir, embed_dir, state_path } = await setup(),
+    rule_li = [{ id: 'x_add', file: 'added.cc', op: OP_ADD }],
+    template = join(embed_dir, 'added.cc')
+  await write(template, 'int added() {}\n')
+  // The copy carries the read-only mode of the template: a rewrite of the
+  // same content over the copy would fail, and the apply must not need one.
+  await chmod(template, 0o444)
+  const [code, plan] = await patchApply(
+    rule_li,
+    root_dir,
+    embed_dir,
+    state_path,
+    ''
+  )
+  expect([code, stateLi(plan)]).toEqual([0, [ST_NONE]])
+  expect(await read(join(root_dir, 'added.cc'))).toBe('int added() {}\n')
+})
+
+test('a template that moved lands again while no later rule edited the file', async () => {
+  const { root_dir, embed_dir, state_path } = await setup(),
+    rule_li = [{ id: 'x_add', file: 'added.cc', op: OP_ADD }],
+    file = join(root_dir, 'added.cc'),
+    template = join(embed_dir, 'added.cc')
+  await write(template, 'int v1() {}\n')
+  await patchApply(rule_li, root_dir, embed_dir, state_path, '')
+  // The template moved on and no later rule touched the file: the rule is
+  // unapplied again and the apply puts the new template down.
+  await write(template, '// v2\nint v1() {}\n')
+  const plan = await patchPlan(
+    rule_li,
+    root_dir,
+    embed_dir,
+    await stateOf(state_path)
+  )
+  expect([
+    stateLi(plan),
+    plan.item_li[0].reason,
+    (await stateOf(state_path)).rule_map.x_add
+  ]).toEqual([
+    [ST_NONE],
+    'exists and differs from embed/patch/added.cc',
+    { file: 'added.cc', before: null, after: sha('int v1() {}\n') }
+  ])
+  // The copy of the new template carries its read-only mode: the apply must
+  // not rewrite the file it just put down.
+  await chmod(template, 0o444)
+  const [code] = await patchApply(rule_li, root_dir, embed_dir, state_path, '')
+  expect([code, await read(file)]).toEqual([0, '// v2\nint v1() {}\n'])
+  expect((await stateOf(state_path)).rule_map.x_add).toEqual({
+    file: 'added.cc',
+    before: null,
+    after: sha('// v2\nint v1() {}\n')
+  })
 })
 
 test('after an upgrade a rule is judged by its anchor or by what it left', async () => {
