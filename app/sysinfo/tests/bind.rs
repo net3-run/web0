@@ -7,7 +7,11 @@
 
 use core::{ffi::c_void, mem::size_of, ptr};
 use std::{
-  sync::{Mutex, MutexGuard, OnceLock},
+  process::{Child, Command},
+  sync::{
+    Arc, Mutex, MutexGuard, OnceLock,
+    atomic::{AtomicBool, Ordering},
+  },
   thread,
   time::{Duration, Instant},
 };
@@ -397,8 +401,9 @@ fn the_round_leaves_by_the_buffer_of_the_host() {
 fn the_table_answers_the_order_and_the_filter_it_is_given() {
   let _serial = serial();
 
-  // One round answers to every read of the table: the orders of two columns
-  // are two reads of the same rows.
+  // Every read of the table sorts its own rows by the column it is given,
+  // whatever round of the host it answers: the rounds of a machine under
+  // load differ, and the order is what the column decides.
   let by_pid = table_of(&api::__WEB0_FN_PROCESS_LI, &[str_slot("pid")]);
   assert!(!by_pid.is_empty(), "the machine runs processes");
   let by_name = table_of(&api::__WEB0_FN_PROCESS_LI, &[str_slot("name")]);
@@ -421,13 +426,13 @@ fn the_table_answers_the_order_and_the_filter_it_is_given() {
       .all(|pair| lower(&pair[0].1) <= lower(&pair[1].1))
   );
   assert!(by_memory.windows(2).all(|pair| pair[0].2 >= pair[1].2));
-  let pid_li_of =
-    |table: &[(u32, String, u64)]| table.iter().map(|row| row.0).collect::<Vec<u32>>();
-  assert_eq!(pid_li_of(&by_other), pid_li_of(&by_memory));
+  assert!(by_other.windows(2).all(|pair| pair[0].2 >= pair[1].2));
 
   // The filter carries: the rows whose name carries the text, without regard
-  // to the case, and the rows whose pid carries the digits of it.
-  let (pid, name, _) = &by_pid[0];
+  // to the case, and the rows whose pid carries the digits of it. The row is
+  // named from a round of its own, for a row of an older one may be gone.
+  let current = table_of(&api::__WEB0_FN_PROCESS_LI, &[str_slot("pid")]);
+  let (pid, name, _) = &current[0];
   let wanted = table_of(
     &api::__WEB0_FN_PROCESS_LI,
     &[str_slot("memory"), str_slot(&name.to_uppercase())],
@@ -450,7 +455,7 @@ fn the_table_answers_the_order_and_the_filter_it_is_given() {
   );
 
   // A text nothing carries filters everything out, and a filter left out is
-  // the filter of nothing.
+  // the filter of nothing: two calls back to back answer the same table.
   assert!(
     table_of(
       &api::__WEB0_FN_PROCESS_LI,
@@ -458,10 +463,9 @@ fn the_table_answers_the_order_and_the_filter_it_is_given() {
     )
     .is_empty()
   );
-  assert_eq!(
-    table_of(&api::__WEB0_FN_PROCESS_LI, &[str_slot("pid")]).len(),
-    by_pid.len(),
-  );
+  let plain = table_of(&api::__WEB0_FN_PROCESS_LI, &[str_slot("pid")]);
+  let unfiltered = table_of(&api::__WEB0_FN_PROCESS_LI, &[str_slot("pid"), str_slot("")]);
+  assert_eq!(plain, unfiltered);
 }
 
 #[test]
@@ -863,11 +867,17 @@ fn the_readings_hold_together_like_the_ones_of_the_sampler() {
     .collect();
   assert!(names.contains(&"fan_li".to_owned()));
 
-  // The detail of a row of the table is the same process.
+  // The detail of a row of the table is the same process: the rows are of one
+  // round, and a row the read past let go is no good to the detail, so the
+  // first row that still stands names itself.
   let by_pid = table_of(&api::__WEB0_FN_PROCESS_LI, &[str_slot("pid")]);
-  if let Some((pid, name, _)) = by_pid.first() {
+  let mut named = false;
+  for (pid, name, _) in &by_pid {
     let (status, ret) = call(&api::__WEB0_FN_PROCESS_DETAIL, &[u32_slot(*pid)]);
     assert_eq!(status, raw::OK, "{:?}", thrown());
+    if answered(&ret) == Value::None {
+      continue;
+    }
     let detail = answered(&ret);
     assert_eq!(prop_of(&detail, "pid"), Some(Value::U32(*pid)));
     assert_eq!(prop_of(&detail, "name"), Some(Value::Str(name.clone())));
@@ -885,11 +895,146 @@ fn the_readings_hold_together_like_the_ones_of_the_sampler() {
     ] {
       assert!(prop_of(&detail, name).is_some(), "{name} is there");
     }
+    named = true;
+    break;
   }
+  assert!(named, "a row of the table stands for its detail");
 
   // A pid nothing runs under has no detail, and the answer of nothing is the
   // empty slot, which the page reads as undefined.
   let (status, ret) = call(&api::__WEB0_FN_PROCESS_DETAIL, &[u32_slot(u32::MAX)]);
   assert_eq!(status, raw::OK, "{:?}", thrown());
   assert_eq!(ret.tag, raw::TAG_NONE);
+}
+
+/// A process the round of the getters has never seen, for a test to name: the
+/// rounds before it ran hold no such row, so the only way a getter names it
+/// is a read of the host after it spawned.
+struct AChild {
+  pid: u32,
+  child: Child,
+}
+
+impl AChild {
+  /// Spawns a child that stands still for a while, longer than a test runs.
+  fn spawn() -> Self {
+    let child = Command::new("/bin/sleep")
+      .arg("300")
+      .spawn()
+      .expect("a child the host lets the tests run");
+    let pid = child.id();
+    Self { pid, child }
+  }
+}
+
+impl Drop for AChild {
+  fn drop(&mut self) {
+    // The child stands for the test and no longer: a stop it survives is
+    // nothing the test owes it.
+    let _ = self.child.kill();
+    let _ = self.child.wait();
+  }
+}
+
+#[test]
+fn the_getters_read_the_host_again_while_a_watch_of_the_cpu_keeps_ticking() {
+  let _serial = serial();
+
+  // The header makes the sampler, and the round of the getters stands from a
+  // first read: a child spawned now is in no round of it.
+  let (status, _) = call(&api::__WEB0_FN_INFO, &[]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+
+  // A watch of the cpu keeps ticking on the driven clock, at twice the pace
+  // of the wall, from a thread of its own: its rounds replace the round of
+  // the getters, and none of them anchors the span of the getters anew. The
+  // getters poll the way a page polls, once a second, so a poll of theirs
+  // lands inside the span only while a watch anchors it.
+  sched_clock_virtual();
+  let (status, ret) = call(
+    &api::__WEB0_FN_WATCH,
+    &[str_slot("cpu"), u64_slot(min_ms()), push_fn_slot_with(0)],
+  );
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  let Value::U64(id) = answered(&ret) else {
+    panic!("the watch answers its id");
+  };
+  let stop = Arc::new(AtomicBool::new(false));
+  let stop_watch = Arc::clone(&stop);
+  let ticker = thread::spawn(move || {
+    while !stop_watch.load(Ordering::Relaxed) {
+      sched_clock_advance(min_ms() / 5);
+      thread::sleep(Duration::from_millis(20));
+    }
+  });
+  sched_clock_advance(min_ms());
+  assert!(drive_until(DUE, || push_count(0) >= 1), "a push arrived");
+
+  // A child spawns into a round that has no row for it: the polls of the
+  // getter name it only where a read of the getters ran past the span of the
+  // round. The polls of a second stand inside the span of the round the
+  // watch left, and answer nothing.
+  let child = AChild::spawn();
+
+  let deadline = Instant::now() + Duration::from_millis(1200);
+  let mut seen = false;
+  while Instant::now() < deadline {
+    let (status, ret) = call(&api::__WEB0_FN_PROCESS_DETAIL, &[u32_slot(child.pid)]);
+    assert_eq!(status, raw::OK, "{:?}", thrown());
+    if ret.tag != raw::TAG_NONE {
+      seen = true;
+      break;
+    }
+    thread::sleep(Duration::from_millis(500));
+  }
+  stop.store(true, Ordering::Relaxed);
+  let _ = ticker.join();
+  assert!(
+    seen,
+    "the getter named the child of the span it read past the ticking"
+  );
+
+  let (status, ret) = call(&api::__WEB0_FN_UNWATCH, &[u64_slot(id)]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  assert_eq!(answered(&ret), Value::Bool(true));
+}
+
+#[test]
+fn the_watches_of_the_info_and_the_fans_push_their_rounds() {
+  let _serial = serial();
+
+  // The rounds of the info and of the fans demand no shard of the host: they
+  // answer what the sampler stands on, and push it as often as the clock
+  // moves, with nothing read between the pushes. That nothing is read is what
+  // the sampler holds where it is tested; here the pushes stand.
+  sched_clock_virtual();
+  let mut id_li = Vec::new();
+  for (tag, kind) in [(0usize, "info"), (1, "fan_li")] {
+    let (status, ret) = call(
+      &api::__WEB0_FN_WATCH,
+      &[str_slot(kind), u64_slot(min_ms()), push_fn_slot_with(tag)],
+    );
+    assert_eq!(status, raw::OK, "{:?}", thrown());
+    let Value::U64(id) = answered(&ret) else {
+      panic!("the watch answers its id");
+    };
+    id_li.push(id);
+  }
+
+  // Six moves of the clock drive six rounds of both watches, in step.
+  for rounds in 1..=6 {
+    sched_clock_advance(min_ms());
+    assert!(
+      drive_until(DUE, || push_count(0) >= rounds && push_count(1) >= rounds),
+      "round {rounds} pushed for the info and the fans: {} and {}",
+      push_count(0),
+      push_count(1),
+    );
+  }
+
+  for id in id_li {
+    let (status, ret) = call(&api::__WEB0_FN_UNWATCH, &[u64_slot(id)]);
+    assert_eq!(status, raw::OK, "{:?}", thrown());
+    assert_eq!(answered(&ret), Value::Bool(true));
+  }
 }

@@ -272,8 +272,14 @@ impl JsType for AllBuf {
 /// reads of one.
 static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
 
-/// The round the getters answer from: the last one the sampler read.
-static ROUND: Mutex<Option<Arc<Sample>>> = Mutex::new(None);
+/// The round the getters answer from, and the moment it stands until. Only a
+/// read of the getters — and the sampler's first round — anchor the span
+/// anew: the rounds the watches push replace the round and stand for the span
+/// it stood for, for a watch that ticks faster than the period would keep the
+/// getters from reading again. Past the moment, some shard of the round is
+/// due, and the next getter reads again rather than hand out a shard older
+/// than a period.
+static ROUND: Mutex<Option<(Arc<Sample>, Instant)>> = Mutex::new(None);
 
 /// The header of the host: it was read once, with the sampler it stands with,
 /// and nothing of it changes while the client runs.
@@ -285,7 +291,7 @@ fn lock_sampler() -> MutexGuard<'static, Option<Sampler>> {
 }
 
 /// The round, locked.
-fn lock_round() -> MutexGuard<'static, Option<Arc<Sample>>> {
+fn lock_round() -> MutexGuard<'static, Option<(Arc<Sample>, Instant)>> {
   ROUND.lock()
 }
 
@@ -314,29 +320,34 @@ fn info_of_host() -> Result<Info, JsError> {
   Ok(info)
 }
 
-/// The round of the getters: the last one read, or a first one read now. The
-/// first read of the host waits out no interval, so the first getter of the
-/// page pays for the read and not for a wait it never asked for.
+/// The round of the getters: the standing round for one period from the
+/// moment a getter handed it out, read again when the span is out. Answering
+/// a standing round takes no lock of the sampler, so a getter never waits on
+/// the read of a watch; the read of an out-of-span round does, and the shapes
+/// the callers build come after the sampler is let go.
 fn round_of() -> Result<Arc<Sample>, JsError> {
-  if let Some(round) = lock_round().as_ref() {
+  if let Some((round, until)) = lock_round().as_ref()
+    && *until > Instant::now()
+  {
     return Ok(Arc::clone(round));
   }
   let mut slot = lock_sampler();
   // A read that ran while this one waited for the sampler keeps its round.
-  if let Some(round) = lock_round().as_ref() {
+  if let Some((round, until)) = lock_round().as_ref()
+    && *until > Instant::now()
+  {
     return Ok(Arc::clone(round));
   }
-  let round = sampler_of(&mut slot)?.sample();
-  *lock_round() = Some(Arc::clone(&round));
-  Ok(round)
-}
-
-/// Reads the host again and keeps the round for the getters. The shapes the
-/// callers build come after the sampler is let go.
-fn sample_round() -> Result<Arc<Sample>, JsError> {
-  let mut slot = lock_sampler();
-  let round = sampler_of(&mut slot)?.sample();
-  *lock_round() = Some(Arc::clone(&round));
+  let sampler = sampler_of(&mut slot)?;
+  let round = sampler.sample();
+  // The span anchors at the delivery, for the read of a round may run longer
+  // than the period itself: a round that stood from its shards' own stamps
+  // would be out of span the moment it was handed out, and the getters would
+  // read the host on every call. The read is the getter's own, so the getter
+  // reads at most once a period, whatever the watches do.
+  let until = Instant::now() + sampler.period;
+  drop(slot);
+  *lock_round() = Some((Arc::clone(&round), until));
   Ok(round)
 }
 
@@ -626,6 +637,21 @@ impl Kind {
       _ => return None,
     })
   }
+
+  /// What a round of the kind refreshes, as the bits of the demand of the
+  /// sampler: a watch pays for the shards of what it pushes, and the header
+  /// and the fans come from what the sampler holds already.
+  fn need(self) -> u32 {
+    match self {
+      Self::Info | Self::FanLi => 0,
+      Self::Cpu => sampler::NEED_CPU,
+      // The memory of a watch pushes the disks of the round with it.
+      Self::Memory => sampler::NEED_MEMORY | sampler::NEED_DISK,
+      Self::NetLi => sampler::NEED_NET,
+      Self::TemperatureLi => sampler::NEED_TEMPERATURE,
+      Self::All => sampler::NEED_ALL,
+    }
+  }
 }
 
 /// What a watch that cannot go on pushes to the page: the text of the error.
@@ -691,16 +717,30 @@ fn push_of(kind: Kind, round: &Sample) -> Result<Push, JsError> {
   })
 }
 
-/// The round of one tick: the host read when the interval between two reads is
-/// out, and the round of the read before when it is not. A watch keeps its
-/// period, and the readings are as fresh as the sampler lets them be.
-fn tick_round() -> Result<Arc<Sample>, JsError> {
+/// The round of one tick: the shards of `need` read when their own spans are
+/// out, and the round the sampler stands on when none is — nothing is read
+/// for a demand of no shard, or for shards inside their spans. A watch keeps
+/// its period, and the readings are as fresh as the sampler lets them be.
+/// The round the watches push replaces what the getters answer and stands for
+/// the span it stood for: the span anchors anew where the getters read, and
+/// nowhere here but the sampler's first round, for a watch that ticks faster
+/// than the period would keep the getters from reading again.
+fn tick_round(need: u32) -> Result<Arc<Sample>, JsError> {
   let mut slot = lock_sampler();
-  let Some(round) = sampler_of(&mut slot)?.sample_ready() else {
-    drop(slot);
-    return round_of();
+  let sampler = sampler_of(&mut slot)?;
+  let Some(round) = sampler.sample_ready(need) else {
+    // No shard of the demand is due: what the sampler stands on answers,
+    // with nothing read and the span of the getters standing as it stood.
+    return Ok(sampler.standing());
   };
-  *lock_round() = Some(Arc::clone(&round));
+  let until = match lock_round().as_ref() {
+    Some((_, stood)) => *stood,
+    // The first round of the sampler read every shard, and stands for a full
+    // span of its own.
+    None => Instant::now() + sampler.period,
+  };
+  drop(slot);
+  *lock_round() = Some((Arc::clone(&round), until));
   Ok(round)
 }
 
@@ -803,8 +843,8 @@ fn sched_now() -> Instant {
     .expect("a virtual time a test drove to")
 }
 
-/// Puts the scheduler on the time the tests drive. The tests of the scheduler
-/// alone run this: the client counts the real clock, as it always did.
+/// Puts the scheduler on the time the tests drive. The tests of the watches
+/// run this: the client counts the real clock, as it always did.
 pub fn sched_clock_virtual() {
   // Zero names the real time, so the driven time starts off it.
   SCHED_MS.store(1, Ordering::Relaxed);
@@ -855,9 +895,14 @@ fn watch_fail(id: u64, channel: &JsChannel, error: JsError) {
 }
 
 /// Pushes one round to every watch of `job_li`, with at most one read of the
-/// host for the lot: the round read for one watch is the round the next pushes.
+/// host for the lot, of the shards the kinds of the batch demand between them:
+/// a watch of the cpu alone pays for the cpu alone, and the round read for one
+/// watch is the round the next pushes.
 fn push_round(job_li: Vec<(u64, Instant, Kind, Duration, JsChannel)>) {
-  let round = match tick_round() {
+  let need = job_li
+    .iter()
+    .fold(0, |need, (_, _, kind, ..)| need | kind.need());
+  let round = match tick_round(need) {
     Ok(round) => round,
     Err(error) => {
       for (id, .., channel) in job_li {
@@ -1034,7 +1079,7 @@ pub mod api {
   use super::{
     AllBuf, CpuBuf, Fan, Info, Memory, Net, Proc, ProcDetail, Temperature, UNAVAILABLE_LI,
     all_base, cpu_of, detail_of, info_of_host, memory_of, net_li_of, proc_li, proc_of, round_of,
-    sample_round, sort_of, temperature_li_of, watch_start, watch_stop, with_round, with_sampler,
+    sort_of, temperature_li_of, watch_start, watch_stop, with_round, with_sampler,
   };
 
   /// The system, the kernel, the host and the cpu, read once.
@@ -1082,12 +1127,12 @@ pub mod api {
     UNAVAILABLE_LI.to_vec()
   }
 
-  /// Everything of one round, read again: the shares of the cores as the bytes
-  /// of a `Float32Array`, the loads, the memory, the swap, the disks, the
-  /// network, the temperatures, the fans and the rows of the table.
+  /// Everything of one round: the shares of the cores as the bytes of a
+  /// `Float32Array`, the loads, the memory, the swap, the disks, the network,
+  /// the temperatures, the fans and the rows of the table.
   #[export]
   pub fn all(env: &Env<'_>) -> Result<AllBuf, JsError> {
-    let round = sample_round()?;
+    let round = round_of()?;
     all_base(&round).buf(env, &round.cpu_li)
   }
 

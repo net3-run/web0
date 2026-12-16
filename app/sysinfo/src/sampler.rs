@@ -116,12 +116,13 @@ pub const UNAVAILABLE_LI: &[&str] = if cfg!(target_os = "ios") {
   &["fan_li"]
 };
 
-/// One round of readings, handed out behind an [`Arc`]: a read inside the
-/// interval answers the round it was kept under, and no round is ever copied.
+/// One round of readings, handed out behind an [`Arc`]: a read inside a span
+/// answers the round it was kept under, and the shards a round did not
+/// refresh carry the [`Arc`]s of the round before, so no round is ever copied.
 #[derive(Debug, Default, PartialEq)]
 pub struct Sample {
   /// The usage of every core, 0 to 1.
-  pub cpu_li: Vec<f32>,
+  pub cpu_li: Arc<Vec<f32>>,
   /// The usage of the whole machine, 0 to 1.
   pub cpu: f32,
   /// The load averages of the last 1, 5 and 15 minutes. Zero where the system
@@ -129,11 +130,11 @@ pub struct Sample {
   pub load: [f32; 3],
   pub memory: Memory,
   pub swap: Memory,
-  pub disk_li: Vec<Disk>,
-  pub net_li: Vec<Net>,
-  pub temperature_li: Vec<Temperature>,
+  pub disk_li: Arc<Vec<Disk>>,
+  pub net_li: Arc<Vec<Net>>,
+  pub temperature_li: Arc<Vec<Temperature>>,
   /// Every process the page may show, the heaviest in memory first.
-  pub proc_li: Vec<Proc>,
+  pub proc_li: Arc<Vec<Proc>>,
 }
 
 /// The page never needs more rows than this in one round.
@@ -143,6 +144,32 @@ pub const PROC_MAX: usize = 400;
 /// of a core over it, and answers the numbers of the read before to a read that
 /// comes sooner.
 pub const MIN_PERIOD: Duration = MINIMUM_CPU_UPDATE_INTERVAL;
+
+/// The shards of a round, in the order of the demand bits: the usage and the
+/// loads of the cores, the memory and the swap, the disks, the interfaces of
+/// the network, the sensors of temperature, and the table of the processes.
+const SHARD_CPU: usize = 0;
+const SHARD_MEMORY: usize = 1;
+const SHARD_DISK: usize = 2;
+const SHARD_NET: usize = 3;
+const SHARD_TEMPERATURE: usize = 4;
+const SHARD_PROC: usize = 5;
+/// How many shards a round carries.
+const SHARD_N: usize = 6;
+
+/// What a round demands, as the bits of the shards: a watch of one kind
+/// demands the shards of what it pushes, and a round refreshes exactly the
+/// demanded shards whose own span is out, carrying the rest from the round
+/// before with nothing copied.
+pub const NEED_CPU: u32 = 1 << SHARD_CPU;
+pub const NEED_MEMORY: u32 = 1 << SHARD_MEMORY;
+pub const NEED_DISK: u32 = 1 << SHARD_DISK;
+pub const NEED_NET: u32 = 1 << SHARD_NET;
+pub const NEED_TEMPERATURE: u32 = 1 << SHARD_TEMPERATURE;
+pub const NEED_PROC: u32 = 1 << SHARD_PROC;
+/// Every shard, as the getters demand.
+pub const NEED_ALL: u32 =
+  NEED_CPU | NEED_MEMORY | NEED_DISK | NEED_NET | NEED_TEMPERATURE | NEED_PROC;
 
 /// Reads the host. Kept between the reads: CPU usage and the rates are
 /// differences between two of them.
@@ -154,17 +181,27 @@ pub struct Sampler {
   #[cfg(not(any(target_os = "android", target_os = "ios")))]
   component_li: Components,
   info: Info,
-  at: Option<Instant>,
-  /// The time the rates of the last read were taken over.
+  /// The last time each shard refreshed, in the order of the demand bits: a
+  /// shard refreshes when its own span is out, and its rates count over the
+  /// time since.
+  at_li: [Option<Instant>; SHARD_N],
+  /// The time the rates of the detail were taken over, which is the span
+  /// since the last refresh of the table.
   elapsed: Duration,
-  /// The shortest time between two reads, [`MIN_PERIOD`] at construction: a
-  /// read that comes sooner answers the round of the read before. The page
-  /// never moves it; the tests hold it far from the load of the machine, so
-  /// what is inside the interval is no matter of the clock's exactness.
+  /// The shortest time between two refreshes of a shard, [`MIN_PERIOD`] at
+  /// construction: a read that comes sooner answers the round of the read
+  /// before. The page never moves it; the tests hold it far from the load of
+  /// the machine, so what is inside the spans is no matter of the clock's
+  /// exactness.
   pub period: Duration,
-  /// The round of the read before, the one a read inside the interval answers
-  /// again. A read ran whenever `at` is set, so the two are set together.
+  /// The round of the read before, the one a read inside a span answers
+  /// again. The shards a round did not refresh carry what this holds.
   last: Option<Arc<Sample>>,
+  /// How often each shard refreshed, in the order of the demand bits: the
+  /// seam the tests of the demand read, for a carried shard gives the values
+  /// and the [`Arc`] of the round before, and only the count tells a refresh
+  /// from a carry.
+  pub refreshed_li: [u64; SHARD_N],
 }
 
 impl Sampler {
@@ -180,10 +217,11 @@ impl Sampler {
       net_li: Networks::new_with_refreshed_list()?,
       #[cfg(not(any(target_os = "android", target_os = "ios")))]
       component_li: Components::new_with_refreshed_list()?,
-      at: None,
+      at_li: [None; SHARD_N],
       elapsed: Duration::ZERO,
       period: MIN_PERIOD,
       last: None,
+      refreshed_li: [0; SHARD_N],
     })
   }
 
@@ -223,112 +261,227 @@ impl Sampler {
     })
   }
 
-  /// Reads the host when the interval between two reads is out, and answers
-  /// the round of the read before when it is not: the rates of a read inside
-  /// the interval would be counts over no time, so the round that stands is
+  /// Reads the shards the getters demand when their own spans are out, and
+  /// answers the round of the read before when none is: the rates of a read
+  /// inside a span would be counts over no time, so the round that stands is
   /// the truth there is. Nothing here waits and nothing is copied: a caller
-  /// that slipped inside the interval carries on at once with the round it
-  /// already holds, behind the [`Arc`] it is kept under.
+  /// that slipped inside a span carries on at once with the round it already
+  /// holds, behind the [`Arc`] it is kept under.
   ///
-  /// The first read has nothing behind it: it reads at once and answers the
-  /// zero rates of a first read, which keeps a page that asks once out of a
-  /// wait of the interval.
+  /// The first read has nothing behind it: it reads every shard at once and
+  /// answers the zero rates of a first read, which keeps a page that asks
+  /// once out of a wait of a span.
   pub fn sample(&mut self) -> Arc<Sample> {
-    match self.last {
-      // `at` is set together with `last`, so this arm holds a round whenever
-      // the interval is still running.
-      Some(ref last) if self.at.is_some_and(|at| at.elapsed() < self.period) => Arc::clone(last),
-      _ => self.read(),
-    }
+    // The getters demand every shard: the answer is as fresh as the spans of
+    // the sampler let it be.
+    self
+      .read_due(NEED_ALL)
+      .unwrap_or_else(|| Arc::clone(self.last.as_ref().expect("a round the spans stand on")))
   }
 
-  /// Reads the host when the interval since the read before is out, and answers
-  /// nothing when it is not: the round of the read before still stands, and a
-  /// watch that ticks inside the interval pushes it rather than wait.
-  pub fn sample_ready(&mut self) -> Option<Arc<Sample>> {
-    if self.at.is_some_and(|at| at.elapsed() < self.period) {
-      return None;
-    }
-    Some(self.read())
+  /// Reads the shards of `need` whose own spans are out, and answers nothing
+  /// when none is: the round of the read before still stands, and a watch
+  /// that ticks inside a span pushes it rather than wait.
+  pub fn sample_ready(&mut self, need: u32) -> Option<Arc<Sample>> {
+    self.read_due(need)
   }
 
-  /// Reads the host, and nothing waits here: the caller says when. The round
-  /// lands in the cache of the sampler and comes back as it is kept there.
-  fn read(&mut self) -> Arc<Sample> {
-    let now = Instant::now();
-    // The span the rates of this read are counted over.
-    let elapsed = self.at.map_or(Duration::ZERO, |at| now - at);
-    self.at = Some(now);
-    self.elapsed = elapsed;
+  /// Whether a round is due: the first one always is, and so is any shard of
+  /// `need` whose own span is out.
+  fn due_of(&self, need: u32) -> bool {
+    self.last.is_none()
+      || (0..SHARD_N).any(|shard| {
+        need & (1 << shard) != 0 && self.at_li[shard].is_none_or(|at| at.elapsed() >= self.period)
+      })
+  }
 
-    self.system.refresh_cpu_usage();
-    self.system.refresh_memory();
-    self.system.refresh_processes(ProcessesToUpdate::All, true);
-    self.disk_li.refresh(true);
-    self.net_li.refresh(false);
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    self.component_li.refresh(false);
+  /// Reads the shards of `need` that are due, and carries the rest from the
+  /// round before.
+  fn read_due(&mut self, need: u32) -> Option<Arc<Sample>> {
+    self.due_of(need).then(|| self.read(need))
+  }
 
-    let core_count = self.info.core_count;
-    let proc_li = heaviest(
-      self.system.processes().values(),
-      PROC_MAX,
-      |proc| proc.memory(),
-      |proc| Proc {
-        pid: proc.pid().as_u32(),
-        name: proc.name().to_string_lossy().into_owned(),
-        cpu: machine_share(proc.cpu_usage(), core_count),
-        memory: proc.memory(),
-        status: proc.status().to_string(),
-        run_time: proc.run_time(),
-      },
-    );
+  /// The round of the read before, for a shard to carry: a round that reads
+  /// some of the shards stands on the one that read them all.
+  fn round_before(&self) -> &Sample {
+    self
+      .last
+      .as_ref()
+      .expect("a carried shard stands on the round before")
+  }
 
-    let load = System::load_average().unwrap_or_default();
+  /// The round the sampler stands on: what the read before read, behind its
+  /// [`Arc`]. A caller that answers it reads the host for nothing, for the
+  /// shards of a demand that names none of them stand in it as they were.
+  pub fn standing(&self) -> Arc<Sample> {
+    Arc::clone(
+      self
+        .last
+        .as_ref()
+        .expect("a demand of no shard stands on the round before"),
+    )
+  }
+
+  /// Whether the shard refreshes in this round: the demand names it, and its
+  /// own span is out.
+  fn due(&self, shard: usize, need: u32) -> bool {
+    need & (1 << shard) != 0 && self.at_li[shard].is_none_or(|at| at.elapsed() >= self.period)
+  }
+
+  /// Stamps the shard with the moment its refresh stands at — the end of the
+  /// refresh, so a slow read of one shard never stands a round behind its own
+  /// delivery — and answers the span the rates of the shard count over: the
+  /// time since the stamp of the refresh before, and no time at all for a
+  /// first refresh, whose rates are zero.
+  fn stamp(&mut self, shard: usize) -> Duration {
+    let at = Instant::now();
+    let span = self.at_li[shard].map_or(Duration::ZERO, |before| at.duration_since(before));
+    self.at_li[shard] = Some(at);
+    self.refreshed_li[shard] += 1;
+    span
+  }
+
+  /// Reads the host, and nothing waits here: the caller says when. Each shard
+  /// the demand names and the spans are out for refreshes, takes the stamp of
+  /// its own refresh, and takes a new [`Arc`]; each shard left out keeps the
+  /// [`Arc`] of the round before, with its rates standing. The round lands in
+  /// the cache of the sampler and comes back as it is kept there.
+  fn read(&mut self, mut need: u32) -> Arc<Sample> {
+    // The first round carries nothing: with no round before, every shard
+    // reads, whatever the demand asked for.
+    if self.last.is_none() {
+      need = NEED_ALL;
+    }
+
+    // The usage of the cores and the loads, which `sysinfo` counts over the
+    // span since its own read before, held at the distance of the period at
+    // the least.
+    let (cpu_li, cpu, load);
+    if self.due(SHARD_CPU, need) {
+      self.system.refresh_cpu_usage();
+      let average = System::load_average().unwrap_or_default();
+      cpu_li = Arc::new(
+        self
+          .system
+          .cpus()
+          .iter()
+          .map(|cpu| machine_share(cpu.usage(), 1))
+          .collect(),
+      );
+      cpu = machine_share(self.system.global_cpu_usage(), 1);
+      load = [
+        average.one as f32,
+        average.five as f32,
+        average.fifteen as f32,
+      ];
+      self.stamp(SHARD_CPU);
+    } else {
+      let last = self.round_before();
+      (cpu_li, cpu, load) = (Arc::clone(&last.cpu_li), last.cpu, last.load);
+    }
+
+    let (mem, swap);
+    if self.due(SHARD_MEMORY, need) {
+      self.system.refresh_memory();
+      mem = memory(self.system.total_memory(), self.system.available_memory());
+      swap = memory(self.system.total_swap(), self.system.free_swap());
+      self.stamp(SHARD_MEMORY);
+    } else {
+      let last = self.round_before();
+      (mem, swap) = (last.memory, last.swap);
+    }
+
+    let disk_li = if self.due(SHARD_DISK, need) {
+      self.disk_li.refresh(true);
+      let span = self.stamp(SHARD_DISK);
+      Arc::new(
+        self
+          .disk_li
+          .iter()
+          .map(|disk| Disk {
+            name: disk.name().to_string_lossy().into_owned(),
+            mount: disk.mount_point().to_string_lossy().into_owned(),
+            kind: format!("{:?}", disk.kind()),
+            total: disk.total_space(),
+            available: disk.available_space(),
+            read_rate: rate(disk.usage().read_bytes, span),
+            write_rate: rate(disk.usage().written_bytes, span),
+          })
+          .collect(),
+      )
+    } else {
+      Arc::clone(&self.round_before().disk_li)
+    };
+
+    let net_li = if self.due(SHARD_NET, need) {
+      self.net_li.refresh(false);
+      let span = self.stamp(SHARD_NET);
+      Arc::new(
+        self
+          .net_li
+          .iter()
+          .map(|(name, data)| Net {
+            name: name.to_string_lossy().into_owned(),
+            recv_rate: rate(data.received(), span),
+            send_rate: rate(data.transmitted(), span),
+          })
+          .collect(),
+      )
+    } else {
+      Arc::clone(&self.round_before().net_li)
+    };
+
+    let temperature_li = if self.due(SHARD_TEMPERATURE, need) {
+      let li = self.temperature_li();
+      self.stamp(SHARD_TEMPERATURE);
+      Arc::new(li)
+    } else {
+      Arc::clone(&self.round_before().temperature_li)
+    };
+
+    let proc_li = if self.due(SHARD_PROC, need) {
+      // The rates of the detail count over the span of the table, which the
+      // stamp of the shard sets here.
+      self.system.refresh_processes(ProcessesToUpdate::All, true);
+      let span = self.stamp(SHARD_PROC);
+      self.elapsed = span;
+      let core_count = self.info.core_count;
+      Arc::new(heaviest(
+        self.system.processes().values(),
+        PROC_MAX,
+        |proc| proc.memory(),
+        |proc| Proc {
+          pid: proc.pid().as_u32(),
+          name: proc.name().to_string_lossy().into_owned(),
+          cpu: machine_share(proc.cpu_usage(), core_count),
+          memory: proc.memory(),
+          status: proc.status().to_string(),
+          run_time: proc.run_time(),
+        },
+      ))
+    } else {
+      Arc::clone(&self.round_before().proc_li)
+    };
+
     let sample = Arc::new(Sample {
-      cpu_li: self
-        .system
-        .cpus()
-        .iter()
-        .map(|cpu| machine_share(cpu.usage(), 1))
-        .collect(),
-      cpu: machine_share(self.system.global_cpu_usage(), 1),
-      load: [load.one as f32, load.five as f32, load.fifteen as f32],
-      memory: memory(self.system.total_memory(), self.system.available_memory()),
-      swap: memory(self.system.total_swap(), self.system.free_swap()),
-      disk_li: self
-        .disk_li
-        .iter()
-        .map(|disk| Disk {
-          name: disk.name().to_string_lossy().into_owned(),
-          mount: disk.mount_point().to_string_lossy().into_owned(),
-          kind: format!("{:?}", disk.kind()),
-          total: disk.total_space(),
-          available: disk.available_space(),
-          read_rate: rate(disk.usage().read_bytes, elapsed),
-          write_rate: rate(disk.usage().written_bytes, elapsed),
-        })
-        .collect(),
-      net_li: self
-        .net_li
-        .iter()
-        .map(|(name, data)| Net {
-          name: name.to_string_lossy().into_owned(),
-          recv_rate: rate(data.received(), elapsed),
-          send_rate: rate(data.transmitted(), elapsed),
-        })
-        .collect(),
-      temperature_li: self.temperature_li(),
+      cpu_li,
+      cpu,
+      load,
+      memory: mem,
+      swap,
+      disk_li,
+      net_li,
+      temperature_li,
       proc_li,
     });
-    // The round a read inside the interval answers again, kept as it is
-    // handed out.
+    // The round a read inside a span answers again, kept as it is handed out.
     self.last = Some(Arc::clone(&sample));
     sample
   }
 
   #[cfg(not(any(target_os = "android", target_os = "ios")))]
-  fn temperature_li(&self) -> Vec<Temperature> {
+  fn temperature_li(&mut self) -> Vec<Temperature> {
+    self.component_li.refresh(false);
     self
       .component_li
       .iter()
@@ -341,7 +494,7 @@ impl Sampler {
   }
 
   #[cfg(any(target_os = "android", target_os = "ios"))]
-  fn temperature_li(&self) -> Vec<Temperature> {
+  fn temperature_li(&mut self) -> Vec<Temperature> {
     Vec::new()
   }
 }

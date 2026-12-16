@@ -1,10 +1,11 @@
 //! The arithmetic of the sampler on numbers, then the shape of what it reads
 //! from the host it runs on.
 
-use std::{cmp::Reverse, thread, time::Duration};
+use std::{cmp::Reverse, sync::Arc, thread, time::Duration};
 
 use web0_app_sysinfo::sampler::{
-  PROC_MAX, Proc, ProcSort, Sampler, UNAVAILABLE_LI, heaviest, memory, proc_li, rate,
+  NEED_ALL, NEED_CPU, NEED_MEMORY, PROC_MAX, Proc, ProcSort, Sampler, UNAVAILABLE_LI, heaviest,
+  memory, proc_li, rate,
 };
 
 fn proc(pid: u32, name: &str, cpu: f32, memory: u64) -> Proc {
@@ -83,9 +84,78 @@ fn a_read_inside_the_interval_answers_the_round_of_the_read_before() {
   }
   // The interval is what tells the reads apart: inside it nothing runs and
   // the round stands, out of it the host is read again.
-  assert!(sampler.sample_ready().is_none());
+  assert!(sampler.sample_ready(NEED_ALL).is_none());
   sampler.period = Duration::ZERO;
-  assert!(sampler.sample_ready().is_some());
+  assert!(sampler.sample_ready(NEED_ALL).is_some());
+}
+
+/// The place of a demand bit in the seams of the sampler.
+fn shard_of(need: u32) -> usize {
+  need.trailing_zeros() as usize
+}
+
+#[test]
+fn a_round_of_the_cpu_alone_carries_the_shards_it_never_reads() {
+  // An interval of nothing: every shard a round demands is due, so what a
+  // demand leaves out is left out by the demand and not by the clock.
+  let mut sampler = Sampler::new().expect("a sampler");
+  sampler.period = Duration::ZERO;
+  let full = sampler.sample();
+  assert!(sampler.refreshed_li.iter().all(|count| *count == 1));
+
+  // The round of the cpu alone: the usage and the loads refresh again, and
+  // every shard the demand leaves out carries the Arc of the round before,
+  // with nothing read and nothing copied, and the values of the round before.
+  let cpu = sampler
+    .sample_ready(NEED_CPU)
+    .expect("the cpu shard is due");
+  for (shard, count) in sampler.refreshed_li.iter().enumerate() {
+    if shard == shard_of(NEED_CPU) {
+      assert_eq!(*count, 2, "the cpu refreshed again");
+    } else {
+      assert_eq!(*count, 1, "the shard stood");
+    }
+  }
+  assert!(Arc::ptr_eq(&cpu.disk_li, &full.disk_li));
+  assert!(Arc::ptr_eq(&cpu.net_li, &full.net_li));
+  assert!(Arc::ptr_eq(&cpu.temperature_li, &full.temperature_li));
+  assert!(Arc::ptr_eq(&cpu.proc_li, &full.proc_li));
+  assert_eq!((cpu.memory, cpu.swap), (full.memory, full.swap));
+  // The cpu is of the round that refreshed it: the cores of the machine, and
+  // the shares of a read.
+  assert_eq!(cpu.cpu_li.len(), full.cpu_li.len());
+  assert!((0.0..=1.0).contains(&cpu.cpu));
+
+  // A full round after reads the shards the cpu round left standing: each
+  // shard takes a new Arc, so a round that carried is told from a round that
+  // refreshed and came back with the very same values.
+  let whole = sampler.sample();
+  for (shard, count) in sampler.refreshed_li.iter().enumerate() {
+    if shard == shard_of(NEED_CPU) {
+      assert_eq!(*count, 3, "the cpu refreshed with the rest");
+    } else {
+      assert_eq!(*count, 2, "the shard refreshed once more");
+    }
+  }
+  assert!(!Arc::ptr_eq(&whole.proc_li, &cpu.proc_li));
+}
+
+#[test]
+fn the_cpu_fields_of_a_masked_round_are_the_ones_a_full_round_reads() {
+  // An interval of nothing: the two rounds refresh the cpu one after the
+  // other, both inside the interval of the cpu itself, and `sysinfo` answers
+  // the usage of the read before to a read that comes sooner, so the masked
+  // round and the full round read the very same numbers of the cpu.
+  let mut sampler = Sampler::new().expect("a sampler");
+  sampler.period = Duration::ZERO;
+  sampler.sample();
+
+  let cpu = sampler
+    .sample_ready(NEED_CPU)
+    .expect("the cpu shard is due");
+  let whole = sampler.sample();
+  assert_eq!(cpu.cpu_li, whole.cpu_li);
+  assert_eq!((cpu.cpu, cpu.load), (whole.cpu, whole.load));
 }
 
 #[test]
@@ -188,4 +258,47 @@ fn the_host_is_read_twice_and_the_readings_hold_together() {
   }
   // A pid nothing runs under has no detail.
   assert!(sampler.process_detail(u32::MAX).is_none());
+}
+
+#[test]
+fn a_demand_of_no_shard_reads_nothing_at_all() {
+  // An interval of nothing, so every shard a round names would refresh: what
+  // a demand of no shard leaves out is left out by the demand alone.
+  let mut sampler = Sampler::new().expect("a sampler");
+  sampler.period = Duration::ZERO;
+  let full = sampler.sample();
+  assert!(sampler.refreshed_li.iter().all(|count| *count == 1));
+  // The rounds of the info and of the fans demand no shard at all: nothing
+  // refreshes, and what answers them is the round of the read before.
+  assert!(sampler.sample_ready(0).is_none());
+  assert!(sampler.refreshed_li.iter().all(|count| *count == 1));
+  assert_eq!(sampler.standing(), full);
+}
+
+#[test]
+fn the_memory_shard_refreshes_when_its_span_is_out() {
+  // An interval of nothing, so the memory shard of every round is due: a
+  // demand of the memory alone refreshes the memory alone, and leaves the
+  // other shards standing. What the numbers answer is the host of the moment
+  // the read ran; on a machine whose memory stands still they stand still
+  // too, and the count of the refreshes is what tells a refresh from a
+  // carry.
+  let mut sampler = Sampler::new().expect("a sampler");
+  sampler.period = Duration::ZERO;
+  sampler.sample();
+  let mem = sampler
+    .sample_ready(NEED_MEMORY)
+    .expect("the memory shard is due");
+  for (shard, count) in sampler.refreshed_li.iter().enumerate() {
+    if shard == shard_of(NEED_MEMORY) {
+      assert_eq!(*count, 2, "the memory refreshed again");
+    } else {
+      assert_eq!(*count, 1, "the shard stood");
+    }
+  }
+  assert_eq!(
+    mem.memory.used + mem.memory.available,
+    mem.memory.total,
+    "the memory of the read adds up"
+  );
 }
