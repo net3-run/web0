@@ -17,10 +17,14 @@ use web0_plugin::{
   raw::{self, Slot, SlotU},
 };
 use web0_plugin_test_host::{
-  FakeFuture, Promise, Settled, Thrown, Value, buf_word, buffer_of, close_context, env,
-  finalize_res, install, keep_alive_any, keep_alive_count, key_of, lock_state, none_slot,
-  pending_token, push, reopen_context, res_slot, run_ui_tasks, take_ops, u32_slot, u64_slot,
-  value_of, value_slot, wake_waker,
+  buffer::{buf_word, buffer_of, close_context, keep_alive_any, keep_alive_count, reopen_context},
+  env,
+  future::wake_waker,
+  handle::finalize_res,
+  install, state,
+  state::{FakeFuture, Promise, Settled, Thrown, Value, lock_state},
+  value::{key_of, none_slot, push, res_slot, u32_slot, u64_slot, value_of, value_slot},
+  window::{pending_token, run_ui_tasks, take_ops},
 };
 use web0_plugin_tray::{
   api::__web0_method_li,
@@ -40,7 +44,7 @@ fn fn_of(name: &str) -> &'static raw::FnDesc {
 /// the promises, the calls, the channels and what the host took are the ones
 /// of this test, not the residue of the one before.
 fn serial() -> MutexGuard<'static, ()> {
-  let guard = web0_plugin_test_host::serial();
+  let guard = state::serial();
   let mut state = lock_state();
   state.op_li.clear();
   state.ui_li.clear();

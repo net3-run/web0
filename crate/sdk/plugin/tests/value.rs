@@ -17,7 +17,29 @@ use std::{
 };
 
 use web0_plugin::raw::{self, Env, Host, Slot, SlotU};
-use web0_plugin_test_host::*;
+use web0_plugin_test_host::{
+  buffer::{
+    buf_alloc, buf_commit, buf_pin, buf_slot, buf_text, buf_unpin, buf_word, buffer_of,
+    close_context, pinned_count, reopen_context,
+  },
+  channel::{channel_call_count, channel_drop, close_channels, desc_drops, run_channel_calls},
+  env, fast_isolate,
+  future::wake_waker,
+  handle::{drop_keep, drop_weak, finalize_closure, finalize_res, keep, kept, res_at, weak_ref},
+  install,
+  state::{
+    CallState, FakeFuture, MethodEntry, Promise, Settled, Thrown, Value, lock_state, serial,
+  },
+  value::{
+    arr_new, arr_set, bool_slot, clear_value_call_override, f64_slot, i32_slot, i64_slot, key_of,
+    none_slot, obj_set, push, res_slot, set_value_call_override, str_slot, u32_slot, u64_slot,
+    value_of, value_slot,
+  },
+  window::{
+    call_take, complete_call, complete_call_result, deliver_event, deliver_event_kind,
+    empty_result, pending_token, pending_tokens, reset_window, run_ui_tasks, take_ops,
+  },
+};
 
 thread_local! {
   // The allocations of the thread while a test counts them.

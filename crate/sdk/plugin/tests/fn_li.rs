@@ -4,7 +4,7 @@
 use core::{ffi::CStr, mem::size_of, ptr};
 
 use web0_plugin::raw::{self, Slot, SlotU};
-use web0_plugin_test_host::{env, install, lock_state};
+use web0_plugin_test_host::{env, install, state::lock_state};
 
 mod math {
   /// Adds two numbers.

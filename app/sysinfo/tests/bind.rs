@@ -22,8 +22,10 @@ use web0_app_sysinfo::{
 };
 use web0_plugin::raw::{self, Env, Slot, SlotU};
 use web0_plugin_test_host::{
-  Closure, Thrown, Value, channel_drop, env, install, lock_state, none_slot, run_channel_calls,
-  serial, str_slot, u32_slot, u64_slot, value_of,
+  channel::{channel_drop, run_channel_calls},
+  env, install,
+  state::{Closure, Thrown, Value, lock_state, serial},
+  value::{none_slot, str_slot, u32_slot, u64_slot, value_of},
 };
 
 /// The callback of a watch of the tests, as the ABI takes it.

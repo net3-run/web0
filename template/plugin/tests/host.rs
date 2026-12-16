@@ -7,7 +7,10 @@ use std::{mem::size_of, ptr, sync::OnceLock};
 
 use web0_plugin::raw;
 use web0_plugin___NAME__::desc_of;
-use web0_plugin_test_host::{env, install, none_slot, u32_slot};
+use web0_plugin_test_host::{
+  env, install,
+  value::{none_slot, u32_slot},
+};
 
 /// Registers the plugin with the host of the tests, once.
 fn register() {
