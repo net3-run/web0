@@ -17,10 +17,11 @@
 11. **Fearless SIMD 数据并行加速（P22）**：在工作区统一引入零 `unsafe` 跨架构 `fearless_simd`，向量化 `web0_icon` 全链路像素管线（解预乘、圆角 SDF 抗锯齿、黑底/白底/Porter-Duff 合成、macOS 模板掩码、RGBA/BGRA/RGB 通道重排与 DIB AND 掩码），并加速 `web0_cdp` 4K 截图无分支比对标红与 `web0_plugin` `retain_latin1` ASCII 快路径。
 12. **跨界热路径、窗口原生层与工具链深度清零（P23）**：`MemoryLoader` 小响应同步直写与 `HEAD` 零管道，macOS `WindowMac` 缓存主屏高度并消除 5 个 ObjC 堆 Block；`window_options` 全面驻留键与 `cap_li` 单趟位掩码解析；`web0_plugin` `Live` 原子直读、消除 `ChannelCall` 双重分配与 `Vec<T>` 64 槽位批量跨界；`patchPlan` 目录级并发 Git 调度与 `pluginBuild` 元数据缓存消除 `sourceTouch` 二次重编。
 13. **并发通道去退化、SDK 借用零句柄与构建核验加速（P24）**：消除 `callback.cc` 突发消息 $O(N^2)$ 队列头部擦除与全局 `RetiredChannels` 线性扫描，分片扁平化 `ChannelRegistry`/`WakerRegistry` 与 `delivery.h` 三大投递表；消除 Rust SDK `&T`/`&mut T` 借用与 `Own<T>` 返回时的冗余 `v8::Global` 持久句柄分配（3 次 FFI 降至 1 次）及槽位扩容逐次 CSPRNG 调用；`BrowserClient` 缓存 UA 并按策略按需挂载 `PluginLoaderFactory`，`rebuild` 升级多核并行入库，`featureCheck` GN 参数扫描切原生多核 `rg`。
+14. **热路径零分配、锁收敛与工具链单趟化（P25）**：客户端 `app://` 读路径的解析缓存、窗口调用 origin 校验去 URL 解析、site 请求管线中段直读与权限词表交叉校验；插件宿主 `host_service` 表扁平化与 O(1) 路由、builtin 桥驻留键与枚举分派、上下文身份串缓存与 dispatch 栈槽位；Rust SDK 宿主表归一化删不可达兜底、ABI 收口（`ui_post` 去 caller 往返、删 `buf_live_alive`）、wake 表分片与 `plugin_test_host` 拆分；sysinfo 调度器虚拟时钟与采样按需刷新、图标 Logo 单趟直渲；`ModuleLoader` 导入路径去重复解析、`ModuleCache` 读路径单份驻留、`AppEvents` 投递单趟；工具链 `gnVerify` 单次 GN 生成与 patch 引擎收口。
 
 ## 工期
 
-共 24 个工期、147 张卡。
+共 25 个工期、166 张卡。
 
 <!-- plan:phase start -->
 | 工期 | 名称 | 卡数 | 待开发 | 进行中 | 待审查 | 已归档 |
@@ -49,6 +50,7 @@
 | P22 | Fearless SIMD 数据并行加速 | 2 | 0 | 0 | 2 | 0 |
 | P23 | 跨界热路径、窗口原生层与工具链深度清零 | 4 | 0 | 0 | 4 | 0 |
 | P24 | 并发通道去退化、SDK 借用零句柄与构建核验加速 | 4 | 0 | 0 | 4 | 0 |
+| P25 | 热路径零分配、锁收敛与工具链单趟化 | 19 | 19 | 0 | 0 | 0 |
 <!-- plan:phase end -->
 
 ## 卡片格式与编号
