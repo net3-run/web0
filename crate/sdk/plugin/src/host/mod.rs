@@ -472,7 +472,7 @@ impl<T: CallAnswer> Future for Call<T> {
       // The waker names this future from the first call on: the UI thread may
       // complete the operation before the plugin polls again.
       this.env = call_env().unwrap_or_default();
-      this.ctx = wake::register(cx.waker().clone());
+      this.ctx = wake::register(cx.waker());
       return match op.start(this.ctx) {
         Ok(token) => {
           this.token = token;
@@ -498,8 +498,10 @@ impl<T: CallAnswer> Future for Call<T> {
     let status = unsafe { take(env, this.token, &mut result) };
     match status {
       sys::PENDING => {
-        // The poll of this turn names the future of the next wake.
-        wake::set(this.ctx, cx.waker().clone());
+        // The poll of this turn names the future of the next wake: the same
+        // task hands its waker over again, and the table keeps it without a
+        // clone where it has it already.
+        wake::set(this.ctx, cx.waker());
         Poll::Pending
       }
       sys::OK => {

@@ -110,8 +110,9 @@ mod api {
     future::Future,
     mem::forget,
     pin::Pin,
+    ptr,
     sync::atomic::{AtomicI32, AtomicUsize, Ordering},
-    task::{Context, Poll, Waker},
+    task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
   };
   use std::{
     cell::RefCell,
@@ -125,6 +126,10 @@ mod api {
     export, raw as web0_plugin_raw,
     raw::{OK, SHAPE_TRANSPARENT, Status},
     spawn_blocking,
+  };
+  use web0_plugin_test_host::{
+    state::{CallState, lock_state},
+    window::complete_call,
   };
 
   /// The window `id`, as the calls of a test name it.
@@ -944,6 +949,115 @@ mod api {
     Env::run_on_ui(move || n + 1).await
   }
 
+  /// The window operations the threads of the concurrency test drive, each
+  /// thread its own: the name of the op tells the call of a thread apart in
+  /// the state of the host of the tests.
+  const ROUND_TRIP_OP_LI: [&str; 4] = ["focus", "minimize", "maximize", "restore"];
+
+  /// One round trip of a window call on the thread of the caller, with the op
+  /// `at` of [`ROUND_TRIP_OP_LI`]: the first poll hands the operation to the
+  /// host, the completion of the caller stands for the UI thread, and the
+  /// second poll reads the answer. The op of a thread is its own alone, so a
+  /// round trip finds the call it waits for among the ones in flight.
+  #[export]
+  pub fn round_trip(id: WindowId, at: u32) -> Result<u32, JsError> {
+    let Some(&name) = ROUND_TRIP_OP_LI.get(at as usize) else {
+      return Err(JsError::error("no such op"));
+    };
+    let mut call = match at {
+      0 => window_of(id).focus(),
+      1 => window_of(id).minimize(),
+      2 => window_of(id).maximize(),
+      _ => window_of(id).restore(),
+    };
+    let mut context = Context::from_waker(Waker::noop());
+    // The first poll hands the operation to the host and waits for its waker.
+    if !matches!(Pin::new(&mut call).poll(&mut context), Poll::Pending) {
+      return Err(JsError::error("the first poll did not wait"));
+    }
+    // The call of the op is the one pending call whose op is of this thread.
+    let token = {
+      let state = lock_state();
+      state
+        .call_li
+        .iter()
+        .flatten()
+        .find(|held| {
+          matches!(held.state, CallState::Pending)
+            && state.op_li.get((held.id - 1) as usize).map(String::as_str) == Some(name)
+        })
+        .map(|held| held.id)
+        .ok_or_else(|| JsError::error("the call of the op is not pending"))?
+    };
+    // The UI thread of the host of the tests completes the call: the waker of
+    // the table is taken and woken, and the answer waits in the slot.
+    complete_call(token, OK);
+    // The second poll takes the answer.
+    match Pin::new(&mut call).poll(&mut context) {
+      Poll::Ready(Ok(())) => Ok(1),
+      Poll::Ready(Err(error)) => Err(error.into()),
+      Poll::Pending => Err(JsError::error("the call never answered")),
+    }
+  }
+
+  /// The clones of the waker of the tests, counted at the vtable of the waker.
+  pub static WAKER_CLONE_N: AtomicUsize = AtomicUsize::new(0);
+
+  /// The vtable of the waker of the tests: a clone counts, a wake and a drop
+  /// hold nothing.
+  static COUNTED_WAKER: RawWakerVTable =
+    RawWakerVTable::new(counted_clone, counted_noop, counted_noop, counted_noop);
+
+  /// Counts one clone of the waker of the tests, which owns no byte.
+  unsafe fn counted_clone(data: *const ()) -> RawWaker {
+    // SAFETY: the data word is the address of [`WAKER_CLONE_N`], which lives
+    // for the process.
+    unsafe { &*data.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+    RawWaker::new(data, &COUNTED_WAKER)
+  }
+
+  /// Does nothing: the waker of the tests wakes nothing and owns no byte.
+  unsafe fn counted_noop(_data: *const ()) {}
+
+  /// The waker of the polls of a test, whose clones [`WAKER_CLONE_N`] counts.
+  fn counted_waker() -> Waker {
+    // SAFETY: the vtable answers every call of the raw waker, and the data
+    // word is the address of the counter.
+    unsafe {
+      Waker::from_raw(RawWaker::new(
+        ptr::from_ref(&WAKER_CLONE_N).cast::<()>(),
+        &COUNTED_WAKER,
+      ))
+    }
+  }
+
+  /// Polls one window call of the host three times with the waker of one
+  /// task, and answers how many clones of the waker the polls after the first
+  /// made: the repeats of a task hand the same waker over, and the table
+  /// keeps it without a clone.
+  #[export]
+  pub fn waker_clones(id: WindowId) -> Result<u32, JsError> {
+    WAKER_CLONE_N.store(0, Ordering::SeqCst);
+    let mut call = window_of(id).focus();
+    let waker = counted_waker();
+    let mut context = Context::from_waker(&waker);
+    // The first poll hands the operation to the host.
+    if !matches!(Pin::new(&mut call).poll(&mut context), Poll::Pending) {
+      return Err(JsError::error("the first poll did not wait"));
+    }
+    let after_register = WAKER_CLONE_N.load(Ordering::SeqCst);
+    // Two polls of the same task while the call stays pending.
+    for _ in 0..2 {
+      if !matches!(Pin::new(&mut call).poll(&mut context), Poll::Pending) {
+        return Err(JsError::error("the repeat poll did not wait"));
+      }
+    }
+    let repeats = WAKER_CLONE_N
+      .load(Ordering::SeqCst)
+      .saturating_sub(after_register);
+    Ok(u32::try_from(repeats).unwrap_or(u32::MAX))
+  }
+
   /// The events the callback of the subscription of a test heard.
   pub static WATCHED: AtomicUsize = AtomicUsize::new(0);
 
@@ -1211,6 +1325,12 @@ fn call(desc: &raw::FnDesc, arg_li: &[Slot]) -> (raw::Status, Slot) {
 
 /// Runs the entry of `desc` in the context `raw`: a second value of the env of
 /// the tests is the context of another call, and only compares.
+///
+/// The bookkeeping is written for serial calls: the mark of the borrows is
+/// the length of the global list of the process, the pops after the call
+/// would take the borrows of another thread, and the reset of `thrown` is
+/// global as well. A test that calls the entries from several threads must
+/// borrow no value of JS, as the round trips of the four threads do.
 fn call_at(desc: &raw::FnDesc, arg_li: &[Slot], raw: *mut Env) -> (raw::Status, Slot) {
   install();
   register();
@@ -1561,6 +1681,8 @@ fn the_plugin_fills_its_table_and_registers_its_functions() {
       "window_restore",
       "window_set",
       "ui_sum",
+      "round_trip",
+      "waker_clones",
       "watch",
       "unwatch",
       "async_panic",
@@ -3205,6 +3327,41 @@ fn a_subscription_hears_events_until_it_is_dropped() {
     closed + 1,
     "the data of the subscription went once"
   );
+}
+
+#[test]
+fn repeated_polls_of_one_task_clone_no_waker() {
+  let _serial = serial();
+  install();
+  reset_window();
+  let (status, ret) = call(&api::__WEB0_FN_WAKER_CLONES, &[i64_slot(5)]);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  // The polls after the first handed the waker of the task over again: the
+  // table kept it without a clone.
+  assert_eq!(unsafe { ret.u.u32 }, 0);
+}
+
+#[test]
+fn four_threads_round_trip_window_calls_at_once() {
+  let _serial = serial();
+  install();
+  reset_window();
+  let round_li: Vec<_> = (0..4)
+    .map(|at| {
+      spawn(move || {
+        for _ in 0..1000 {
+          let (status, ret) = call(&api::__WEB0_FN_ROUND_TRIP, &[i64_slot(5), u32_slot(at)]);
+          assert_eq!(status, raw::OK, "{:?}", thrown());
+          assert_eq!(unsafe { ret.u.u32 }, 1);
+        }
+      })
+    })
+    .collect();
+  for round in round_li {
+    round.join().expect("the threads of the round trips");
+  }
+  // Every call was taken with its answer: no slot is left pending.
+  assert!(pending_tokens().is_empty());
 }
 
 #[test]

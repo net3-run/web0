@@ -136,7 +136,7 @@ where
       };
       // The origin of the caller stays alive until the task is taken.
       let caller = caller_own.to_sys();
-      this.ctx = wake::register(cx.waker().clone());
+      this.ctx = wake::register(cx.waker());
       let block = Arc::new(UiBlock {
         inner: Mutex::new(UiInner {
           f: Some(f),
@@ -190,7 +190,7 @@ where
     let status = unsafe { take(env, this.token, &mut result) };
     match status {
       sys::PENDING => {
-        wake::set(this.ctx, cx.waker().clone());
+        wake::set(this.ctx, cx.waker());
         Poll::Pending
       }
       sys::OK => {
@@ -250,12 +250,26 @@ impl<'scope> Env<'scope> {
 }
 
 pub(super) mod wake {
-  use core::task::Waker;
+  use core::{
+    sync::atomic::{AtomicUsize, Ordering},
+    task::Waker,
+  };
 
   use parking_lot::{Mutex, MutexGuard};
   use web0_plugin_sys as sys;
 
   use crate::entry;
+
+  /// The shards of the table (2401): the count is a power of two, and the low
+  /// bits of a slot index name the shard of the slot, so the calls in flight
+  /// of the process share no lock but the one of their shard.
+  const SHARD_N: usize = 64;
+
+  /// The low bits of a slot index that name its shard.
+  const SHARD_MASK: u32 = SHARD_N as u32 - 1;
+
+  /// The bits of a slot index above the shard, which name its row of the slab.
+  const SHARD_SHIFT: u32 = SHARD_N.trailing_zeros();
 
   /// One slot of the table: the generation of its id, and the waker of the
   /// future the id names.
@@ -264,23 +278,34 @@ pub(super) mod wake {
     waker: Option<Waker>,
   }
 
-  /// A slab of slots and the indexes that are free: a call takes a slot and
-  /// gives it back, so the table stays as long as the most calls in flight.
-  struct Table {
+  /// The slots whose index names the shard, one row of the slab each, and the
+  /// indexes that are free: a call takes a slot and gives it back, so the slab
+  /// stays as long as the most calls in flight of the shard.
+  struct Shard {
     slot_li: Vec<Slot>,
     free_li: Vec<u32>,
   }
 
-  fn table() -> &'static Mutex<Table> {
-    static TABLE: Mutex<Table> = Mutex::new(Table {
-      slot_li: Vec::new(),
-      free_li: Vec::new(),
-    });
-    &TABLE
+  impl Shard {
+    const fn new() -> Self {
+      Self {
+        slot_li: Vec::new(),
+        free_li: Vec::new(),
+      }
+    }
   }
 
-  fn lock() -> MutexGuard<'static, Table> {
-    table().lock()
+  /// The shard `at`, locked.
+  fn shard(at: usize) -> MutexGuard<'static, Shard> {
+    static SHARD_LI: [Mutex<Shard>; SHARD_N] = [const { Mutex::new(Shard::new()) }; SHARD_N];
+    SHARD_LI[at].lock()
+  }
+
+  /// The shard of the next registration: a round robin over the shards, so
+  /// the registrations of the process spread over them.
+  fn next_shard() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed) & (SHARD_N - 1)
   }
 
   /// The id of the slot `index`, at `generation`: the low half names the
@@ -298,77 +323,95 @@ pub(super) mod wake {
     Some((low - 1, (id >> 32) as u32))
   }
 
-  /// The id of a new waker, never 0 and never given twice.
-  pub fn register(waker: Waker) -> u64 {
-    let mut table = lock();
-    let index = match table.free_li.pop() {
+  /// The row of the slab a slot index names, inside its shard.
+  const fn row_of(index: u32) -> usize {
+    (index >> SHARD_SHIFT) as usize
+  }
+
+  /// The id of a new waker, never 0 and never given twice. The table owns a
+  /// clone of the waker from here on: one clone per call, on its first poll.
+  pub fn register(waker: &Waker) -> u64 {
+    let at = next_shard();
+    let mut shard = shard(at);
+    let index = match shard.free_li.pop() {
       Some(index) => index,
-      // The index of a table of more than 2^32 live calls: no process reaches
+      // The row of a shard of more than 2^26 live calls: no process reaches
       // it, and the cast keeps the table of one word per slot.
       None => {
-        table.slot_li.push(Slot {
+        let index = ((shard.slot_li.len() as u32) << SHARD_SHIFT) | at as u32;
+        shard.slot_li.push(Slot {
           generation: 0,
           waker: None,
         });
-        (table.slot_li.len() - 1) as u32
+        index
       }
     };
-    let slot = &mut table.slot_li[index as usize];
+    let slot = &mut shard.slot_li[row_of(index)];
     slot.generation = slot.generation.wrapping_add(1);
-    slot.waker = Some(waker);
+    slot.waker = Some(waker.clone());
     id_of(index, slot.generation)
   }
 
-  /// The waker of the poll under way names the future from now on.
-  pub fn set(id: u64, waker: Waker) {
+  /// The waker of the poll under way names the future from now on. The polls
+  /// of one task hand the same waker over: where the table has it already,
+  /// the table keeps it without a clone.
+  pub fn set(id: u64, waker: &Waker) {
     let Some((index, generation)) = slot_of(id) else {
       return;
     };
-    let mut table = lock();
-    let Some(slot) = table.slot_li.get_mut(index as usize) else {
+    let mut shard = shard((index & SHARD_MASK) as usize);
+    let Some(slot) = shard.slot_li.get_mut(row_of(index)) else {
       return;
     };
-    if slot.generation == generation && slot.waker.is_some() {
-      slot.waker = Some(waker);
+    if slot.generation != generation {
+      return;
     }
+    if slot
+      .waker
+      .as_ref()
+      .is_some_and(|held| held.will_wake(waker))
+    {
+      return;
+    }
+    slot.waker = Some(waker.clone());
   }
 
-  /// Forgets the waker of `id` and gives its slot back, once.
+  /// Forgets the waker of `id` and gives its slot back, once: the generation
+  /// moves on here, so a set or a wake of the id that went names nothing.
   pub fn remove(id: u64) {
     let Some((index, generation)) = slot_of(id) else {
       return;
     };
-    let mut table = lock();
-    let taken = {
-      let Some(slot) = table.slot_li.get_mut(index as usize) else {
-        return;
-      };
-      if slot.generation != generation {
-        return;
-      }
-      slot.waker.take().is_some()
+    let mut shard = shard((index & SHARD_MASK) as usize);
+    let Some(slot) = shard.slot_li.get_mut(row_of(index)) else {
+      return;
     };
-    if taken {
-      table.free_li.push(index);
+    if slot.generation != generation {
+      return;
     }
+    slot.waker = None;
+    slot.generation = slot.generation.wrapping_add(1);
+    shard.free_li.push(index);
   }
 
   /// The wake of a call, from any thread: the future of `ctx` is polled again,
-  /// and a ctx that went wakes nothing. The waker of the plugin may panic, so
-  /// it runs under the guard of an entry.
+  /// and a ctx that went wakes nothing. The waker is taken out under the lock
+  /// of its shard and woken outside of it, where it is the one owner left: no
+  /// clone is made, and the wake of no other call waits for it. The waker of
+  /// the plugin may panic, so it runs under the guard of an entry.
   unsafe extern "C" fn wake_of(ctx: u64) {
     let waker = {
-      let table = lock();
       let Some((index, generation)) = slot_of(ctx) else {
         return;
       };
-      let Some(slot) = table.slot_li.get(index as usize) else {
+      let mut shard = shard((index & SHARD_MASK) as usize);
+      let Some(slot) = shard.slot_li.get_mut(row_of(index)) else {
         return;
       };
       if slot.generation != generation {
         return;
       }
-      slot.waker.clone()
+      slot.waker.take()
     };
     if let Some(waker) = waker {
       let _ = entry::guarded(|| waker.wake());
