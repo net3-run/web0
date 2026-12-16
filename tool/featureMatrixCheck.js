@@ -68,7 +68,5 @@ if (import.meta.main) {
   // the matrix still holds. `--strict` turns them into errors.
   if (!is_strict) argWarnLi(unread_li).forEach((line) => console.log(line))
   console.log('feature: errors ' + err_li.length)
-  process.exit(
-    matrix_err_li.length || !arg_err_li.length ? code : ERR_ARG_UNREAD
-  )
+  process.exit(matrix_err_li.length || !arg_err_li.length ? code : ERR_ARG_UNREAD)
 }

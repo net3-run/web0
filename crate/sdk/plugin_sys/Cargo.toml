@@ -12,3 +12,6 @@ repository.workspace = true
 [dev-dependencies]
 bindgen = "0.73.2"
 libloading = "0.9.1"
+
+[lints]
+workspace = true

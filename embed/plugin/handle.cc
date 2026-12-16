@@ -7,7 +7,6 @@
 
 #include "base/check.h"
 #include "base/logging.h"
-#include "base/rand_util.h"
 #include "v8/include/v8-context.h"
 #include "v8/include/v8-cppgc.h"
 #include "v8/include/v8-external.h"
@@ -17,6 +16,7 @@
 #include "v8/include/v8-primitive.h"
 #include "v8/include/v8-template.h"
 #include "v8/include/v8-value.h"
+#include "web0/plugin/plugin_env.h"
 #include "web0/plugin/plugin_host.h"
 #include "web0/plugin/v8_util.h"
 
@@ -101,6 +101,9 @@ v8::MaybeLocal<v8::Object> PluginHandle::NewResource(
   }
   HandleSlot* slot =
       AddSlot(HandleSlot::Kind::kResource, type_id, data, bytes, drop);
+  if (!slot) {
+    return v8::MaybeLocal<v8::Object>();
+  }
   object->SetAlignedPointerInInternalField(0, slot, kSlotTag);
   // The wrapper keeps the object alive only while the plugin holds the value;
   // the first pass of its callback is the last time V8 touches the slot.
@@ -117,13 +120,17 @@ HandleSlot* PluginHandle::AddSlot(HandleSlot::Kind kind,
                                   web0_pl_drop_t drop) {
   auto* slot = new HandleSlot;
   slot->owner = this;
-  slot->at = slot_li_.size();
   slot->kind = kind;
   slot->type_id = type_id;
   slot->data = data;
   slot->drop = drop;
   slot->external_size = bytes;
-  slot_li_.push_back(slot);
+  const uint64_t token = slot_li_.Add(slot);
+  if (token == 0) {
+    delete slot;
+    return nullptr;
+  }
+  slot->at = HandleSlotTable::SlotOf(token);
   if (bytes != 0) {
     memory_.Increase(isolate_, bytes);
     slot->accounted = true;
@@ -140,7 +147,6 @@ v8::MaybeLocal<v8::Value> PluginHandle::NewFunction(
   }
   auto* slot = new HandleSlot;
   slot->owner = this;
-  slot->at = slot_li_.size();
   slot->kind = HandleSlot::Kind::kClosure;
   // The data of a closure may be null: the slot is closed by the flag, not by
   // the data.
@@ -154,7 +160,12 @@ v8::MaybeLocal<v8::Value> PluginHandle::NewFunction(
     delete slot;
     return v8::MaybeLocal<v8::Value>();
   }
-  slot_li_.push_back(slot);
+  const uint64_t token = slot_li_.Add(slot);
+  if (token == 0) {
+    delete slot;
+    return v8::MaybeLocal<v8::Value>();
+  }
+  slot->at = HandleSlotTable::SlotOf(token);
   slot->wrapper.Reset(isolate_, function);
   slot->wrapper.SetWeak(slot, &PluginHandle::OnWrapperGone,
                         v8::WeakCallbackType::kParameter);
@@ -221,26 +232,31 @@ void PluginHandle::LeaveCall(size_t mark) {
 
 v8::MaybeLocal<v8::Private> PluginHandle::PrivateOf(
     v8::Local<v8::Context> context,
-    uint32_t key,
-    std::string_view text) {
-  // A key the host never interned has no text, and no private slot.
-  if (closed_ || key == 0 || text.empty()) {
+    uint32_t key) {
+  if (closed_ || key == 0) {
     return v8::MaybeLocal<v8::Private>();
   }
-  if (const auto at = private_li_.find(key);
-      at != private_li_.end() && !at->second.IsEmpty()) {
-    return at->second.Get(isolate_);
+  if (key <= private_li_.size() && !private_li_[key - 1].IsEmpty()) {
+    return private_li_[key - 1].Get(isolate_);
+  }
+  // A key the host never interned has no text, and no private slot.
+  const std::string_view text = KeyText(key);
+  if (text.empty()) {
+    return v8::MaybeLocal<v8::Private>();
   }
   v8::Local<v8::String> name;
-  if (!v8::String::NewFromUtf8(isolate_, text.empty() ? "" : text.data(),
-                               v8::NewStringType::kNormal, text.size())
+  if (!v8::String::NewFromUtf8(isolate_, text.data(), v8::NewStringType::kNormal,
+                               static_cast<int>(text.size()))
            .ToLocal(&name)) {
     return v8::MaybeLocal<v8::Private>();
   }
   // The same text answers the same private symbol in the isolate: JS cannot
   // name it, and the plugin reaches it by the key it interned.
   v8::Local<v8::Private> key_of = v8::Private::ForApi(isolate_, name);
-  private_li_[key].Reset(isolate_, key_of);
+  if (private_li_.size() < key) {
+    private_li_.resize(key);
+  }
+  private_li_[key - 1].Reset(isolate_, key_of);
   return key_of;
 }
 
@@ -248,27 +264,7 @@ web0_pl_handle_t PluginHandle::Keep(v8::Local<v8::Value> value, bool weak) {
   if (closed_ || value.IsEmpty()) {
     return 0;
   }
-  size_t at = 0;
-  if (!free_li_.empty()) {
-    at = free_li_.back();
-    free_li_.pop_back();
-    // The generation of an entry that comes back is one no handle names: a
-    // handle of the one before is closed.
-    GlobalSlot& entry = global_li_[at];
-    entry.generation = NextGeneration(entry.generation);
-  } else {
-    if (global_li_.size() > kMaxHandleSlot) {
-      return 0;
-    }
-    global_li_.emplace_back();
-    at = global_li_.size() - 1;
-    // A generation starts at a random value of the process: a handle of another
-    // context, or of an entry that was reused, names no value of this one.
-    global_li_.back().generation =
-        base::RandUint64() & kHandleGenerationMask;
-  }
-  GlobalSlot& entry = global_li_[at];
-  entry.used = true;
+  GlobalSlot entry;
   entry.weak = weak;
   entry.value.Reset(isolate_, value);
   if (weak) {
@@ -276,7 +272,7 @@ web0_pl_handle_t PluginHandle::Keep(v8::Local<v8::Value> value, bool weak) {
     // to be read as a value that is gone.
     entry.value.SetWeak();
   }
-  return PackHandle(at, entry.generation);
+  return global_li_.Add(std::move(entry));
 }
 
 web0_pl_status_t PluginHandle::GetKept(web0_pl_handle_t handle,
@@ -295,15 +291,12 @@ web0_pl_status_t PluginHandle::GetKept(web0_pl_handle_t handle,
 }
 
 void PluginHandle::Drop(web0_pl_handle_t handle, bool weak) {
-  GlobalSlot* entry = EntryOf(handle, weak);
-  if (!entry) {
+  if (!EntryOf(handle, weak)) {
     return;
   }
-  entry->value.Reset();
-  entry->used = false;
-  entry->weak = false;
-  entry->generation = NextGeneration(entry->generation);
-  free_li_.push_back(HandleSlotOf(handle));
+  // The value of the entry leaves with the slot: a weak global is reset here,
+  // on the thread of the isolate.
+  global_li_.Release(handle);
 }
 
 void PluginHandle::Close(v8::Isolate* isolate) {
@@ -313,34 +306,34 @@ void PluginHandle::Close(v8::Isolate* isolate) {
   closed_ = true;
   // The closures go first, then the resources: the plugin drops what it owns,
   // and no V8 call runs inside a drop.
-  for (HandleSlot* slot : slot_li_) {
-    if (slot->kind == HandleSlot::Kind::kClosure) {
-      ReleaseData(*slot, isolate);
+  auto& slot_li = slot_li_.entry_li();
+  for (const std::unique_ptr<HandleSlotTable::Entry>& entry : slot_li) {
+    if (entry->live && entry->value->kind == HandleSlot::Kind::kClosure) {
+      ReleaseData(*entry->value, isolate);
     }
   }
-  for (HandleSlot* slot : slot_li_) {
-    if (slot->kind != HandleSlot::Kind::kClosure) {
-      ReleaseData(*slot, isolate);
+  for (const std::unique_ptr<HandleSlotTable::Entry>& entry : slot_li) {
+    if (entry->live && entry->value->kind != HandleSlot::Kind::kClosure) {
+      ReleaseData(*entry->value, isolate);
     }
   }
   // The memory of a slot stays with the wrapper object of its value: a wrapper
   // may be held by another context of the same isolate, and the callback of it,
   // the second pass, takes the memory. The slot is closed, so the object it
   // belongs to names no value from now on, and the first pass of the callback
-  // still resets its handle.
-  for (HandleSlot* slot : slot_li_) {
-    slot->owner = nullptr;
-    slot->closed = true;
+  // still resets its handle. The table therefore lets the pointer go, not the
+  // slot.
+  for (const std::unique_ptr<HandleSlotTable::Entry>& entry : slot_li) {
+    if (entry->live) {
+      entry->value->owner = nullptr;
+      entry->value->closed = true;
+    }
   }
-  slot_li_.clear();
+  slot_li_.Clear([](HandleSlot*) {});
   borrow_li_.clear();
-  for (GlobalSlot& entry : global_li_) {
-    entry.value.Reset();
-  }
-  global_li_.clear();
-  free_li_.clear();
-  for (auto& entry : private_li_) {
-    entry.second.Reset();
+  global_li_.Clear([](GlobalSlot& slot) { slot.value.Reset(); });
+  for (v8::Global<v8::Private>& key : private_li_) {
+    key.Reset();
   }
   private_li_.clear();
   for (auto& entry : ctor_li_) {
@@ -384,16 +377,11 @@ void PluginHandle::OnWrapperCollected(
 
 PluginHandle::GlobalSlot* PluginHandle::EntryOf(web0_pl_handle_t handle,
                                                 bool weak) {
-  const size_t at = HandleSlotOf(handle);
-  if (at == kNoHandleSlot || at >= global_li_.size()) {
+  SlotTable<GlobalSlot, kTokenSlotBits>::Entry* entry = global_li_.Get(handle);
+  if (!entry || entry->value.weak != weak) {
     return nullptr;
   }
-  GlobalSlot& entry = global_li_[at];
-  if (!entry.used || entry.weak != weak ||
-      !HandleIs(handle, global_li_.size(), at, entry.generation)) {
-    return nullptr;
-  }
-  return &entry;
+  return &entry->value;
 }
 
 void PluginHandle::Unaccount(HandleSlot& slot, v8::Isolate* isolate) {
@@ -414,11 +402,9 @@ void PluginHandle::ReleaseData(HandleSlot& slot, v8::Isolate* isolate) {
 }
 
 void PluginHandle::Erase(HandleSlot& slot) {
-  const size_t at = slot.at;
-  HandleSlot* last = slot_li_.back();
-  slot_li_[at] = last;
-  last->at = at;
-  slot_li_.pop_back();
+  // The table keeps the address of the slot until the wrapper of the value is
+  // gone; the slot of the resource itself goes with the wrapper.
+  slot_li_.ReleaseAt(slot.at);
   slot.owner = nullptr;
   delete &slot;
 }
@@ -460,11 +446,16 @@ v8::MaybeLocal<v8::Function> PluginHandle::ConstructorOf(
   // it, an enumeration of the fields of the value does not.
   const auto attributes = static_cast<v8::PropertyAttribute>(v8::DontEnum);
   for (PluginFunction& method : *method_li) {
+    // The fast entry rides on the template of the method, as the one of a
+    // function does: Turboshaft calls it where the call site is optimized, and
+    // the thunk of the host unwraps the receiver for it.
+    const bool fast = method.fast_entry != nullptr;
     v8::Local<v8::FunctionTemplate> method_tmpl = v8::FunctionTemplate::New(
         isolate_, method_callback_,
         v8::External::New(isolate_, &method,
                           v8::kExternalPointerTypeTagDefault),
-        v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kThrow);
+        v8::Local<v8::Signature>(), 0, v8::ConstructorBehavior::kThrow,
+        v8::SideEffectType::kHasSideEffect, fast ? &method.c_fn : nullptr);
     proto->Set(StringOf(isolate_, method.name), method_tmpl, attributes);
   }
   v8::Local<v8::Function> ctor;

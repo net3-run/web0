@@ -2,7 +2,6 @@
 
 #include <stddef.h>
 
-#include <atomic>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -41,75 +40,52 @@ constexpr char kAppOrigin[] = "app://localhost";
 // `web0:app` (1603).
 constexpr char kClientVersion[] = "0.1.0";
 
-// The config of the process.
-Config& Holder() {
-  static base::NoDestructor<Config> config;
-  return *config;
+// The one state of the config: the config itself, the name of the client, and
+// the command line as the process got it. The config and the command line are
+// set once, before anything of the client runs; the name is written by the
+// host thread and read by the other threads, under the lock.
+struct ConfigStore {
+  base::Lock lock;
+  Config config;
+  // The name the pages, the menus and the User-Agent read: `web0` until the
+  // startup script names the client with `name` of `web0:app`.
+  std::string name{"web0"};
+  std::vector<std::string> argv;
+};
+
+// The policy of the process: the rules `allow` of `web0:app` added, the table
+// they compiled to, and whether a window was made. The host thread writes;
+// every thread takes a snapshot to read (1602). The freeze of the first window
+// changes under the same lock, so that a rule and the freeze never cross.
+struct PolicyStore {
+  base::Lock lock;
+  bool any_window = false;
+  std::vector<PolicyRule> rule_li;
+  std::shared_ptr<const Policy> policy;
+};
+
+ConfigStore& Store() {
+  static base::NoDestructor<ConfigStore> store;
+  return *store;
 }
 
-// The lock of the name of the client: the host thread writes it, and the
-// other threads read it.
-base::Lock& NameLock() {
-  static base::NoDestructor<base::Lock> lock;
-  return *lock;
+PolicyStore& PolicyTable() {
+  static base::NoDestructor<PolicyStore> table;
+  return *table;
 }
 
-// The name the pages, the menus and the User-Agent read: `web0` until the
-// startup script names the client with `name` of `web0:app`, which the host
-// thread sets; the other threads read it.
-std::string& NameHolder() {
-  static base::NoDestructor<std::string> name("web0");
-  return *name;
-}
-
-// Whether a window was made: from then on `name` and `loadPlugin` of
-// `web0:app` are too late, and the policy is frozen. The flag changes under
-// the policy lock, so that a rule and the freeze never cross.
-std::atomic<bool>& AnyWindow() {
-  static std::atomic<bool> made{false};
-  return made;
-}
-
-// The rules of `allow` of `web0:app` and the table they compile to. The host
-// thread writes; every thread takes a snapshot to read (1602).
-base::Lock& PolicyLock() {
-  static base::NoDestructor<base::Lock> lock;
-  return *lock;
-}
-
-std::vector<PolicyRule>& RuleLi() {
-  static base::NoDestructor<std::vector<PolicyRule>> rule_li;
-  return *rule_li;
-}
-
-std::shared_ptr<const Policy>& PolicyHolder() {
-  static base::NoDestructor<std::shared_ptr<const Policy>> policy;
-  return *policy;
-}
-
-// Makes `built` the table every thread reads, with the rules it came from.
-// The caller holds the policy lock.
-void SwapPolicy(std::unique_ptr<Policy> built,
-                std::vector<PolicyRule> rule_li) {
-  PolicyHolder() = std::shared_ptr<const Policy>(std::move(built));
-  RuleLi() = std::move(rule_li);
-}
-
-// Compiles `rule_li` and makes it the table every thread reads.
+// Compiles `rule_li` and makes it the table every thread reads, with the
+// rules it came from.
 bool RebuildPolicy(const std::vector<PolicyRule>& rule_li, std::string* error) {
   std::unique_ptr<Policy> built = Policy::Build(rule_li, error);
   if (!built) {
     return false;
   }
-  base::AutoLock lock(PolicyLock());
-  SwapPolicy(std::move(built), rule_li);
+  PolicyStore& table = PolicyTable();
+  base::AutoLock lock(table.lock);
+  table.policy = std::shared_ptr<const Policy>(std::move(built));
+  table.rule_li = rule_li;
   return true;
-}
-
-// The command line as the process got it.
-std::vector<std::string>& Argv() {
-  static base::NoDestructor<std::vector<std::string>> argv;
-  return *argv;
 }
 
 // What went wrong, kept for the end of the load.
@@ -186,7 +162,7 @@ size_t SwitchPrefixLen(std::string_view text) {
 // command line names no such switch; empty where the switch has no value.
 std::optional<std::string> TakeSwitch(std::string_view name,
                                       std::vector<std::string>* arg_li) {
-  const std::vector<std::string>& argv = Argv();
+  const std::vector<std::string>& argv = Store().argv;
   std::optional<std::string> value;
   // The positions of the values in `arg_li`, removed after the scan so that
   // a value that reads like another argument takes off only its own place.
@@ -336,7 +312,8 @@ Config LoadConfig(const base::CommandLine& command_line) {
 }
 
 void SetArgv(int argc, const char* const* argv) {
-  Argv().clear();
+  std::vector<std::string>& argv_store = Store().argv;
+  argv_store.clear();
 #if BUILDFLAG(IS_WIN)
   // The arguments main() gets are in the code page of the system there. The
   // line of the process is in UTF-16, as //base reads it.
@@ -346,33 +323,35 @@ void SetArgv(int argc, const char* const* argv) {
     return;
   }
   for (int i = 0; i < count; ++i) {
-    Argv().push_back(base::WideToUTF8(wide_li[i]));
+    argv_store.push_back(base::WideToUTF8(wide_li[i]));
   }
   ::LocalFree(wide_li);
 #else
   for (int i = 0; i < argc; ++i) {
     // SAFETY: main() gives the arguments of the process, `argc` of them.
-    Argv().push_back(UNSAFE_BUFFERS(argv[i]));
+    argv_store.push_back(UNSAFE_BUFFERS(argv[i]));
   }
 #endif
 }
 
 void SetConfig(Config config) {
-  Holder() = std::move(config);
+  Store().config = std::move(config);
 }
 
 const Config& GetConfig() {
-  return Holder();
+  return Store().config;
 }
 
 std::string ClientName() {
-  base::AutoLock lock(NameLock());
-  return NameHolder();
+  ConfigStore& store = Store();
+  base::AutoLock lock(store.lock);
+  return store.name;
 }
 
 void SetClientName(std::string name) {
-  base::AutoLock lock(NameLock());
-  NameHolder() = std::move(name);
+  ConfigStore& store = Store();
+  base::AutoLock lock(store.lock);
+  store.name = std::move(name);
 }
 
 std::string AppDir() {
@@ -392,33 +371,38 @@ std::string ClientVersion() {
 }
 
 bool HasWindow() {
-  return AnyWindow().load();
+  PolicyStore& table = PolicyTable();
+  base::AutoLock lock(table.lock);
+  return table.any_window;
 }
 
 void MarkWindowCreated() {
   // The policy freezes with the first window: `allow` is for before it.
-  base::AutoLock lock(PolicyLock());
-  AnyWindow().store(true);
+  PolicyStore& table = PolicyTable();
+  base::AutoLock lock(table.lock);
+  table.any_window = true;
 }
 
 std::shared_ptr<const Policy> PolicySnapshot() {
-  base::AutoLock lock(PolicyLock());
-  return PolicyHolder();
+  PolicyStore& table = PolicyTable();
+  base::AutoLock lock(table.lock);
+  return table.policy;
 }
 
 bool AddPolicyRule(const std::string& origin,
                    const std::vector<std::string>& allow_li,
                    std::string* error) {
+  PolicyStore& table = PolicyTable();
   // The first look spares the compile; the one under the lock is the one
   // that counts, as the window is marked under the same lock.
-  if (HasWindow()) {
-    *error = "the first window is there";
-    return false;
-  }
   std::vector<PolicyRule> rule_li;
   {
-    base::AutoLock lock(PolicyLock());
-    rule_li = RuleLi();
+    base::AutoLock lock(table.lock);
+    if (table.any_window) {
+      *error = "the first window is there";
+      return false;
+    }
+    rule_li = table.rule_li;
   }
   rule_li.push_back({origin, allow_li});
   // The table compiles outside the lock: the pages keep reading the old one.
@@ -426,13 +410,14 @@ bool AddPolicyRule(const std::string& origin,
   if (!built) {
     return false;
   }
-  base::AutoLock lock(PolicyLock());
-  if (AnyWindow().load()) {
+  base::AutoLock lock(table.lock);
+  if (table.any_window) {
     // A window came while the rule compiled: the table froze with it.
     *error = "the first window is there";
     return false;
   }
-  SwapPolicy(std::move(built), std::move(rule_li));
+  table.policy = std::shared_ptr<const Policy>(std::move(built));
+  table.rule_li = std::move(rule_li);
   return true;
 }
 

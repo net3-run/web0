@@ -70,9 +70,10 @@
 //!
 //! The handles of a value of JS are ids of its context, not words of one call:
 //! a value kept in a slot of the plugin names its object in any call of the
-//! context, and [`Own::value`], [`Js::value`], [`Ref::value`] and
-//! [`RefMut::value`] answer the object of the call they run in. A
-//! [`Take`] closes the wrapper, so it has no object of its own to name.
+//! context, and [`Own::value`] and [`Js::value`] answer the object of the call
+//! they run in. A [`Ref`] or a [`RefMut`] borrows a value for one call, and its
+//! `value` answers the wrapper of that same call without a handle. A [`Take`]
+//! closes the wrapper, so it has no object of its own to name.
 //!
 //! ```no_run
 //! use web0_plugin::{Own, Take, export, plugin};
@@ -354,6 +355,7 @@ pub mod error;
 pub mod function;
 #[doc(hidden)]
 pub mod handle;
+#[cfg(feature = "host")]
 #[doc(hidden)]
 pub mod host;
 #[doc(hidden)]
@@ -365,13 +367,14 @@ mod name_li;
 pub use buffer::{Buf, MutBuf, OwnedBuf, PinnedBuf};
 pub use convert::{FromJs, JsType, Rest, ToJs};
 pub use env::{ArgLi, Env, Value};
-pub use error::{ErrorKind, JsError};
+pub use error::{ErrorKind, HostError, HostErrorKind, JsError};
 pub use function::{CallArgs, JsChannel, JsFunction};
 pub use handle::{Js, JsFn, Own, Ref, RefMut, Resource, Take, WeakJs};
+#[cfg(feature = "host")]
 pub use host::{
-  Call, Caller, CallerKind, HostError, Mode, Nav, Rect, RunOnUi, Shape, ShowState, Subscription,
-  Trust, Window, WindowCapabilities, WindowChange, WindowEvent, WindowEventKind, WindowId,
-  WindowOptions, WindowState,
+  Call, Caller, CallerKind, KeepAliveGuard, Mode, Nav, Rect, RunOnUi, Shape, ShowState,
+  Subscription, Trust, Window, WindowCapabilities, WindowChange, WindowEvent, WindowEventKind,
+  WindowId, WindowOptions, WindowState,
 };
 pub use name_li::NameLi;
 pub use task::spawn_blocking;
@@ -399,21 +402,22 @@ pub mod raw {
     EVENT_CLOSE, EVENT_CLOSED, EVENT_FOCUSED, EVENT_HIDDEN, EVENT_MOVED, EVENT_READY,
     EVENT_RESIZED, EVENT_SHOWN, EVENT_TITLE, EVENT_UNRESPONSIVE, Entry, Env, ErrKind, Event,
     EventCb, EventKind, FastApiCallbackOptions, FastEntry, FastEnvOf, FastOneByteString, FnDesc,
-    Future, FuturePoll, Handle, Host, Keep, Kept, KeyIntern, MAX_EXTERNAL_BYTES, MODE_FRAMELESS,
-    MODE_FULLSCREEN, MODE_NORMAL, MODE_PET, MODE_TOOL, MODE_TRANSPARENT, Mode, NAV_ALLOW, NAV_DENY,
-    NAV_EXTERNAL, Nav, OK, ObjDesc, ObjGet, ObjNew, ObjSet, OwnNew, OwnTake, PENDING, Plugin, Rect,
-    Register, Release, SHAPE_ACCEPT_EVENTS, SHAPE_DECORATED, SHAPE_FOCUSABLE, SHAPE_FORWARD_MOUSE,
-    SHAPE_FRAMELESS, SHAPE_FULLSCREEN, SHAPE_ON_TOP, SHAPE_RESIZABLE, SHAPE_TRANSPARENT,
-    SHOW_FULLSCREEN, SHOW_MAXIMIZED, SHOW_MINIMIZED, SHOW_NORMAL, Show, Slot, SlotU, SpawnBlocking,
-    Status, Str, TAG_BOOL, TAG_BUF, TAG_BUF_MUT, TAG_F64, TAG_FN, TAG_FUTURE, TAG_I32, TAG_I64,
-    TAG_NONE, TAG_PTR, TAG_RES, TAG_STR, TAG_U32, TAG_U64, TAG_VALUE, THROW, TRUST_APP, TRUST_WEB,
-    Tag, ThrowError, Trust, UiPost, UiRun, UiTask, Value, ValueCall, WINCAP_DRAG,
-    WINCAP_FORWARD_MOUSE, WINCAP_FRAMELESS, WINCAP_IGNORE_MOUSE, WINCAP_LIVE_SHAPE, WINCAP_MOVE,
-    WINCAP_MULTI_WINDOW, WINCAP_ON_TOP, WINCAP_SHOW_HIDE, WINCAP_SKIP_TASKBAR, WINCAP_TRANSPARENT,
-    WINCAP_TRAY, Waker, WeakGet, WeakRef, WindowBoundsGet, WindowBoundsSet, WindowCap, WindowClose,
-    WindowCreate, WindowDrag, WindowFocus, WindowHide, WindowIgnoreMouse, WindowMaximize,
-    WindowMinimize, WindowMove, WindowOff, WindowOn, WindowOptions, WindowRestore, WindowSet,
-    WindowShapeSet, WindowShow, WindowState, WindowTitleGet, WindowTitleSet, abi_check, abi_major,
-    callback_check, field_end, host_check, plugin_check, window_check,
+    Future, FuturePoll, Handle, Host, Keep, KeepAliveAdd, KeepAliveRelease, Kept, KeyIntern,
+    MAX_EXTERNAL_BYTES, MODE_FRAMELESS, MODE_FULLSCREEN, MODE_NORMAL, MODE_PET, MODE_TOOL,
+    MODE_TRANSPARENT, Mode, NAV_ALLOW, NAV_DENY, NAV_EXTERNAL, Nav, OK, ObjDesc, ObjGet, ObjNew,
+    ObjSet, OwnNew, OwnTake, PENDING, Plugin, Rect, Register, Release, SHAPE_ACCEPT_EVENTS,
+    SHAPE_DECORATED, SHAPE_FOCUSABLE, SHAPE_FORWARD_MOUSE, SHAPE_FRAMELESS, SHAPE_FULLSCREEN,
+    SHAPE_ON_TOP, SHAPE_RESIZABLE, SHAPE_TRANSPARENT, SHOW_FULLSCREEN, SHOW_MAXIMIZED,
+    SHOW_MINIMIZED, SHOW_NORMAL, Show, Slot, SlotU, SpawnBlocking, Status, Str, TAG_BOOL, TAG_BUF,
+    TAG_BUF_MUT, TAG_F64, TAG_FN, TAG_FUTURE, TAG_I32, TAG_I64, TAG_NONE, TAG_PTR, TAG_RES,
+    TAG_STR, TAG_U32, TAG_U64, TAG_VALUE, THROW, TRUST_APP, TRUST_WEB, Tag, ThrowError, Trust,
+    UiPost, UiRun, UiTask, Value, ValueCall, WIN_BOUNDS_GET, WIN_BOUNDS_SET, WIN_CLOSE, WIN_CREATE,
+    WIN_DRAG, WIN_FOCUS, WIN_HIDE, WIN_IGNORE_MOUSE, WIN_MAXIMIZE, WIN_MINIMIZE, WIN_MOVE, WIN_OFF,
+    WIN_ON, WIN_RESTORE, WIN_SET, WIN_SHAPE_SET, WIN_SHOW, WIN_TITLE_GET, WIN_TITLE_SET,
+    WINCAP_DRAG, WINCAP_FORWARD_MOUSE, WINCAP_FRAMELESS, WINCAP_IGNORE_MOUSE, WINCAP_LIVE_SHAPE,
+    WINCAP_MOVE, WINCAP_MULTI_WINDOW, WINCAP_ON_TOP, WINCAP_SHOW_HIDE, WINCAP_SKIP_TASKBAR,
+    WINCAP_TRANSPARENT, WINCAP_TRAY, Waker, WeakGet, WeakRef, WindowCap, WindowChange,
+    WindowIgnoreMouse, WindowKind, WindowMove, WindowOn, WindowOp, WindowOpFn, WindowOpU,
+    WindowOptions, WindowShape, WindowState, abi_check, host_check, plugin_check,
   };
 }

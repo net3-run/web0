@@ -1,59 +1,55 @@
 <!doctype html>
 <html lang="zh">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>web0 pet</title>
-    <style>
-      html,
-      body {
-        margin: 0;
-        height: 100%;
-        overflow: hidden;
-        background: transparent;
-        -webkit-user-select: none;
-        user-select: none;
-        font:
-          13px system-ui,
-          sans-serif;
-      }
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>web0 pet</title>
+  <style>
+    html,
+    body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      -webkit-user-select: none;
+      user-select: none;
+      font: 13px system-ui, sans-serif;
+    }
 
-      #pet {
-        position: absolute;
-        inset: 0;
-        width: 100%;
-        height: 100%;
-      }
+    #pet {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
 
-      #bar {
-        position: absolute;
-        left: 0;
-        right: 0;
-        bottom: 6px;
-        display: flex;
-        justify-content: center;
-        gap: 6px;
-      }
+    #bar {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 6px;
+      display: flex;
+      justify-content: center;
+      gap: 6px;
+    }
 
-      #bar button {
-        border: 0;
-        border-radius: 8px;
-        padding: 4px 8px;
-        color: #eee;
-        background: rgba(30, 30, 30, 0.75);
-        font:
-          11px system-ui,
-          sans-serif;
-      }
-    </style>
-  </head>
-  <body>
-    <canvas id="pet"></canvas>
-    <div id="bar">
-      <button id="mode">互动</button>
-      <button id="settings">设置</button>
-      <button id="quit">退出</button>
-    </div>
-    <script type="module" src="pet.js"></script>
-  </body>
+    #bar button {
+      border: 0;
+      border-radius: 8px;
+      padding: 4px 8px;
+      color: #eee;
+      background: rgba(30, 30, 30, 0.75);
+      font: 11px system-ui, sans-serif;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="pet"></canvas>
+  <div id="bar">
+    <button id="mode">互动</button>
+    <button id="settings">设置</button>
+    <button id="quit">退出</button>
+  </div>
+  <script type="module" src="pet.js"></script>
+</body>
 </html>

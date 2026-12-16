@@ -9,11 +9,13 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
+use tar::{Archive, Builder};
 use web0_cfg::target::Target;
 use web0_engine::{
-  EXIT_ARG, EXIT_CACHE, EXIT_FETCH, Engine, FileMeta, Index, Meta, Mode, Origin, Package, Request,
-  cache, fetch, pack, supply,
+  EXIT_ARG, EXIT_CACHE, EXIT_FETCH, Engine, Error, FileMeta, Index, Meta, Mode, Origin, Package,
+  Request, cache, fetch, pack, supply,
 };
+use zstd::stream::{encode_all, read::Decoder};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -197,6 +199,93 @@ fn mirror() -> (Temp, Mirror) {
   )
 }
 
+/// Serves one package under the index of its version.
+fn serve_package(
+  ver: &str,
+  key: &str,
+  target: Target,
+  mode: Mode,
+  name: &str,
+  archive: Vec<u8>,
+) -> String {
+  let package = Package {
+    version: ver.into(),
+    target,
+    mode,
+    build_key: key.into(),
+    file: name.into(),
+    sha256: digest(&archive),
+  };
+  let index = Index {
+    package_li: vec![package],
+  }
+  .text()
+  .unwrap()
+  .into_bytes();
+  serve(vec![
+    (format!("/{ver}/engine.nt"), index),
+    (format!("/{ver}/{name}"), archive),
+  ])
+}
+
+/// Rebuilds a flat tree as the `.tar.zst` a mirror would serve.
+fn tar_zst(dir: &Path) -> Vec<u8> {
+  let mut name_li: Vec<_> = fs::read_dir(dir)
+    .unwrap()
+    .map(|entry| entry.unwrap().file_name())
+    .collect();
+  name_li.sort();
+  let mut tar = Vec::new();
+  {
+    let mut builder = Builder::new(&mut tar);
+    for name in name_li {
+      builder
+        .append_path_with_name(dir.join(&name), &name)
+        .unwrap();
+    }
+    builder.finish().unwrap();
+  }
+  encode_all(&tar[..], 3).unwrap()
+}
+
+/// A tar header of any name and type, with a NUL-terminated octal field.
+fn tar_header(name: &[u8], size: u64, kind: u8, link: &[u8]) -> Vec<u8> {
+  let mut head = vec![0u8; 512];
+  head[..name.len()].copy_from_slice(name);
+  head[157..157 + link.len()].copy_from_slice(link);
+  octal(&mut head[100..108], 0o644);
+  octal(&mut head[124..136], size);
+  head[156] = kind;
+  head[257..263].copy_from_slice(b"ustar\0");
+  head[263..265].copy_from_slice(b"00");
+  head[148..156].fill(b' ');
+  let sum: u64 = head.iter().map(|&byte| u64::from(byte)).sum();
+  octal(&mut head[148..156], sum);
+  head
+}
+
+fn octal(slot: &mut [u8], val: u64) {
+  let width = slot.len() - 1;
+  let text = format!("{val:0width$o}");
+  slot[..width].copy_from_slice(text.as_bytes());
+  slot[width] = 0;
+}
+
+fn tar_file(name: &[u8], data: &[u8]) -> Vec<u8> {
+  let mut out = tar_header(name, data.len() as u64, b'0', b"");
+  out.resize(512 + data.len(), 0);
+  out[512..].copy_from_slice(data);
+  out.resize(512 + data.len().div_ceil(512) * 512, 0);
+  out.extend([0u8; 1024]);
+  out
+}
+
+fn tar_symlink(name: &[u8], target: &[u8]) -> Vec<u8> {
+  let mut out = tar_header(name, 0, b'2', target);
+  out.extend([0u8; 1024]);
+  out
+}
+
 #[test]
 fn downloads_index_and_package() {
   let (_src, mirror) = mirror();
@@ -289,6 +378,62 @@ fn engine_dir_is_checked_in_place() {
   let err = supply(root.path(), &req, Origin::Dir(src.path())).unwrap_err();
   assert_eq!(err.code(), EXIT_CACHE);
   assert!(err.to_string().contains("icudtl.dat"));
+}
+
+#[test]
+fn rejects_a_file_that_does_not_match_its_digest() {
+  let (_src, mirror) = mirror();
+  let pkg = Temp::new("fetch_digest_pkg");
+  let packed = pkg.path().join("pkg.tar.zst");
+  fs::write(&packed, &mirror.archive).unwrap();
+  let tree = Temp::new("fetch_digest_tree");
+  let file = fs::File::open(&packed).unwrap();
+  let decoder = Decoder::new(file).unwrap();
+  Archive::new(decoder).unpack(tree.path()).unwrap();
+  fs::write(tree.path().join("web0.pak"), b"tampered").unwrap();
+  let archive = tar_zst(tree.path());
+  let base = serve_package(
+    mirror.ver,
+    mirror.key,
+    mirror.target,
+    mirror.mode,
+    &mirror.name,
+    archive,
+  );
+  let root = Temp::new("fetch_digest_cache");
+  let req = request(mirror.ver, mirror.target, mirror.mode, mirror.key, &base);
+  let err = fetch::pull(root.path(), &req).unwrap_err();
+  assert_eq!(err.code(), EXIT_FETCH);
+  assert!(matches!(err, Error::Hash { .. }), "{err}");
+  assert!(!cache::dir(root.path(), &req).exists());
+  assert!(!root.path().join(".tmp").exists());
+}
+
+#[test]
+fn rejects_entries_that_leave_the_tree() {
+  let (_src, mirror) = mirror();
+  let archives = [
+    ("fetch_traverse", tar_file(b"../web0.pak", b"x")),
+    ("fetch_symlink", tar_symlink(b"web0.pak", b"../escape")),
+  ];
+  for (tag, tar) in archives {
+    let archive = encode_all(&tar[..], 3).unwrap();
+    let base = serve_package(
+      mirror.ver,
+      mirror.key,
+      mirror.target,
+      mirror.mode,
+      &mirror.name,
+      archive,
+    );
+    let root = Temp::new(tag);
+    let req = request(mirror.ver, mirror.target, mirror.mode, mirror.key, &base);
+    let err = fetch::pull(root.path(), &req).unwrap_err();
+    assert_eq!(err.code(), EXIT_FETCH, "{tag}: {err}");
+    assert!(matches!(err, Error::Name { .. }), "{tag}: {err}");
+    assert!(!cache::dir(root.path(), &req).exists(), "{tag}");
+    assert!(!root.path().join(".tmp").exists(), "{tag}");
+  }
 }
 
 #[test]

@@ -2,8 +2,8 @@
 // the first window of the app, puts the tray in the status bar, and answers
 // the page with the settings window, the feed and the exit. The tray is a
 // plugin of the startup script (1609), and it is what keeps the app up while
-// no window is out (1604).
-import { arg_li, exit, keepAlive, loadPlugin, name } from 'web0:app'
+// no window is out (1604, 2003).
+import { arg_li, exit, loadPlugin, name } from 'web0:app'
 import {
   MODE_NORMAL,
   MODE_PET,
@@ -43,9 +43,8 @@ const SELFTEST = arg_li.includes('--selftest'),
 
 name('web0 pet')
 
-// The pet holds the app: closing every window leaves the process up, and the
-// tray menu ends it (1604).
-keepAlive(true)
+// The tray holds the app: an icon keeps the process up while no window is
+// left, and the tray menu takes the icon out and ends it (2003, 1604).
 
 // A plugin is loaded before any window opens: the startup script names it,
 // and the import binds the functions to the host-side plugin context (1609).
@@ -98,28 +97,21 @@ const settingsOpen = async () => {
   console.log('PET_SETTINGS_OPEN', settings_open_count)
   // The title bar closes the settings window without a message: the closed
   // event frees the handle for the next open.
-  on(
-    ['closed'],
-    () => {
-      settings_win = null
-      console.log('PET_SETTINGS_GONE')
-    },
-    settings_win
-  )
+  on(settings_win, ['closed'], () => {
+    settings_win = null
+    console.log('PET_SETTINGS_GONE')
+  })
   if (!SELFTEST) {
     return
   }
   // The second window takes a write and reads it back: the bounds of the
   // main script and the UI thread agree.
-  await boundsSet(
-    {
-      x: SETTINGS_MOVED_X,
-      y: SETTINGS_MOVED_Y,
-      width: SETTINGS_WIDTH,
-      height: SETTINGS_HEIGHT
-    },
-    settings_win
-  )
+  await boundsSet(settings_win, {
+    x: SETTINGS_MOVED_X,
+    y: SETTINGS_MOVED_Y,
+    width: SETTINGS_WIDTH,
+    height: SETTINGS_HEIGHT
+  })
   const b = await bounds(settings_win)
   console.log(
     'PET_SETTINGS_BOUNDS',

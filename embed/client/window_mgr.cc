@@ -12,11 +12,12 @@
 #include "base/task/single_thread_task_runner.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
+#include "url/gurl.h"
 #include "web0/client/config.h"
 #include "web0/client/profile.h"
 #include "web0/client/security.h"
 #include "web0/client/window.h"
-#include "web0/plugin/builtin.h"
+#include "web0/plugin/grant_table.h"
 
 namespace web0 {
 
@@ -88,6 +89,13 @@ WindowEventKind KindOf(NativeWindowEvent event) {
   }
 }
 
+// The origin of a caller, as the service named it: empty where the caller has
+// no origin at all.
+url::Origin OriginOf(const HostCaller& caller) {
+  return caller.origin.empty() ? url::Origin()
+                               : url::Origin::Create(GURL(caller.origin));
+}
+
 }  // namespace
 
 WindowManager::WindowManager(Profile* profile, Observer* observer)
@@ -100,12 +108,42 @@ WindowManager::~WindowManager() {
   // telling anything, so this does not come back to a manager on its way out.
   window_li_.clear();
   frame_li_.clear();
-  pending_frame_li_.clear();
-  move_li_.clear();
-  bounds_li_.clear();
+  move_li_.Clear();
+  bounds_li_.Clear();
   // The grants of the windows of the client go with it: no renderer reads a
   // window that is no more (1603).
   GrantReset();
+}
+
+bool WindowManager::Ready(WindowTrust trust,
+                          CapSet* cap,
+                          const NativeWindowOptions& opt,
+                          NativeWindowOptions* shaped) const {
+  if (!capabilities_.multi_window && !window_li_.empty()) {
+    LOG(WARNING) << "web0: the platform has one window, and it is there";
+    return false;
+  }
+  // A web window holds nothing, whatever the caller wrote: its page is not
+  // the app's.
+  if (trust == WindowTrust::kWeb) {
+    *cap = kNoCap;
+  }
+  *shaped = OrdinaryShape(trust, opt);
+  return ShapeSupported(capabilities_, *shaped);
+}
+
+Window* WindowManager::Add(std::unique_ptr<Window> window, Window* parent) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  // From here on `name` and `loadPlugin` of `web0:app` are too late (1606).
+  MarkWindowCreated();
+  Window* raw = window.get();
+  window_li_.emplace(raw->id(), Entry{std::move(window), std::nullopt});
+  if (parent) {
+    // The child stays above its parent, and moves with it, where the
+    // platform has windows that belong together (1303).
+    parent->native()->AddChildWindow(raw->native());
+  }
+  return raw;
 }
 
 Window* WindowManager::Create(const GURL& url,
@@ -114,42 +152,24 @@ Window* WindowManager::Create(const GURL& url,
                               CapSet cap,
                               NavPolicy nav) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!capabilities_.multi_window && !window_li_.empty()) {
-    LOG(WARNING) << "web0: the platform has one window, and it is there";
-    return nullptr;
-  }
-  // A web window holds nothing, whatever the caller wrote: its page is not
-  // the app's.
-  if (trust == WindowTrust::kWeb) {
-    cap = kNoCap;
-  }
-  const NativeWindowOptions shaped = OrdinaryShape(trust, opt);
-  if (!ShapeSupported(capabilities_, shaped)) {
+  NativeWindowOptions shaped;
+  if (!Ready(trust, &cap, opt, &shaped)) {
     return nullptr;
   }
   // The window the ask names as its parent must be there: a child without
   // its parent is refused, never quietly re-rooted (1303).
   Window* parent = nullptr;
-  if (opt.parent != 0) {
-    parent = Find(opt.parent);
+  if (shaped.parent != 0) {
+    parent = Find(shaped.parent);
     if (!parent) {
-      LOG(WARNING) << "web0: the parent window " << opt.parent
+      LOG(WARNING) << "web0: the parent window " << shaped.parent
                    << " of the new window is not there";
       return nullptr;
     }
   }
-  // From here on `name` and `loadPlugin` of `web0:app` are too late (1606).
-  MarkWindowCreated();
   const int64_t id = next_id_++;
-  std::unique_ptr<Window> window =
-      Window::Create(this, id, trust, cap, profile_, shaped, nav);
-  Window* raw = window.get();
-  window_li_.emplace(id, std::move(window));
-  if (parent) {
-    // The child stays above its parent, and moves with it, where the
-    // platform has windows that belong together (1303).
-    parent->native()->AddChildWindow(raw->native());
-  }
+  Window* raw =
+      Add(Window::Create(this, id, trust, cap, profile_, shaped, nav), parent);
   // The window is in the table before the first navigation starts, so the
   // navigation policy finds the window it belongs to (1602).
   raw->LoadUrl(url);
@@ -162,33 +182,30 @@ Window* WindowManager::Adopt(std::unique_ptr<content::WebContents> contents,
                              CapSet cap,
                              NavPolicy nav) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!contents) {
+  NativeWindowOptions shaped;
+  if (!Ready(trust, &cap, opt, &shaped)) {
     return nullptr;
   }
-  if (!capabilities_.multi_window && !window_li_.empty()) {
-    LOG(WARNING) << "web0: the platform has one window, and it is there";
-    return nullptr;
-  }
-  if (trust == WindowTrust::kWeb) {
-    cap = kNoCap;
-  }
-  const NativeWindowOptions shaped = OrdinaryShape(trust, opt);
-  if (!ShapeSupported(capabilities_, shaped)) {
-    return nullptr;
-  }
-  MarkWindowCreated();
   const int64_t id = next_id_++;
-  std::unique_ptr<Window> window = Window::Adopt(
-      this, id, trust, cap, std::move(contents), shaped, nav);
-  Window* raw = window.get();
-  window_li_.emplace(id, std::move(window));
-  return raw;
+  return Add(Window::Adopt(this, id, trust, cap, std::move(contents), shaped,
+                           nav),
+             nullptr);
+}
+
+WindowManager::Entry* WindowManager::FindEntry(int64_t id) {
+  const auto at = window_li_.find(id);
+  return at == window_li_.end() ? nullptr : &at->second;
+}
+
+const WindowManager::Entry* WindowManager::FindEntry(int64_t id) const {
+  const auto at = window_li_.find(id);
+  return at == window_li_.end() ? nullptr : &at->second;
 }
 
 Window* WindowManager::Find(int64_t id) const {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  const auto at = window_li_.find(id);
-  return at == window_li_.end() ? nullptr : at->second.get();
+  const Entry* entry = FindEntry(id);
+  return entry ? entry->window.get() : nullptr;
 }
 
 Window* WindowManager::FindLive(int64_t id) const {
@@ -203,9 +220,9 @@ Window* WindowManager::FindByContents(content::WebContents* contents) const {
   }
   // The windows of a client are few, and this runs once per top level
   // navigation: a walk is enough.
-  for (const auto& [id, window] : window_li_) {
-    if (window->web_contents() == contents) {
-      return window.get();
+  for (const auto& [id, entry] : window_li_) {
+    if (entry.window->web_contents() == contents) {
+      return entry.window.get();
     }
   }
   return nullptr;
@@ -224,7 +241,7 @@ void WindowManager::CloseAll() {
   // changes then: the ids are taken first.
   std::vector<int64_t> id_li;
   id_li.reserve(window_li_.size());
-  for (const auto& [id, window] : window_li_) {
+  for (const auto& [id, entry] : window_li_) {
     id_li.push_back(id);
   }
   for (const int64_t id : id_li) {
@@ -250,7 +267,7 @@ bool WindowManager::MoveTo(int64_t id, const gfx::Point& origin,
   }
   // A write already on its way to the UI thread keeps its turn: this one
   // replaces the value, and every waiter hears the one that lands.
-  if (move_li_[id].Add(origin, std::move(done))) {
+  if (move_li_.Add(id, origin, std::move(done))) {
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(&WindowManager::FlushMove,
                                   weak_factory_.GetWeakPtr(), id));
@@ -267,7 +284,7 @@ bool WindowManager::SetBounds(int64_t id, const gfx::Rect& bounds,
     }
     return false;
   }
-  if (bounds_li_[id].Add(bounds, std::move(done))) {
+  if (bounds_li_.Add(id, bounds, std::move(done))) {
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(&WindowManager::FlushBounds,
                                   weak_factory_.GetWeakPtr(), id));
@@ -277,59 +294,45 @@ bool WindowManager::SetBounds(int64_t id, const gfx::Rect& bounds,
 
 void WindowManager::FlushMove(int64_t id) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  const auto at = move_li_.find(id);
-  if (at == move_li_.end()) {
-    return;
-  }
-  const gfx::Point origin = at->second.value();
-  // The turn goes to its waiters before the apply: a write that comes while
-  // this one runs posts the next turn.
-  std::vector<WindowWrite<gfx::Point>::Done> waiters = at->second.TakeWaiters();
-  Window* window = FindLive(id);
-  if (!window) {
-    move_li_.erase(at);
-    WindowWrite<gfx::Point>::Answer(std::move(waiters), false, gfx::Rect());
-    return;
-  }
-  window->MoveTo(origin);
-  // A turn nobody waits for reads no native window back.
-  gfx::Rect landed;
-  if (!waiters.empty()) {
-    landed = window->content_bounds();
-  }
-  WindowWrite<gfx::Point>::Answer(std::move(waiters), true, landed);
+  move_li_.Flush(id, [this, id](const gfx::Point& origin, bool read_back,
+                                gfx::Rect* landed) {
+    Window* window = FindLive(id);
+    if (!window) {
+      return false;
+    }
+    window->MoveTo(origin);
+    // A turn nobody waits for reads no native window back.
+    if (read_back) {
+      *landed = window->content_bounds();
+    }
+    return true;
+  });
 }
 
 void WindowManager::FlushBounds(int64_t id) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  const auto at = bounds_li_.find(id);
-  if (at == bounds_li_.end()) {
-    return;
-  }
-  gfx::Rect bounds = at->second.value();
-  std::vector<WindowWrite<gfx::Rect>::Done> waiters =
-      at->second.TakeWaiters();
-  Window* window = FindLive(id);
-  if (!window) {
-    bounds_li_.erase(at);
-    WindowWrite<gfx::Rect>::Answer(std::move(waiters), false, gfx::Rect());
-    return;
-  }
-  // The size stays in the range the ask named, the least and the most
-  // included (1303). A platform that cannot put a window somewhere keeps the
-  // origin it has: the size is the part of the write it takes.
-  bounds.set_size(
-      ClampWindowSize(bounds.size(), window->min_size(), window->max_size()));
-  if (!capabilities_.move) {
-    bounds.set_origin(window->content_bounds().origin());
-  }
-  window->SetContentBounds(bounds);
-  // A turn nobody waits for reads no native window back.
-  gfx::Rect landed;
-  if (!waiters.empty()) {
-    landed = window->content_bounds();
-  }
-  WindowWrite<gfx::Rect>::Answer(std::move(waiters), true, landed);
+  bounds_li_.Flush(id, [this, id](const gfx::Rect& asked, bool read_back,
+                                  gfx::Rect* landed) {
+    Window* window = FindLive(id);
+    if (!window) {
+      return false;
+    }
+    // The size stays in the range the ask named, the least and the most
+    // included (1303). A platform that cannot put a window somewhere keeps the
+    // origin it has: the size is the part of the write it takes.
+    gfx::Rect bounds = asked;
+    bounds.set_size(
+        ClampWindowSize(bounds.size(), window->min_size(), window->max_size()));
+    if (!capabilities_.move) {
+      bounds.set_origin(window->content_bounds().origin());
+    }
+    window->SetContentBounds(bounds);
+    // A turn nobody waits for reads no native window back.
+    if (read_back) {
+      *landed = window->content_bounds();
+    }
+    return true;
+  });
 }
 
 bool WindowManager::StartDrag(int64_t id) {
@@ -496,7 +499,7 @@ void WindowManager::CloseDecided(int64_t id, uint32_t generation,
 int64_t WindowManager::FindByFrame(uint64_t token_hi,
                                    uint64_t token_lo) const {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  const auto at = frame_li_.find({token_hi, token_lo});
+  const auto at = frame_li_.find(FrameKey{token_hi, token_lo});
   return at == frame_li_.end() ? 0 : at->second;
 }
 
@@ -504,12 +507,12 @@ std::vector<Window*> WindowManager::FindByOrigin(
     const url::Origin& origin) const {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   std::vector<Window*> window_li;
-  for (const auto& [id, window] : window_li_) {
-    content::WebContents* contents = window->web_contents();
+  for (const auto& [id, entry] : window_li_) {
+    content::WebContents* contents = entry.window->web_contents();
     content::RenderFrameHost* frame =
         contents ? contents->GetPrimaryMainFrame() : nullptr;
     if (frame && frame->GetLastCommittedOrigin() == origin) {
-      window_li.push_back(window.get());
+      window_li.push_back(entry.window.get());
     }
   }
   return window_li;
@@ -517,7 +520,7 @@ std::vector<Window*> WindowManager::FindByOrigin(
 
 void WindowManager::ClearGrantsOf(int64_t id) {
   GrantClearWindow(id);
-  std::erase_if(frame_li_, [id](const auto& item) {
+  absl::erase_if(frame_li_, [id](const auto& item) {
     return item.second == id;
   });
 }
@@ -527,27 +530,27 @@ void WindowManager::OnMainFrameReadyToCommit(Window* window,
                                              uint64_t token_lo,
                                              const url::Origin& origin) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!Find(window->id())) {
+  Entry* entry = FindEntry(window->id());
+  if (!entry) {
     return;
   }
   // The token is a caller from here on, and its grant is there before the
   // renderer can run a script of the document. The old document may still be
   // running: its token and grant stay until it is replaced.
   PublishFrame(window, token_hi, token_lo, origin);
-  pending_frame_li_.insert_or_assign(
-      window->id(), PendingFrame{token_hi, token_lo, origin});
+  entry->pending = PendingFrame{token_hi, token_lo, origin};
 }
 
 void WindowManager::OnMainFrameCommitted(Window* window) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!Find(window->id())) {
+  Entry* entry = FindEntry(window->id());
+  if (!entry) {
     return;
   }
-  const auto at = pending_frame_li_.find(window->id());
   PendingFrame pending;
-  if (at != pending_frame_li_.end()) {
-    pending = at->second;
-    pending_frame_li_.erase(at);
+  if (entry->pending) {
+    pending = std::move(*entry->pending);
+    entry->pending.reset();
   } else {
     // A restore from the back/forward cache has no ready-to-commit step: the
     // frame that is there now names the document that came back.
@@ -572,9 +575,57 @@ void WindowManager::PublishFrame(Window* window,
                                  uint64_t token_hi,
                                  uint64_t token_lo,
                                  const url::Origin& origin) {
-  frame_li_.insert_or_assign({token_hi, token_lo}, window->id());
+  frame_li_.insert_or_assign(FrameKey{token_hi, token_lo}, window->id());
   GrantPublish(token_hi, token_lo, window->id(), window->cap(),
                origin.opaque() ? std::string() : origin.Serialize());
+}
+
+WindowCaller WindowManager::CallerOf(const HostCaller& caller) const {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  WindowCaller who;
+  who.is_host = caller.kind == CallerKind::kHost;
+  // The startup script speaks for the application; its hint is the window it
+  // means, where it names one.
+  if (who.is_host) {
+    who.window_id = caller.window_id;
+    return who;
+  }
+  who.origin = OriginOf(caller);
+  switch (caller.kind) {
+    case CallerKind::kPage: {
+      const int64_t id =
+          FindByFrame(caller.token_hi, caller.token_lo);
+      // The document that is in the window now is the one the context was
+      // made for: a navigation that moved it is another caller.
+      Window* window = FindLive(id);
+      content::WebContents* contents =
+          window ? window->web_contents() : nullptr;
+      content::RenderFrameHost* frame =
+          contents ? contents->GetPrimaryMainFrame() : nullptr;
+      if (!frame || frame->GetLastCommittedOrigin() != who.origin) {
+        LOG(WARNING) << "web0: " << who.origin.Serialize()
+                     << " does not speak for the window " << id;
+        return WindowCaller();
+      }
+      who.window_id = id;
+      return who;
+    }
+    case CallerKind::kWorker: {
+      // A worker has no token the host can see: its origin names the window,
+      // and more than one window of that origin is no window at all.
+      const std::vector<Window*> window_li = FindByOrigin(who.origin);
+      if (window_li.size() != 1) {
+        LOG(WARNING) << "web0: " << who.origin.Serialize() << " names "
+                     << window_li.size() << " windows";
+        return WindowCaller();
+      }
+      who.window_id = window_li.front()->id();
+      return who;
+    }
+    case CallerKind::kHost:
+      break;
+  }
+  return WindowCaller();
 }
 
 bool WindowManager::Allow(const WindowCaller& caller,
@@ -586,24 +637,20 @@ bool WindowManager::Allow(const WindowCaller& caller,
   if (caller.is_host) {
     return true;
   }
-  // A page or a worker acts as the window it belongs to. The identity comes
-  // from the host, never from the arguments of the call (1302). The caller
-  // is the document that is there now: one that was in the window earlier,
-  // a document of another origin, and a window on its way out, is not it.
+  // The caller is the document that is there now: one that was in the window
+  // earlier, a document of another origin, and a window on its way out, is
+  // not it. `CallerOf` resolved the origin and the frame already.
   const Window* own = FindLive(caller.window_id);
   if (!own) {
     LOG(WARNING) << "web0: a call from window " << caller.window_id
                  << ", which is not there";
     return false;
   }
-  content::RenderFrameHost* frame = own->web_contents()
-                                        ? own->web_contents()
-                                              ->GetPrimaryMainFrame()
-                                        : nullptr;
-  if (!frame || frame->GetLastCommittedOrigin() != caller.origin ||
-      !IsTrustedOrigin(caller.origin)) {
+  // A page or a worker acts as the window it belongs to, and only where its
+  // origin is one the client trusts (1602).
+  if (!IsTrustedOrigin(caller.origin)) {
     LOG(WARNING) << "web0: " << caller.origin.Serialize()
-                 << " does not speak for the window " << caller.window_id;
+                 << " is not a trusted origin";
     return false;
   }
   const std::optional<CapSet>& need = CapOf(action);
@@ -687,29 +734,20 @@ void WindowManager::OnWindowKind(Window* window,
 void WindowManager::Drop(int64_t id, uint32_t generation) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   const auto at = window_li_.find(id);
-  if (at == window_li_.end() || at->second->generation() != generation) {
+  if (at == window_li_.end() || at->second.window->generation() != generation) {
     // The window was already let go, or the id names another one now.
     return;
   }
-  std::unique_ptr<Window> window = std::move(at->second);
+  // The record leaves the table whole: a frame on its way to commit goes with
+  // the window, before the window itself is let go.
+  std::unique_ptr<Window> window = std::move(at->second.window);
   window_li_.erase(at);
-  pending_frame_li_.erase(id);
   // Every token the window ever published, including one of a navigation
   // that never committed, is no caller any more (1603).
   ClearGrantsOf(id);
   // A write still queued names a window that is gone: every waiter hears it.
-  if (const auto move = move_li_.find(id); move != move_li_.end()) {
-    std::vector<WindowWrite<gfx::Point>::Done> waiters =
-        move->second.TakeWaiters();
-    move_li_.erase(move);
-    WindowWrite<gfx::Point>::Answer(std::move(waiters), false, gfx::Rect());
-  }
-  if (const auto bounds = bounds_li_.find(id); bounds != bounds_li_.end()) {
-    std::vector<WindowWrite<gfx::Rect>::Done> waiters =
-        bounds->second.TakeWaiters();
-    bounds_li_.erase(bounds);
-    WindowWrite<gfx::Rect>::Answer(std::move(waiters), false, gfx::Rect());
-  }
+  move_li_.Cancel(id);
+  bounds_li_.Cancel(id);
   window.reset();
   const WindowHandle handle{id, generation};
   if (observer_) {

@@ -5,9 +5,9 @@
 //! and not on the machine that runs the test.
 
 use std::{
-  cmp::Reverse,
+  cmp::{Ordering, Reverse},
   path::Path,
-  thread,
+  sync::Arc,
   time::{Duration, Instant},
 };
 
@@ -116,8 +116,9 @@ pub const UNAVAILABLE_LI: &[&str] = if cfg!(target_os = "ios") {
   &["fan_li"]
 };
 
-/// One round of readings.
-#[derive(Debug, Default)]
+/// One round of readings, handed out behind an [`Arc`]: a read inside the
+/// interval answers the round it was kept under, and no round is ever copied.
+#[derive(Debug, Default, PartialEq)]
 pub struct Sample {
   /// The usage of every core, 0 to 1.
   pub cpu_li: Vec<f32>,
@@ -156,6 +157,14 @@ pub struct Sampler {
   at: Option<Instant>,
   /// The time the rates of the last read were taken over.
   elapsed: Duration,
+  /// The shortest time between two reads, [`MIN_PERIOD`] at construction: a
+  /// read that comes sooner answers the round of the read before. The page
+  /// never moves it; the tests hold it far from the load of the machine, so
+  /// what is inside the interval is no matter of the clock's exactness.
+  pub period: Duration,
+  /// The round of the read before, the one a read inside the interval answers
+  /// again. A read ran whenever `at` is set, so the two are set together.
+  last: Option<Arc<Sample>>,
 }
 
 impl Sampler {
@@ -173,6 +182,8 @@ impl Sampler {
       component_li: Components::new_with_refreshed_list()?,
       at: None,
       elapsed: Duration::ZERO,
+      period: MIN_PERIOD,
+      last: None,
     })
   }
 
@@ -212,21 +223,38 @@ impl Sampler {
     })
   }
 
-  /// Reads the host again. CPU usage and the rates are taken over the time
-  /// since the read before.
-  pub fn sample(&mut self) -> Sample {
-    // CPU usage is a difference over an interval, and `sysinfo` keeps its old
-    // numbers for a read that comes too soon: a read after another waits the
-    // interval out, so the numbers mean something from the second read on. The
-    // first read has nothing behind it: it waits nothing and answers the zero
-    // rates of a first read, which keeps a page that asks once out of a sleep
-    // of the interval.
-    if let Some(at) = self.at {
-      let elapsed = at.elapsed();
-      if elapsed < MIN_PERIOD {
-        thread::sleep(MIN_PERIOD - elapsed);
-      }
+  /// Reads the host when the interval between two reads is out, and answers
+  /// the round of the read before when it is not: the rates of a read inside
+  /// the interval would be counts over no time, so the round that stands is
+  /// the truth there is. Nothing here waits and nothing is copied: a caller
+  /// that slipped inside the interval carries on at once with the round it
+  /// already holds, behind the [`Arc`] it is kept under.
+  ///
+  /// The first read has nothing behind it: it reads at once and answers the
+  /// zero rates of a first read, which keeps a page that asks once out of a
+  /// wait of the interval.
+  pub fn sample(&mut self) -> Arc<Sample> {
+    match self.last {
+      // `at` is set together with `last`, so this arm holds a round whenever
+      // the interval is still running.
+      Some(ref last) if self.at.is_some_and(|at| at.elapsed() < self.period) => Arc::clone(last),
+      _ => self.read(),
     }
+  }
+
+  /// Reads the host when the interval since the read before is out, and answers
+  /// nothing when it is not: the round of the read before still stands, and a
+  /// watch that ticks inside the interval pushes it rather than wait.
+  pub fn sample_ready(&mut self) -> Option<Arc<Sample>> {
+    if self.at.is_some_and(|at| at.elapsed() < self.period) {
+      return None;
+    }
+    Some(self.read())
+  }
+
+  /// Reads the host, and nothing waits here: the caller says when. The round
+  /// lands in the cache of the sampler and comes back as it is kept there.
+  fn read(&mut self) -> Arc<Sample> {
     let now = Instant::now();
     // The span the rates of this read are counted over.
     let elapsed = self.at.map_or(Duration::ZERO, |at| now - at);
@@ -242,24 +270,22 @@ impl Sampler {
     self.component_li.refresh(false);
 
     let core_count = self.info.core_count;
-    let mut proc_li: Vec<Proc> = self
-      .system
-      .processes()
-      .values()
-      .map(|proc| Proc {
+    let proc_li = heaviest(
+      self.system.processes().values(),
+      PROC_MAX,
+      |proc| proc.memory(),
+      |proc| Proc {
         pid: proc.pid().as_u32(),
         name: proc.name().to_string_lossy().into_owned(),
         cpu: machine_share(proc.cpu_usage(), core_count),
         memory: proc.memory(),
         status: proc.status().to_string(),
         run_time: proc.run_time(),
-      })
-      .collect();
-    proc_li.sort_by_key(|proc| Reverse(proc.memory));
-    proc_li.truncate(PROC_MAX);
+      },
+    );
 
     let load = System::load_average().unwrap_or_default();
-    Sample {
+    let sample = Arc::new(Sample {
       cpu_li: self
         .system
         .cpus()
@@ -294,7 +320,11 @@ impl Sampler {
         .collect(),
       temperature_li: self.temperature_li(),
       proc_li,
-    }
+    });
+    // The round a read inside the interval answers again, kept as it is
+    // handed out.
+    self.last = Some(Arc::clone(&sample));
+    sample
   }
 
   #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -359,6 +389,42 @@ fn machine_share(usage: f32, core_count: usize) -> f32 {
   usage / 100.0 / core_count as f32
 }
 
+/// The heaviest `keep` rows of `all`, weighed by `weight`: the heavy ones
+/// first, ties in the order of `all`, and only the kept rows run through
+/// `build`. The whole table is scanned as weights alone, so the strings of a
+/// row are built for the few hundred the page keeps and for no other.
+pub fn heaviest<T>(
+  all: impl IntoIterator<Item = T>,
+  keep: usize,
+  weight: impl Fn(&T) -> u64,
+  mut build: impl FnMut(T) -> Proc,
+) -> Vec<Proc> {
+  // The heavy ones first, ties in the order they came in: one order for the
+  // pick and the sort, so what is kept is what the whole table sorts to.
+  let by_weight = |a: &(T, u64, usize), b: &(T, u64, usize)| b.1.cmp(&a.1).then(a.2.cmp(&b.2));
+  // A weight, a place and the row itself: nothing of a row is built yet.
+  let mut picked: Vec<(T, u64, usize)> = all
+    .into_iter()
+    .enumerate()
+    .map(|(at, item)| {
+      let weight = weight(&item);
+      (item, weight, at)
+    })
+    .collect();
+  let keep = keep.min(picked.len());
+  if picked.len() > keep {
+    // One linear pass lands the heaviest `keep` before the split, in no order
+    // yet; the sort below gives them the order of the table.
+    picked.select_nth_unstable_by(keep, by_weight);
+  }
+  picked[..keep].sort_unstable_by(by_weight);
+  picked
+    .into_iter()
+    .take(keep)
+    .map(|(item, ..)| build(item))
+    .collect()
+}
+
 /// The column the process table is sorted by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcSort {
@@ -371,10 +437,56 @@ pub enum ProcSort {
 /// Whether `hay` carries `needle`, already in lower case, without regard to
 /// the case of `hay`. The names are short: no table of shifts is worth it.
 fn ci_contains(hay: &str, needle: &str) -> bool {
+  // Names are almost all ASCII, and there a byte answers a char: one scan of
+  // slices, no decode of chars.
+  if hay.is_ascii() && needle.is_ascii() {
+    // `needle` is not empty: the filter of the table is trimmed, and an empty
+    // one never reaches here.
+    return hay
+      .as_bytes()
+      .windows(needle.len())
+      .any(|part| part.eq_ignore_ascii_case(needle.as_bytes()));
+  }
   hay.char_indices().any(|(at, _)| {
     let mut part = hay[at..].chars().flat_map(char::to_lowercase);
     needle.chars().all(|want| part.next() == Some(want))
   })
+}
+
+/// Whether `text`, already in lower case, is inside `pid` in decimal. The
+/// digits land in a stack buffer: a table of four hundred rows matches its
+/// pids without a `String` for any of them. `text` is not empty.
+fn pid_carries(pid: u32, text: &str) -> bool {
+  // A pid of `u32` is ten digits at most.
+  let mut digit_li = [0; 10];
+  let mut rest = pid;
+  let mut at = digit_li.len();
+  loop {
+    at -= 1;
+    digit_li[at] = b'0' + (rest % 10) as u8;
+    rest /= 10;
+    if rest == 0 {
+      break;
+    }
+  }
+  digit_li[at..]
+    .windows(text.len())
+    .any(|part| part == text.as_bytes())
+}
+
+/// Two names in the order of the table, without regard to the case: a scan of
+/// bytes where both names are ASCII, and of chars where one is not.
+fn name_cmp(a: &str, b: &str) -> Ordering {
+  if a.is_ascii() && b.is_ascii() {
+    return a
+      .as_bytes()
+      .iter()
+      .map(u8::to_ascii_lowercase)
+      .cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase));
+  }
+  a.chars()
+    .flat_map(char::to_lowercase)
+    .cmp(b.chars().flat_map(char::to_lowercase))
 }
 
 /// The rows whose name or pid carries `text`, in the order of `by`: the heavy
@@ -384,18 +496,13 @@ pub fn proc_li<'a>(proc_li: &'a [Proc], by: ProcSort, text: &str) -> Vec<&'a Pro
   let mut out: Vec<&Proc> = proc_li
     .iter()
     .filter(|proc| {
-      text.is_empty() || ci_contains(&proc.name, &text) || proc.pid.to_string().contains(&text)
+      text.is_empty() || ci_contains(&proc.name, &text) || pid_carries(proc.pid, &text)
     })
     .collect();
   match by {
     ProcSort::Cpu => out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu)),
     ProcSort::Memory => out.sort_by_key(|proc| Reverse(proc.memory)),
-    ProcSort::Name => out.sort_by(|a, b| {
-      a.name
-        .chars()
-        .flat_map(char::to_lowercase)
-        .cmp(b.name.chars().flat_map(char::to_lowercase))
-    }),
+    ProcSort::Name => out.sort_by(|a, b| name_cmp(&a.name, &b.name)),
     ProcSort::Pid => out.sort_by_key(|proc| proc.pid),
   }
   out

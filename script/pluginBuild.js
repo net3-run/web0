@@ -32,7 +32,9 @@ if (import.meta.main) {
   }
   const [code, out] = await buildOnce(plan)
   if (code !== 0) errExit(code, out)
-  console.log('plugin ' + out[BUILD_NAME] + ' (web0:' + out[BUILD_MODULE] + ')')
+  console.log(
+    'plugin ' + out[BUILD_NAME] + ' (web0:' + out[BUILD_MODULE] + ')'
+  )
   if (out[BUILD_ART]) console.log('artifact: ' + out[BUILD_ART])
   console.log('js-doc: ' + out[BUILD_DOC])
 }

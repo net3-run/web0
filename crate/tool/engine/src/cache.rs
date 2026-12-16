@@ -3,12 +3,14 @@
 //! data and `engine_meta.nt`, which lists every file with its SHA-256.
 
 use std::{
+  cmp::Ordering as Cmp,
   env,
   fs::{self, File},
   io::{self, Read, Write},
   path::{Component, Path, PathBuf},
   process,
   sync::atomic::{AtomicU64, Ordering},
+  thread,
 };
 
 use serde::{Deserialize, Serialize};
@@ -36,7 +38,13 @@ pub const ENGINE_ENV: &str = "WEB0_ENGINE_DIR";
 /// The scratch directory under the cache root.
 const TMP: &str = ".tmp";
 const DIGEST_LEN: usize = 64;
-const COPY_BUF: usize = 1 << 18;
+/// The buffer of one streaming copy or digest.
+pub(crate) const COPY_BUF: usize = 1 << 18;
+
+/// The cores this machine offers, at least one.
+pub(crate) fn core_n() -> usize {
+  thread::available_parallelism().map_or(1, |core| core.get())
+}
 
 /// One file of a cache directory.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -116,7 +124,13 @@ impl Meta {
       });
     }
     let text = fs::read_to_string(&path).map_err(|err| Error::io(step, err))?;
-    let meta: Self = serde_nt::from_str(&text).map_err(|source| Error::Nt {
+    Self::parse(&text, step)
+  }
+
+  /// Parses `engine_meta.nt` and makes the file list canonical: sorted by
+  /// name, so two lists compare in one zip.
+  pub(crate) fn parse(text: &str, step: Step) -> Result<Self> {
+    let mut meta: Self = serde_nt::from_str(text).map_err(|source| Error::Nt {
       step,
       name: META.into(),
       source,
@@ -134,6 +148,17 @@ impl Meta {
           name: file.sha256.clone().into_boxed_str(),
         });
       }
+    }
+    meta.file_li.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    if let Some(pair) = meta
+      .file_li
+      .windows(2)
+      .find(|pair| pair[0].name == pair[1].name)
+    {
+      return Err(Error::Name {
+        step,
+        name: pair[0].name.clone().into_boxed_str(),
+      });
     }
     Ok(meta)
   }
@@ -189,34 +214,93 @@ impl Meta {
   }
 
   fn scan(&self, dir: &Path, step: Step, is_hash: bool) -> Result<()> {
-    let mut lack = Vec::new();
-    for file in &self.file_li {
-      let path = dir.join(&file.name);
-      if !path.is_file() {
-        lack.push(file.name.as_str());
-        continue;
+    let mut lack = self.lack_required();
+    if is_hash {
+      self.digest_all(dir, step, &mut lack)?;
+    } else {
+      lack.extend(
+        self
+          .file_li
+          .iter()
+          .filter(|file| !dir.join(&file.name).is_file())
+          .map(|file| file.name.as_str()),
+      );
+    }
+    self.miss(lack, dir, step)
+  }
+
+  /// Digests the listed files across the cores: one thread per file when the
+  /// files fit, chunks of them otherwise.
+  fn digest_all<'a>(&'a self, dir: &Path, step: Step, lack: &mut Vec<&'a str>) -> Result<()> {
+    let n = self.file_li.len();
+    let thread_n = core_n().min(n);
+    if thread_n < 2 {
+      return self.file_li.iter().try_for_each(|file| {
+        let bad = check_file(dir, file);
+        absorb(bad, file, step, lack)
+      });
+    }
+    let chunk_n = n.div_ceil(thread_n);
+    let mut slot: Vec<Option<Bad>> = (0..n).map(|_| None).collect();
+    thread::scope(|scope| {
+      for (chunk, cell_li) in self.file_li.chunks(chunk_n).zip(slot.chunks_mut(chunk_n)) {
+        scope.spawn(move || {
+          for (file, cell) in chunk.iter().zip(cell_li) {
+            *cell = check_file(dir, file);
+          }
+        });
       }
-      if is_hash {
-        let got = digest_file(&path).map_err(|err| Error::io(step, err))?;
-        if got != file.sha256 {
-          return Err(Error::Hash {
-            step,
-            name: file.name.clone().into_boxed_str(),
-            want: file.sha256.clone().into_boxed_str(),
-            got: got.into_boxed_str(),
-          });
+    });
+    self
+      .file_li
+      .iter()
+      .zip(slot)
+      .try_for_each(|(file, bad)| absorb(bad, file, step, lack))
+  }
+
+  /// Checks the files a stream yielded against this meta: every listed file
+  /// has the digest it names, nothing else is there, and the files a build
+  /// always has are listed.
+  pub(crate) fn cover(&self, mut got: Vec<FileMeta>, at: &Path, step: Step) -> Result<()> {
+    got.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let mut lack = self.lack_required();
+    let (mut i, mut j) = (0, 0);
+    while let (Some(want), Some(have)) = (self.file_li.get(i), got.get(j)) {
+      match want.name.cmp(&have.name) {
+        Cmp::Equal => {
+          if want.sha256 != have.sha256 {
+            return Err(hash_err(step, want, &have.sha256));
+          }
+          i += 1;
+          j += 1;
         }
+        Cmp::Less => {
+          lack.push(&want.name);
+          i += 1;
+        }
+        Cmp::Greater => return Err(extra_err(step, &have.name)),
       }
     }
-    let lib = self.lib_name();
-    for name in [lib, HEADER, PAK, ICU] {
-      if !self.has(name) {
-        lack.push(name);
-      }
+    lack.extend(self.file_li[i..].iter().map(|file| file.name.as_str()));
+    if let Some(have) = got.get(j) {
+      return Err(extra_err(step, &have.name));
     }
+    self.miss(lack, at, step)
+  }
+
+  /// The files a build always has that this meta does not list.
+  fn lack_required(&self) -> Vec<&str> {
+    let mut lack: Vec<&str> = [self.lib_name(), HEADER, PAK, ICU]
+      .into_iter()
+      .filter(|name| !self.has(name))
+      .collect();
     if self.mode == Mode::Static && !self.has(LINK_FLAG) {
       lack.push(LINK_FLAG);
     }
+    lack
+  }
+
+  fn miss(&self, mut lack: Vec<&str>, dir: &Path, step: Step) -> Result<()> {
     if lack.is_empty() {
       return Ok(());
     }
@@ -365,6 +449,59 @@ pub(crate) fn copy_digest(from: &mut impl Read, to: &mut impl Write) -> io::Resu
 pub(crate) fn digest_file(path: &Path) -> io::Result<String> {
   let mut file = File::open(path)?;
   copy_digest(&mut file, &mut io::sink()).map(|(_, digest)| digest)
+}
+
+/// What hashing one file found.
+enum Bad {
+  Missing,
+  Hash(String),
+  Io(io::Error),
+}
+
+fn check_file(dir: &Path, file: &FileMeta) -> Option<Bad> {
+  let path = dir.join(&file.name);
+  if !path.is_file() {
+    return Some(Bad::Missing);
+  }
+  match digest_file(&path) {
+    Ok(got) if got == file.sha256 => None,
+    Ok(got) => Some(Bad::Hash(got)),
+    Err(err) => Some(Bad::Io(err)),
+  }
+}
+
+/// Folds one file's outcome into the missing names, or returns its failure.
+fn absorb<'a>(
+  bad: Option<Bad>,
+  file: &'a FileMeta,
+  step: Step,
+  lack: &mut Vec<&'a str>,
+) -> Result<()> {
+  match bad {
+    None => Ok(()),
+    Some(Bad::Missing) => {
+      lack.push(&file.name);
+      Ok(())
+    }
+    Some(Bad::Hash(got)) => Err(hash_err(step, file, &got)),
+    Some(Bad::Io(err)) => Err(Error::io(step, err)),
+  }
+}
+
+fn hash_err(step: Step, file: &FileMeta, got: &str) -> Error {
+  Error::Hash {
+    step,
+    name: file.name.clone().into_boxed_str(),
+    want: file.sha256.clone().into_boxed_str(),
+    got: got.into(),
+  }
+}
+
+fn extra_err(step: Step, name: &str) -> Error {
+  Error::Extra {
+    step,
+    name: name.into(),
+  }
 }
 
 static STAGE_ID: AtomicU64 = AtomicU64::new(0);

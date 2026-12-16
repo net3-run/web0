@@ -18,7 +18,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,7 +52,12 @@ BuiltinPlatform BuiltinPlatformOfBuild();
 enum class BuiltinModuleId : uint32_t {
   kWindow,
   kApp,
+  // Past the last module: the size of the table a context keeps by module.
+  kCount,
 };
+
+inline constexpr size_t kBuiltinModuleCount =
+    static_cast<size_t>(BuiltinModuleId::kCount);
 
 // The bit of a capability no caller holds, for a table entry whose name the
 // vocabulary dropped: the export is never cropped in, and a typo of the table
@@ -89,9 +93,9 @@ struct BuiltinExport {
   mutable std::atomic<uint32_t> cap_bit{kCapUnresolved};
 };
 
-// A constant of `web0:window` (1303): the name a caller imports, and the
-// number the ABI carries for it. A constant needs no capability, so every
-// context of the module sees it.
+// A constant of a builtin module: the name a caller imports, and the number
+// the module carries for it. A constant needs no capability; the kinds of
+// callers that see one are the ones of its row of the export table.
 struct BuiltinConstant {
   std::string_view name;
   int32_t value;
@@ -99,6 +103,21 @@ struct BuiltinConstant {
 
 // The constant of `web0:window` that `name` names, where there is one.
 const BuiltinConstant* FindWindowConstant(std::string_view name);
+
+// The kinds of the standard directories of the OS application (2006), as
+// `dir` of `web0:app` takes them: the constants `DATA`, `CACHE`, `CONFIG`
+// and `TEMP` export. The main script alone, for the directories of the
+// application are the script's own.
+enum class AppDirKind : int32_t {
+  kData = 0,
+  kCache = 1,
+  kConfig = 2,
+  kTemp = 3,
+};
+
+// The kind of the standard directories that `value` carries, where the
+// vocabulary of `dir` has it.
+const BuiltinConstant* FindAppDirKind(int32_t value);
 
 // One module of the client: where it is available, and the exports before any
 // grant crops them.
@@ -124,12 +143,6 @@ bool IsBuiltinName(std::string_view name);
 // one export per such name (1609).
 bool IsExportIdentifier(std::string_view name);
 
-// The name a `web0:` URL brings: `web0:app`, `web0:app/`, `web0://app` and
-// `web0://app/` all name `app`; a path past the name names no module, and an
-// empty string is returned. Both loaders parse a module name with this one
-// rule.
-std::string BuiltinNameOfUrl(std::string_view url);
-
 // Whether the module is served on `platform`.
 bool IsBuiltinAvailable(const BuiltinModule& module, BuiltinPlatform platform);
 
@@ -149,35 +162,6 @@ std::string BuiltinSource(const BuiltinModule& module,
                           uint32_t caller,
                           uint32_t grant,
                           BuiltinPlatform platform);
-
-// The grants of the windows of the process (1603).
-//
-// The UI thread publishes the capability set of a window under the token of
-// its main frame when the frame commits, and clears it when the frame moves or
-// the window goes. The renderer reads the table at the install and at every
-// bind: it never trusts a value of JS, and a missing entry is no capability.
-// The table is one of the process, in the single process layout of the client,
-// and every thread may read it.
-void GrantPublish(uint64_t token_hi,
-                  uint64_t token_lo,
-                  int64_t window_id,
-                  uint32_t grant,
-                  std::string_view origin);
-void GrantClear(uint64_t token_hi, uint64_t token_lo);
-void GrantClearWindow(int64_t window_id);
-// Forgets every grant, at the end of the client and in a test.
-void GrantReset();
-
-// The grant of the window whose main frame is the token, where it is there.
-std::optional<uint32_t> GrantOfToken(uint64_t token_hi, uint64_t token_lo);
-// The window whose main frame is the token, where the UI thread published it.
-// The synchronous `self()` of a page reads it (1303).
-std::optional<int64_t> GrantWindowOfToken(uint64_t token_hi,
-                                          uint64_t token_lo);
-// The grant of the one window whose main frame committed `origin`; no value
-// where no window or more than one could be it. A worker has no token, and
-// this is how it resolves the window it speaks for.
-std::optional<uint32_t> GrantOfOrigin(std::string_view origin);
 
 }  // namespace web0
 

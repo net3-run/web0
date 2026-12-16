@@ -220,7 +220,9 @@ const flagParse = (text) => (text ? text.split(',').filter(Boolean) : []),
     return record_li.map((record) => {
       if (!unattributed(record)) return record
       const plugin =
-        record[RECORD_KIND] === KIND_FN ? by_name.get(record[FN_RUST_NAME]) : ''
+        record[RECORD_KIND] === KIND_FN
+          ? by_name.get(record[FN_RUST_NAME])
+          : ''
       return plugin ? [record[0], plugin, ...record.slice(2)] : record
     })
   },

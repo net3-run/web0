@@ -1,20 +1,18 @@
 //! Raw C ABI declarations of the web0 plugin interface. Each type is a
-//! `web0_pl_*` of `embed/include/web0_plugin.h`, field by field, and grows
-//! under the same rules: another major version refuses the other side, a
-//! field is read once the struct of the other side is long enough to hold
-//! it. The safe layer over it is `web0_plugin`.
+//! `web0_pl_*` of `embed/include/web0_plugin.h`, field by field. Both sides
+//! must be built against the same ABI: a table of another version or another
+//! length is refused with [ERR_ABI]. The safe layer over it is `web0_plugin`.
 
 use core::{
   ffi::{c_char, c_void},
   marker::{PhantomData, PhantomPinned},
-  mem::{offset_of, size_of},
+  mem::size_of,
+  sync::atomic::AtomicU32,
 };
 
-/// The ABI this crate was built against: the major version sits in the high
-/// half, the minor one in the low half. 0x00010009 appends the fast call of
-/// 0307: the tail of a function descriptor and the last entry of the host
-/// table.
-pub const ABI_VERSION: u32 = 0x0001_0009;
+/// The ABI this crate was built against. A table of another value, or one of
+/// another length, is refused with [ERR_ABI].
+pub const ABI_VERSION: u32 = 0x0001_000B;
 
 /// The result of a call across the boundary.
 pub type Status = i32;
@@ -23,8 +21,8 @@ pub type Status = i32;
 pub const OK: Status = 0;
 /// The plugin threw, the exception hangs on the env.
 pub const THROW: Status = 1;
-/// The other side runs another ABI: another major version, or a struct too
-/// short for a field this side needs.
+/// The other side runs another ABI: another version, or a struct of another
+/// length.
 pub const ERR_ABI: Status = 2;
 /// An argument of the call is malformed.
 pub const ERR_ARG: Status = 3;
@@ -219,8 +217,7 @@ pub struct FnDesc {
   /// `argc` names, one per parameter: UTF-8 C strings, `None` where the
   /// plugin names none.
   pub arg_name_li: *const *const c_char,
-  /// The fast entry of 0307, null where the signature allows none. A side
-  /// reads it once the struct is long enough to hold it.
+  /// The fast entry of 0307, null where the signature allows none.
   pub fast_entry: FastEntry,
 }
 
@@ -458,15 +455,12 @@ pub const MODE_TOOL: Mode = 3;
 pub const MODE_PET: Mode = 4;
 pub const MODE_FULLSCREEN: Mode = 5;
 
-/// What `window_create` asks for. The fields behind `cap` came with
-/// 0x00010008: a host of an older minor reads none of them, and a side reads
-/// one once the struct of the other side is long enough to hold it. A side of
-/// `min_*`/`max_*` of 0 or less keeps the default; `center` puts the window in
-/// the middle of the screen, which is the default, unless `x` and `y` say
-/// where the content origin goes; `background` packs 0xRRGGBBAA, where
-/// `has_background` says the caller wrote one; `show` of 0 keeps the window
-/// off the screen until `ready`; `parent` is the id of the window this one
-/// belongs above, 0 for none.
+/// What a [WIN_CREATE] asks for. A side of `min_*`/`max_*` of 0 or less keeps
+/// the default; `center` puts the window in the middle of the screen, which is
+/// the default, unless `x` and `y` say where the content origin goes;
+/// `background` packs 0xRRGGBBAA, where `has_background` says the caller wrote
+/// one; `show` of 0 keeps the window off the screen until `ready`; `parent` is
+/// the id of the window this one belongs above, 0 for none.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WindowOptions {
@@ -479,7 +473,6 @@ pub struct WindowOptions {
   pub shape: u32,
   pub shape_have: u32,
   pub cap: u32,
-  // Since 0x00010008.
   pub mode: Mode,
   pub min_width: i32,
   pub min_height: i32,
@@ -510,8 +503,7 @@ pub const WINCAP_TRAY: u32 = 1 << 9;
 pub const WINCAP_LIVE_SHAPE: u32 = 1 << 10;
 pub const WINCAP_SHOW_HIDE: u32 = 1 << 11;
 
-/// The kind of a window event. The kinds behind [EVENT_HIDDEN] came with
-/// 0x00010008; a host of an older minor refuses a mask that names one.
+/// The kind of a window event.
 pub type EventKind = i32;
 
 pub const EVENT_MOVED: EventKind = 0;
@@ -563,110 +555,8 @@ pub struct UiTask {
 pub type CallerGet = unsafe extern "C" fn(env: *mut Env, out: *mut Caller) -> Status;
 /// The host answers the capabilities of the platform.
 pub type WindowCap = unsafe extern "C" fn(env: *mut Env, out: *mut u32) -> Status;
-/// The host makes a window.
-pub type WindowCreate = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  options: *const WindowOptions,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-/// The host closes a window.
-pub type WindowClose = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-/// The host shows a window.
-pub type WindowShow = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-/// The host hides a window.
-pub type WindowHide = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-/// The host reads the content bounds of a window.
-pub type WindowBoundsGet = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-/// The host puts the content area of a window at `bounds`.
-pub type WindowBoundsSet = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  bounds: *const Rect,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-/// The host moves the content origin of a window to `x`, `y`.
-pub type WindowMove = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  x: i32,
-  y: i32,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-/// The host starts one move of a window by the system.
-pub type WindowDrag = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-/// The host sends the mouse of a window below, or stops sending it.
-pub type WindowIgnoreMouse = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  ignore: i32,
-  forward: i32,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-/// The host changes the runtime shape of a window.
-pub type WindowShapeSet = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  shape: u32,
-  shape_have: u32,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-/// The host subscribes a context to the events of a window.
-pub type WindowOn = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  kind_mask: u32,
-  cb: Option<EventCb>,
-  data: *mut c_void,
-  drop: Option<DropFn>,
-  call: *const Call,
-  out_subscription: *mut u64,
-  out_token: *mut CallToken,
-) -> Status;
-/// The host stops the events of a subscription.
-pub type WindowOff =
-  unsafe extern "C" fn(env: *mut Env, caller: *const Caller, subscription: u64) -> Status;
-/// The host runs a task on the UI thread.
+
+/// The host runs a task of the plugin on the UI thread.
 pub type UiPost = unsafe extern "C" fn(
   env: *mut Env,
   caller: *const Caller,
@@ -679,67 +569,109 @@ pub type CallTake =
   unsafe extern "C" fn(env: *mut Env, token: CallToken, out: *mut CallResult) -> Status;
 /// The host lets a call go.
 pub type CallCancel = unsafe extern "C" fn(env: *mut Env, token: CallToken);
+/// The kind of a window operation, the kinds of the UI side
+/// (`embed/plugin/window_op.h`).
+pub type WindowKind = i32;
 
-/// The window operations of 0x00010008 (1303), appended after the callbacks of
-/// 0x00010007. What a call answers rides in the result: the text of
-/// [WindowTitleGet] is the `message` of it, borrowed for the `call_take` call
-/// alone.
-pub type WindowTitleGet = unsafe extern "C" fn(
+pub const WIN_CREATE: WindowKind = 0;
+pub const WIN_CLOSE: WindowKind = 1;
+pub const WIN_SHOW: WindowKind = 2;
+pub const WIN_HIDE: WindowKind = 3;
+pub const WIN_BOUNDS_GET: WindowKind = 4;
+pub const WIN_BOUNDS_SET: WindowKind = 5;
+pub const WIN_MOVE: WindowKind = 6;
+pub const WIN_DRAG: WindowKind = 7;
+pub const WIN_IGNORE_MOUSE: WindowKind = 8;
+pub const WIN_SHAPE_SET: WindowKind = 9;
+pub const WIN_ON: WindowKind = 10;
+pub const WIN_OFF: WindowKind = 11;
+pub const WIN_TITLE_GET: WindowKind = 12;
+pub const WIN_TITLE_SET: WindowKind = 13;
+pub const WIN_FOCUS: WindowKind = 14;
+pub const WIN_MINIMIZE: WindowKind = 15;
+pub const WIN_MAXIMIZE: WindowKind = 16;
+pub const WIN_RESTORE: WindowKind = 17;
+pub const WIN_SET: WindowKind = 18;
+
+/// What a [WIN_BOUNDS_SET] or a [WIN_SET] changes: a null `bounds` keeps the
+/// content area, a null `title` keeps the text of the title bar, and a
+/// `shape_have` of 0 keeps the shape.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WindowChange {
+  pub bounds: *const Rect,
+  pub title: *const Str,
+  pub shape: u32,
+  pub shape_have: u32,
+}
+
+/// The position of a [WIN_MOVE].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WindowMove {
+  pub x: i32,
+  pub y: i32,
+}
+
+/// Whether the mouse of a window goes below, and whether its moves still come.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WindowIgnoreMouse {
+  pub ignore: i32,
+  pub forward: i32,
+}
+
+/// The bits of a [WIN_SHAPE_SET], and the ones the caller wrote.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WindowShape {
+  pub bits: u32,
+  pub have: u32,
+}
+
+/// The subscription of a [WIN_ON].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WindowOn {
+  pub kind_mask: u32,
+  pub cb: Option<EventCb>,
+  pub data: *mut c_void,
+  pub drop: Option<DropFn>,
+  pub out_subscription: *mut u64,
+}
+
+/// The parameters of one window operation, as its kind names them.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union WindowOpU {
+  pub options: *const WindowOptions,
+  pub change: WindowChange,
+  pub move_to: WindowMove,
+  pub ignore_mouse: WindowIgnoreMouse,
+  pub shape: WindowShape,
+  pub title: Str,
+  pub on: WindowOn,
+  pub subscription: u64,
+}
+
+/// One window operation: the kind, the window the caller has in hand, and the
+/// parameters of the kind. The identity of the caller is the one of the
+/// context, which the host reads itself.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WindowOp {
+  pub abi_version: u32,
+  pub struct_size: u32,
+  pub kind: WindowKind,
+  pub window_id: i64,
+  pub u: WindowOpU,
+}
+
+/// The host runs one window operation: `call` may be null where the plugin
+/// asks for nothing, and `out_token` is filled on [OK], 0 for a subscription.
+pub type WindowOpFn = unsafe extern "C" fn(
   env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-pub type WindowTitleSet = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  title: Str,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-pub type WindowFocus = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-pub type WindowMinimize = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-pub type WindowMaximize = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-pub type WindowRestore = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  call: *const Call,
-  out_token: *mut CallToken,
-) -> Status;
-/// One round trip that changes what it names and leaves the rest alone: a null
-/// `bounds` keeps the content area, a `title` with a null `data` keeps the
-/// text, and a `shape_have` of 0 keeps the shape. The shape bits ask for the
-/// `win:shape` capability next to `win:write`; a caller that lacks either has
-/// the whole call refused.
-pub type WindowSet = unsafe extern "C" fn(
-  env: *mut Env,
-  caller: *const Caller,
-  window_id: i64,
-  bounds: *const Rect,
-  title: *const Str,
-  shape: u32,
-  shape_have: u32,
+  op: *const WindowOp,
   call: *const Call,
   out_token: *mut CallToken,
 ) -> Status;
@@ -766,6 +698,24 @@ pub type ArrGet =
 /// The host writes one element from a slot.
 pub type ArrSet =
   unsafe extern "C" fn(env: *mut Env, arr: Value, at: u32, value: *const Slot) -> Status;
+/// The host reads `len` elements from `at` in one call, one slot of `out` each.
+pub type ArrGetBatch = unsafe extern "C" fn(
+  env: *mut Env,
+  arr: Value,
+  at: u32,
+  tag: Tag,
+  out: *mut Slot,
+  len: u32,
+) -> Status;
+/// The host writes `len` elements from `at` in one call, one slot of `value_li`
+/// each.
+pub type ArrSetBatch = unsafe extern "C" fn(
+  env: *mut Env,
+  arr: Value,
+  at: u32,
+  value_li: *const Slot,
+  len: u32,
+) -> Status;
 /// The host throws an exception of `kind` on the env; a custom one wears
 /// `class_name` as its name, and a code with `has_code` set as its `code`.
 pub type ThrowError = unsafe extern "C" fn(
@@ -789,6 +739,14 @@ pub type Release = unsafe extern "C" fn(env: *mut Env);
 /// lives there, null where none does (0307). The reads of it touch no handle
 /// and no heap of V8, which the fast call forbids.
 pub type FastEnvOf = unsafe extern "C" fn(isolate: *mut c_void) -> *mut Env;
+
+/// Counts one keep-alive demand of the context of `env`: the app stays up
+/// while no window is left and a demand is there (2003).
+pub type KeepAliveAdd = unsafe extern "C" fn(env: *mut Env) -> Status;
+
+/// Gives one keep-alive demand of the context of `env` back. A release of no
+/// demand is a no-op.
+pub type KeepAliveRelease = unsafe extern "C" fn(env: *mut Env) -> Status;
 
 /// The host takes a box of the type and makes the wrapper object of it.
 pub type OwnNew = unsafe extern "C" fn(
@@ -864,11 +822,15 @@ pub type BufPinFn = unsafe extern "C" fn(
 pub type BufUnpinFn = unsafe extern "C" fn(env: *mut Env, pin: BufPin);
 
 /// The life of the bytes of a context, opaque to the plugin: a reference keeps
-/// the flag readable after the context closed and freed its stores.
+/// the flag readable after the context closed and freed its stores. The block
+/// is the two 32-bit atomics of the host, the reference count then the flag the
+/// SDK reads in place; a plugin makes no call of the host to check it.
 #[repr(C)]
 pub struct BufLive {
-  _data: [u8; 0],
-  _marker: PhantomData<(*mut u8, PhantomPinned)>,
+  /// The references of the host and of the values of the plugin.
+  _refs: AtomicU32,
+  /// 1 while the bytes of the context live, 0 once it closed.
+  pub alive: AtomicU32,
 }
 
 /// The host takes a reference to the life of the bytes of the context.
@@ -895,6 +857,9 @@ pub struct Host {
   pub arr_new: Option<ArrNew>,
   pub arr_get: Option<ArrGet>,
   pub arr_set: Option<ArrSet>,
+  /// The batch of the elements (2303), one call per range.
+  pub arr_get_batch: Option<ArrGetBatch>,
+  pub arr_set_batch: Option<ArrSetBatch>,
   pub throw_error: Option<ThrowError>,
   /// The handles, on the thread of the env.
   pub own_new: Option<OwnNew>,
@@ -925,53 +890,32 @@ pub struct Host {
   /// The windows and the UI thread, appended after the pool (1302).
   pub caller_get: Option<CallerGet>,
   pub window_cap: Option<WindowCap>,
-  pub window_create: Option<WindowCreate>,
-  pub window_close: Option<WindowClose>,
-  pub window_show: Option<WindowShow>,
-  pub window_hide: Option<WindowHide>,
-  pub window_bounds_get: Option<WindowBoundsGet>,
-  pub window_bounds_set: Option<WindowBoundsSet>,
-  pub window_move: Option<WindowMove>,
-  pub window_drag: Option<WindowDrag>,
-  pub window_ignore_mouse: Option<WindowIgnoreMouse>,
-  pub window_shape_set: Option<WindowShapeSet>,
-  pub window_on: Option<WindowOn>,
-  pub window_off: Option<WindowOff>,
+  pub window_op: Option<WindowOpFn>,
   pub ui_post: Option<UiPost>,
   pub call_take: Option<CallTake>,
   pub call_cancel: Option<CallCancel>,
   /// The callbacks, the channels and the methods, appended after the windows
-  /// (0308). A table that ends before them answers [ERR_ABI] to every one, and
-  /// the groups above work as they did.
+  /// (0308).
   pub value_call: Option<ValueCall>,
   pub channel_new: Option<ChannelNew>,
   pub channel_call: Option<ChannelCall>,
   pub channel_emit: Option<ChannelEmit>,
   pub channel_drop: Option<ChannelDrop>,
   pub add_method: Option<AddMethod>,
-  /// The window operations of 0x00010008 (1303). A table that ends before
-  /// them answers [ERR_ABI] to every one, and the groups above work as they
-  /// did.
-  pub window_title_get: Option<WindowTitleGet>,
-  pub window_title_set: Option<WindowTitleSet>,
-  pub window_focus: Option<WindowFocus>,
-  pub window_minimize: Option<WindowMinimize>,
-  pub window_maximize: Option<WindowMaximize>,
-  pub window_restore: Option<WindowRestore>,
-  pub window_set: Option<WindowSet>,
-  /// The fast call, appended after the windows (0307). A table that ends
-  /// before it carries no fast entry, and the groups above work as they did.
+  /// The fast call (0307).
   pub fast_env_of: Option<FastEnvOf>,
+  /// The keep-alive of the context (2003).
+  pub keep_alive_add: Option<KeepAliveAdd>,
+  pub keep_alive_release: Option<KeepAliveRelease>,
 }
 
-/// What a plugin is. The host zeroes the struct and writes into
-/// `struct_size` the bytes it allocated.
+/// What a plugin is. The host allocates `size_of::<Plugin>()` zeroed bytes and
+/// calls `web0_plugin_main`, which fills every field.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Plugin {
-  /// The ABI the plugin was built against.
+  /// The ABI the plugin was built against, and the bytes of this struct.
   pub abi_version: u32,
-  /// In: the bytes the host allocated. Out: the bytes the plugin filled.
   pub struct_size: u32,
   /// UTF-8 and not empty, the name of the module `web0:<plugin_name>`.
   pub plugin_name: *const c_char,
@@ -981,34 +925,20 @@ pub struct Plugin {
   pub context_destroyed: Option<Release>,
 }
 
-/// The end of a field that starts at `start`: the length a struct needs to
-/// hold it.
-pub const fn field_end<T>(start: usize) -> usize {
-  start + size_of::<T>()
-}
-
-/// The major version of an `abi_version`.
-pub const fn abi_major(version: u32) -> u32 {
-  version >> 16
-}
-
-/// [OK] when a struct of the other side was built against the same major
-/// version and its `size` holds every byte up to `need_end`, else [ERR_ABI].
-pub const fn abi_check(version: u32, size: u32, need_end: usize) -> Status {
-  if abi_major(version) != abi_major(ABI_VERSION) || (size as usize) < need_end {
-    return ERR_ABI;
+/// [OK] when a struct of the other side is the one of this ABI: the version and
+/// the length both equal what this crate declares.
+pub const fn abi_check<T>(version: u32, size: u32) -> Status {
+  if version == ABI_VERSION && size as usize == size_of::<T>() {
+    OK
+  } else {
+    ERR_ABI
   }
-  OK
 }
 
-/// [OK] when the table of the host carries what a plugin needs: registration,
-/// the values and the exceptions, the handles, every entry in place.
+/// [OK] when the table of the host is the one of this ABI and every entry is
+/// there.
 pub fn host_check(host: &Host) -> Status {
-  let status = abi_check(
-    host.abi_version,
-    host.struct_size,
-    field_end::<SpawnBlocking>(offset_of!(Host, spawn_blocking)),
-  );
+  let status = abi_check::<Host>(host.abi_version, host.struct_size);
   if status != OK {
     return status;
   }
@@ -1022,6 +952,8 @@ pub fn host_check(host: &Host) -> Status {
     host.arr_new.is_some(),
     host.arr_get.is_some(),
     host.arr_set.is_some(),
+    host.arr_get_batch.is_some(),
+    host.arr_set_batch.is_some(),
     host.throw_error.is_some(),
     host.own_new.is_some(),
     host.own_take.is_some(),
@@ -1045,86 +977,21 @@ pub fn host_check(host: &Host) -> Status {
     host.buf_live_release.is_some(),
     host.buf_live_alive.is_some(),
     host.spawn_blocking.is_some(),
-  ];
-  if !present.iter().all(|entry| *entry) {
-    return ERR_ARG;
-  }
-  OK
-}
-
-/// [OK] when the table of the host carries the window group: the identity, the
-/// capabilities, every window operation and the two calls of a token, and the
-/// operations of 0x00010008 (1303) behind them. A table that ends at
-/// [host_check] is still a host this side talks to, with the groups above
-/// alone.
-pub fn window_check(host: &Host) -> Status {
-  // The group is one: the table must carry it through its last entry. A table
-  // that ends at `spawn_blocking` is the one of 0x00010005, and every window
-  // call of it answers ERR_ABI; the one of 0x00010007 ends at `call_cancel`,
-  // and the operations of 1303 answer ERR_ABI on it.
-  let status = abi_check(
-    host.abi_version,
-    host.struct_size,
-    field_end::<WindowSet>(offset_of!(Host, window_set)),
-  );
-  if status != OK {
-    return status;
-  }
-  let present = [
     host.caller_get.is_some(),
     host.window_cap.is_some(),
-    host.window_create.is_some(),
-    host.window_close.is_some(),
-    host.window_show.is_some(),
-    host.window_hide.is_some(),
-    host.window_bounds_get.is_some(),
-    host.window_bounds_set.is_some(),
-    host.window_move.is_some(),
-    host.window_drag.is_some(),
-    host.window_ignore_mouse.is_some(),
-    host.window_shape_set.is_some(),
-    host.window_on.is_some(),
-    host.window_off.is_some(),
+    host.window_op.is_some(),
     host.ui_post.is_some(),
     host.call_take.is_some(),
     host.call_cancel.is_some(),
-    host.window_title_get.is_some(),
-    host.window_title_set.is_some(),
-    host.window_focus.is_some(),
-    host.window_minimize.is_some(),
-    host.window_maximize.is_some(),
-    host.window_restore.is_some(),
-    host.window_set.is_some(),
-  ];
-  if !present.iter().all(|entry| *entry) {
-    return ERR_ARG;
-  }
-  OK
-}
-
-/// [OK] when the table of the host carries the callbacks and the channels: the
-/// call of a function of the page, the four calls of a channel and the methods
-/// of a resource type. A table that ends at the windows is still a host this
-/// side talks to, with the groups above alone.
-pub fn callback_check(host: &Host) -> Status {
-  // The group is one: the table must carry it through its last entry. A table
-  // that ends at `call_cancel` is the one of 0x00010006, and every call of this
-  // group answers ERR_ABI on it.
-  let status = abi_check(
-    host.abi_version,
-    host.struct_size,
-    field_end::<AddMethod>(offset_of!(Host, add_method)),
-  );
-  if status != OK {
-    return status;
-  }
-  let present = [
     host.value_call.is_some(),
     host.channel_new.is_some(),
     host.channel_call.is_some(),
     host.channel_emit.is_some(),
     host.channel_drop.is_some(),
     host.add_method.is_some(),
+    host.fast_env_of.is_some(),
+    host.keep_alive_add.is_some(),
+    host.keep_alive_release.is_some(),
   ];
   if !present.iter().all(|entry| *entry) {
     return ERR_ARG;
@@ -1132,14 +999,10 @@ pub fn callback_check(host: &Host) -> Status {
   OK
 }
 
-/// [OK] when the table a plugin filled carries what the host needs: the
-/// same major version, a name and a `register_fn`.
+/// [OK] when the table a plugin filled is the one of this ABI: a name and a
+/// `register_fn`.
 pub fn plugin_check(plugin: &Plugin) -> Status {
-  let status = abi_check(
-    plugin.abi_version,
-    plugin.struct_size,
-    field_end::<Register>(offset_of!(Plugin, register_fn)),
-  );
+  let status = abi_check::<Plugin>(plugin.abi_version, plugin.struct_size);
   if status != OK {
     return status;
   }

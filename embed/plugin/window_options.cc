@@ -1,12 +1,16 @@
 #include "web0/plugin/window_options.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
-#include <vector>
 
 #include "v8/include/v8-container.h"
 #include "v8/include/v8-context.h"
+#include "v8/include/v8-local-handle.h"
 #include "v8/include/v8-object.h"
 #include "v8/include/v8-primitive.h"
 #include "web0/plugin/cap.h"
@@ -18,26 +22,77 @@ namespace web0 {
 
 namespace {
 
-// `object[name]`, or false where its getter threw.
-bool FieldOf(v8::Isolate* isolate,
-             v8::Local<v8::Context> context,
-             v8::Local<v8::Object> object,
-             const char* name,
-             v8::Local<v8::Value>* out) {
-  return object->Get(context, StringOf(isolate, name)).ToLocal(out);
+// The fixed fields of the options object, in the order this reader takes them
+// (1603, 1604). The name of a field is the one the JavaScript side writes; its
+// key is the key of that name in the context.
+enum class Field : size_t {
+  kUrl,
+  kWidth,
+  kHeight,
+  kMinWidth,
+  kMinHeight,
+  kMaxWidth,
+  kMaxHeight,
+  kX,
+  kY,
+  kBackground,
+  kShow,
+  kTitle,
+  kParent,
+  kTrust,
+  kNav,
+  kMode,
+  kCapLi,
+  kCount,
+};
+
+constexpr std::array<const char*, static_cast<size_t>(Field::kCount)>
+    kWindowFieldLi = {
+        "url",       "width",      "height", "min_width", "min_height",
+        "max_width", "max_height", "x",      "y",         "background",
+        "show",      "title",      "parent", "trust",     "nav",
+        "mode",      "cap_li",
+};
+
+// The id of each field of `kWindowFieldLi`: the names are keys of the process,
+// interned once, so every context makes its string of an id once.
+const std::array<uint32_t, kWindowFieldLi.size()>& FieldIdLi() {
+  static const std::array<uint32_t, kWindowFieldLi.size()> id_li = [] {
+    std::array<uint32_t, kWindowFieldLi.size()> out;
+    for (size_t at = 0; at < out.size(); ++at) {
+      out[at] = InternKey(kWindowFieldLi[at]);
+    }
+    return out;
+  }();
+  return id_li;
 }
 
-// The int32 `object[name]`, where it is written: `have` says so, and a value
+// The key of `field` in `owner`: the context makes it at its start, so a read
+// of the options finds it.
+v8::Local<v8::String> FieldKey(PluginContext* owner, Field field) {
+  return KeyOf(owner, FieldIdLi()[static_cast<size_t>(field)]).ToLocalChecked();
+}
+
+// `object[field]`, or false where its getter threw.
+bool FieldOf(PluginContext* owner,
+             v8::Local<v8::Context> context,
+             v8::Local<v8::Object> object,
+             Field field,
+             v8::Local<v8::Value>* out) {
+  return object->Get(context, FieldKey(owner, field)).ToLocal(out);
+}
+
+// The int32 `object[field]`, where it is written: `have` says so, and a value
 // that is no int32 answers false. A field left out keeps `out` and leaves
 // `have` false.
-bool IntFieldOf(v8::Isolate* isolate,
+bool IntFieldOf(PluginContext* owner,
                 v8::Local<v8::Context> context,
                 v8::Local<v8::Object> object,
-                const char* name,
+                Field field,
                 int32_t* out,
                 bool* have) {
   v8::Local<v8::Value> value;
-  if (!FieldOf(isolate, context, object, name, &value)) {
+  if (!FieldOf(owner, context, object, field, &value)) {
     return false;
   }
   *have = !value->IsUndefined() && !value->IsNull();
@@ -51,15 +106,15 @@ bool IntFieldOf(v8::Isolate* isolate,
   return true;
 }
 
-// The boolean `object[name]`, where it is written.
-bool BoolFieldOf(v8::Isolate* isolate,
+// The boolean `object[field]`, where it is written.
+bool BoolFieldOf(PluginContext* owner,
                  v8::Local<v8::Context> context,
                  v8::Local<v8::Object> object,
-                 const char* name,
+                 Field field,
                  bool* out,
                  bool* have) {
   v8::Local<v8::Value> value;
-  if (!FieldOf(isolate, context, object, name, &value)) {
+  if (!FieldOf(owner, context, object, field, &value)) {
     return false;
   }
   *have = !value->IsUndefined() && !value->IsNull();
@@ -69,19 +124,19 @@ bool BoolFieldOf(v8::Isolate* isolate,
   if (!value->IsBoolean()) {
     return false;
   }
-  *out = value->BooleanValue(isolate);
+  *out = value->BooleanValue(owner->isolate());
   return true;
 }
 
-// The text `object[name]`, where it is written.
-bool TextFieldOf(v8::Isolate* isolate,
+// The text `object[field]`, where it is written.
+bool TextFieldOf(PluginContext* owner,
                  v8::Local<v8::Context> context,
                  v8::Local<v8::Object> object,
-                 const char* name,
+                 Field field,
                  std::string* out,
                  bool* have) {
   v8::Local<v8::Value> value;
-  if (!FieldOf(isolate, context, object, name, &value)) {
+  if (!FieldOf(owner, context, object, field, &value)) {
     return false;
   }
   *have = !value->IsUndefined() && !value->IsNull();
@@ -91,19 +146,20 @@ bool TextFieldOf(v8::Isolate* isolate,
   if (!value->IsString()) {
     return false;
   }
-  *out = TextOf(isolate, value);
+  *out = TextOf(owner->isolate(), value);
   return true;
 }
 
 // The capabilities of `cap_li`: a field left out keeps `cap`, and a list the
-// vocabulary cannot name is refused (1602).
-bool CapLiOf(v8::Isolate* isolate,
+// vocabulary cannot name is refused (1602). The names go from the array to
+// their bits in one pass.
+bool CapLiOf(PluginContext* owner,
              v8::Local<v8::Context> context,
              v8::Local<v8::Object> object,
              CapSet* cap,
              std::string* error) {
   v8::Local<v8::Value> value;
-  if (!FieldOf(isolate, context, object, "cap_li", &value)) {
+  if (!FieldOf(owner, context, object, Field::kCapLi, &value)) {
     return false;
   }
   if (value->IsUndefined() || value->IsNull()) {
@@ -114,9 +170,8 @@ bool CapLiOf(v8::Isolate* isolate,
     return false;
   }
   v8::Local<v8::Array> name_li = value.As<v8::Array>();
-  std::vector<std::string> text_li;
-  text_li.reserve(name_li->Length());
-  for (uint32_t at = 0; at < name_li->Length(); ++at) {
+  CapSet set = kNoCap;
+  for (uint32_t at = 0, len = name_li->Length(); at < len; ++at) {
     v8::Local<v8::Value> name;
     if (!name_li->Get(context, at).ToLocal(&name)) {
       return false;
@@ -125,15 +180,29 @@ bool CapLiOf(v8::Isolate* isolate,
       *error = "cap_li is an array of capability names";
       return false;
     }
-    text_li.push_back(TextOf(isolate, name));
+    const v8::String::Utf8Value text(owner->isolate(), name);
+    const std::string_view bytes = TextOf(*text, text.length());
+    const std::optional<CapSet> bit = CapOfName(bytes);
+    if (!bit) {
+      *error = "there is no capability named '" + std::string(bytes) + "'";
+      return false;
+    }
+    set |= *bit;
   }
-  return ParseCapLi(text_li, cap, error);
+  *cap = set;
+  return true;
 }
 
 }  // namespace
 
-bool ReadWindowOp(v8::Isolate* isolate,
-                  v8::Local<v8::Context> context,
+void WindowKeyInit(PluginContext* owner) {
+  v8::HandleScope handle_scope(owner->isolate());
+  for (size_t at = 0; at < kWindowFieldLi.size(); ++at) {
+    FieldKey(owner, static_cast<Field>(at));
+  }
+}
+
+bool ReadWindowOp(PluginContext* owner,
                   v8::Local<v8::Value> options,
                   const WindowOp* seed,
                   WindowOp* out,
@@ -142,12 +211,14 @@ bool ReadWindowOp(v8::Isolate* isolate,
     *error = "open takes an object";
     return false;
   }
+  v8::Isolate* isolate = owner->isolate();
+  v8::Local<v8::Context> context = owner->context();
   v8::Local<v8::Object> object = options.As<v8::Object>();
   WindowOp op = *seed;
   // A url left out keeps the one of the seed: `open` refuses an empty one,
   // and the UI thread gives a `new_window` answer the url of the request.
   bool url_have = false;
-  if (!TextFieldOf(isolate, context, object, "url", &op.url, &url_have)) {
+  if (!TextFieldOf(owner, context, object, Field::kUrl, &op.url, &url_have)) {
     *error = "url is a string";
     return false;
   }
@@ -158,8 +229,9 @@ bool ReadWindowOp(v8::Isolate* isolate,
   int32_t height = 0;
   bool width_have = false;
   bool height_have = false;
-  if (!IntFieldOf(isolate, context, object, "width", &width, &width_have) ||
-      !IntFieldOf(isolate, context, object, "height", &height, &height_have)) {
+  if (!IntFieldOf(owner, context, object, Field::kWidth, &width, &width_have) ||
+      !IntFieldOf(owner, context, object, Field::kHeight, &height,
+                  &height_have)) {
     *error = "width and height are integers";
     return false;
   }
@@ -172,13 +244,13 @@ bool ReadWindowOp(v8::Isolate* isolate,
   // The least and the most content size, where the caller named them. A side
   // of 0 keeps the default, and a side of 0 of the most size is the limit of
   // the platform (1303).
-  if (!IntFieldOf(isolate, context, object, "min_width", &op.limit.x,
+  if (!IntFieldOf(owner, context, object, Field::kMinWidth, &op.limit.x,
                   &width_have) ||
-      !IntFieldOf(isolate, context, object, "min_height", &op.limit.y,
+      !IntFieldOf(owner, context, object, Field::kMinHeight, &op.limit.y,
                   &height_have) ||
-      !IntFieldOf(isolate, context, object, "max_width", &op.limit.width,
+      !IntFieldOf(owner, context, object, Field::kMaxWidth, &op.limit.width,
                   &width_have) ||
-      !IntFieldOf(isolate, context, object, "max_height", &op.limit.height,
+      !IntFieldOf(owner, context, object, Field::kMaxHeight, &op.limit.height,
                   &height_have)) {
     *error = "the sizes of a window are integers";
     return false;
@@ -189,8 +261,8 @@ bool ReadWindowOp(v8::Isolate* isolate,
   int32_t y = 0;
   bool x_have = false;
   bool y_have = false;
-  if (!IntFieldOf(isolate, context, object, "x", &x, &x_have) ||
-      !IntFieldOf(isolate, context, object, "y", &y, &y_have)) {
+  if (!IntFieldOf(owner, context, object, Field::kX, &x, &x_have) ||
+      !IntFieldOf(owner, context, object, Field::kY, &y, &y_have)) {
     *error = "x and y are integers";
     return false;
   }
@@ -207,7 +279,7 @@ bool ReadWindowOp(v8::Isolate* isolate,
   // `ready` (1303).
   int32_t background = 0;
   bool background_have = false;
-  if (!IntFieldOf(isolate, context, object, "background", &background,
+  if (!IntFieldOf(owner, context, object, Field::kBackground, &background,
                   &background_have)) {
     *error = "background is an integer of 0xRRGGBBAA";
     return false;
@@ -218,7 +290,7 @@ bool ReadWindowOp(v8::Isolate* isolate,
   }
   bool show = true;
   bool show_have = false;
-  if (!BoolFieldOf(isolate, context, object, "show", &show, &show_have)) {
+  if (!BoolFieldOf(owner, context, object, Field::kShow, &show, &show_have)) {
     *error = "show is a boolean";
     return false;
   }
@@ -227,14 +299,14 @@ bool ReadWindowOp(v8::Isolate* isolate,
   }
   // The text of the title bar until the page has one of its own.
   bool title_have = false;
-  if (!TextFieldOf(isolate, context, object, "title", &op.window_title,
+  if (!TextFieldOf(owner, context, object, Field::kTitle, &op.window_title,
                    &title_have)) {
     *error = "title is a string";
     return false;
   }
   // The window the new one belongs above, as the handle of a window names it.
   v8::Local<v8::Value> parent;
-  if (!FieldOf(isolate, context, object, "parent", &parent)) {
+  if (!FieldOf(owner, context, object, Field::kParent, &parent)) {
     return false;
   }
   if (!parent->IsUndefined() && !parent->IsNull()) {
@@ -244,7 +316,7 @@ bool ReadWindowOp(v8::Isolate* isolate,
   // of the ABI: a text of the versions before the constants is no option.
   int32_t trust = op.trust;
   bool trust_have = false;
-  if (!IntFieldOf(isolate, context, object, "trust", &trust, &trust_have)) {
+  if (!IntFieldOf(owner, context, object, Field::kTrust, &trust, &trust_have)) {
     *error = "trust is a number the module names";
     return false;
   }
@@ -257,7 +329,7 @@ bool ReadWindowOp(v8::Isolate* isolate,
   }
   int32_t nav = op.nav;
   bool nav_have = false;
-  if (!IntFieldOf(isolate, context, object, "nav", &nav, &nav_have)) {
+  if (!IntFieldOf(owner, context, object, Field::kNav, &nav, &nav_have)) {
     *error = "nav is a number the module names";
     return false;
   }
@@ -271,7 +343,7 @@ bool ReadWindowOp(v8::Isolate* isolate,
   }
   int32_t mode = op.mode;
   bool mode_have = false;
-  if (!IntFieldOf(isolate, context, object, "mode", &mode, &mode_have)) {
+  if (!IntFieldOf(owner, context, object, Field::kMode, &mode, &mode_have)) {
     *error = "mode is a number the module names";
     return false;
   }
@@ -290,7 +362,7 @@ bool ReadWindowOp(v8::Isolate* isolate,
   // A page hands a window what the page holds; the startup script grants a
   // set of its own, and a `new_window` answer grants one too (1602, 1604).
   if (op.caller_is_host) {
-    if (!CapLiOf(isolate, context, object, &op.cap, error)) {
+    if (!CapLiOf(owner, context, object, &op.cap, error)) {
       return false;
     }
   } else {

@@ -164,3 +164,17 @@ Chrome 158，单位 MB：
 | 1 万次 `move` 突发后主脚本收到的事件 | 2 | 写合并后 UI 线程只在少数几个 loop turn 里取最新值做 `setFrame`，事件再按通道合并 |
 
 未测的项要 1202 的采集脚本或内部计数：UI 线程上单次任务超过 8 ms 的次数与精确渲染帧率、透传期间 `mousemove` 到页面回调的延迟与每秒条数、主脚本 isolate 的常驻内存增量。事件合并的自动化验证在宿主测试里：`TenThousandMovesAreOneDeliveryWithTheLastBounds`、`FocusAndBlurAreOneChannelOfState`、`TheCapDropsTheOldestMergeableEvent`、`ASequentialEventNeverMergesOrDrops`。
+
+## 冷启动（2001）
+
+同一个构建键，2026-12-13 本机实测，机型与系统同上。客户端以 `--test` 跑一个只打一行的入口（`/tmp/w0app/main.js`），量法是从 spawn 到标准输出首行 `host:`，两档各 100 次；改前用改动前的整包副本，同一条件。
+
+| 项 | 改前 | 改后 |
+|---|---|---|
+| P50 | 87.39 ms | 88.47 ms |
+| P95 | 90.50 ms | 90.57 ms |
+| P99 | 91.39 ms | 91.22 ms |
+| max | 91.62 ms | 94.78 ms |
+| V8 初始化 → 首行 `host:`（P50） | 1.26 ms | 1.29 ms |
+
+warm 下两档在噪声内相同：200 次启动里 `render process ready` 与 `V8 initialized` 每对相差 ≤0.01 ms，5 ms 轮询从未生效，2001 去掉的是冷启动尾部 0–10 ms（冷启动样本 ready 168.6 → V8 179.3 → host 190.3 ms）。

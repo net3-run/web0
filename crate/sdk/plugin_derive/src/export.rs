@@ -2,15 +2,44 @@
 //! descriptor and the static the registration refers to join it. An `impl` of a
 //! resource expands the same way for each method it marks.
 
-use proc_macro2::Span;
+use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{Attribute, Error, ImplItem, ItemFn, ItemImpl, LitByteStr, LitStr, Type};
 
 use crate::{
-  fast::{entry_ptr, fast_sig, tokens},
+  fast::{FastPlan, entry_ptr, fast_method_sig, fast_sig, tokens},
   meta,
   sig::{self, ExportAttr, FnSpec, MethodSpec, Receiver},
 };
+
+/// The fast entry of one item: the plan of its signature, the name of the
+/// entry, and the type and borrow of a method's receiver.
+struct FastEntry<'a> {
+  plan: &'a FastPlan,
+  ident: syn::Ident,
+  receiver: Option<(&'a Type, Receiver)>,
+}
+
+/// The pieces of one entry: what it is called, where its arguments start, and
+/// the call it makes. A function names itself; a method names its type and the
+/// receiver, and its argument slots sit behind the receiver.
+struct EntryDesc<'a> {
+  spec: &'a FnSpec,
+  /// The type of a method, none for a function.
+  self_ty: Option<&'a Type>,
+  /// The call of the slow entry: `name` or `<Type>::name`.
+  callee: TokenStream,
+  /// The borrow of the receiver, where the entry is a method.
+  receiver: Option<Receiver>,
+  /// Where the first argument slot sits: 0 for a function, 1 for a method.
+  slot_at: usize,
+  entry: syn::Ident,
+  desc: syn::Ident,
+  name_static: syn::Ident,
+  tag_static: syn::Ident,
+  arg_name_static: syn::Ident,
+  fast: Option<FastEntry<'a>>,
+}
 
 /// Expands one `#[export]` function. The attribute is not in `item.attrs`.
 pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::TokenStream> {
@@ -19,7 +48,7 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
   if attr.skip && attr.fast {
     return Err(Error::new_spanned(
       &item.sig.ident,
-      "a skipped function takes no fast entry: it is not registered",
+      "a skipped function takes no fast call: it is not registered",
     ));
   }
   if attr.skip {
@@ -56,85 +85,163 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
   {
     return Err(Error::new_spanned(
       &item.sig.ident,
-      format!("the function takes no fast entry: {reason}"),
+      format!("the function takes no fast call: {reason}"),
     ));
   }
   let fast_plan = fast.ok();
   let name = &spec.ident;
-  let js_name = &spec.js_name;
   // The signature of a function named by `fn_li` is only known here: the
   // record carries the Rust name and no plugin, and the builder attaches it to
   // the plugin whose name-only record names the same function. A function
   // inside `#[plugin]` writes its record twice, and the builder drops the
   // duplicate.
   meta::fn_record("", &spec, attr.fast || fast_plan.is_some())?;
-  let js_name_lit = LitStr::new(js_name, Span::call_site());
-  let desc = sig::desc_ident(name);
-  let entry = format_ident!("__web0_entry_{}", sig::js_ident(name));
-  let name_static = format_ident!("__WEB0_NAME_{}", upper(name));
-  let tag_static = format_ident!("__WEB0_TAG_{}", upper(name));
-  let arg_name_static = format_ident!("__WEB0_ARG_NAME_{}", upper(name));
-  let name_bytes = LitByteStr::new(format!("{js_name}\0").as_bytes(), Span::call_site());
-  let tag_li = spec.arg_li.iter().map(|arg| {
-    let ty = &arg.ty;
-    if sig::resource_ref(ty).is_some() {
-      quote!(::web0_plugin::raw::TAG_RES)
-    } else {
-      quote!(<#ty as ::web0_plugin::JsType>::TAG)
-    }
+  let body = emit_entry_and_desc(EntryDesc {
+    spec: &spec,
+    self_ty: None,
+    callee: quote!(#name),
+    receiver: None,
+    slot_at: 0,
+    entry: format_ident!("__web0_entry_{}", sig::js_ident(name)),
+    desc: sig::desc_ident(name),
+    name_static: format_ident!("__WEB0_NAME_{}", upper(name)),
+    tag_static: format_ident!("__WEB0_TAG_{}", upper(name)),
+    arg_name_static: format_ident!("__WEB0_ARG_NAME_{}", upper(name)),
+    fast: fast_plan.as_ref().map(|plan| FastEntry {
+      plan,
+      ident: format_ident!("__web0_fast_{}", sig::js_ident(name)),
+      receiver: None,
+    }),
   });
-  let name_li = spec.arg_li.iter().map(|arg| {
-    let text = format!("{}\0", sig::js_ident(&arg.ident));
-    let lit = LitByteStr::new(text.as_bytes(), Span::call_site());
-    quote!(#lit.as_ptr().cast::<::core::ffi::c_char>())
-  });
-  let argc = spec.arg_li.len();
-  let ret = &spec.ret;
+  Ok(quote! {
+    #item
+    #body
+  })
+}
+
+/// The statics, the slow entry, the fast entry and the descriptor of one item:
+/// the differences of a function and a method are the name of the call and the
+/// slot of its receiver.
+fn emit_entry_and_desc(entry: EntryDesc<'_>) -> TokenStream {
+  let EntryDesc {
+    spec,
+    self_ty,
+    callee,
+    receiver: receiver_kind,
+    slot_at,
+    entry,
+    desc,
+    name_static,
+    tag_static,
+    arg_name_static,
+    fast,
+  } = entry;
+  let method = receiver_kind.is_some();
+  let first_slot = slot_at;
+  let argc = spec.arg_li.len() + first_slot;
+  let js_name_lit = LitStr::new(&spec.js_name, Span::call_site());
+  let name_bytes = LitByteStr::new(format!("{}\0", spec.js_name).as_bytes(), Span::call_site());
+  let tag_li = spec
+    .arg_li
+    .iter()
+    .map(|arg| {
+      let ty = &arg.ty;
+      if sig::resource_ref(ty).is_some() {
+        quote!(::web0_plugin::raw::TAG_RES)
+      } else {
+        quote!(<#ty as ::web0_plugin::JsType>::TAG)
+      }
+    })
+    .collect::<Vec<_>>();
+  let name_li = spec
+    .arg_li
+    .iter()
+    .map(|arg| {
+      let text = format!("{}\0", sig::js_ident(&arg.ident));
+      let lit = LitByteStr::new(text.as_bytes(), Span::call_site());
+      quote!(#lit.as_ptr().cast::<::core::ffi::c_char>())
+    })
+    .collect::<Vec<_>>();
+  let tag_init = if method {
+    quote!([::web0_plugin::raw::TAG_RES, #(#tag_li),*])
+  } else {
+    quote!([#(#tag_li),*])
+  };
+  let name_init = if method {
+    quote!([b"self\0".as_ptr().cast::<::core::ffi::c_char>(), #(#name_li),*])
+  } else {
+    quote!([#(#name_li),*])
+  };
   // The last parameter takes the arguments the signature does not name.
   let rest_at = spec
     .arg_li
     .last()
     .filter(|arg| sig::is_rest(&arg.ty))
     .map(|_| argc - 1);
-  let bind_li = spec.arg_li.iter().enumerate().map(|(at, arg)| {
+  let bind_li = spec
+    .arg_li
+    .iter()
+    .enumerate()
+    .map(|(at, arg)| {
+      let ident = &arg.ident;
+      let ty = &arg.ty;
+      let arg_name = LitStr::new(&sig::js_ident(ident), Span::call_site());
+      let slot_at = at + first_slot;
+      if Some(slot_at) == rest_at {
+        if is_vec(ty) {
+          quote!(let #ident: #ty = arg.rest(#slot_at);)
+        } else {
+          quote!(let #ident: #ty = ::web0_plugin::Rest(arg.rest(#slot_at));)
+        }
+      } else if let Some((inner, mutable)) = sig::resource_ref(ty) {
+        // The host lends the value for the call, and gives the borrow back when
+        // the entry returns, a call that throws too.
+        let borrow = format_ident!("__web0_borrow_{}", sig::js_ident(ident));
+        if mutable {
+          quote! {
+            let mut #borrow = arg.borrow_mut::<#inner>(#slot_at, #arg_name)?;
+            let #ident: #ty = &mut *#borrow;
+          }
+        } else {
+          quote! {
+            let #borrow = arg.borrow::<#inner>(#slot_at, #arg_name)?;
+            let #ident: #ty = &*#borrow;
+          }
+        }
+      } else {
+        quote!(let #ident: #ty = arg.get(#slot_at, #arg_name)?;)
+      }
+    })
+    .collect::<Vec<_>>();
+  // The receiver of a method is slot 0, and the borrow of it is the one the
+  // host gives back when the entry returns.
+  let receiver = receiver_kind.map(|kind| {
+    let self_ty = self_ty.expect("a method names its type");
+    match kind {
+      Receiver::Shared => quote! {
+        let __web0_self = arg.borrow::<#self_ty>(0, "self")?;
+        let __web0_self_arg = &*__web0_self;
+      },
+      Receiver::Exclusive => quote! {
+        let mut __web0_self = arg.borrow_mut::<#self_ty>(0, "self")?;
+        let __web0_self_arg = &mut *__web0_self;
+      },
+    }
+  });
+  // The call takes the receiver, then the env of the call where the signature
+  // names one, then the arguments in the order of the signature.
+  let mut call_arg_li = Vec::with_capacity(spec.arg_li.len() + 2);
+  if method {
+    call_arg_li.push(quote!(__web0_self_arg));
+  }
+  if let Some(by_value) = spec.env {
+    call_arg_li.push(if by_value { quote!(*env) } else { quote!(env) });
+  }
+  call_arg_li.extend(spec.arg_li.iter().map(|arg| {
     let ident = &arg.ident;
-    let ty = &arg.ty;
-    let arg_name = LitStr::new(&sig::js_ident(ident), Span::call_site());
-    if Some(at) == rest_at {
-      if is_vec(ty) {
-        quote!(let #ident: #ty = arg.rest(#at);)
-      } else {
-        quote!(let #ident: #ty = ::web0_plugin::Rest(arg.rest(#at));)
-      }
-    } else if let Some((inner, mutable)) = sig::resource_ref(ty) {
-      // The host lends the value for the call, and gives the borrow back when
-      // the entry returns, a call that throws too.
-      let borrow = format_ident!("__web0_borrow_{}", sig::js_ident(ident));
-      if mutable {
-        quote! {
-          let mut #borrow = arg.borrow_mut::<#inner>(#at, #arg_name)?;
-          let #ident: #ty = &mut *#borrow;
-        }
-      } else {
-        quote! {
-          let #borrow = arg.borrow::<#inner>(#at, #arg_name)?;
-          let #ident: #ty = &*#borrow;
-        }
-      }
-    } else {
-      quote!(let #ident: #ty = arg.get(#at, #arg_name)?;)
-    }
-  });
-  let arg_li = spec.arg_li.iter().map(|arg| &arg.ident);
-  // The env of the call is the first parameter, and none of the arguments.
-  let env_li = spec.env.map(|by_value| {
-    if by_value {
-      quote!(*env,)
-    } else {
-      quote!(env,)
-    }
-  });
-  let call_expr = quote!(#name(#env_li #(#arg_li),*));
+    quote!(#ident)
+  }));
+  let call_expr = quote!(#callee(#(#call_arg_li),*));
   let call = if spec.returns_result {
     quote!(let value = #call_expr?;)
   } else {
@@ -163,34 +270,28 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
   let ret_tag = if spec.is_async {
     quote!(::web0_plugin::raw::TAG_FUTURE)
   } else {
+    let ret = &spec.ret;
     quote!(<#ret as ::web0_plugin::JsType>::TAG)
   };
-  // The fast entry of the signature, and its address in the tail of the
-  // descriptor: the tags of it tell the host what the entry takes.
-  let fast_tokens = fast_plan
+  let fast_tokens = fast
     .as_ref()
-    .map(|plan| tokens(&spec, plan))
+    .map(|fast| tokens(spec, fast.plan, fast.receiver, &fast.ident))
     .unwrap_or_default();
-  let fast_ptr = fast_plan.as_ref().map_or_else(
+  let fast_ptr = fast.as_ref().map_or_else(
     || entry_ptr(None),
-    |plan| {
-      let fast_ident = format_ident!("__web0_fast_{}", sig::js_ident(name));
-      entry_ptr(Some((plan, &fast_ident)))
-    },
+    |fast| entry_ptr(Some((fast.plan, &fast.ident))),
   );
-  Ok(quote! {
-    #item
-
+  quote! {
     #[doc(hidden)]
     static #name_static: &[u8] = #name_bytes;
     #[doc(hidden)]
-    static #tag_static: [::web0_plugin::raw::Tag; #argc] = [#(#tag_li),*];
+    static #tag_static: [::web0_plugin::raw::Tag; #argc] = #tag_init;
     #[doc(hidden)]
     static #arg_name_static: ::web0_plugin::NameLi<#argc> =
-      unsafe { ::web0_plugin::NameLi::new([#(#name_li),*]) };
+      unsafe { ::web0_plugin::NameLi::new(#name_init) };
 
-    /// The entry of the function: the host fills the slots, the wrapper reads
-    /// them, calls the function and writes the value back.
+    /// The slow entry: the host fills the slots, the wrapper reads them, calls
+    /// the function or the method and writes the value back.
     ///
     /// # Safety
     ///
@@ -204,6 +305,7 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
     ) -> ::web0_plugin::raw::Status {
       unsafe {
         ::web0_plugin::entry::run(env, arg_li, argc, ret, #js_name_lit, |env, arg| {
+          #receiver
           #(#bind_li)*
           #call
         })
@@ -212,7 +314,7 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
 
     #fast_tokens
 
-    /// The descriptor of the function, as the registration hands it over.
+    /// The descriptor, as the registration hands it over.
     #[doc(hidden)]
     pub static #desc: ::web0_plugin::raw::FnDesc = ::web0_plugin::raw::FnDesc {
       abi_version: ::web0_plugin::raw::ABI_VERSION,
@@ -225,7 +327,7 @@ pub fn expand(item: ItemFn, attr: &ExportAttr) -> syn::Result<proc_macro2::Token
       arg_name_li: #arg_name_static.as_ptr(),
       fast_entry: #fast_ptr,
     };
-  })
+  }
 }
 
 fn upper(ident: &syn::Ident) -> String {
@@ -248,12 +350,6 @@ pub fn expand_impl(mut item: ItemImpl, attr: &ExportAttr) -> syn::Result<proc_ma
     return Err(Error::new_spanned(
       &item.self_ty,
       "an impl of a resource takes no name: each method names itself",
-    ));
-  }
-  if attr.fast {
-    return Err(Error::new_spanned(
-      &item.self_ty,
-      "a method of a resource takes no fast entry",
     ));
   }
   if let Some((path, _)) = &item.trait_ {
@@ -284,10 +380,12 @@ pub fn expand_impl(mut item: ItemImpl, attr: &ExportAttr) -> syn::Result<proc_ma
     let Some(export_attr) = take_export_attr(&mut method.attrs) else {
       continue;
     };
-    let export = sig::parse_export(&export_attr)?;
+    let mut export = sig::parse_export(&export_attr)?;
     if export.skip {
       continue;
     }
+    // A fast assertion on the impl is the assertion of every method of it.
+    export.fast |= attr.fast;
     let spec = MethodSpec::parse(method, &export)?;
     if spec.fn_spec.is_async {
       return Err(Error::new_spanned(
@@ -295,10 +393,12 @@ pub fn expand_impl(mut item: ItemImpl, attr: &ExportAttr) -> syn::Result<proc_ma
         "an async method takes no entry: a method answers at once",
       ));
     }
-    if export.fast {
+    if export.fast
+      && let Err(reason) = fast_method_sig(&spec.fn_spec)
+    {
       return Err(Error::new_spanned(
         &method.sig.ident,
-        "a method of a resource takes no fast entry",
+        format!("the method takes no fast call: {reason}"),
       ));
     }
     // A reference is a borrow of a resource, or the bytes of a string or a
@@ -370,9 +470,8 @@ pub fn expand_impl(mut item: ItemImpl, attr: &ExportAttr) -> syn::Result<proc_ma
   })
 }
 
-/// The tokens of one method of a resource: the entry, its static name, the tags
-/// and the names of the arguments, and the descriptor the registration hands
-/// over. The first argument of the entry is the receiver.
+/// The tokens of one method of a resource: the receiver is slot 0 of the call,
+/// and the rest of the entry is the one of a function.
 fn method_tokens(
   self_ty: &Type,
   type_ident: &syn::Ident,
@@ -380,152 +479,29 @@ fn method_tokens(
 ) -> proc_macro2::TokenStream {
   let fn_spec = &spec.fn_spec;
   let name = &fn_spec.ident;
-  let js_name = &fn_spec.js_name;
-  let js_name_lit = LitStr::new(js_name, Span::call_site());
-  let entry = sig::method_entry_ident(type_ident, name);
-  let desc = sig::method_desc_ident(type_ident, name);
   let tail = format!("{}_{}", upper(type_ident), upper(name));
-  let name_static = format_ident!("__WEB0_METHOD_NAME_{tail}");
-  let tag_static = format_ident!("__WEB0_METHOD_TAG_{tail}");
-  let arg_name_static = format_ident!("__WEB0_METHOD_ARG_NAME_{tail}");
-  let name_bytes = LitByteStr::new(format!("{js_name}\0").as_bytes(), Span::call_site());
-  // The receiver, then the arguments the descriptor declares.
-  let tag_li = fn_spec.arg_li.iter().map(|arg| {
-    let ty = &arg.ty;
-    if sig::resource_ref(ty).is_some() {
-      quote!(::web0_plugin::raw::TAG_RES)
-    } else {
-      quote!(<#ty as ::web0_plugin::JsType>::TAG)
-    }
-  });
-  let name_li = fn_spec.arg_li.iter().map(|arg| {
-    let text = format!("{}\0", sig::js_ident(&arg.ident));
-    let lit = LitByteStr::new(text.as_bytes(), Span::call_site());
-    quote!(#lit.as_ptr().cast::<::core::ffi::c_char>())
-  });
-  let argc = fn_spec.arg_li.len() + 1;
-  let ret = &fn_spec.ret;
-  // The rest of the arguments is the last declared one, whose slot sits behind
-  // the receiver.
-  let rest_at = fn_spec
-    .arg_li
-    .last()
-    .filter(|arg| sig::is_rest(&arg.ty))
-    .map(|_| fn_spec.arg_li.len());
-  // The arguments of the call are the slots after the receiver.
-  let bind_li = fn_spec.arg_li.iter().enumerate().map(|(at, arg)| {
-    let ident = &arg.ident;
-    let ty = &arg.ty;
-    let arg_name = LitStr::new(&sig::js_ident(ident), Span::call_site());
-    let slot_at = at + 1;
-    if Some(slot_at) == rest_at {
-      if is_vec(ty) {
-        quote!(let #ident: #ty = arg.rest(#slot_at);)
-      } else {
-        quote!(let #ident: #ty = ::web0_plugin::Rest(arg.rest(#slot_at));)
-      }
-    } else if let Some((inner, mutable)) = sig::resource_ref(ty) {
-      let borrow = format_ident!("__web0_borrow_{}", sig::js_ident(ident));
-      if mutable {
-        quote! {
-          let mut #borrow = arg.borrow_mut::<#inner>(#slot_at, #arg_name)?;
-          let #ident: #ty = &mut *#borrow;
-        }
-      } else {
-        quote! {
-          let #borrow = arg.borrow::<#inner>(#slot_at, #arg_name)?;
-          let #ident: #ty = &*#borrow;
-        }
-      }
-    } else {
-      quote!(let #ident: #ty = arg.get(#slot_at, #arg_name)?;)
-    }
-  });
-  let receiver = match spec.receiver {
-    Receiver::Shared => quote! {
-      let __web0_self = arg.borrow::<#self_ty>(0, "self")?;
-      let __web0_self_arg = &*__web0_self;
-    },
-    Receiver::Exclusive => quote! {
-      let mut __web0_self = arg.borrow_mut::<#self_ty>(0, "self")?;
-      let __web0_self_arg = &mut *__web0_self;
-    },
-  };
-  // The call takes the receiver, then the env of the call where the method
-  // names one, then the arguments in the order of the signature.
-  let self_arg = format_ident!("__web0_self_arg");
-  let mut call_arg_li = vec![quote!(#self_arg)];
-  if fn_spec.env.is_some() {
-    call_arg_li.push(if fn_spec.env == Some(true) {
-      quote!(*env)
-    } else {
-      quote!(env)
-    });
-  }
-  for arg in &fn_spec.arg_li {
-    let ident = &arg.ident;
-    call_arg_li.push(quote!(#ident));
-  }
-  let call_expr = quote!(<#self_ty>::#name(#(#call_arg_li),*));
-  let call = if fn_spec.returns_result {
-    quote!(let value = #call_expr?;)
-  } else {
-    quote!(let value = #call_expr;)
-  };
-  let ret_tag = quote!(<#ret as ::web0_plugin::JsType>::TAG);
-  quote! {
-    #[doc(hidden)]
-    static #name_static: &[u8] = #name_bytes;
-    #[doc(hidden)]
-    static #tag_static: [::web0_plugin::raw::Tag; #argc] =
-      [::web0_plugin::raw::TAG_RES, #(#tag_li),*];
-    #[doc(hidden)]
-    static #arg_name_static: ::web0_plugin::NameLi<#argc> = unsafe {
-      ::web0_plugin::NameLi::new([
-        b"self\0".as_ptr().cast::<::core::ffi::c_char>(),
-        #(#name_li),*
-      ])
-    };
-
-    /// The entry of the method: the host fills the slots, the receiver first,
-    /// and the wrapper borrows it, calls the method and writes the value back.
-    ///
-    /// # Safety
-    ///
-    /// The host passes the env and the slots of one call.
-    #[doc(hidden)]
-    pub unsafe extern "C" fn #entry(
-      env: *mut ::web0_plugin::raw::Env,
-      arg_li: *const ::web0_plugin::raw::Slot,
-      argc: u32,
-      ret: *mut ::web0_plugin::raw::Slot,
-    ) -> ::web0_plugin::raw::Status {
-      unsafe {
-        ::web0_plugin::entry::run(env, arg_li, argc, ret, #js_name_lit, |env, arg| {
-          #receiver
-          #(#bind_li)*
-          #call
-          unsafe { ::web0_plugin::ToJs::to_slot(&value, env) }
-        })
-      }
-    }
-
-    /// The descriptor of the method: arg 0 is the receiver of the resource.
-    #[doc(hidden)]
-    pub static #desc: ::web0_plugin::raw::FnDesc = ::web0_plugin::raw::FnDesc {
-      abi_version: ::web0_plugin::raw::ABI_VERSION,
-      struct_size: ::core::mem::size_of::<::web0_plugin::raw::FnDesc>() as u32,
-      name: #name_static.as_ptr().cast(),
-      arg_tag_li: #tag_static.as_ptr(),
-      argc: #tag_static.len() as u32,
-      ret_tag: #ret_tag,
-      entry: ::core::option::Option::Some(#entry),
-      arg_name_li: #arg_name_static.as_ptr(),
-      // A method takes no fast entry: the receiver of it is a wrapper of V8,
-      // and unwrapping it goes through the host of the call.
-      fast_entry: ::core::ptr::null_mut(),
-    };
-  }
+  let fast = fast_method_sig(fn_spec).ok();
+  emit_entry_and_desc(EntryDesc {
+    spec: fn_spec,
+    self_ty: Some(self_ty),
+    callee: quote!(<#self_ty>::#name),
+    receiver: Some(spec.receiver),
+    slot_at: 1,
+    entry: sig::method_entry_ident(type_ident, name),
+    desc: sig::method_desc_ident(type_ident, name),
+    name_static: format_ident!("__WEB0_METHOD_NAME_{tail}"),
+    tag_static: format_ident!("__WEB0_METHOD_TAG_{tail}"),
+    arg_name_static: format_ident!("__WEB0_METHOD_ARG_NAME_{tail}"),
+    fast: fast.as_ref().map(|plan| FastEntry {
+      plan,
+      ident: format_ident!(
+        "__web0_method_fast_{}_{}",
+        sig::js_ident(type_ident).to_lowercase(),
+        sig::js_ident(name)
+      ),
+      receiver: Some((self_ty, spec.receiver)),
+    }),
+  })
 }
 
 /// The identifier of the type an impl is of.

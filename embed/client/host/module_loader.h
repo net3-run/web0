@@ -1,11 +1,13 @@
 #ifndef WEB0_CLIENT_HOST_MODULE_LOADER_H_
 #define WEB0_CLIENT_HOST_MODULE_LOADER_H_
 
-#include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "base/memory/raw_ptr.h"
 #include "url/gurl.h"
 #include "v8/include/v8-forward.h"
@@ -14,10 +16,12 @@
 
 namespace web0 {
 class Site;
+struct BuiltinModule;
 }  // namespace web0
 
 namespace web0::host {
 
+class ModuleCache;
 class Runtime;
 
 // The embedder data slot of the context that holds the ModuleLoader. Slot 0
@@ -31,10 +35,13 @@ inline constexpr int kLoaderSlot = 1;
 // Nothing else outside the site is readable (1601).
 class ModuleLoader {
  public:
+  // `module_cache` is the code cache of the files of the site, shared with the
+  // runtime: the synthetic modules of `web0:` never reach it (1901).
   ModuleLoader(v8::Isolate* isolate,
                v8::Local<v8::Context> context,
                Site* site,
-               Runtime* runtime);
+               Runtime* runtime,
+               ModuleCache* module_cache);
   ModuleLoader(const ModuleLoader&) = delete;
   ModuleLoader& operator=(const ModuleLoader&) = delete;
   ~ModuleLoader();
@@ -69,6 +76,15 @@ class ModuleLoader {
  private:
   struct ImportState;
 
+  // One module of the loader: the module, and the builtin a synthetic one
+  // binds its exports to, so that its evaluation dispatches without a second
+  // lookup of the table of the client. A synthetic module of a plugin binds
+  // by name, as its table grows while the script loads plugins (1609).
+  struct Entry {
+    v8::Global<v8::Module> module;
+    const BuiltinModule* builtin = nullptr;
+  };
+
   // The module at `url`, with a rejected promise where it does not load.
   v8::MaybeLocal<v8::Promise> ImportAt(const GURL& url);
   // The module of `web0:<name>`: a module of the client, or a plugin the
@@ -78,10 +94,12 @@ class ModuleLoader {
   // plugin an ES module may name (1609).
   v8::MaybeLocal<v8::Module> LoadPluginModule(std::string_view name);
   // One synthetic module of the client under `key`: the exports named, and
-  // one evaluate for the values of every module (1703).
+  // one evaluate for the values of every module (1703). A null `builtin` is
+  // a module of a plugin.
   v8::MaybeLocal<v8::Module> SyntheticModuleOf(
-      std::string_view key,
-      std::vector<v8::Local<v8::String>> export_name_li);
+      std::string key,
+      std::vector<v8::Local<v8::String>> export_name_li,
+      const BuiltinModule* builtin);
   // The values of a synthetic module of the client: the object of a builtin
   // from `PluginContext::BindBuiltin`, the host functions of `web0:app`, or
   // the functions of a plugin.
@@ -89,9 +107,9 @@ class ModuleLoader {
       v8::Local<v8::Context> context,
       v8::Local<v8::Module> module);
   // The URL a specifier names, from the URL of the module that imports it.
-  static v8::MaybeLocal<v8::String> ResolveUrl(v8::Local<v8::Context> context,
-                                               v8::Local<v8::Value> referrer,
-                                               v8::Local<v8::String> specifier);
+  // Nothing, with a pending exception, where it names no URL of the site.
+  static std::optional<GURL> ResolveUrl(v8::Local<v8::Value> referrer,
+                                        v8::Local<v8::String> specifier);
 
   // A dynamic import whose promise has not settled. It is let go in Reset
   // where the runtime stops before the module does.
@@ -101,11 +119,14 @@ class ModuleLoader {
   v8::Global<v8::Context> context_;
   raw_ptr<Site> site_;
   raw_ptr<Runtime> runtime_;
-  std::map<std::string, v8::Global<v8::Module>, std::less<>> cache_;
+  // The code cache of the files of the site, from Runtime::Start to its Stop;
+  // nothing where the client has no cache directory (1901). The synthetic
+  // modules never reach it.
+  raw_ptr<ModuleCache> module_cache_;
+  absl::flat_hash_map<std::string, Entry> cache_;
   // The evaluations still in flight, by the name of their module: every
   // import of the module waits on one promise.
-  std::map<std::string, ImportState*, std::less<>> evaluating_;
-  std::vector<ImportState*> pending_;
+  absl::flat_hash_map<std::string, std::unique_ptr<ImportState>> evaluating_;
 };
 
 }  // namespace web0::host

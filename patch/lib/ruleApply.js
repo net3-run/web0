@@ -141,29 +141,32 @@ export const OP_REPLACE = 1, // `with` replaces the hit
   // One rule against the current text of its file, given its record of the
   // last run and whether git sees the file as patched. An unapplied rule
   // returns the text with itself applied, so the next rule of the file can
-  // anchor on it.
+  // anchor on it. `before_sha` is the fingerprint of the text it judged, the
+  // record of the rule before the patch.
   ruleState = (text, rule, record, is_patched) => {
-    const fp = sha(text)
-    if (record?.after === fp) return { state: ST_DONE, text, hit_li: [] }
-    const hit_li = hitLi(text, rule.anchor),
-      patch = () => ({
-        state: ST_NONE,
-        text: rulePatch(text, rule, hit_li),
-        hit_li
+    const fp = sha(text),
+      state = (code, out_text, out_hit_li) => ({
+        state: code,
+        text: out_text,
+        hit_li: out_hit_li,
+        before_sha: fp
       })
+    if (record?.after === fp) return state(ST_DONE, text, [])
+    const hit_li = hitLi(text, rule.anchor),
+      patch = () => state(ST_NONE, rulePatch(text, rule, hit_li), hit_li)
     // The file is exactly what this rule saw before it was applied, whatever
     // a similar line next to the anchor looks like.
     if (record?.before === fp)
       return hit_li.length === (rule.expect ?? 1)
         ? patch()
-        : { state: ST_DRIFT, text, hit_li }
+        : state(ST_DRIFT, text, hit_li)
     const mark_li = hit_li.map((hit) => isMarked(text, rule, hit))
     if (mark_li.length > 0 && mark_li.every(Boolean))
-      return { state: ST_DONE, text, hit_li: [] }
+      return state(ST_DONE, text, [])
     if (hit_li.length === 0 && traceIn(text, rule, is_patched))
-      return { state: ST_DONE, text, hit_li: [] }
-    if (mark_li.some(Boolean)) return { state: ST_DRIFT, text, hit_li }
+      return state(ST_DONE, text, [])
+    if (mark_li.some(Boolean)) return state(ST_DRIFT, text, hit_li)
     return hit_li.length === (rule.expect ?? 1)
       ? patch()
-      : { state: ST_DRIFT, text, hit_li }
+      : state(ST_DRIFT, text, hit_li)
   }

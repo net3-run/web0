@@ -4,15 +4,26 @@
 //! tray that goes without one, the callback of the clicks, and the model the
 //! items of a menu cross through.
 
-use web0_plugin::{ToJs, entry::run};
-mod host;
-
-use host::{
-  Promise, PromiseAt, ValueOf, arr_of, buf_slot, call, call_future, drain_wakes, fn_slot, obj_of,
-  pending_token, promise_of, res_slot, run_ui_tasks, take_ops, u32_slot, u64_slot,
+use std::{
+  ffi::{CStr, c_void},
+  mem::{size_of, take},
+  ptr,
+  sync::{MutexGuard, OnceLock},
 };
-use web0_plugin::raw::{self, Slot};
+
+use web0_plugin::{
+  ToJs,
+  entry::run,
+  raw::{self, Slot, SlotU},
+};
+use web0_plugin_test_host::{
+  FakeFuture, Promise, Settled, Thrown, Value, buf_word, buffer_of, close_context, env,
+  finalize_res, install, keep_alive_any, keep_alive_count, key_of, lock_state, none_slot,
+  pending_token, push, reopen_context, res_slot, run_ui_tasks, take_ops, u32_slot, u64_slot,
+  value_of, value_slot, wake_waker,
+};
 use web0_plugin_tray::{
+  api::__web0_method_li,
   desc_of,
   model::{
     MenuOpt, MenuRow, PIXEL_BYTES, TRAY_GONE_TEXT, UNSUPPORTED_TEXT, check_support, menu_id,
@@ -25,6 +36,331 @@ fn fn_of(name: &str) -> &'static raw::FnDesc {
   desc_of(name).expect("a function of the plugin")
 }
 
+/// A test of the file runs alone, on the state of the host it starts from:
+/// the promises, the calls, the channels and what the host took are the ones
+/// of this test, not the residue of the one before.
+fn serial() -> MutexGuard<'static, ()> {
+  let guard = web0_plugin_test_host::serial();
+  let mut state = lock_state();
+  state.op_li.clear();
+  state.ui_li.clear();
+  state.wake_li.clear();
+  state.future_li.clear();
+  state.call_li.clear();
+  state.sub_li.clear();
+  state.channel_li.clear();
+  state.channel_call_li.clear();
+  // The keep-alive of the one context starts from none: a tray of a test of
+  // before is no reason for this one to stay up.
+  state.keep_alive = 0;
+  state.keep_alive_any = false;
+  drop(state);
+  guard
+}
+
+/// Registers the plugin with the host of the tests, once: the resource of the
+/// tray needs its type in the table of the host, and the tests the names of
+/// its functions.
+fn register() {
+  static REGISTERED: OnceLock<()> = OnceLock::new();
+  REGISTERED.get_or_init(|| {
+    let host = install();
+    let mut plugin = raw::Plugin {
+      abi_version: raw::ABI_VERSION,
+      struct_size: size_of::<raw::Plugin>() as u32,
+      plugin_name: ptr::null(),
+      register_fn: None,
+      context_created: None,
+      context_destroyed: None,
+    };
+    // SAFETY: the host table is the one of the tests, and the table is local.
+    assert_eq!(
+      unsafe { web0_plugin_tray::web0_plugin_main(host, &mut plugin) },
+      raw::OK
+    );
+    let register_fn = plugin.register_fn.expect("the registration");
+    // SAFETY: the registration only hands the descriptors over.
+    assert_eq!(unsafe { register_fn(host) }, raw::OK);
+  });
+}
+
+/// Runs the entry of `desc` with `arg_li` and answers its status and slot.
+fn call(desc: &raw::FnDesc, arg_li: &[Slot]) -> (raw::Status, Slot) {
+  install();
+  register();
+  lock_state().thrown = None;
+  let mut ret = none_slot();
+  let entry = desc.entry.expect("the slow entry");
+  // SAFETY: the slots live for the call, and the entry only reads them.
+  let status = unsafe {
+    entry(
+      env(),
+      arg_li.as_ptr(),
+      u32::try_from(arg_li.len()).unwrap_or(u32::MAX),
+      &mut ret,
+    )
+  };
+  (status, ret)
+}
+
+/// What the last call of the thread threw.
+fn thrown() -> Option<Thrown> {
+  lock_state().thrown.clone()
+}
+
+/// The names of the functions the host registered.
+fn registered() -> Vec<String> {
+  lock_state().registered.clone()
+}
+
+/// How many wrappers of resources the host holds.
+fn res_count() -> usize {
+  lock_state().res_li.len()
+}
+
+/// How many channels of the context the host holds.
+fn channel_count() -> usize {
+  lock_state().channel_li.len()
+}
+
+/// Whether the channel `at` of the context is closed.
+fn channel_closed_at(at: usize) -> bool {
+  lock_state()
+    .channel_li
+    .get(at)
+    .is_some_and(|channel| channel.closed)
+}
+
+/// The entry of the method `name` of the resource of the plugin.
+fn method_entry(name: &str) -> raw::Entry {
+  install();
+  register();
+  for (_, desc) in &__web0_method_li() {
+    let text = unsafe { CStr::from_ptr(desc.name) };
+    if text.to_bytes() == name.as_bytes() {
+      return desc.entry.expect("the entry of the method");
+    }
+  }
+  panic!("the method {name} is not one of the plugin");
+}
+
+/// Calls the method `entry` on `arg_li`, as the host does: the borrows of the
+/// call go back when it ends.
+fn call_method(entry: raw::Entry, arg_li: &[Slot]) -> (raw::Status, Slot) {
+  let mark = lock_state().borrow_li.len();
+  lock_state().thrown = None;
+  let mut ret = none_slot();
+  // SAFETY: the slots live for the call, and the entry only reads them.
+  let status = unsafe {
+    entry(
+      env(),
+      arg_li.as_ptr(),
+      u32::try_from(arg_li.len()).unwrap_or(u32::MAX),
+      &mut ret,
+    )
+  };
+  let mut state = lock_state();
+  while state.borrow_li.len() > mark {
+    let (at, exclusive) = state.borrow_li.pop().expect("a borrow");
+    let held = &mut state.res_li[at];
+    if exclusive {
+      held.exclusive = false;
+    } else {
+      held.shared -= 1;
+    }
+  }
+  (status, ret)
+}
+
+/// An object of the page out of pairs of key and value.
+fn obj_of(pair_li: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
+  Value::Obj(
+    pair_li
+      .into_iter()
+      .map(|(key, value)| (key_of(key), value))
+      .collect(),
+  )
+}
+
+/// An array of the page, as the values make it.
+fn arr_of(item_li: Vec<Option<Value>>) -> Slot {
+  value_slot(push(Value::Arr(item_li)))
+}
+
+/// A function of the page, for the arguments of `TAG_FN`.
+fn fn_slot() -> Slot {
+  Slot {
+    tag: raw::TAG_FN,
+    u: SlotU {
+      val: push(Value::Fn(0)),
+    },
+  }
+}
+
+/// The slot of a buffer of the host, as the value the page names: the pin of
+/// `PinnedBuf` takes a value, not a copy of its bytes.
+fn buf_slot(bytes: &[u8]) -> Slot {
+  value_slot(buf_word(buffer_of(bytes)))
+}
+
+/// The record of one promise of an async entry of the plugin (0306).
+#[derive(Clone, Copy)]
+struct PromiseAt {
+  at: usize,
+}
+
+/// Runs an async entry as the host does: it makes the promise, records the
+/// future, and polls it at once.
+fn call_future(desc: &raw::FnDesc, arg_li: &[Slot]) -> PromiseAt {
+  let (status, ret) = call(desc, arg_li);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  assert_eq!(ret.tag, raw::TAG_FUTURE, "the entry answers a future");
+  let head = unsafe { ret.u.fut };
+  assert!(!head.is_null(), "the entry names a future");
+  let future = unsafe { *head };
+  let at = {
+    let mut state = lock_state();
+    state.next_future_id += 1;
+    let id = state.next_future_id;
+    let at = state.future_li.len();
+    state.future_li.push(Some(FakeFuture {
+      id,
+      poll: future.poll,
+      drop: future.drop,
+      data: future.data as usize,
+      promise: Promise::Pending,
+      finished: false,
+    }));
+    at
+  };
+  poll_future_at(at);
+  PromiseAt { at }
+}
+
+/// One poll of the future `at`, then the settle of its promise where the poll
+/// is done: the drop of the head runs once.
+fn poll_future_at(at: usize) {
+  let (id, poll, data) = {
+    let state = lock_state();
+    let Some(Some(entry)) = state
+      .future_li
+      .get(at)
+      .filter(|entry| entry.as_ref().is_some_and(|entry| !entry.finished))
+    else {
+      return;
+    };
+    (entry.id, entry.poll, entry.data)
+  };
+  let poll = poll.expect("the poll of the future");
+  let mut ret = none_slot();
+  // SAFETY: the head and the data live until the drop below.
+  let status = unsafe {
+    poll(
+      env(),
+      data as *mut c_void,
+      raw::Waker {
+        ctx: id,
+        wake: Some(wake_waker),
+      },
+      &mut ret,
+    )
+  };
+  {
+    let mut state = lock_state();
+    let thrown = state.thrown.clone();
+    let Some(Some(entry)) = state.future_li.get_mut(at) else {
+      return;
+    };
+    if entry.finished {
+      return;
+    }
+    match status {
+      raw::OK => {
+        // A value of the table travels as its word, which `Settled::of` does
+        // not copy.
+        let bits = match ret.tag {
+          raw::TAG_VALUE => (unsafe { ret.u.val }) as u64,
+          _ => Settled::of(&ret).bits,
+        };
+        entry.promise = Promise::Resolved(Settled { tag: ret.tag, bits });
+      }
+      raw::THROW => {
+        entry.promise = Promise::Rejected(thrown.expect("the future throws"));
+      }
+      raw::PENDING => match thrown {
+        Some(thrown) => entry.promise = Promise::Rejected(thrown),
+        None => return,
+      },
+      other => panic!("the poll answers {other}"),
+    }
+  }
+  finish_future(at);
+}
+
+/// The head of the future `at` goes, as the host does once the promise
+/// settled.
+fn finish_future(at: usize) {
+  let (data, drop) = {
+    let mut state = lock_state();
+    let Some(Some(entry)) = state.future_li.get_mut(at) else {
+      return;
+    };
+    if entry.finished {
+      return;
+    }
+    entry.finished = true;
+    (entry.data, entry.drop)
+  };
+  if let Some(drop_fn) = drop {
+    unsafe { drop_fn(data as *mut c_void) };
+  }
+}
+
+/// The waker ids the host fired since the last drain, and one poll of the
+/// future of each id, as the host of a real context does.
+fn drain_wakes() -> usize {
+  let id_li = take(&mut lock_state().wake_li);
+  let mut polled = 0;
+  for id in id_li {
+    let at = lock_state()
+      .future_li
+      .iter()
+      .position(|entry| entry.as_ref().is_some_and(|entry| entry.id == id));
+    if let Some(at) = at {
+      poll_future_at(at);
+      polled += 1;
+    }
+  }
+  polled
+}
+
+/// The promise of the future `at`.
+fn promise_of(at: usize) -> Promise {
+  lock_state()
+    .future_li
+    .get(at)
+    .and_then(|entry| entry.as_ref())
+    .map(|entry| entry.promise.clone())
+    .expect("the future of the test")
+}
+
+/// The value a promise settled with, or a failure of the test.
+fn resolved_of(at: usize) -> Settled {
+  match promise_of(at) {
+    Promise::Resolved(settled) => settled,
+    Promise::Pending => panic!("the promise is pending"),
+    Promise::Rejected(thrown) => panic!("the promise was rejected: {}", thrown.message),
+  }
+}
+
+/// What a promise was rejected with, or a failure of the test.
+fn rejected_of(at: usize) -> Thrown {
+  match promise_of(at) {
+    Promise::Rejected(thrown) => thrown,
+    _ => panic!("the call is not refused"),
+  }
+}
+
 /// The flags of one row of a menu, as the probe packs them.
 const CHECKED: u32 = 1;
 const ENABLED: u32 = 2;
@@ -35,57 +371,49 @@ const SEPARATOR: u32 = 4;
 type RowTuple = (String, String, u32);
 
 /// Reads the first argument of a call of the tests as a menu, through the
-/// real conversion of the ABI: the entries the macro makes use the same
-/// `ArgLi::get` this probe runs, and the answer crosses back as the rows.
-fn probe(item_li: Slot) -> Result<Vec<RowTuple>, Option<host::Thrown>> {
-  host::install_test();
+/// real conversion of the ABI.
+fn probe(item_li: Slot) -> Result<Vec<RowTuple>, Option<Thrown>> {
+  install();
   let arg_li = [item_li];
-  let mut ret = host::none_slot();
+  let mut ret = none_slot();
   let status = unsafe {
-    run(
-      host::env_of_test(),
-      arg_li.as_ptr(),
-      1,
-      &mut ret,
-      "probe",
-      |env, arg| {
-        let row_li: Vec<RowTuple> = row_li_of(arg.get::<Vec<MenuOpt>>(0, "probe")?)
-          .into_iter()
-          .map(|row| {
-            let flags = u32::from(row.checked) * CHECKED
-              + u32::from(row.enabled) * ENABLED
-              + u32::from(row.separator) * SEPARATOR;
-            (row.id, row.title, flags)
-          })
-          .collect();
-        // SAFETY: the env is the one of the call.
-        ToJs::to_slot(&row_li, env)
-      },
-    )
+    run(env(), arg_li.as_ptr(), 1, &mut ret, "probe", |env, arg| {
+      let row_li: Vec<RowTuple> = row_li_of(arg.get::<Vec<MenuOpt>>(0, "probe")?)
+        .into_iter()
+        .map(|row| {
+          let flags = u32::from(row.checked) * CHECKED
+            + u32::from(row.enabled) * ENABLED
+            + u32::from(row.separator) * SEPARATOR;
+          (row.id, row.title, flags)
+        })
+        .collect();
+      // SAFETY: the env is the one of the call.
+      ToJs::to_slot(&row_li, env)
+    })
   };
   if status != raw::OK {
-    return Err(host::thrown());
+    return Err(thrown());
   }
   // The rows the probe answered are the ones the test reads back, through
   // the value table of the host.
   let word = unsafe { ret.u.val };
-  let Some(ValueOf::Arr(rows)) = host::value_of_test(word) else {
+  let Some(Value::Arr(rows)) = value_of(word) else {
     panic!("the probe answers the rows");
   };
   Ok(rows.into_iter().flatten().map(row_of).collect())
 }
 
 /// The tuple of one row, as the array of the host spells it.
-fn row_of(row: ValueOf) -> RowTuple {
-  let ValueOf::Arr(field_li) = row else {
+fn row_of(row: Value) -> RowTuple {
+  let Value::Arr(field_li) = row else {
     return (String::new(), String::new(), 0);
   };
   let text = |at: usize| match field_li.get(at) {
-    Some(Some(ValueOf::Str(text))) => text.clone(),
+    Some(Some(Value::Str(text))) => text.clone(),
     _ => String::new(),
   };
   let flags = |at: usize| match field_li.get(at) {
-    Some(Some(ValueOf::U32(flags))) => *flags,
+    Some(Some(Value::U32(flags))) => *flags,
     _ => 0,
   };
   (text(0), text(1), flags(2))
@@ -95,15 +423,15 @@ fn row_of(row: ValueOf) -> RowTuple {
 
 #[test]
 fn items_of_a_menu_cross_as_rows() {
-  let _test = host::serial();
+  let _test = serial();
   let item_li = arr_of(vec![
     Some(obj_of([
-      ("id", ValueOf::Str("quit".to_owned())),
-      ("title", ValueOf::Str("Quit".to_owned())),
-      ("checked", ValueOf::Bool(true)),
-      ("enabled", ValueOf::Bool(false)),
+      ("id", Value::Str("quit".to_owned())),
+      ("title", Value::Str("Quit".to_owned())),
+      ("checked", Value::Bool(true)),
+      ("enabled", Value::Bool(false)),
     ])),
-    Some(obj_of([("id", ValueOf::Str("about".to_owned()))])),
+    Some(obj_of([("id", Value::Str("about".to_owned()))])),
   ]);
   let rows = probe(item_li).expect("the items cross");
   assert_eq!(
@@ -117,7 +445,7 @@ fn items_of_a_menu_cross_as_rows() {
 
 #[test]
 fn an_item_left_empty_takes_the_defaults() {
-  let _test = host::serial();
+  let _test = serial();
   let item_li = arr_of(vec![Some(obj_of([]))]);
   let rows = probe(item_li).expect("the item crosses");
   assert_eq!(rows, vec![(String::new(), String::new(), ENABLED)]);
@@ -125,12 +453,12 @@ fn an_item_left_empty_takes_the_defaults() {
 
 #[test]
 fn a_separator_keeps_none_of_its_other_fields() {
-  let _test = host::serial();
+  let _test = serial();
   let item_li = arr_of(vec![Some(obj_of([
-    ("separator", ValueOf::Bool(true)),
-    ("id", ValueOf::Str("x".to_owned())),
-    ("title", ValueOf::Str("X".to_owned())),
-    ("enabled", ValueOf::Bool(false)),
+    ("separator", Value::Bool(true)),
+    ("id", Value::Str("x".to_owned())),
+    ("title", Value::Str("X".to_owned())),
+    ("enabled", Value::Bool(false)),
   ]))]);
   let rows = probe(item_li).expect("the separator crosses");
   assert_eq!(rows, vec![(String::new(), String::new(), SEPARATOR)]);
@@ -138,7 +466,7 @@ fn a_separator_keeps_none_of_its_other_fields() {
 
 #[test]
 fn the_items_of_a_menu_want_an_array() {
-  let _test = host::serial();
+  let _test = serial();
   let not_an_array = u32_slot(5);
   let error = probe(not_an_array).expect_err("a number is no array of items");
   let thrown = error.expect("the host threw");
@@ -242,29 +570,38 @@ struct TrayOf {
 
 /// Makes one tray, through the entry of the ABI and one round of the UI
 /// thread whose closures the test skips.
-fn tray_of() -> TrayOf {
+fn tray_create() -> TrayOf {
   let at = call_future(fn_of("create"), &[]);
   run_ui_tasks();
   assert_eq!(drain_wakes(), 1, "the create wakes once the round is back");
   assert_eq!(take_ops(), vec!["ui_post".to_owned()]);
-  match promise_of(at.at) {
-    Promise::Settled { tag, bits } => {
-      assert_eq!(tag, raw::TAG_VALUE, "the create answers the wrapper");
-      TrayOf {
-        id: id_of(bits as raw::Value),
-        wrapper: bits as raw::Value,
-      }
-    }
-    promise => panic!("the create settled: {promise:?}"),
+  let settled = resolved_of(at.at);
+  assert_eq!(
+    settled.tag,
+    raw::TAG_VALUE,
+    "the create answers the wrapper"
+  );
+  TrayOf {
+    id: id_of(settled.bits as raw::Value),
+    wrapper: settled.bits as raw::Value,
   }
+}
+
+/// The first tray of a test: with no tray before it, the icon is the one
+/// reason the app stays up with no window left (2003).
+fn tray_of() -> TrayOf {
+  let tray = tray_create();
+  assert_eq!(keep_alive_count(), 1, "one icon, one demand");
+  assert!(keep_alive_any(), "the app is held");
+  tray
 }
 
 /// The id of a tray, as the method of the wrapper answers it.
 fn id_of(wrapper: raw::Value) -> u64 {
   let arg_li = [res_slot(wrapper)];
-  let entry = host::method_entry("id");
-  let (status, ret) = host::call_method(entry, &arg_li);
-  assert_eq!(status, raw::OK, "{:?}", host::thrown());
+  let entry = method_entry("id");
+  let (status, ret) = call_method(entry, &arg_li);
+  assert_eq!(status, raw::OK, "{:?}", thrown());
   match ret.tag {
     raw::TAG_U64 => unsafe { ret.u.u64 },
     raw::TAG_U32 => u64::from(unsafe { ret.u.u32 }),
@@ -281,19 +618,19 @@ fn icon_set(id: u64, bytes: &[u8]) -> PromiseAt {
 }
 
 /// The pair of key and value of the options of a `create`.
-fn pair_of(key: u32, text: &str) -> ValueOf {
-  ValueOf::Arr(vec![
-    Some(ValueOf::U32(key)),
-    Some(ValueOf::Str(text.to_owned())),
+fn pair_of(key: u32, text: &str) -> Value {
+  Value::Arr(vec![
+    Some(Value::U32(key)),
+    Some(Value::Str(text.to_owned())),
   ])
 }
 
 #[test]
 fn the_plugin_registers_its_functions() {
-  let _test = host::serial();
-  host::install_test();
-  host::register_test();
-  let names = host::registered();
+  let _test = serial();
+  install();
+  register();
+  let names = registered();
   for name in ["create", "rm", "iconSet", "menuSet", "onClick"] {
     assert!(names.iter().any(|other| other == name), "{name} is in");
   }
@@ -302,75 +639,70 @@ fn the_plugin_registers_its_functions() {
 
 #[test]
 fn create_makes_a_tray_on_one_round_of_the_ui_thread() {
-  let _test = host::serial();
+  let _test = serial();
+  let before = res_count();
   let at = call_future(fn_of("create"), &[]);
   // The first poll posts the task of the UI thread and waits.
   assert_eq!(take_ops(), vec!["ui_post".to_owned()]);
   pending_token();
-  assert_eq!(promise_of(at.at), Promise::Pending);
+  assert!(matches!(promise_of(at.at), Promise::Pending));
   // The round comes back: the create answers the wrapper of the tray.
   run_ui_tasks();
   assert_eq!(drain_wakes(), 1);
-  match promise_of(at.at) {
-    Promise::Settled { tag, bits } => {
-      assert_eq!(tag, raw::TAG_VALUE);
-      assert_ne!(bits, 0, "the wrapper is a value");
-    }
-    promise => panic!("the create settled: {promise:?}"),
-  }
-  assert_eq!(host::res_count(), 1, "the host holds one tray");
+  let settled = resolved_of(at.at);
+  assert_eq!(settled.tag, raw::TAG_VALUE);
+  assert_ne!(settled.bits, 0, "the wrapper is a value");
+  assert_eq!(res_count(), before + 1, "the host holds one tray");
 }
 
 #[test]
 fn create_without_options_makes_a_tray_too() {
-  let _test = host::serial();
+  let _test = serial();
   let arg_li: [Slot; 0] = [];
   let at = call_future(fn_of("create"), &arg_li);
   run_ui_tasks();
   drain_wakes();
   assert!(
-    matches!(promise_of(at.at), Promise::Settled { .. }),
+    matches!(promise_of(at.at), Promise::Resolved(_)),
     "the list of the pairs is optional"
   );
 }
 
 #[test]
 fn create_with_pairs_makes_a_tray_too() {
-  let _test = host::serial();
+  let _test = serial();
   let opt_li = arr_of(vec![Some(pair_of(0, "web0")), Some(pair_of(9, "unknown"))]);
   let at = call_future(fn_of("create"), &[opt_li]);
   run_ui_tasks();
   drain_wakes();
   assert!(
-    matches!(promise_of(at.at), Promise::Settled { .. }),
+    matches!(promise_of(at.at), Promise::Resolved(_)),
     "the pairs of an unknown key go unnoticed"
   );
 }
 
 #[test]
 fn rm_removes_the_tray_and_its_entry() {
-  let _test = host::serial();
+  let _test = serial();
   let tray = tray_of();
   let id = tray.id;
   let at = call_future(fn_of("rm"), &[res_slot(tray.wrapper)]);
   run_ui_tasks();
   assert_eq!(drain_wakes(), 1);
+  let settled = resolved_of(at.at);
   assert_eq!(
-    promise_of(at.at),
-    Promise::Settled {
-      tag: raw::TAG_NONE,
-      bits: 0,
-    },
+    (settled.tag, settled.bits),
+    (raw::TAG_NONE, 0),
     "the rm answers nothing"
   );
   assert_eq!(take_ops(), vec!["ui_post".to_owned()]);
+  // The icon is out and the demand went with it: the app may quit.
+  assert_eq!(keep_alive_count(), 0, "the rm gives the demand back");
+  assert!(!keep_alive_any(), "no demand holds the app after the rm");
   // The tray of the id is gone, and the icon of it follows on the UI
   // thread.
   let after = icon_set(id, &[1, 2, 3, 4]);
-  let thrown = match promise_of(after.at) {
-    Promise::Rejected(thrown) => thrown,
-    promise => panic!("the iconSet of a gone tray refuses: {promise:?}"),
-  };
+  let thrown = rejected_of(after.at);
   assert!(
     thrown.message.contains(TRAY_GONE_TEXT),
     "{}",
@@ -380,16 +712,40 @@ fn rm_removes_the_tray_and_its_entry() {
 }
 
 #[test]
+fn two_trays_of_one_context_hold_two_demands() {
+  let _test = serial();
+  let first = tray_create();
+  assert_eq!(keep_alive_count(), 1, "the first icon is one demand");
+  let second = tray_create();
+  assert_eq!(keep_alive_count(), 2, "the second icon adds one");
+  assert!(keep_alive_any());
+
+  let at = call_future(fn_of("rm"), &[res_slot(first.wrapper)]);
+  run_ui_tasks();
+  assert_eq!(drain_wakes(), 1);
+  resolved_of(at.at);
+  assert_eq!(keep_alive_count(), 1, "one icon is still there");
+  assert!(keep_alive_any(), "one demand holds the app");
+
+  let at = call_future(fn_of("rm"), &[res_slot(second.wrapper)]);
+  run_ui_tasks();
+  assert_eq!(drain_wakes(), 1);
+  resolved_of(at.at);
+  assert_eq!(keep_alive_count(), 0, "the last icon gives its demand back");
+  assert!(!keep_alive_any());
+}
+
+#[test]
 fn rm_twice_names_the_wrapper_closed() {
-  let _test = host::serial();
+  let _test = serial();
   let tray = tray_of();
   let at = call_future(fn_of("rm"), &[res_slot(tray.wrapper)]);
   run_ui_tasks();
   drain_wakes();
-  promise_of(at.at);
+  resolved_of(at.at);
   let (status, _) = call(fn_of("rm"), &[res_slot(tray.wrapper)]);
   assert_eq!(status, raw::THROW);
-  let thrown = host::thrown().expect("the second rm throws");
+  let thrown = thrown().expect("the second rm throws");
   assert!(
     thrown.message.contains("the resource is closed"),
     "{}",
@@ -399,17 +755,16 @@ fn rm_twice_names_the_wrapper_closed() {
 
 #[test]
 fn a_tray_the_page_lost_goes_without_an_rm() {
-  let _test = host::serial();
+  let _test = serial();
   let tray = tray_of();
   let id = tray.id;
   // V8 collected the wrapper: the host calls the drop of the type, and the
   // drop of the tray takes its entry out of the table of the plugin.
-  host::finalize_res(host::res_count() - 1);
+  finalize_res(res_count() - 1);
+  assert_eq!(keep_alive_count(), 0, "the drop gives the demand back");
+  assert!(!keep_alive_any());
   let after = icon_set(id, &[1, 2, 3, 4]);
-  let thrown = match promise_of(after.at) {
-    Promise::Rejected(thrown) => thrown,
-    promise => panic!("the iconSet of a lost tray refuses: {promise:?}"),
-  };
+  let thrown = rejected_of(after.at);
   assert!(
     thrown.message.contains(TRAY_GONE_TEXT),
     "{}",
@@ -418,14 +773,29 @@ fn a_tray_the_page_lost_goes_without_an_rm() {
 }
 
 #[test]
+fn the_close_of_a_context_gives_the_tray_demand_back() {
+  let _test = serial();
+  tray_of();
+  // The context goes first: the host drops the demands that are left, and the
+  // drop of the tray after it changes nothing.
+  close_context();
+  assert_eq!(keep_alive_count(), 0, "the close gives the demand back");
+  assert!(!keep_alive_any());
+  finalize_res(res_count() - 1);
+  assert_eq!(
+    keep_alive_count(),
+    0,
+    "a drop after the close changes nothing"
+  );
+  reopen_context();
+}
+
+#[test]
 fn icon_set_wants_the_bytes_of_its_shape() {
-  let _test = host::serial();
+  let _test = serial();
   let tray = tray_of();
   let short = icon_set(tray.id, &[1, 2, 3]);
-  let thrown = match promise_of(short.at) {
-    Promise::Rejected(thrown) => thrown,
-    promise => panic!("three bytes are no pixel: {promise:?}"),
-  };
+  let thrown = rejected_of(short.at);
   assert!(
     thrown.message.contains("want 4 bytes, got 3"),
     "{}",
@@ -437,50 +807,40 @@ fn icon_set_wants_the_bytes_of_its_shape() {
   assert_eq!(take_ops(), vec!["ui_post".to_owned()]);
   run_ui_tasks();
   assert_eq!(drain_wakes(), 1);
-  assert_eq!(
-    promise_of(one_pixel.at),
-    Promise::Settled {
-      tag: raw::TAG_NONE,
-      bits: 0,
-    },
-  );
+  let settled = resolved_of(one_pixel.at);
+  assert_eq!((settled.tag, settled.bits), (raw::TAG_NONE, 0));
 }
 
 #[test]
 fn menu_set_posts_the_rows_of_the_items() {
-  let _test = host::serial();
+  let _test = serial();
   let tray = tray_of();
   let item_li = arr_of(vec![
     Some(obj_of([
-      ("id", ValueOf::Str("quit".to_owned())),
-      ("title", ValueOf::Str("Quit".to_owned())),
+      ("id", Value::Str("quit".to_owned())),
+      ("title", Value::Str("Quit".to_owned())),
     ])),
-    Some(obj_of([("separator", ValueOf::Bool(true))])),
-    Some(obj_of([("id", ValueOf::Str("about".to_owned()))])),
+    Some(obj_of([("separator", Value::Bool(true))])),
+    Some(obj_of([("id", Value::Str("about".to_owned()))])),
   ]);
   let at = call_future(fn_of("menuSet"), &[u64_slot(tray.id), item_li]);
   assert_eq!(take_ops(), vec!["ui_post".to_owned()]);
   run_ui_tasks();
   assert_eq!(drain_wakes(), 1);
-  assert_eq!(
-    promise_of(at.at),
-    Promise::Settled {
-      tag: raw::TAG_NONE,
-      bits: 0,
-    },
-  );
+  let settled = resolved_of(at.at);
+  assert_eq!((settled.tag, settled.bits), (raw::TAG_NONE, 0));
 }
 
 #[test]
 fn menu_set_wants_an_array_of_items() {
-  let _test = host::serial();
+  let _test = serial();
   let tray = tray_of();
   let not_an_array = u32_slot(5);
   // The items cross before the call runs: a list that is no array is the
   // exception of the entry, not of the promise.
   let (status, _) = call(fn_of("menuSet"), &[u64_slot(tray.id), not_an_array]);
   assert_eq!(status, raw::THROW);
-  let thrown = host::thrown().expect("a number is no array of items");
+  let thrown = thrown().expect("a number is no array of items");
   assert_eq!(thrown.kind, raw::ERR_KIND_TYPE);
   assert!(thrown.message.contains("number"), "{}", thrown.message);
   assert!(take_ops().is_empty(), "no round of the UI thread ran");
@@ -488,41 +848,41 @@ fn menu_set_wants_an_array_of_items() {
 
 #[test]
 fn on_click_mounts_the_callback_of_the_tray() {
-  let _test = host::serial();
+  let _test = serial();
   let tray = tray_of();
   let (status, _) = call(fn_of("onClick"), &[u64_slot(tray.id), fn_slot()]);
-  assert_eq!(status, raw::OK, "{:?}", host::thrown());
-  assert_eq!(host::channel_count(), 1, "the callback rides in a channel");
+  assert_eq!(status, raw::OK, "{:?}", thrown());
+  assert_eq!(channel_count(), 1, "the callback rides in a channel");
 
   // A call with a callback takes the one of before away: the host lets the
   // function of the old channel go.
   let (status, _) = call(fn_of("onClick"), &[u64_slot(tray.id), fn_slot()]);
   assert_eq!(status, raw::OK);
-  assert_eq!(host::channel_count(), 2);
+  assert_eq!(channel_count(), 2);
   assert!(
-    host::channel_closed_at(0),
+    channel_closed_at(0),
     "the channel of the callback of before closed"
   );
-  assert!(!host::channel_closed_at(1));
+  assert!(!channel_closed_at(1));
 
   // A call with nothing leaves none: the channel of before goes with it.
-  let (status, _) = call(fn_of("onClick"), &[u64_slot(tray.id), host::none_slot()]);
+  let (status, _) = call(fn_of("onClick"), &[u64_slot(tray.id), none_slot()]);
   assert_eq!(status, raw::OK);
-  assert!(host::channel_closed_at(1), "the last channel closed");
+  assert!(channel_closed_at(1), "the last channel closed");
 
   // The callback wants a function of the page.
   let (status, _) = call(fn_of("onClick"), &[u64_slot(tray.id), u32_slot(5)]);
   assert_eq!(status, raw::THROW);
-  let thrown = host::thrown().expect("a number is no callback");
+  let thrown = thrown().expect("a number is no callback");
   assert!(thrown.message.contains("function"), "{}", thrown.message);
 }
 
 #[test]
 fn on_click_of_an_unknown_tray_is_refused() {
-  let _test = host::serial();
+  let _test = serial();
   let (status, _) = call(fn_of("onClick"), &[u64_slot(4242), fn_slot()]);
   assert_eq!(status, raw::THROW);
-  let thrown = host::thrown().expect("no tray of the id");
+  let thrown = thrown().expect("no tray of the id");
   assert!(
     thrown.message.contains(TRAY_GONE_TEXT),
     "{}",

@@ -39,7 +39,7 @@ macOS 基线，Chromium 161.0.8207.0，`preset-full,jit`：`web0.app` 裸体积 
 
 | 目录 | 内容 |
 |---|---|
-| `embed/` | 客户端与插件宿主，挂进内核构建图：`client/`、`platform/`、`include/` 是接 `//content` 与平台的 C++ 与 ObjC，`rust/` 是判定逻辑的树内 crate：策略引擎 `web0_policy`、站点路径 `web0_site` 与能力词表 `web0_cap` |
+| `embed/` | 客户端与插件宿主，挂进内核构建图：`client/`、`platform/`、`include/` 是接 `//content` 与平台的 C++ 与 ObjC，`rust/core/` 是纯 Rust 的判定层 `web0_core`：能力词表、策略、来源、站点与 MIME |
 | `engine/` | 内核版本、同步配置与源码树 |
 | `crate/` | Rust 包，按给谁用分组：`sdk/` 是插件 SDK（`web0_plugin_sys`、`web0_plugin`、`web0_plugin_derive`），`tool/` 是工具链（`web0_cfg`、`web0_icon`、`web0_engine`） |
 | `app/` | 应用，一个目录一个包：`sysinfo` 是参考应用，包旁边是清单 `web0.nt`、页面 `ui/`、图标 `asset/` |
@@ -167,7 +167,7 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js
 engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 ```
 
-窗口只有内容区，没有地址栏与标签页。页面调用 `window.open` 不建窗口，返回 `null`：1604 接上启动脚本的 `new_window` 事件之后才由应用决定。透明窗口仍然接收鼠标：透明区域不会自动透传，要透传用页面 `import { shapeSet } from 'web0:window'` 后的 `shapeSet(win, { accept_events: false })`；拖拽由页面 pointer 事件加 `move` 完成，不用 `-webkit-app-region`，没有绝对定位的 Wayland 用 `drag` 回退（`move`、`drag` 同样从 `web0:window` 导入）。最后一个窗口关掉，客户端就退出；⌘Q、⌘W 与 Dock 上的退出都先关窗口。退出时先销毁全部页面，再走 `//content` 的关停顺序。
+窗口只有内容区，没有地址栏与标签页。页面调用 `window.open` 不建窗口，返回 `null`：1604 接上启动脚本的 `new_window` 事件之后才由应用决定。透明窗口仍然接收鼠标：透明区域不会自动透传，要透传，页面先 `import { self, shapeSet } from 'web0:window'`，用同步的 `self()` 拿到自己的句柄 `const win = self()`，再调 `shapeSet(win, { accept_events: false })`；拖拽由页面 pointer 事件加 `move(win, x, y)` 完成，不用 `-webkit-app-region`，没有绝对定位的 Wayland 用 `drag(win)` 回退。最后一个窗口关掉，客户端就退出；⌘Q、⌘W 与 Dock 上的退出都先关窗口。退出时先销毁全部页面，再走 `//content` 的关停顺序。
 
 - 默认的 `navigator.userAgent` 在 `Chrome/` 之前带 `web0/0.1.0`；品牌列表多一项。这个版本在渲染器预热时就定了，启动脚本的 `name` 改不到它。给了 `--user-agent` 就原样用。
 - 页面走 `app://localhost/`：入口 JS 所在目录就是站点根，也是唯一的来源，页面是安全上下文，可以 `fetch` 相对路径、开 Worker 与 Service Worker。路径不许跑出目录，符号链接指出去的一律拒绝。`open` 的 `url` 写相对路径时从站点根算起。
@@ -182,7 +182,7 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 
 ### 命令行开关
 
-其余开关原样交给 Chromium，客户端自己只认 `--test`。窗口的尺寸与形态由启动脚本的 `open` 决定：`width`、`height`、`frameless`、`fullscreen`，或 `MODE_*` 预设；命令行没有对应的开关。
+其余开关原样交给 Chromium，客户端自己只认 `--test`。窗口的尺寸、位置与形态由启动脚本的 `open` 决定：`width`、`height`、`min_width`、`min_height`、`max_width`、`max_height`、`x`、`y`、`background`、`mode` 等参数；命令行没有对应的开关。
 
 - `--test`：测试模式，给一个启动脚本。它的 `console` 转到标准输出，页面写到控制台的内容也转到那里，一行一条。文件选择也不弹面板，要弹的内容写进日志，形如 `web0: file chooser, open .png`。
 
@@ -194,11 +194,19 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 
 客户端把启动脚本当 ES 模块跑在 `Web0Host` 线程上，自己的 isolate，不占 UI 线程，也不与任何窗口的页面共用线程。入口的目录就是站点根，模块从 `app://localhost/` 与 `web0:` 读：静态 `import`、动态 `import()`、相对路径、循环依赖与顶层 await 都能用；`import.meta.url` 是模块的网址。运行时的全局是 `console`、`setTimeout`、`setInterval`、`clearTimeout`、`clearInterval` 与 `queueMicrotask`，没有 DOM、`fetch` 或 `TextEncoder`。
 
+模块的编译结果有磁盘缓存，命中时 V8 直接反序列化字节码，不再解析：
+
+- macOS 的目录是 `~/Library/Caches/web0/host-modules/`，Windows 在本地应用数据下的 `web0/Cache/web0/host-modules/`。文件名由源文件的 SHA-1、V8 版本标记与构建键的 SHA-1 组成；文件头另存原始构建键与源哈希，逐项校验。
+- 单个模块的 payload 上限 32 MiB，超过就不读也不写。文件截断、构建不符或 V8 拒绝缓存时回退编译，成功后重写，不改变模块的求值与错误语义。
+- 缓存目录第一次使用时在后台清掉 30 天未读的条目与超过一天的临时文件。
+
+入口加 30 个 `app://localhost/` 模块的夹具，同一台机器上空缓存首次启动与命中缓存的墙钟：P50 115.4 ms 对 112.5 ms，P99 136.3 ms 对 116.9 ms。
+
 启动脚本自己就是应用的配置：应用名、插件清单、权限与初始窗口都由它设置，没有第二份配置文件，也没有全局 `web0`；模块一律用 `import` 导入。
 
 - `console.log` 一行写成 `host: <内容>`；`--test` 时进标准输出，否则进客户端日志。
 - 入口完成（包括顶层 await）之后，如果没有任何窗口，客户端退出。入口抛错或顶层 await 拒绝时退出码是 1。
-- `open({ url, width, height, frameless, transparent, on_top, fullscreen, trust, nav, cap_li })` 建一个窗口，返回 Promise，建好后得到 `{ id }`；`url` 是相对站点根的路径或一个网址，没写的尺寸与开关取内置缺省值（1024×768，带边框、不全屏）。`trust` 是 `'app'`（缺省）或 `'web'`，`nav` 是 `'external'`（缺省）、`'deny'` 或 `'allow'`，`cap_li` 是新窗口的能力名单。
+- `open({ url, width, height, min_width, min_height, max_width, max_height, x, y, background, show, title, parent, trust, nav, mode, cap_li })` 建一个窗口，返回 Promise，建好后得到窗口句柄；`url` 是相对站点根的路径或一个网址，没写的尺寸、位置与开关取内置缺省值（1024×768，居中，带边框，不全屏）。`background` 是页面下方的颜色，写成 `0xRRGGBBAA`；`show: false` 让窗口先不上屏；`title` 是页面自己给标题之前的标题栏文本；`parent` 是它所属窗口的句柄。`trust` 是 `TRUST_APP`（缺省）或 `TRUST_WEB`，`nav` 是 `NAV_EXTERNAL`（缺省）、`NAV_DENY` 或 `NAV_ALLOW`，`mode` 是 `MODE_*` 预设，`cap_li` 是新窗口的能力名单。
 - 启动脚本写 `import { name, loadPlugin, arg_li } from 'web0:app'`：`name(text)` 设应用名，`loadPlugin(name_li)` 加载随包插件，`arg_li` 是入口之后的命令行参数（冻结的数组）。`name` 与 `loadPlugin` 只能在建第一个窗口之前调用，之后抛 `StateError`。
 - `allow(origin, name_li)` 追加一条权限与模块导入的规则，只能在建第一个窗口之前调用；写错名字或模式当场抛 `Error`。
 - 启动脚本现在能读 `app://` 下的模块、打日志、用定时器、加载插件、声明规则，并 `import { open } from 'web0:window'` 开窗口。
@@ -216,7 +224,7 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 
 `cap_li` 不写是应用页面的默认集，写成空列表是什么都不给。名单里有拼错的名字，`open` 拒绝并说明是哪一个。调用者给新窗口的能力不能超出自己持有的范围。
 
-应用窗口的顶层导航离开受信任的来源时，按 `nav` 处置：`external` 取消并交给系统浏览器（`http`、`https`、`mailto`、`tel`），`deny` 只取消，`allow` 放行。子 frame 不离开窗口，不在名单里的来源只是拿不到注入。`window.open` 不建窗口，返回 `null`；`http(s)` 的外链交给系统浏览器，其余拒绝。
+应用窗口的顶层导航离开受信任的来源时，按 `nav` 处置：`external` 取消并交给系统浏览器（`http`、`https`、`mailto`、`tel`），`deny` 只取消，`allow` 放行。网页窗口的主 frame 要导航到应用站点时走同一条判定，默认 `external` 取消，只有显式的 `allow` 放行；`app://localhost` 的响应都带 `X-Frame-Options: SAMEORIGIN`，别的来源不能把它嵌进 iframe。子 frame 不离开窗口，不在名单里的来源只是拿不到注入。`window.open` 不建窗口，返回 `null`；`http(s)` 的外链交给系统浏览器，其余拒绝。
 
 拒绝的形态统一：能力不够的调用抛 `name` 为 `NotAllowed` 的 `Error`，冻结之后再声明规则是 `StateError`，宿主侧同时打一行日志。调用者身份由宿主按 frame token 填，页面侧的内置模块见下。这套模型拦的是网页来源误用窗口与应用能力；单进程没有沙箱，渲染器被攻破就是整个进程被攻破，插件也完全是可信的原生代码。
 
@@ -224,12 +232,14 @@ engine/out/<构建键>/web0.app/Contents/MacOS/web0 ./main.js arg1 arg2
 
 页面（主 frame 与同源子 frame）用 ESM 导入客户端带来的模块，没有全局 `web0`：`typeof web0` 与 `typeof window.web0` 都是 `"undefined"`，模块命名空间与 `__web0Bind` 的对象都是只读的。
 
-- `web0:window` 只在桌面提供，移动端没有窗口。导出 `open`（`win:create`）、`close`/`show`/`hide`/`move`/`drag`/`boundsSet`/`minimize`/`maximize`/`restore`/`focus`（`win:write`）、`bounds`/`on`/`off`/`self`/`title`（`win:read`）、`shapeSet`（`win:shape`，`accept_events: false` 即鼠标穿透）与 `set`（一次往返改边界、标题与形态开关，带形态开关时还要 `win:shape`）。没有对应授权时名字照样能导入，值是 `undefined`；窗口一个能力都没有时导入失败。`self` 只属于页面，worker 没有；worker 拿到的是模块级函数。
-- 窗口句柄是不透明对象：`open(opts)` 与 `self()` 得到的句柄没有可读的窗口 id，句柄可以直接传给模块里的纯函数。`open(opts)` 得句柄，`bounds()` 得 `{ x, y, width, height }`，`title(win)` 得标题文本，`title(win, text)` 改标题，其余 Promise 结算为 `undefined`；拒绝是 `name` 为 `NotAllowed`、`NoWindow` 或 `Unsupported` 的 `Error`，消息带窗口与原因。`on(kind_li, cb)` 订阅 `moved`/`resized`/`focused`/`blurred`/`closed`/`shown`/`hidden`，以及 `ready`（首个文档加载完成）、`title`（新标题在 `event.title`）、`unresponsive`；订阅 `close` 的回调多收一个 `prevent()` 函数，窗口在全部回调执行完（或两秒后）之前被任何一个 `prevent()` 保住。`off(id)` 停掉订阅。
+- `web0:window` 只在桌面提供，移动端没有窗口。导出名单：`open`、`close`、`show`、`hide`、`move`、`drag`、`bounds`、`boundsSet`、`shapeSet`、`on`、`off`、`self`、`title`、`minimize`、`maximize`、`restore`、`focus`、`set`、`cap`、`MODE_NORMAL`、`MODE_FRAMELESS`、`MODE_TRANSPARENT`、`MODE_TOOL`、`MODE_PET`、`MODE_FULLSCREEN`、`TRUST_APP`、`TRUST_WEB`、`NAV_EXTERNAL`、`NAV_DENY`、`NAV_ALLOW`、`onMsg`、`postHost`、`send`、`onHostMsg`。`open` 要 `win:create`，`close` 到 `focus` 按表里的 `win:write` 与 `win:read` 划分，`shapeSet` 要 `win:shape`（`accept_events: false` 即鼠标穿透），`set` 一次往返改边界、标题与形态开关，带形态开关时还要 `win:shape`，`cap` 与 `MODE_*`/`TRUST_*`/`NAV_*` 是常量，`onMsg`/`postHost`/`send`/`onHostMsg` 是 `msg:host` 的消息通道。没有对应授权时名字照样能导入，值是 `undefined`；窗口一个能力都没有时导入失败。`self` 只属于页面，worker 没有；worker 拿到的是模块级函数。
+- 窗口函数的句柄放在第一个参数，`open(opts)` 是唯一例外：`close(win)`、`show(win)`、`hide(win)`、`move(win, x, y)`、`drag(win)`、`boundsSet(win, rect)`、`shapeSet(win, switches)`、`set(win, changes)`、`title(win[, text])`、`on(win, kind_li, cb)`、`minimize(win)`、`maximize(win)`、`restore(win)`、`focus(win)`，主脚本的 `send(win, channel, data?, transfer_li?)` 也一样。页面用同步的 `self()` 取自己的句柄；主脚本没有 `self()`，每个窗口调用都显式传句柄。
+- 窗口句柄是不透明对象：`open(opts)` 与 `self()` 得到的句柄没有可读的窗口 id，句柄可以直接传给模块里的函数。`bounds(win)` 得 `{ x, y, width, height }`，`title(win)` 得标题文本，`title(win, text)` 改标题，其余 Promise 结算为 `undefined`；拒绝是 `name` 为 `NotAllowed`、`NoWindow` 或 `Unsupported` 的 `Error`，消息带窗口与原因。`on(win, kind_li, cb)` 订阅 `moved`/`resized`/`focused`/`blurred`/`closed`/`shown`/`hidden`，以及 `ready`（首个文档加载完成）、`title`（新标题在 `event.title`）、`unresponsive`；订阅 `close` 的回调多收一个 `prevent()` 函数，窗口在全部回调执行完（或两秒后）之前被任何一个 `prevent()` 保住。`off(id)` 停掉订阅。
 - `cap` 是模块导出的冻结对象，是平台能力表的快照：`move`、`drag`、`transparent`、`on_top`、`ignore_mouse`、`forward_mouse`、`live_shape`、`show_hide` 等。`open` 的 opts 用数值常量：`MODE_NORMAL`、`MODE_FRAMELESS`、`MODE_TRANSPARENT`、`MODE_TOOL`、`MODE_PET`、`MODE_FULLSCREEN`、`TRUST_APP`、`TRUST_WEB`、`NAV_EXTERNAL`、`NAV_DENY`、`NAV_ALLOW`；`mode` 展开成形态开关，写出的开关覆盖预设的位，平台做不了的组合创建时拒绝并点名开关。`show: false` 的窗口由脚本在 `ready` 之后自己 `show`。
-- `web0:app` 在页面与 worker 里只导出只读常量：`arg_li`（冻结数组）、`app_dir`、`exe_dir`、`name`、`version`；`allow`、`loadPlugin`、`load`、`keepAlive`、`exit`、`on` 不在页面里。主脚本的 `web0:app` 另有 `name`、`loadPlugin` 与 `allow`。
+- `web0:app` 的导出名单：`arg_li`、`app_dir`、`exe_dir`、`name`、`version`、`keepAlive`、`exit`、`on`、`off`、`loadPlugin`、`allow`、`dir`、`DATA`、`CACHE`、`CONFIG`、`TEMP`。页面与 worker 只见到前五个只读常量（`arg_li` 是冻结数组），生命周期、插件加载与 OS 目录只属于主脚本。
+- `app_dir` 是站点根，即入口脚本所在目录；OS 的应用目录用 `dir(kind)`：按应用 `name` 拼装，macOS 上 `DATA` 与 `CONFIG` 在 `~/Library/Application Support/<name>`，`CACHE` 在 `~/Library/Caches/<name>`，`TEMP` 在系统临时目录下的 `<name>`。只算路径，不建目录；kind 是数值常量 `DATA`/`CACHE`/`CONFIG`/`TEMP`，写别的值或不是数字当场抛 `TypeError`。
 - 跨源子 frame、fenced frame 与隔离 world 没有内置模块；同源子 frame 用顶层窗口的授权；网页窗口的授权为空，`web0:window` 导入失败。窗口授权是 UI 线程在 main frame 提交前按 frame token 发布的快照，缺失时按无能力处理。
-- 保活、`exit` 与主脚本的 `on` 是 1604；页面与主脚本互发消息用 `send`/`onMsg`/`postHost`/`onHostMsg`（`msg:host`），已在 `web0:window` 里。
+- 保活、`exit` 与主脚本的 `on` 是 1604；`on` 的应用事件有 `before_quit`、`window_all_closed`、`new_window`、`unresponsive`、`error` 与 `open_url`，最后一个是系统递给应用的链接（macOS 用 `open -a <应用> <链接>` 定向投递给本应用），回调拿到链接文本，只有主脚本收得到；启动脚本订阅之前到达的链接不排队，直接丢弃。页面与主脚本互发消息用 `send`/`onMsg`/`postHost`/`onHostMsg`（`msg:host`），已在 `web0:window` 里。值按结构化克隆跨线程；`send(win, channel, data?, transfer_li?)` 与 `postHost(channel, data?, transfer_li?)` 的可选末参是转移列表：元素必须是 `ArrayBuffer`（不可卸下的也拒绝），发送方卸下自己的缓冲（`byteLength` 变 0，视图随之失效），接收方拿到覆盖同一块内存的 `ArrayBuffer`，没有第二次拷贝；非 `ArrayBuffer` 元素抛 `TypeError`，不静默。转移的字节与消息字节合计计入口子上限（`RangeError`）。
 
 ### 插件
 

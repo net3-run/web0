@@ -48,25 +48,16 @@ static void destroyed(web0_pl_env_t env) {
 
 WEB0_PL_EXPORT int web0_plugin_main(const web0_pl_host_t* host,
                                     web0_pl_plugin_t* out) {
-  const uint32_t size = out->struct_size;
-  if (WEB0_PL_ABI_MAJOR(host->abi_version) !=
-      WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION))
-    return WEB0_PL_ERR_ABI;
-  // The fields the plugin needs of the host.
-  if (host->struct_size < WEB0_PL_FIELD_END(web0_pl_host_t, add_obj))
-    return WEB0_PL_ERR_ABI;
-  // The fields the host needs of the plugin: the name, and the registration it
-  // calls. A table shorter than either is an ABI this plugin cannot answer.
-  if (size < WEB0_PL_FIELD_END(web0_pl_plugin_t, register_fn))
+  // Both tables are the ones of this ABI: the version and the length equal
+  // what the header declares, on both sides.
+  if (host->abi_version != WEB0_PL_ABI_VERSION ||
+      host->struct_size != sizeof(web0_pl_host_t) ||
+      out->struct_size != sizeof(web0_pl_plugin_t))
     return WEB0_PL_ERR_ABI;
   out->abi_version = WEB0_PL_ABI_VERSION;
   out->plugin_name = "cdemo";
   out->register_fn = register_api;
-  if (size >= WEB0_PL_FIELD_END(web0_pl_plugin_t, context_destroyed)) {
-    out->context_created = created;
-    out->context_destroyed = destroyed;
-  }
-  out->struct_size =
-      size < sizeof(web0_pl_plugin_t) ? size : sizeof(web0_pl_plugin_t);
+  out->context_created = created;
+  out->context_destroyed = destroyed;
   return WEB0_PL_OK;
 }

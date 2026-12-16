@@ -20,12 +20,13 @@ web0_pl_env_t FastEnvOf(void* isolate);
 
 // Reads the fast entry of `desc` into `fn`, where the tags of the descriptor
 // describe one the fast call takes, and hangs the binding of it on the
-// function: false for a method, which takes no fast entry on this host, and
-// for a signature without arguments. `ReadFunction` checked the shape of
-// `desc` before it came here. The binding and the information of the call
-// behind it live for the process, as V8 caches the address the template
-// names.
-bool FastOf(const web0_pl_fn_desc_t* desc, bool method, PluginFunction* fn);
+// function. A method names its receiver in tag 0, and the host binds the thunk
+// that unwraps it and releases the borrows of the call; a function binds the
+// entry of the plugin itself. A signature the host keeps slow registers with
+// its slow entry alone. `ReadFunction` checked the shape of `desc` before it
+// came here. The binding and the information of the call behind it live for
+// the process, as V8 caches the address the template names.
+void FastOf(const web0_pl_fn_desc_t* desc, bool method, PluginFunction* fn);
 
 }  // namespace web0
 

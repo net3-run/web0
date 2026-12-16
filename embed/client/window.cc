@@ -46,6 +46,7 @@
 #include "web0/client/policy.h"
 #include "web0/client/security.h"
 #include "web0/client/window_mgr.h"
+#include "web0/plugin/host_service.h"
 #include "web0/platform/native_window.h"
 #include "web0/web0_buildflags.h"
 
@@ -162,6 +163,33 @@ void Window::LoadUrl(const GURL& url) {
   content::NavigationController::LoadURLParams load(url);
   load.transition_type = ui::PAGE_TRANSITION_TYPED;
   contents_->GetController().LoadURLWithParams(load);
+}
+
+void Window::SendHostMessage(HostMessage message) {
+  // A window without `msg:host` has no channel of the startup script.
+  static const std::optional<CapSet> msg_host = CapOfName("msg:host");
+  if (!msg_host || !HasCap(cap_, *msg_host)) {
+    LOG(WARNING) << "web0: the window " << id_
+                 << " has no msg:host for a message of the startup script";
+    return;
+  }
+  content::RenderFrameHost* frame = contents_->GetPrimaryMainFrame();
+  if (!frame->IsRenderFrameLive() ||
+      !frame->IsInLifecycleState(
+          content::RenderFrameHost::LifecycleState::kActive)) {
+    // A frame that has not committed has no context of the plugin yet: the
+    // message has nowhere to land (1303).
+    LOG(WARNING) << "web0: the page of window " << id_
+                 << " has no frame for a message";
+    return;
+  }
+  // The page whose main frame is this one takes the bytes on the thread of
+  // its own context (2002): the token is the one the registration of the
+  // context carries, and the service posts the delivery to its sequence.
+  const blink::LocalFrameToken token = frame->GetFrameToken();
+  HostService::Get().DeliverToPage(token.value().GetHighForSerialization(),
+                                   token.value().GetLowForSerialization(),
+                                   std::move(message));
 }
 
 // static
@@ -476,10 +504,12 @@ content::WebContents* Window::AddNewContents(
   const bool has_width = feature.has_width;
   const bool has_height = feature.has_height;
   if (has_width || has_height) {
-    opt.size = gfx::Size(has_width ? ask.width() : opt.size.width(),
-                         has_height ? ask.height() : opt.size.height());
-    opt.size.SetToMax(gfx::Size(kWindowMinWidth, kWindowMinHeight));
-    opt.size.SetToMin(gfx::Size(kWindowMaxWidth, kWindowMaxHeight));
+    const gfx::Size ask_size(
+        has_width ? ask.width() : opt.size.width(),
+        has_height ? ask.height() : opt.size.height());
+    opt.size =
+        ClampWindowSize(ask_size, gfx::Size(kWindowMinWidth, kWindowMinHeight),
+                        gfx::Size(kWindowMaxWidth, kWindowMaxHeight));
   }
   opt.frameless = false;
   opt.fullscreen = false;

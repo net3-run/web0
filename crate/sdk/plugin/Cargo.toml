@@ -10,10 +10,26 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+default = ["host"]
+# The windows, the events and the UI thread of the host. A plugin that only
+# computes or samples turns it off, and compiles none of that code.
+host = []
 # Counts the fast entries of the plugin, for the host test of the V8 bench
 # (0310). The production build leaves it off, and the counter with it.
 fast_count = []
 
 [dependencies]
+parking_lot = { workspace = true }
 web0_plugin_derive = { version = "0.1.0", path = "../plugin_derive" }
 web0_plugin_sys = { path = "../plugin_sys" }
+
+[dev-dependencies]
+web0_plugin_test_host = { path = "../plugin_test_host" }
+
+# The window calls of the SDK: the test target needs the host code it drives.
+[[test]]
+name = "value"
+required-features = ["host"]
+
+[lints]
+workspace = true

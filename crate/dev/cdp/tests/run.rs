@@ -13,7 +13,7 @@ use std::{
 };
 
 use image::{Rgba, RgbaImage};
-use sonic_rs::json;
+use sonic_rs::{Value, json};
 use web0_cdp::{
   compare::{self, png},
   launch::{self, App, Launch},
@@ -39,6 +39,26 @@ const HTML: &str = r#"<!doctype html>
 /// The module of the page proves the server names it a script: a browser runs
 /// a module only when its type is one.
 const MAIN_JS: &str = "document.querySelector('.ready').classList.add('done')\n";
+
+/// A page whose nodes come after the load: a class on an element that is
+/// there, and an element appended to the body.
+const LATE_HTML: &str = r#"<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>late</title></head>
+  <body>
+    <div id="target"></div>
+    <script>
+      setTimeout(() => {
+        document.querySelector('#target').classList.add('on')
+        const row = document.createElement('p')
+        row.className = 'late'
+        row.textContent = 'late'
+        document.body.append(row)
+      }, 100)
+    </script>
+  </body>
+</html>
+"#;
 
 /// Whether there is a Chrome of this machine to run against.
 fn chrome() -> bool {
@@ -132,8 +152,8 @@ fn an_expectation_is_typed() {
   assert!(Expect::parse("2").matches(&json!(2)));
   assert!(!Expect::parse("2").matches(&json!("2")));
   assert!(Expect::parse("chrome").matches(&json!("chrome")));
-  assert!(Expect::parse("null").matches(&sonic_rs::Value::new_null()));
-  assert!(!Expect::parse("false").matches(&sonic_rs::Value::new_null()));
+  assert!(Expect::parse("null").matches(&Value::new_null()));
+  assert!(!Expect::parse("false").matches(&Value::new_null()));
 }
 
 #[test]
@@ -285,6 +305,35 @@ step_li:
     "{report}"
   );
   assert!(!out.join("after.png").exists(), "the run stopped");
+}
+
+#[test]
+fn a_wait_sees_a_node_the_page_adds_later() {
+  if !chrome() {
+    return;
+  }
+  let fixture = Fixture::new("late");
+  fs::write(fixture.dir.join("ui/late.html"), LATE_HTML).expect("the page");
+  let script = fixture.script(
+    "main.nt",
+    "open: late.html
+step_li:
+  - wait: \"#target.on\"
+  - wait: .late
+  - eval: document.querySelector('.late').textContent
+    expect: late
+",
+  );
+  let out = fixture.out("late");
+  let output = run_script(&script, &out);
+  assert_eq!(
+    output.status.code(),
+    Some(0),
+    "{}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  assert!(stdout.contains("3 steps passed"), "{stdout}");
 }
 
 #[test]

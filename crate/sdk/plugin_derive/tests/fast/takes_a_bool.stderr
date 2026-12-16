@@ -1,4 +1,4 @@
-error: the function takes no fast entry: a boolean crosses a fast call as the truth of any value, where the slow path takes a boolean alone
+error: the function takes no fast call: a boolean crosses a fast call as the truth of any value, where the slow path takes a boolean alone
  --> tests/fast/takes_a_bool.rs:4:4
   |
 4 | fn flip(on: bool) -> u32 {

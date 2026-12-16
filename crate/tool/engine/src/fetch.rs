@@ -1,25 +1,26 @@
 //! Downloads from a mirror: the index of a version, then the package the
-//! index names. A package goes to a scratch directory first, its SHA-256 is
-//! checked there, and only a verified tree is moved into the cache.
+//! index names. A package is decompressed and checked while it streams into a
+//! scratch directory, and only a verified tree is moved into the cache.
 
 use std::{
-  fs::{self, File},
-  io::{BufWriter, Write},
+  fs,
+  io::{self, Read},
   path::Path,
   time::Duration,
 };
 
+use sha2::{Digest, Sha256};
 use ureq::Agent;
+use zstd::stream::Decoder;
 
 use crate::{
   Error, Request, Result, Step,
-  cache::{self, Engine},
+  cache::{self, Engine, Stage},
   mirror::{self, Index},
   pack,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const WRITE_BUF: usize = 1 << 18;
 
 fn agent() -> Agent {
   Agent::config_builder()
@@ -39,7 +40,9 @@ pub fn index(base: &str, ver: &str) -> Result<Index> {
   Index::parse(&text)
 }
 
-/// Fetches the package of a request into the cache.
+/// Fetches the package of a request into the cache: the body is digested,
+/// decompressed and unpacked in one pass, then checked against the digest the
+/// index names and the manifest the archive carries.
 pub fn pull(root: &Path, req: &Request) -> Result<Engine> {
   let base = req.mirror.trim_end_matches('/');
   if base.is_empty() {
@@ -72,17 +75,28 @@ pub fn pull(root: &Path, req: &Request) -> Result<Engine> {
     });
   }
   let url = mirror::url(base, req.ver, &package.file);
-  let stage = cache::Stage::new(root, Step::Fetch)?;
-  let archive = stage.path().join(&package.file);
-  download(&agent, &url, &archive, &package.sha256)?;
+  let stage = Stage::new(root, Step::Fetch)?;
   let tree = stage.path().join("tree");
   fs::create_dir(&tree).map_err(|err| Error::io(Step::Fetch, err))?;
-  pack::expand(&archive, &tree).map_err(|err| Error::io(Step::Fetch, err))?;
-  let engine = Engine::open_at(&tree, Step::Fetch)?;
+  let mut res = agent.get(&url).call()?;
+  let raw = HashReader::new(res.body_mut().as_reader());
+  let mut decoder = Decoder::new(raw).map_err(|err| Error::io(Step::Fetch, err))?;
+  let meta = pack::expand(&mut decoder, Some(&tree), &tree, Step::Fetch)?;
+  let mut raw = decoder.finish().into_inner();
+  io::copy(&mut raw, &mut io::sink()).map_err(|err| Error::io(Step::Fetch, err))?;
+  let got = raw.digest();
+  if got != package.sha256 {
+    return Err(Error::Hash {
+      step: Step::Fetch,
+      name: url.into(),
+      want: package.sha256.clone().into(),
+      got: got.into_boxed_str(),
+    });
+  }
+  let engine = Engine { dir: tree, meta };
   engine.verify_at(req, Step::Fetch)?;
-  engine.check_at(Step::Fetch)?;
   let dest = cache::dir(root, req);
-  if cache::place(&tree, &dest).map_err(|err| Error::io(Step::Fetch, err))? {
+  if cache::place(&engine.dir, &dest).map_err(|err| Error::io(Step::Fetch, err))? {
     return Ok(Engine {
       dir: dest,
       meta: engine.meta,
@@ -95,20 +109,29 @@ pub fn pull(root: &Path, req: &Request) -> Result<Engine> {
   })
 }
 
-fn download(agent: &Agent, url: &str, path: &Path, want: &str) -> Result<()> {
-  let mut res = agent.get(url).call()?;
-  let file = File::create(path).map_err(|err| Error::io(Step::Fetch, err))?;
-  let mut out = BufWriter::with_capacity(WRITE_BUF, file);
-  let (_, got) = cache::copy_digest(&mut res.body_mut().as_reader(), &mut out)
-    .map_err(|err| Error::io(Step::Fetch, err))?;
-  out.flush().map_err(|err| Error::io(Step::Fetch, err))?;
-  if got != want {
-    return Err(Error::Hash {
-      step: Step::Fetch,
-      name: url.into(),
-      want: want.into(),
-      got: got.into_boxed_str(),
-    });
+/// A reader that digests every byte it yields.
+struct HashReader<R> {
+  inner: R,
+  hash: Sha256,
+}
+
+impl<R> HashReader<R> {
+  fn new(inner: R) -> Self {
+    Self {
+      inner,
+      hash: Sha256::new(),
+    }
   }
-  Ok(())
+
+  fn digest(self) -> String {
+    cache::hex(&self.hash.finalize())
+  }
+}
+
+impl<R: Read> Read for HashReader<R> {
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    let read = self.inner.read(buf)?;
+    self.hash.update(&buf[..read]);
+    Ok(read)
+  }
 }

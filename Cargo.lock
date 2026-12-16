@@ -1813,15 +1813,13 @@ dependencies = [
 name = "web0_app_sysinfo"
 version = "0.1.0"
 dependencies = [
+ "ihash",
  "parking_lot",
  "sysinfo",
  "thiserror",
  "web0_plugin",
+ "web0_plugin_test_host",
 ]
-
-[[package]]
-name = "web0_cap"
-version = "0.1.0"
 
 [[package]]
 name = "web0_cdp"
@@ -1829,6 +1827,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "fastrand",
+ "fearless_simd",
  "image",
  "libc",
  "serde",
@@ -1853,6 +1852,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "web0_core"
+version = "0.1.0"
+
+[[package]]
 name = "web0_engine"
 version = "0.1.0"
 dependencies = [
@@ -1870,6 +1873,7 @@ dependencies = [
 name = "web0_icon"
 version = "0.1.0"
 dependencies = [
+ "fearless_simd",
  "image",
  "resvg",
  "sha2",
@@ -1881,14 +1885,17 @@ dependencies = [
 name = "web0_plugin"
 version = "0.1.0"
 dependencies = [
+ "parking_lot",
  "web0_plugin_derive",
  "web0_plugin_sys",
+ "web0_plugin_test_host",
 ]
 
 [[package]]
 name = "web0_plugin_derive"
 version = "0.1.0"
 dependencies = [
+ "parking_lot",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -1912,24 +1919,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "web0_plugin_test_host"
+version = "0.1.0"
+dependencies = [
+ "web0_plugin",
+]
+
+[[package]]
 name = "web0_plugin_tray"
 version = "0.1.0"
 dependencies = [
+ "dispatch2",
+ "ihash",
  "log",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "parking_lot",
  "web0_plugin",
+ "web0_plugin_test_host",
 ]
-
-[[package]]
-name = "web0_policy"
-version = "0.1.0"
-
-[[package]]
-name = "web0_site"
-version = "0.1.0"
 
 [[package]]
 name = "webpki-roots"

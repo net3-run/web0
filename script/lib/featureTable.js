@@ -555,13 +555,17 @@ export const TIER_CORE = 0, // `embed/` only, upstream is untouched
       feature: 'dbus',
       tier: TIER_A,
       card_li: ['0802'],
-      arg_li: [{ name: 'use_dbus', no_os_li: ['mac', 'win', 'android', 'ios'] }]
+      arg_li: [
+        { name: 'use_dbus', no_os_li: ['mac', 'win', 'android', 'ios'] }
+      ]
     },
     {
       feature: 'udev',
       tier: TIER_A,
       card_li: ['0802'],
-      arg_li: [{ name: 'use_udev', no_os_li: ['mac', 'win', 'android', 'ios'] }]
+      arg_li: [
+        { name: 'use_udev', no_os_li: ['mac', 'win', 'android', 'ios'] }
+      ]
     },
     // `ui/gtk/BUILD.gn` asserts `use_gio` and `use_gtk` defaults to true on
     // Linux: dropping GIO drops GTK with it.

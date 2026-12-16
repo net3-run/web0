@@ -9,7 +9,6 @@
 #include "base/logging.h"
 #include "base/process/process.h"
 #include "base/task/bind_post_task.h"
-#include "base/task/single_thread_task_runner.h"
 #include "build/build_config.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/render_process_host.h"
@@ -21,10 +20,12 @@
 #include "web0/client/file_dialog.h"
 #include "web0/client/host/host_thread.h"
 #include "web0/client/host/prewarm.h"
+#include "web0/client/plugin_platform.h"
 #include "web0/client/profile.h"
 #include "web0/client/site.h"
 #include "web0/client/window.h"
 #include "web0/client/window_create.h"
+#include "web0/plugin/host_service.h"
 #include "web0/plugin/plugin_host.h"
 
 #if BUILDFLAG(IS_MAC)
@@ -91,6 +92,17 @@ void BrowserMainParts::RequestQuitOnUi() {
   BeginExit(std::nullopt, /*ask=*/true);
 }
 
+// static
+void BrowserMainParts::OpenUrlOnUi(const std::string& url) {
+  // The deep link of the system, one event per URL (2006). Only the startup
+  // script subscribes to the app events: the hub delivers on its thread, and
+  // where nobody listens, or the script is not up, the link is nothing.
+  AppEventPayload payload;
+  payload.kind = AppEventKind::kOpenUrl;
+  payload.text = url;
+  AppEvents::Get().Deliver(payload);
+}
+
 void BrowserMainParts::PreCreateMainMessageLoop() {
 #if BUILDFLAG(IS_MAC)
   // The menu bar is what gives ⌘Q, ⌘W and the rest to the pages.
@@ -115,8 +127,13 @@ int BrowserMainParts::PreMainMessageLoopRun() {
   // The plugin calls that name a window come here, on this one UI thread
   // (1302). The hub is up before the first context, and it publishes the
   // capability snapshot the plugins read at once.
-  host_ui_ = base::MakeRefCounted<HostServiceUi>(window_mgr_.get());
+  host_ui_ = base::MakeRefCounted<HostServiceUi>(
+      window_mgr_.get(), PostToUi(&BrowserMainParts::KeepAliveTrayOnUi));
   host_ui_->Start();
+  // The plugin layer reads the client through `PluginPlatform` from here on:
+  // the install comes before the startup script and the first page, which are
+  // the first contexts (1704).
+  InstallPluginPlatform();
 
   // No plugin loads here: the startup script declares the ones the process
   // takes with `loadPlugin` of `web0:app` before its first window (1606).
@@ -143,6 +160,8 @@ void BrowserMainParts::WillRunMainMessageLoop(
 #if BUILDFLAG(IS_MAC)
   // The quit of the application closes the windows: the loop ends by itself.
   SetQuitHandler(base::BindRepeating(&BrowserMainParts::RequestQuit));
+  // The deep links of the system go to the script through the hub (2006).
+  SetOpenUrlHandler(base::BindRepeating(&BrowserMainParts::OpenUrlOnUi));
 #endif
 }
 
@@ -177,16 +196,13 @@ void BrowserMainParts::AllWindowsClosed() {
 }
 
 void BrowserMainParts::DeliverAllWindowsClosed(base::OnceClosure done) {
-  if (AppEvents::Get().HasSubscriber(AppEventKind::kWindowAllClosed)) {
-    AppEventPayload payload;
-    payload.kind = AppEventKind::kWindowAllClosed;
-    // The callbacks run on the host thread; the closure comes home to the UI
-    // thread once the last of them returned.
-    AppEvents::Get().Deliver(
-        payload, base::BindPostTaskToCurrentDefault(std::move(done)));
-    return;
-  }
-  std::move(done).Run();
+  AppEventPayload payload;
+  payload.kind = AppEventKind::kWindowAllClosed;
+  // The callbacks run on the host thread; the closure comes home to the UI
+  // thread once the last of them returned. With nobody to hear it, it runs
+  // here.
+  AppEvents::Get().Deliver(
+      payload, base::BindPostTaskToCurrentDefault(std::move(done)));
 }
 
 void BrowserMainParts::AfterAllWindowsClosed() {
@@ -225,8 +241,7 @@ void BrowserMainParts::WindowEvent(const WindowEventInfo& event) {
   // The app hears of a page that stopped answering too, with its window in
   // hand: the script may close it, or leave it be. Without a subscriber the
   // client is what 0204 left it (1604).
-  if (event.kind == WindowEventKind::kUnresponsive &&
-      AppEvents::Get().HasSubscriber(AppEventKind::kUnresponsive)) {
+  if (event.kind == WindowEventKind::kUnresponsive) {
     AppEventPayload payload;
     payload.kind = AppEventKind::kUnresponsive;
     payload.window_id = event.window.id;
@@ -274,69 +289,21 @@ void BrowserMainParts::StartHost() {
   // down is dropped by the weak pointer, and the script hears why. The script
   // runs on the host thread: there the pointer is only asked whether it may
   // still be valid, the one question of it that is safe off its sequence.
-  const base::WeakPtr<BrowserMainParts> self = weak_self_;
   host::HostServices services;
-  services.load_plugin = base::BindRepeating(
-      [](base::WeakPtr<BrowserMainParts> parts,
-         const std::vector<std::string>& name_li,
-         host::LoadPluginCallback done) {
-        if (!parts.MaybeValid()) {
-          std::move(done).Run(host::PluginLoadResult{"the client is closing"});
-          return;
-        }
-        content::GetUIThreadTaskRunner({})->PostTask(
-            FROM_HERE,
-            base::BindOnce(
-                &BrowserMainParts::LoadPluginOnUi, parts, name_li,
-                base::BindPostTask(
-                    base::SequencedTaskRunner::GetCurrentDefault(),
-                    std::move(done))));
-      },
-      self);
-  services.update_name = base::BindRepeating(
-      [](base::WeakPtr<BrowserMainParts> parts, const std::string& name) {
-        if (!parts.MaybeValid()) {
-          return;
-        }
-        content::GetUIThreadTaskRunner({})->PostTask(
-            FROM_HERE,
-            base::BindOnce(&BrowserMainParts::UpdateNameOnUi, parts, name));
-      },
-      self);
+  services.load_plugin = PostToUi(
+      &BrowserMainParts::LoadPluginOnUi,
+      base::BindRepeating([](const std::vector<std::string>& /* name_li */,
+                             host::LoadPluginCallback done) {
+        std::move(done).Run(host::PluginLoadResult{"the client is closing"});
+      }));
+  services.update_name = PostToUi(&BrowserMainParts::UpdateNameOnUi);
   // The lifecycle calls of `web0:app` (1604): the keep-alive, the exit, and
   // the answer for a `new_window` ask. One call each, on the UI thread,
   // where the windows and the keep-alive live.
-  services.keep_alive = base::BindRepeating(
-      [](base::WeakPtr<BrowserMainParts> parts, bool on) {
-        if (!parts.MaybeValid()) {
-          return;
-        }
-        content::GetUIThreadTaskRunner({})->PostTask(
-            FROM_HERE,
-            base::BindOnce(&BrowserMainParts::KeepAliveOnUi, parts, on));
-      },
-      self);
-  services.exit_app = base::BindRepeating(
-      [](base::WeakPtr<BrowserMainParts> parts, int code) {
-        if (!parts.MaybeValid()) {
-          return;
-        }
-        content::GetUIThreadTaskRunner({})->PostTask(
-            FROM_HERE, base::BindOnce(&BrowserMainParts::ExitOnUi, parts, code));
-      },
-      self);
-  services.new_window_answer = base::BindRepeating(
-      [](base::WeakPtr<BrowserMainParts> parts, uint64_t request, bool open,
-         WindowOp ask) {
-        if (!parts.MaybeValid()) {
-          return;
-        }
-        content::GetUIThreadTaskRunner({})->PostTask(
-            FROM_HERE,
-            base::BindOnce(&BrowserMainParts::NewWindowAnswerOnUi, parts,
-                           request, open, std::move(ask)));
-      },
-      self);
+  services.keep_alive = PostToUi(&BrowserMainParts::KeepAliveOnUi);
+  services.exit_app = PostToUi(&BrowserMainParts::ExitOnUi);
+  services.new_window_answer =
+      PostToUi(&BrowserMainParts::NewWindowAnswerOnUi);
   host_ = std::make_unique<host::HostThread>(
       config.site.get(), config.start_script, config.arg_li,
       // The script ends on its own thread: the way back is made here, where
@@ -414,8 +381,7 @@ void BrowserMainParts::BeginExit(std::optional<int> code, bool ask) {
   // once, and no `before_quit` goes out. A quit of the user, and a window
   // count that fell to zero, ask the script first, where it subscribed and
   // the runtime is up (1604).
-  if (ask && host_ &&
-      AppEvents::Get().HasSubscriber(AppEventKind::kBeforeQuit)) {
+  if (ask && host_) {
     const uint64_t request = AppEvents::Get().OpenAsk();
     quit_ask_ = request;
     AppEventPayload payload;
@@ -423,11 +389,12 @@ void BrowserMainParts::BeginExit(std::optional<int> code, bool ask) {
     payload.request = request;
     quit_timer_ = std::make_unique<base::OneShotTimer>();
     quit_timer_->Start(
-        FROM_HERE, base::Seconds(2),
+        FROM_HERE, kAskTimeout,
         base::BindOnce(&BrowserMainParts::QuitAskTimeoutOnUi, weak_self_));
     // The verdict comes back to this thread once every callback of the
     // script ran; the deadline may be there first, and the first verdict
-    // wins. Nothing on this thread waits.
+    // wins. Nothing on this thread waits. A script that hears nothing leaves
+    // the ask where it is, and the exit goes on.
     AppEvents::Get().Deliver(
         payload, base::BindPostTaskToCurrentDefault(
                      base::BindOnce(&BrowserMainParts::QuitAskDoneOnUi,
@@ -518,14 +485,14 @@ void BrowserMainParts::AskNewWindow(Window* opener,
   payload.has_height = has_height;
   payload.width = width;
   payload.height = height;
-  parts->new_window_ask_li_.emplace(
-      request, NewWindowAsk{target_url, opener ? opener->id() : 0});
-  auto timer = std::make_unique<base::OneShotTimer>();
-  timer->Start(
-      FROM_HERE, base::Seconds(2),
-      base::BindOnce(&BrowserMainParts::NewWindowTimeoutOnUi, parts->weak_self_,
-                     request));
-  parts->new_window_timer_li_.emplace(request, std::move(timer));
+  NewWindowAsk ask;
+  ask.url = target_url;
+  ask.opener_id = opener ? opener->id() : 0;
+  ask.deadline = std::make_unique<base::OneShotTimer>();
+  ask.deadline->Start(FROM_HERE, kAskTimeout,
+                      base::BindOnce(&BrowserMainParts::NewWindowTimeoutOnUi,
+                                     parts->weak_self_, request));
+  parts->new_window_li_.emplace(request, std::move(ask));
   LOG(INFO) << "web0: the window for " << target_url.possibly_invalid_spec()
             << " waits for the startup script";
   AppEvents::Get().Deliver(payload);
@@ -533,8 +500,9 @@ void BrowserMainParts::AskNewWindow(Window* opener,
 
 void BrowserMainParts::NewWindowAnswerOnUi(uint64_t request, bool open,
                                            WindowOp ask) {
-  new_window_timer_li_.erase(request);
-  const auto wanted = new_window_ask_li_.extract(request);
+  // The ask leaves the table with its deadline: an answer that comes after the
+  // deadline named an ask that is gone, and the page gets nothing.
+  const auto wanted = new_window_li_.extract(request);
   const std::optional<PendingAsk::State> state =
       AppEvents::Get().AskState(request);
   AppEvents::Get().CloseAsk(request);
@@ -569,8 +537,7 @@ void BrowserMainParts::NewWindowAnswerOnUi(uint64_t request, bool open,
 }
 
 void BrowserMainParts::NewWindowTimeoutOnUi(uint64_t request) {
-  new_window_timer_li_.erase(request);
-  const auto wanted = new_window_ask_li_.extract(request);
+  const auto wanted = new_window_li_.extract(request);
   // The deadline came first: the window is refused, whatever the script
   // answers from here (1604).
   AppEvents::Get().TimeoutAsk(request);
@@ -591,6 +558,19 @@ void BrowserMainParts::KeepAliveOnUi(bool on) {
   }
   // The last source gone with no window left ends the app here: the close of
   // the last window happened while a source held it (1604).
+  MaybeExitOnIdle();
+}
+
+void BrowserMainParts::KeepAliveTrayOnUi() {
+  // A tray icon of a plugin keeps the app alive with no window left (2003).
+  // The count is read here, on the thread that acts on it: a notification that
+  // raced another change cannot carry a stale answer. The service holds no UI
+  // lock here, and `MaybeExitOnIdle` takes none.
+  if (HostService::Get().AnyKeepAlive()) {
+    ProcessKeepAlive().Add(KeepAliveSource::kTray);
+  } else {
+    ProcessKeepAlive().Release(KeepAliveSource::kTray);
+  }
   MaybeExitOnIdle();
 }
 
@@ -619,6 +599,7 @@ void BrowserMainParts::PostMainMessageLoopRun() {
 #if BUILDFLAG(IS_MAC)
   // Before the windows go: nothing is left to quit from while they do.
   SetQuitHandler(base::RepeatingClosure());
+  SetOpenUrlHandler(base::RepeatingCallback<void(const std::string&)>());
 #endif
   // The plugin calls stop before the windows they name: nothing waits for a
   // UI thread that is going (1302).

@@ -2,13 +2,14 @@
 #define WEB0_CLIENT_WINDOW_MGR_H_
 
 #include <cstdint>
-#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
@@ -19,9 +20,9 @@
 #include "url/origin.h"
 #include "web0/plugin/cap.h"
 #include "web0/client/window_kind.h"
+#include "web0/plugin/delivery.h"
 #include "web0/plugin/event_kind.h"
-#include "web0/client/window_write.h"
-#include "web0/include/web0_plugin.h"
+#include "web0/plugin/window_op.h"
 #include "web0/platform/native_window.h"
 
 namespace content {
@@ -137,7 +138,7 @@ class WindowManager {
 
   // One write of the content bounds that is done: the window landed there, or
   // it was gone before the write ran.
-  using WriteDone = base::OnceCallback<void(bool, const gfx::Rect&)>;
+  using WriteDone = web0::WriteDone;
 
   // The content origin, in screen points. The writes of a turn of the loop
   // are one: the last one wins (1301), and every waiter hears the bounds the
@@ -184,6 +185,12 @@ class WindowManager {
   // The windows whose top document committed `origin`.
   std::vector<Window*> FindByOrigin(const url::Origin& origin) const;
 
+  // The window `caller` speaks for, as the UI thread resolves it: the frame
+  // token or the origin names the window, and the document in it now is the
+  // one the caller came from (1302, 1303). A caller with no window of its own
+  // resolves to 0.
+  WindowCaller CallerOf(const HostCaller& caller) const;
+
   const WindowCapabilities& capabilities() const { return capabilities_; }
 
   // Whether `caller` may do `action` to the window `target`. Nothing touches
@@ -221,6 +228,47 @@ class WindowManager {
   void OnMainFrameCommitted(Window* window);
 
  private:
+  // The words of a frame token, as the table of the windows names them
+  // (1302). Two words of a token make one key of the one table.
+  struct FrameKey {
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+
+    friend bool operator==(const FrameKey&, const FrameKey&) = default;
+    template <typename H>
+    friend H AbslHashValue(H state, const FrameKey& key) {
+      return H::combine(std::move(state), key.hi, key.lo);
+    }
+  };
+
+  // The main frame of a window about to commit: the token and the origin the
+  // commit will publish.
+  struct PendingFrame {
+    uint64_t token_hi = 0;
+    uint64_t token_lo = 0;
+    url::Origin origin;
+  };
+
+  // One window of the client: the window itself, and the main frame on its
+  // way to commit, where one is. The two go together when the window closes.
+  struct Entry {
+    std::unique_ptr<Window> window;
+    std::optional<PendingFrame> pending;
+  };
+
+  // The checks every new window passes, and the shape the platform can make:
+  // one window where the platform has one, no capability for a web window,
+  // `OrdinaryShape` and `ShapeSupported` (1301, 1602).
+  bool Ready(WindowTrust trust,
+             CapSet* cap,
+             const NativeWindowOptions& opt,
+             NativeWindowOptions* shaped) const;
+  // Puts a window in the table, above `parent` where it names one. From here
+  // on `name` and `loadPlugin` of `web0:app` are too late (1606).
+  Window* Add(std::unique_ptr<Window> window, Window* parent);
+  // The record of the window `id`, where it is in the table.
+  Entry* FindEntry(int64_t id);
+  const Entry* FindEntry(int64_t id) const;
   // The window `id`, where it is still open: a window on its way out takes no
   // call of the manager (1303).
   Window* FindLive(int64_t id) const;
@@ -242,26 +290,19 @@ class WindowManager {
   void FlushMove(int64_t id);
   void FlushBounds(int64_t id);
 
-  // The main frame about to commit, by the id of its window: the token and
-  // the origin the commit will publish.
-  struct PendingFrame {
-    uint64_t token_hi = 0;
-    uint64_t token_lo = 0;
-    url::Origin origin;
-  };
-
   raw_ptr<Profile> profile_;
   raw_ptr<Observer> observer_;
   const WindowCapabilities capabilities_;
   int64_t next_id_ = 1;
-  std::map<int64_t, std::unique_ptr<Window>> window_li_;
+  // The windows of the client, by id: one record each, so the close of a
+  // window takes its pending frame with it.
+  absl::flat_hash_map<int64_t, Entry> window_li_;
   // The frame token of the top document of a window, by the words of it.
-  std::map<std::pair<uint64_t, uint64_t>, int64_t> frame_li_;
-  // The main frame of a window that is about to commit, until it does.
-  std::map<int64_t, PendingFrame> pending_frame_li_;
-  std::map<int64_t, WindowWrite<gfx::Point>> move_li_;
-  std::map<int64_t, WindowWrite<gfx::Rect>> bounds_li_;
-  // Last: the posted drops and moves are bound to it.
+  absl::flat_hash_map<FrameKey, int64_t> frame_li_;
+  // The writes of a turn of the loop, one queue per kind: the last value of
+  // the turn wins, and every waiter hears where the window landed (1301).
+  WriteQueue<gfx::Point> move_li_;
+  WriteQueue<gfx::Rect> bounds_li_;  // Last: the posted drops and moves are bound to it.
   base::WeakPtrFactory<WindowManager> weak_factory_{this};
 };
 

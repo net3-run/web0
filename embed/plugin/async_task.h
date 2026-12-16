@@ -4,8 +4,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <set>
 
+#include "absl/container/flat_hash_set.h"
 #include "base/functional/callback.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
@@ -119,9 +119,9 @@ class AsyncTable {
 
   scoped_refptr<base::SequencedTaskRunner> runner_;
   base::RepeatingCallback<void(FutureEntry&)> poll_;
-  // The ids this context still polls: a set, so a settle is a lookup and not a
-  // scan of every future of the context.
-  std::set<uint64_t> id_li_;
+  // The ids this context still polls: a table, so a settle is a lookup and not
+  // a scan of every future of the context.
+  absl::flat_hash_set<uint64_t> id_li_;
   bool closed_ = false;
 };
 

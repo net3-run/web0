@@ -1,6 +1,7 @@
 #import "web0/platform/mac/window_mac.h"
 
 #import <Cocoa/Cocoa.h>
+#import <dispatch/dispatch.h>
 
 #include <utility>
 
@@ -10,155 +11,28 @@
 #include "base/strings/sys_string_conversions.h"
 #include "web0/platform/native_window.h"
 
-// What the owner of the window hears from it.
-@interface Web0Window ()
-// Runs once, after the window has closed.
-@property(nonatomic, copy) void (^onClose)(void);
-// Runs when the window is out of the fullscreen and the client did not ask.
-@property(nonatomic, copy) void (^onLeaveFullscreen)(void);
-// Runs when the user asks for the zoom of the page to move this many presets
-// up, or down where negative.
-@property(nonatomic, copy) void (^onZoom)(NSInteger);
-// Runs when the window moves, is resized, or takes or loses the focus.
-@property(nonatomic, copy) void (^onEvent)(NSInteger);
-// Runs when the close box or the system asks the window to close, before it
-// does. YES, and the window goes; NO, and the ask went to the page, whose
-// answer closes the window later, or keeps it (1303).
-@property(nonatomic, copy) BOOL (^onCloseAsk)(void);
-@end
-
-@implementation Web0Window {
-  void (^_onClose)(void);
-  void (^_onLeaveFullscreen)(void);
-  void (^_onZoom)(NSInteger);
-  void (^_onEvent)(NSInteger);
-  BOOL (^_onCloseAsk)(void);
-  BOOL _focusable;
-}
-
-@synthesize onClose = _onClose;
-@synthesize onLeaveFullscreen = _onLeaveFullscreen;
-@synthesize onZoom = _onZoom;
-@synthesize onEvent = _onEvent;
-@synthesize onCloseAsk = _onCloseAsk;
-
-- (instancetype)init {
-  self = [super init];
-  if (self) {
-    // The window takes the keyboard focus until the owner says no.
-    _focusable = YES;
-  }
-  return self;
-}
-
-- (BOOL)focusable {
-  return _focusable;
-}
-
-- (void)setFocusable:(BOOL)focusable {
-  _focusable = focusable;
-}
-
-// The close box and closeFromMenu: come here first. The owner says whether
-// the window may close at once: where a subscriber of the page may prevent
-// the close, the ask went out, and the answer closes the window later, or
-// keeps it.
-- (BOOL)windowShouldClose:(id)sender {
-  if (self.onCloseAsk) {
-    return self.onCloseAsk();
-  }
-  return YES;
-}
-
-- (void)closeFromMenu:(id)sender {
-  // performClose: names the window to windowShouldClose:, not its sender.
-  if ([self windowShouldClose:self]) {
-    [self close];
-  }
-}
-
-// The zoom of the page is the client's to do: the window only says what
-// was asked of it.
-- (void)actualSizeInPage:(id)sender {
-  [self zoomBy:0];
-}
-
-- (void)zoomInPage:(id)sender {
-  [self zoomBy:1];
-}
-
-- (void)zoomOutInPage:(id)sender {
-  [self zoomBy:-1];
-}
-
-- (void)zoomBy:(NSInteger)step {
-  if (self.onZoom) {
-    self.onZoom(step);
-  }
-}
-
-// A window with no border takes the keyboard as any other: a bare NSWindow
-// without one takes none. A window the ask made unfocusable stays out of the
-// key chain (1303).
-- (BOOL)canBecomeKeyWindow {
-  return _focusable;
-}
-
-- (BOOL)canBecomeMainWindow {
-  return _focusable;
-}
-
-// Once: the handler is taken out before it runs, so the close of a closed
-// window, or its owner letting it go, tells nothing twice.
-- (void)windowWillClose:(NSNotification*)notification {
-  void (^onClose)(void) = self.onClose;
-  self.onClose = nil;
-  if (onClose) {
-    onClose();
-  }
-}
-
-// A page of the client in the fullscreen of this window goes out of it too.
-- (void)windowDidExitFullScreen:(NSNotification*)notification {
-  void (^onLeaveFullscreen)(void) = self.onLeaveFullscreen;
-  if (onLeaveFullscreen) {
-    onLeaveFullscreen();
-  }
-}
-
-- (void)reportEvent:(NSInteger)event {
-  if (self.onEvent) {
-    self.onEvent(event);
-  }
-}
-
-- (void)windowDidMove:(NSNotification*)notification {
-  [self reportEvent:0];
-}
-
-- (void)windowDidResize:(NSNotification*)notification {
-  [self reportEvent:1];
-}
-
-- (void)windowDidBecomeKey:(NSNotification*)notification {
-  [self reportEvent:2];
-}
-
-- (void)windowDidResignKey:(NSNotification*)notification {
-  [self reportEvent:3];
-}
-
-@end
-
 namespace web0 {
 
 namespace {
 
 // The height of the first screen. The window server counts the frames of the
 // windows from its top left, and the origin of a screen from its bottom left.
+// The parameter notification is the one thing that changes it: a display
+// added or a resolution set.
 CGFloat ScreenTop() {
-  NSScreen* screen = [NSScreen screens].firstObject;
-  return screen ? NSHeight(screen.frame) : 0;
+  static CGFloat top = 0;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    top = NSHeight([NSScreen screens].firstObject.frame);
+    [NSNotificationCenter.defaultCenter
+        addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification* notification) {
+                  top = NSHeight([NSScreen screens].firstObject.frame);
+                }];
+  });
+  return top;
 }
 
 // The rectangle of a frame or a content area, in the screen points of the
@@ -274,22 +148,7 @@ class WindowMac final : public NativeWindow {
     window_.title = base::SysUTF16ToNSString(title);
     // The ask of the close box and of the system: the owner says whether the
     // window closes at once, or the page may prevent it (1303).
-    window_.onCloseAsk = ^BOOL {
-      return observer_->CloseAsk() ? YES : NO;
-    };
-    window_.onClose = ^{
-      Closed();
-    };
-    window_.onLeaveFullscreen = ^{
-      LeftFullscreen();
-    };
-    window_.onZoom = ^(NSInteger step) {
-      // The presets are counted on the fingers of one hand.
-      observer_->ZoomAsked(static_cast<int>(step));
-    };
-    window_.onEvent = ^(NSInteger event) {
-      observer_->WindowEvent(static_cast<NativeWindowEvent>(event));
-    };
+    window_.owner = this;
     // Where the ask put the content origin, it is there; else the window
     // centers itself.
     if (opt.origin_have) {
@@ -320,13 +179,9 @@ class WindowMac final : public NativeWindow {
   WindowMac& operator=(const WindowMac&) = delete;
 
   ~WindowMac() override {
-    // The owner lets the window go: nothing is told, and no block of the
-    // window names this object again (1303).
-    window_.onClose = nil;
-    window_.onCloseAsk = nil;
-    window_.onLeaveFullscreen = nil;
-    window_.onZoom = nil;
-    window_.onEvent = nil;
+    // The owner lets the window go: nothing is told from here, and the window
+    // names this object no more (1303).
+    window_.owner = nullptr;
     [NSObject cancelPreviousPerformRequestsWithTarget:window_];
     [window_ close];
     // The last window out of the Dock puts the application back into it, on
@@ -425,12 +280,27 @@ class WindowMac final : public NativeWindow {
     // What the page sees starts at the top left of the content, and the
     // title bar, where there is one, goes above it.
     const NSRect content = ToWindowServer(bounds);
-    [window_ setFrame:[window_ frameRectForContentRect:content] display:YES];
+    const NSRect frame = [window_ frameRectForContentRect:content];
+    const NSSize current = [window_ contentRectForFrameRect:window_.frame].size;
+    if (bounds.width() == current.width &&
+        bounds.height() == current.height) {
+      // The content keeps its size: the window moves, and AppKit draws
+      // nothing.
+      [window_ setFrameOrigin:frame.origin];
+      return;
+    }
+    [window_ setFrame:frame display:YES];
   }
 
   void MoveTo(const gfx::Point& origin) override {
-    const gfx::Rect content = GetContentBoundsInScreen();
-    SetContentBoundsInScreen(gfx::Rect(origin, content.size()));
+    // A pure move keeps the content's size: the origin alone changes, and
+    // AppKit redraws nothing.
+    const NSSize size = [window_ contentRectForFrameRect:window_.frame].size;
+    const NSRect content = ToWindowServer(gfx::Rect(
+        origin, gfx::Size(static_cast<int>(size.width),
+                          static_cast<int>(size.height))));
+    const NSRect frame = [window_ frameRectForContentRect:content];
+    [window_ setFrameOrigin:frame.origin];
   }
 
   void SetIgnoreMouse(bool ignore, bool forward) override {
@@ -492,6 +362,13 @@ class WindowMac final : public NativeWindow {
     return NativeWindowState::kNormal;
   }
 
+  // What Web0Window tells of what happened to it.
+  bool CloseAsk() { return observer_->CloseAsk(); }
+  void Closed() { observer_->WindowClosed(); }
+  void LeftFullscreen() { observer_->WindowLeftFullscreen(); }
+  void Zoom(int step) { observer_->ZoomAsked(step); }
+  void Event(NativeWindowEvent event) { observer_->WindowEvent(event); }
+
  private:
   // Takes the window in front and makes it the key one, which `show`,
   // `focus` and `activate` all mean.
@@ -514,12 +391,6 @@ class WindowMac final : public NativeWindow {
                                                    blue:blue
                                                   alpha:alpha];
   }
-
-  // The window has closed.
-  void Closed() { observer_->WindowClosed(); }
-
-  // The window has left the fullscreen.
-  void LeftFullscreen() { observer_->WindowLeftFullscreen(); }
 
   __strong Web0Window* window_ = nil;
   raw_ptr<Observer> observer_;
@@ -575,3 +446,115 @@ bool NativeWindow::Observer::CloseAsk() {
   return true;
 }
 }  // namespace web0
+
+// The window tells its owner of what happens to it, and names no owner once
+// it is let go of: a call on a window without one tells nothing.
+@implementation Web0Window
+
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    // The window takes the keyboard focus until the owner says no.
+    _focusable = YES;
+  }
+  return self;
+}
+
+- (BOOL)focusable {
+  return _focusable;
+}
+
+- (void)setFocusable:(BOOL)focusable {
+  _focusable = focusable;
+}
+
+- (void)setOwner:(web0::WindowMac*)owner {
+  _owner = owner;
+}
+
+// The close box and closeFromMenu: come here first. The owner says whether
+// the window may close at once: where a subscriber of the page may prevent
+// the close, the ask went out, and the answer closes the window later, or
+// keeps it.
+- (BOOL)windowShouldClose:(id)sender {
+  return !_owner || _owner->CloseAsk();
+}
+
+- (void)closeFromMenu:(id)sender {
+  // performClose: names the window to windowShouldClose:, not its sender.
+  if ([self windowShouldClose:self]) {
+    [self close];
+  }
+}
+
+// The zoom of the page is the client's to do: the window only says what was
+// asked of it.
+- (void)actualSizeInPage:(id)sender {
+  [self zoomBy:0];
+}
+
+- (void)zoomInPage:(id)sender {
+  [self zoomBy:1];
+}
+
+- (void)zoomOutInPage:(id)sender {
+  [self zoomBy:-1];
+}
+
+- (void)zoomBy:(NSInteger)step {
+  if (_owner) {
+    _owner->Zoom(static_cast<int>(step));
+  }
+}
+
+// A window with no border takes the keyboard as any other: a bare NSWindow
+// without one takes none. A window the ask made unfocusable stays out of the
+// key chain (1303).
+- (BOOL)canBecomeKeyWindow {
+  return _focusable;
+}
+
+- (BOOL)canBecomeMainWindow {
+  return _focusable;
+}
+
+// Once: the owner is taken out before it runs, so the close of a closed
+// window, or its owner letting it go, tells nothing twice.
+- (void)windowWillClose:(NSNotification*)notification {
+  web0::WindowMac* owner = _owner;
+  _owner = nullptr;
+  if (owner) {
+    owner->Closed();
+  }
+}
+
+// A page of the client in the fullscreen of this window goes out of it too.
+- (void)windowDidExitFullScreen:(NSNotification*)notification {
+  if (_owner) {
+    _owner->LeftFullscreen();
+  }
+}
+
+- (void)reportEvent:(web0::NativeWindowEvent)event {
+  if (_owner) {
+    _owner->Event(event);
+  }
+}
+
+- (void)windowDidMove:(NSNotification*)notification {
+  [self reportEvent:web0::NativeWindowEvent::kMoved];
+}
+
+- (void)windowDidResize:(NSNotification*)notification {
+  [self reportEvent:web0::NativeWindowEvent::kResized];
+}
+
+- (void)windowDidBecomeKey:(NSNotification*)notification {
+  [self reportEvent:web0::NativeWindowEvent::kFocused];
+}
+
+- (void)windowDidResignKey:(NSNotification*)notification {
+  [self reportEvent:web0::NativeWindowEvent::kBlurred];
+}
+
+@end

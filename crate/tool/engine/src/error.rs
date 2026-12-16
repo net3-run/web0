@@ -77,6 +77,8 @@ pub enum Error {
   },
   #[error("bad file or digest name {name:?}")]
   Name { step: Step, name: Box<str> },
+  #[error("{name} is not listed in engine_meta.nt")]
+  Extra { step: Step, name: Box<str> },
   #[error("mirror {mirror} has no package for {target}/{mode}/{build_key}")]
   NoPackage {
     mirror: Box<str>,
@@ -112,6 +114,7 @@ impl Error {
       | Self::Wrong { step, .. }
       | Self::Hash { step, .. }
       | Self::Name { step, .. }
+      | Self::Extra { step, .. }
       | Self::Io { step, .. } => *step as u8,
       Self::NoSrc(_) | Self::Bun | Self::Build { .. } | Self::Output(_) => EXIT_REBUILD,
     }

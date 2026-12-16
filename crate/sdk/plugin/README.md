@@ -4,7 +4,9 @@
 
 web0 的插件 SDK。用 Rust 写函数，编译成动态库，页面里的 JS 直接调用。
 
-调用同步直调，也支持异步；二进制零拷贝，Rust 侧的对象交给 V8 的垃圾回收管理。只依赖 `web0_plugin_sys`、过程宏 `web0_plugin_derive` 与 `thiserror`，不依赖 serde 与 tokio。
+调用同步直调，也支持异步；二进制零拷贝，Rust 侧的对象交给 V8 的垃圾回收管理。只依赖 `web0_plugin_sys`、过程宏 `web0_plugin_derive` 与 `parking_lot`，不依赖 serde 与 tokio。
+
+默认开启 `host` 特性，窗口、事件与 UI 线程的调用都在其中；只做计算或采样的插件写 `default-features = false`，这部分代码不编进来。
 
 ```rust
 use web0_plugin::{export, plugin};
@@ -110,15 +112,17 @@ mod api {
 }
 ```
 
-- `Env::caller()` 与 `Env::capabilities()` 是仅有的两个同步调用：前者返回 `Caller`（种类、窗口提示、上下文 id、token 与来源），后者返回平台能力 `WindowCapabilities`。二者不往返 UI 线程，UI 线程总会再判一次。
+- `Env::caller()` 与 `Env::capabilities()` 是仅有的两个同步调用：前者返回 `Caller`（种类、窗口提示 `WindowId`、上下文 id、token 与来源），后者返回平台能力 `WindowCapabilities`。二者不往返 UI 线程，UI 线程总会再判一次。
 - 其余操作返回 `Call<T>`：`create_window` 与 `Window` 的 `show`、`hide`、`close`、`bounds`、`set_bounds`、`move_to`、`drag`、`ignore_mouse`、`set_shape`、`title`、`set_title`、`focus`、`minimize`、`maximize`、`restore`、`set`。第一次轮询把操作交给宿主并寄存 waker，之后轮询取结果；`Call` 是 `!Send`，只在 JS 线程上轮询，Drop 时取消这次调用。
+- `WindowId` 是宿主给的窗口 id，字段私有，插件不读 ABI 的整数；`create_window` 返回它，`web0_plugin::host::window(id)` 用它建 `Window`。它按 `i64` 过界，可以放进资源或消息里，具体窗口操作仍走 `Window`。
 - future 是 `'static`，`Env` 不能跨 `.await`：异步函数里用模块级函数 `web0_plugin::host::create_window`、`window(id)`、`run_on_ui`，它们取当前轮询的环境。同步入口里也可以用 `Env` 上的同名方法。
 - 失败映射为 `HostError`：`NotAllowed`、`NoWindow`、`Unsupported`、`State`、`Closed`、`Abi`、`Arg`。它实现了 `From<HostError> for JsError`，在返回 `Result<_, JsError>` 的函数里 `?` 直接转成 JS 异常。
-- `Window::on(mask, cb)` 订阅事件，`off(sub)` 停止；`EVENT_*` 是种类掩码，`WindowEvent` 带种类、窗口、generation 与当时的窗口状态。回调在上下文的线程上跑，抛出的异常被宿主吞掉并记日志。
+- `Window::on(env, mask, cb)` 订阅事件，`off(env, sub)` 停止；`EVENT_*` 是种类掩码，`WindowEvent` 带种类、窗口、generation 与当时的窗口状态。回调在上下文的线程上跑，抛出的异常被宿主吞掉并记日志。
 - `run_on_ui(f)` 返回 `RunOnUi<F, R>`：`f` 与结果都要求 `Send + 'static`，UI 线程上没有 V8，也没有宿主调用。
 - 窗口创建与每次操作都在 UI 线程上按能力模型重判：页面只能对自己或被 `win:others` 允许的窗口做事，子集授予、可信来源与 web 窗口的普通形态都不因插件而放宽。平台不支持的形态返回 `Unsupported`，不会静默丢弃。
 - worker 目前只有来源站点，没有公开 token：同源窗口多于一个时按 `NoWindow` 拒绝，由后续补丁补上完整 token。同源子 frame 的上下文用顶层 frame 的 token，所以窗口调用落到它所在的窗口。
-- 宿主表停在 `spawn_blocking` 的旧客户端（`0x00010005`）没有这一组：每个窗口调用立即得到 `HostError::Abi`，旧组的函数与异步不受影响。
+- `KeepAliveGuard::add()` 记一次当前上下文的保活需求，drop 时归还（2003）。它不实现 `Send`/`Sync`，带 `#[must_use]`，调用不在上下文里或宿主不持有该上下文时返回 `HostError`。窗口全关后只要还有一个 guard，应用就不退出；上下文关闭时宿主把剩余的计数清零，不依赖 drop 执行。
+- 窗口组在宿主表里追加，握手要求版本与整表长度精确相等；不支持这一组的宿主在加载插件时就得到 `ERR_ABI`，插件不会带着半个表运行。
 - `HostError` 带宿主给的消息与数值码，`From<HostError> for JsError` 把它们一起放进 JS 异常。
 
 ## 回调与通道
@@ -170,7 +174,7 @@ mod api {
 - `env.channel(&f)` 得 `JsChannel`：`Send + Sync + 'static`，只持进程内的 id，最后一个引用 drop 时调 `channel_drop`。`call_async(args)` 返回 future：首次轮询投递，参数在函数的线程上封送，函数线程上的唤醒回到 JS 线程再轮询；`emit(args)` 只投递，不等结果。参数要求 `ToJs + Send + 'static`。
 - future 是 `'static`，`Env` 与 `JsFunction` 不能跨 `.await`：把通道放进插件自己的静态变量，异步函数从那里取。
 - 通道关闭或上下文销毁之后得到 `Closed`；没有序列的上下文得到 `State`。
-- 宿主表停在 `call_cancel` 的旧客户端（`0x00010006`）没有这一组：`env.call` 与 `env.channel` 得到 `Abi`，带方法的插件在登记时得到 `Abi`，方法不会被静默丢掉。
+- `env.call`、`env.channel` 与资源方法登记都在同一张宿主表里，由精确握手保证整组存在；不会出现旧客户端的半组入口。
 
 ## 强借用与重入
 
@@ -272,10 +276,10 @@ mod api {
 }
 ```
 
-- `Own::new(value)` 让 JS 拥有值，包装对象在返回值过界时建立；函数里要先用到这个对象（比如给它挂回调）时写 `env.own(value)`，当场建立。
+- `Own::new(value)` 让 JS 拥有值，包装对象在返回值过界时建立，途中不建持久句柄；函数里要先用到这个对象（比如给它挂回调）时写 `env.own(value)`，当场建立。
 - `&T` 是共享借用，`&mut T` 是独占借用，借用都在本次调用内有效。同一调用里再借一次冲突的值报 `TypeError`，不是未定义行为。
 - `Take<T>` 显式收回：包装对象当场关闭，值回到 Rust 并在作用域结束时释放，窗口、文件、连接因此不用等回收。已经收回的句柄再传进来报 `TypeError`。收回之后包装对象对插件不再是可用的资源，所以 `Take<T>` 上没有 `value()`。
-- 句柄是上下文的 id，不是某一次调用的值字：值可以存在插件的槽里，下一次调用照样能凭句柄要回对象。`Own::value(env)`、`Js::value(env)`、`Ref::value(env)` 与 `RefMut::value(env)` 都要传当前这次调用的 `env`。
+- 句柄是上下文的 id，不是某一次调用的值字：值可以存在插件的槽里，下一次调用照样能凭句柄要回对象。`Own::value(env)` 与 `Js::value(env)` 都要传当前这次调用的 `env`。借用只活在本次调用内，`Ref::value()` 与 `RefMut::value()` 不带参数，直接给出这次调用的包装对象，不经句柄。
 - `#[resource(external_size = path::to::f)]` 报出值持有的堆外字节，V8 据此更早触发回收；一个值最多报 1 TeiB，超出的由宿主拒绝，值留在插件手里。`#[resource(type_name = "...")]` 改错误消息里的类型名。
 - `env.keep(&value)` 得到强句柄 `Js<T>`，跨调用留住一个 JS 值；`env.weak_ref(&value)` 得到 `WeakJs<T>`，只观察、不阻止回收，值没了就读到 `None`。两者都标着 `!Send`，只能在上下文的线程上用。
 - `env.attach(obj, key, &value)` 与 `env.attached::<T>(obj, key, ...)` 读写 V8 的私有槽：JS 枚举不到也读不到。句柄把回调存在自己的私有槽里，“句柄 → 回调 → 句柄”的环就整个留在 V8 堆里，回收器一次收掉，Rust 侧不需要 `Trace`。
@@ -292,14 +296,16 @@ mod api {
 
 ## 快速调用
 
-同步函数落在宿主快速集内时，`#[export]` 自动生成 V8 Fast API 入口：TurboFan 优化过的调用点直接进 Rust，其余走慢入口，两边结果与错误文本一致。`#[export(fast)]` 在编译期断言签名可快。
+同步函数落在宿主快速集内时，`#[export]` 自动生成 V8 Fast API 入口：TurboFan 优化过的调用点直接进 Rust，其余走慢入口，两边结果与错误文本一致。`#[export(fast)]` 在编译期断言签名可快；写在 `#[export] impl` 上时断言它的每个方法。
 
-当前快速集（0311）：
+当前快速集（1804）：
 
 - 参数：`i32`/`u32`（以及骑在它们上的 `i8`/`i16`/`u8`/`u16`）以 double 过界，入口自己判整与判界，`3.5`、`2^31`、`-1` 的 `TypeError`/`RangeError` 与慢入口一致；`f64`；`&str`。V8 的单字节串是 Latin-1，入口把 `U+0080..U+00FF` 转成 UTF-8 放进本次调用的 arena，纯 ASCII 零拷贝。
 - 返回：`()`、`i32`、`u32`、`f64`；窄整数按自己的宽度收窄后返回。
-- 不进快速集：`bool`（V8 取任意值的真值，快入口恢复不了慢入口的严格 boolean 类型，长期留在慢路径）、`String` 返回、`i64`/`u64`/`isize`/`usize`（V8 把 number 截到 64 位；BigInt 入参在 `engine/src/v8/src/compiler/turboshaft/fast-api-call-lowering-reducer.h` 没有 `kEnforceRange` 那条越界回退分支，整类留在慢路径，range 与 BigInt 语义由慢入口保证）、带 `Env`、资源借用、`Option`、`Rest`、async，以及资源方法（接收者是 V8 包装对象）。
-- 零参函数留在慢路径是 SDK 与宿主的策略选择，不是 V8 的限制：V8 允许带接收者与 options 的零参入口，但宿主把零参快速描述符当成结构性谎报拒载（0307 的理由按此勘误）。
+- 零参函数与零参方法也在快速集内：前者的快速入口只有参数与 options，后者多一个接收者。
+- 纯标量签名（参数与返回都是 `i32`/`u32`/`f64` 或 `()`）的快入口不查宿主表、不取上下文 env、不进 arena；带 `&str` 的只进 arena；只有抛错或 panic 时才取一次 env。
+- 资源方法：接收者与参数/返回都是标量时走快入口，宿主检查包装对象的类型与本次调用的借用，并在入口返回时释放借用；带 `&T`/`&mut T` 参数、`&str` 参数或 async 的方法留在慢路径。
+- 不进快速集：`bool`（V8 取任意值的真值，快入口恢复不了慢入口的严格 boolean 类型，长期留在慢路径）、`String` 返回、`i64`/`u64`/`isize`/`usize`（V8 把 number 截到 64 位；BigInt 入参在 `engine/src/v8/src/compiler/turboshaft/fast-api-call-lowering-reducer.h` 没有 `kEnforceRange` 那条越界回退分支，整类留在慢路径，range 与 BigInt 语义由慢入口保证）、带 `Env`、资源借用、`Option`、`Rest`、async。
 - 平台限制：Apple arm64 上 C 参数多于 8 个时 V8 放弃快速路径；32 位目标上 `i64`/`u64` 返回同样被弃用。`WEB0_PL_MAX_ARGS` 是 32，是描述符与调用的上限，不是快速调用的上限。
 - 快速调用里的异常经 isolate 抛出后由 Turboshaft 直接传播，不会再调一次慢入口，函数体只执行一次。函数所属上下文关闭后，快入口在调用方 isolate 上抛 `the plugin context is gone`，不会静默返回 0。
 
@@ -314,9 +320,9 @@ mod api {
 
 ## 版本
 
-插件与宿主只在 ABI 主版本一致时握手：主版本不同，宿主拒载并在日志里打印两边的版本号。
+插件与宿主只在 ABI 版本与结构长度都相等时握手；不等就拒载，并在日志里打印两边的版本号。
 
 - SDK 版本 `0.1.0`：与仓库工作区同版，见根 `Cargo.toml` 的 `[workspace.package]`。
-- ABI 主版本 `1`：由 `embed/include/web0_plugin.h` 的 `WEB0_PL_ABI_MAJOR(WEB0_PL_ABI_VERSION)` 给出，插件用同一头文件的常量应答。
-- ABI 次版本只表示表尾追加了什么：宿主按 `struct_size` 逐字段判断，旧插件没有的调用得 `Abi` 错误，其余不受影响。
+- ABI 版本 `0x0001000B`：由 `embed/include/web0_plugin.h` 的 `WEB0_PL_ABI_VERSION` 给出，插件用同一头文件的常量应答。
+- 结构长度是 `sizeof` 出来的字节数：宿主与插件必须用同一版头文件，表不做向下兼容，也没有更短的旧表。
 

@@ -6,7 +6,9 @@
 #include <string_view>
 
 #include "base/logging.h"
+#include "base/no_destructor.h"
 #include "base/strings/string_util.h"
+#include "base/synchronization/lock.h"
 #include "build/buildflag.h"
 #include "components/embedder_support/user_agent_utils.h"
 #include "content/public/browser/navigation_throttle_registry.h"
@@ -15,6 +17,7 @@
 #include "net/base/isolation_info.h"
 #include "services/network/public/mojom/url_loader_factory.mojom.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+#include "web0/client/browser/plugin_loader.h"
 #include "web0/client/browser_main_parts.h"
 #include "web0/client/config.h"
 #include "web0/client/security.h"
@@ -23,7 +26,6 @@
 #include "web0/client/window.h"
 #include "web0/client/window_mgr.h"
 #include "web0/plugin/plugin_host.h"
-#include "web0/plugin/plugin_loader.h"
 #include "web0/web0_buildflags.h"
 
 namespace web0 {
@@ -40,14 +42,82 @@ constexpr std::string_view kEngineToken = "Chrome/";
 
 // The name of the client as the brand of its user agent: the name of the
 // config as a product token, with every other character left out.
-std::string Brand() {
+std::string Brand(const std::string& name) {
   std::string brand;
-  for (const char c : ClientName()) {
+  brand.reserve(name.size());
+  for (const char c : name) {
     if (base::IsAsciiAlphaNumeric(c) || c == '.' || c == '_' || c == '-') {
       brand.push_back(c);
     }
   }
   return brand.empty() ? kDefaultBrand : brand;
+}
+
+// The user agent of the client, as the engine builds it with the brand in
+// front of its product token. The engine's own string is asked once: a name
+// the startup script sets later is another brand.
+std::string UserAgentText(const std::string& name) {
+  std::string user_agent = embedder_support::GetUserAgent();
+  if (embedder_support::GetUserAgentFromCommandLine().has_value()) {
+    return user_agent;
+  }
+  const size_t at = user_agent.rfind(kEngineToken);
+  if (at != std::string::npos) {
+    user_agent.insert(at, Brand(name) + "/" + ClientVersion() + " ");
+  }
+  return user_agent;
+}
+
+// The metadata of the user agent, with the brand beside the ones of the
+// engine in both lists.
+blink::UserAgentMetadata UserAgentMetadataOf(const std::string& name) {
+  blink::UserAgentMetadata metadata = embedder_support::GetUserAgentMetadata();
+  if (embedder_support::GetUserAgentFromCommandLine().has_value()) {
+    return metadata;
+  }
+  // One brand more in both lists: the engine puts it in its order itself.
+  const std::string brand_name = Brand(name);
+  metadata.brand_version_list =
+      embedder_support::GetUserAgentBrandMajorVersionList(
+          blink::UserAgentBrandVersion(brand_name, kBrandMajorVersion));
+  metadata.brand_full_version_list =
+      embedder_support::GetUserAgentBrandFullVersionList(
+          blink::UserAgentBrandVersion(brand_name, ClientVersion()));
+  return metadata;
+}
+
+// The user agent of the process and its metadata, built once for a name and
+// a version of the client: both read every request otherwise. The startup
+// script sets the name before the first window, so its change starts a new
+// pair.
+struct UserAgentCache {
+  base::Lock lock;
+  std::string name;
+  std::string version;
+  std::string text;
+  blink::UserAgentMetadata metadata;
+};
+
+// Whether `cache` holds the user agent of `name` and `version`.
+bool Fresh(const UserAgentCache& cache,
+           const std::string& name,
+           const std::string& version) {
+  return name == cache.name && version == cache.version;
+}
+
+// Updates `cache` for `name` and `version`; the caller holds its lock.
+void Refresh(UserAgentCache& cache,
+             const std::string& name,
+             const std::string& version) {
+  cache.name = name;
+  cache.version = version;
+  cache.text = UserAgentText(name);
+  cache.metadata = UserAgentMetadataOf(name);
+}
+
+UserAgentCache& UserAgent() {
+  static base::NoDestructor<UserAgentCache> cache;
+  return *cache;
 }
 
 // Whether the site of the config is open, which every loader of its scheme
@@ -68,32 +138,25 @@ BrowserClient::CreateBrowserMainParts(bool /* is_integration_test */) {
 }
 
 std::string BrowserClient::GetUserAgent() {
-  // With `--user-agent` on the command line this is that string, as it is
-  // for Chrome: not a character of it is touched.
-  std::string user_agent = embedder_support::GetUserAgent();
-  if (embedder_support::GetUserAgentFromCommandLine().has_value()) {
-    return user_agent;
+  UserAgentCache& cache = UserAgent();
+  base::AutoLock lock(cache.lock);
+  const std::string name = ClientName();
+  const std::string version = ClientVersion();
+  if (!Fresh(cache, name, version)) {
+    Refresh(cache, name, version);
   }
-  const size_t at = user_agent.rfind(kEngineToken);
-  if (at != std::string::npos) {
-    user_agent.insert(at, Brand() + "/" + ClientVersion() + " ");
-  }
-  return user_agent;
+  return cache.text;
 }
 
 blink::UserAgentMetadata BrowserClient::GetUserAgentMetadata() {
-  blink::UserAgentMetadata metadata = embedder_support::GetUserAgentMetadata();
-  if (embedder_support::GetUserAgentFromCommandLine().has_value()) {
-    return metadata;
+  UserAgentCache& cache = UserAgent();
+  base::AutoLock lock(cache.lock);
+  const std::string name = ClientName();
+  const std::string version = ClientVersion();
+  if (!Fresh(cache, name, version)) {
+    Refresh(cache, name, version);
   }
-  // One brand more in both lists: the engine puts it in its order itself.
-  const blink::UserAgentBrandVersion brand(Brand(), kBrandMajorVersion);
-  metadata.brand_version_list =
-      embedder_support::GetUserAgentBrandMajorVersionList(brand);
-  metadata.brand_full_version_list =
-      embedder_support::GetUserAgentBrandFullVersionList(
-          blink::UserAgentBrandVersion(Brand(), ClientVersion()));
-  return metadata;
+  return cache.metadata;
 }
 
 bool BrowserClient::IsDragAllowedByPolicy(
@@ -107,8 +170,28 @@ bool BrowserClient::IsDragAllowedByPolicy(
 mojo::PendingRemote<network::mojom::URLLoaderFactory>
 BrowserClient::CreateNonNetworkNavigationURLLoaderFactory(
     const std::string& scheme,
-    content::FrameTreeNodeId /* frame_tree_node_id */) {
+    content::FrameTreeNodeId frame_tree_node_id) {
   if (scheme != kAppScheme) {
+    return {};
+  }
+  // The throttle refused the navigation already; the loader is the second
+  // gate. A navigation that resolves to no window of the client, and one of a
+  // web window whose script did not write `allow`, gets no factory for the app
+  // scheme. This factory is for navigations alone: the subresources of a page
+  // ask for theirs through the subresource factories, which check the source.
+  content::WebContents* contents =
+      content::WebContents::FromFrameTreeNodeId(frame_tree_node_id);
+  WindowManager* windows = BrowserMainParts::WindowTable();
+  const Window* window =
+      windows && contents ? windows->FindByContents(contents) : nullptr;
+  if (!window) {
+    LOG(WARNING) << "web0: the app site is asked for by a page that is not a "
+                    "window";
+    return {};
+  }
+  if (window->trust() == WindowTrust::kWeb &&
+      window->nav() != NavPolicy::kAllow) {
+    LOG(WARNING) << "web0: a web window may not load " << scheme << "://";
     return {};
   }
   if (!HasSite()) {
@@ -151,18 +234,18 @@ void BrowserClient::RegisterNonNetworkSubresourceURLLoaderFactories(
     int /* render_frame_id */,
     const std::optional<url::Origin>& request_initiator_origin,
     NonNetworkURLLoaderFactoryMap* factories) {
-  // Only a page of the site, or a worker of it, is given a loader of the
-  // scheme. A page of another origin that asks for `app://localhost/` gets
-  // nothing to read the answer with, whatever it does with it.
+  // Only a page of the site, or a worker of it, is given a loader of either
+  // scheme. A page of another origin that asks for `app://localhost/` or
+  // imports `web0:` gets nothing to read the answer with, whatever it does
+  // with it: no pipe is opened for it at all. The plugin loader asks the
+  // policy again with the origin of the frame or worker that asks (0302);
+  // the grant of the window is the token of the frame, never a value of JS
+  // (1603).
   if (HasSite() && request_initiator_origin &&
       Site::IsOrigin(*request_initiator_origin)) {
     factories->emplace(kAppScheme, CreateSiteLoaderFactory());
+    factories->emplace(kPluginScheme, CreatePluginLoaderFactory());
   }
-  // The plugin and builtin modules. The loader asks the policy with the
-  // origin of the frame or worker that asks, so a page of another origin is
-  // given the factory but not the module (0302); the grant of the window is
-  // the token of the frame, never a value of JS (1603).
-  factories->emplace(kPluginScheme, CreatePluginLoaderFactory());
 }
 
 void BrowserClient::CreateThrottlesForNavigation(
@@ -227,10 +310,15 @@ void BrowserClient::OpenURL(
     base::OnceCallback<void(content::WebContents*)> callback) {
   // Nothing of //content makes a window of its own. Only the app's own page
   // hands a URL to the system; a remote document or a web window has no
-  // hand-off. The callback says no WebContents came of it.
-  const bool app =
+  // hand-off. The callback says no WebContents came of it. The app site is
+  // not a URL a page opens in a window: an origin that is not the app has no
+  // way to make one.
+  const bool site =
       params.initiator_origin && Site::IsOrigin(*params.initiator_origin);
-  if (app && params.url.SchemeIsHTTPOrHTTPS()) {
+  if (params.url.SchemeIs(kAppScheme) && !site) {
+    LOG(WARNING) << "web0: " << params.url.possibly_invalid_spec()
+                 << " may not be opened as a window";
+  } else if (site && params.url.SchemeIsHTTPOrHTTPS()) {
     OpenInSystemBrowser(params.url);
   } else {
     LOG(INFO) << "web0: no window for " << params.url.possibly_invalid_spec();

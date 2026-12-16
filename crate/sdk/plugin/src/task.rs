@@ -9,8 +9,9 @@
 //! the plugin is built to unwind, and a future dropped before the work ends
 //! wakes nothing.
 //!
-//! The crate links nothing beyond `web0_plugin_sys`: the state here is a
-//! `std::sync::Mutex`, and the poisoning of a worker's panic is read past.
+//! The state of a work is a `parking_lot::Mutex`: a panic of a worker leaves
+//! the lock usable, and the crate links nothing beyond `web0_plugin_sys` and
+//! `parking_lot`.
 
 use core::{
   ffi::c_void,
@@ -19,8 +20,9 @@ use core::{
   pin::Pin,
   task::{Context, Poll, Waker},
 };
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
+use parking_lot::{Mutex, MutexGuard};
 use web0_plugin_sys as sys;
 
 use crate::{
@@ -29,23 +31,27 @@ use crate::{
   error::JsError,
 };
 
-/// The result of the work, the waker of the poll that waits for it, and whether
-/// the future went.
-struct Inner<R> {
+/// The closure, the result it leaves, the waker of the poll that waits for it,
+/// and whether the future went.
+struct Inner<F, R> {
+  f: Option<F>,
   result: Option<Result<R, JsError>>,
   waker: Option<Waker>,
   cancelled: bool,
 }
 
-/// What the worker fills and the future reads, shared by the two.
-struct Shared<R> {
-  inner: Mutex<Inner<R>>,
+/// The work and the state it fills, in one allocation: the worker takes the
+/// closure and the future reads the result under the same lock, which is never
+/// held across the closure, so a cancelled future does not wait for the work.
+struct Call<F, R> {
+  inner: Mutex<Inner<F, R>>,
 }
 
-impl<R> Shared<R> {
-  fn new() -> Self {
+impl<F, R> Call<F, R> {
+  fn new(f: F) -> Self {
     Self {
       inner: Mutex::new(Inner {
+        f: Some(f),
         result: None,
         waker: None,
         cancelled: false,
@@ -53,22 +59,10 @@ impl<R> Shared<R> {
     }
   }
 
-  /// The state of the work. A panic of the worker poisons the lock, and the
-  /// result it wrote is still the one the future reads.
-  fn lock(&self) -> MutexGuard<'_, Inner<R>> {
-    self
-      .inner
-      .lock()
-      .unwrap_or_else(|poison| poison.into_inner())
+  /// The state of the work: the one lock of the block.
+  fn lock(&self) -> MutexGuard<'_, Inner<F, R>> {
+    self.inner.lock()
   }
-}
-
-/// The work and the state it fills, as the host of the pool holds the block:
-/// `run(data)` calls the work and `drop(data)` frees the block, whichever comes
-/// first.
-struct Call<F, R> {
-  f: Option<F>,
-  shared: Arc<Shared<R>>,
 }
 
 /// Runs the work on the thread of the pool: no env, no V8 and no host call,
@@ -81,9 +75,10 @@ where
   if data.is_null() {
     return;
   }
-  // SAFETY: `data` is the block `spawn` made, and the host runs it once.
-  let call = unsafe { &mut *data.cast::<Call<F, R>>() };
-  let Some(f) = call.f.take() else {
+  // SAFETY: `data` is the block `spawn` made, which the host holds until it
+  // runs this once.
+  let call = unsafe { &*data.cast::<Call<F, R>>() };
+  let Some(f) = call.lock().f.take() else {
     return;
   };
   let result = match entry::guarded(f) {
@@ -91,7 +86,7 @@ where
     Err(_) => Err(JsError::error("the plugin panicked")),
   };
   let waker = {
-    let mut inner = call.shared.lock();
+    let mut inner = call.lock();
     inner.result = Some(result);
     // A future that went waits for nothing: the result stays for no one.
     if inner.cancelled {
@@ -106,22 +101,25 @@ where
 }
 
 /// Frees the block of the work, once: the host calls it after `run`, or in
-/// place of it where the pool never ran the work.
+/// place of it where the pool never ran the work. The future's clone went
+/// already, or goes with its own drop, so the count names the host only.
 unsafe extern "C" fn drop_call<F, R>(data: *mut c_void) {
   if data.is_null() {
     return;
   }
-  // SAFETY: `data` is the block `spawn` made, and the host drops it once. A
-  // panic of a `Drop` of the closure is caught here: it must not unwind across
-  // the boundary of the ABI.
-  let _ = entry::guarded(|| drop(unsafe { Box::from_raw(data.cast::<Call<F, R>>()) }));
+  // SAFETY: `data` is the block `spawn` handed over, and the host drops it
+  // once. A panic of a `Drop` of the closure is caught here: it must not
+  // unwind across the boundary of the ABI.
+  let _ = entry::guarded(|| drop(unsafe { Arc::from_raw(data.cast::<Call<F, R>>()) }));
 }
 
 /// The future of [`spawn_blocking`]: the first poll hands the work to the host,
 /// and the polls after it read the result.
 pub struct Blocking<F, R> {
   f: Option<F>,
-  shared: Option<Arc<Shared<R>>>,
+  // The clone of the block the host owns: the future reads the result through
+  // it, and a drop before the work ends only marks the block cancelled.
+  call: Option<Arc<Call<F, R>>>,
   // The result was answered: a poll after one is a bug of the executor, not a
   // reason to wait forever.
   done: bool,
@@ -142,18 +140,18 @@ where
       return Poll::Ready(Err(JsError::error("the work went over already")));
     }
     if let Some(f) = this.f.take() {
-      let shared = Arc::new(Shared::new());
-      this.shared = Some(shared.clone());
-      if let Err(error) = spawn(f, shared) {
+      let call = Arc::new(Call::new(f));
+      this.call = Some(Arc::clone(&call));
+      if let Err(error) = spawn(call) {
         this.done = true;
         return Poll::Ready(Err(error));
       }
     }
-    let Some(shared) = &this.shared else {
+    let Some(call) = &this.call else {
       this.done = true;
       return Poll::Ready(Err(JsError::error("the work went over already")));
     };
-    let mut inner = shared.lock();
+    let mut inner = call.lock();
     match inner.result.take() {
       Some(result) => {
         // The work answered: the waker of the poll is of no use any more.
@@ -175,8 +173,8 @@ impl<F, R> Drop for Blocking<F, R> {
   fn drop(&mut self) {
     // The future went, so the work it waits for wakes nobody: the worker reads
     // the flag and leaves its waker behind.
-    if let Some(shared) = &self.shared {
-      let mut inner = shared.lock();
+    if let Some(call) = &self.call {
+      let mut inner = call.lock();
       inner.cancelled = true;
       inner.waker = None;
     }
@@ -207,7 +205,7 @@ where
 {
   Blocking {
     f: Some(f),
-    shared: None,
+    call: None,
     done: false,
   }
 }
@@ -215,7 +213,7 @@ where
 /// Hands `f` and the state of its result to the host. The block is the one of
 /// the host from the moment the call takes it, and the one of the plugin until
 /// then, exactly one owner.
-fn spawn<F, R>(f: F, shared: Arc<Shared<R>>) -> Result<(), JsError>
+fn spawn<F, R>(call: Arc<Call<F, R>>) -> Result<(), JsError>
 where
   F: FnOnce() -> R + Send + 'static,
   R: Send + 'static,
@@ -229,13 +227,13 @@ where
   let Some(spawn) = host.spawn_blocking else {
     return Err(JsError::error("the host cannot run work off the thread"));
   };
-  // The host owns the block on OK: the raw pointer leaves this frame, and no
-  // `Box` of it stays alive.
-  let call = Box::into_raw(Box::new(Call { f: Some(f), shared }));
+  // The host owns one strong reference on OK: the raw pointer leaves this
+  // frame, and the future holds the other one to read the result.
+  let data = Arc::into_raw(call);
   let desc = sys::BlockingDesc {
     abi_version: sys::ABI_VERSION,
     struct_size: size_of::<sys::BlockingDesc>() as u32,
-    data: call.cast::<c_void>(),
+    data: data.cast_mut().cast::<c_void>(),
     run: Some(run::<F, R>),
     drop: Some(drop_call::<F, R>),
   };
@@ -243,9 +241,9 @@ where
   // call; the host takes the block on OK.
   let status = unsafe { spawn(env, &desc) };
   if status != sys::OK {
-    // The host did not take the work: the block is the one of the plugin still,
-    // and the closure drops with it.
-    drop(unsafe { Box::from_raw(call) });
+    // The host did not take the work: the strong reference is the one of the
+    // plugin still, and the closure drops with it.
+    drop(unsafe { Arc::from_raw(data) });
     return match status {
       sys::THROW => Err(JsError::pending()),
       _ => Err(JsError::error("the host cannot run work off the thread")),

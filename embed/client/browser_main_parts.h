@@ -1,17 +1,21 @@
 #ifndef WEB0_CLIENT_BROWSER_MAIN_PARTS_H_
 #define WEB0_CLIENT_BROWSER_MAIN_PARTS_H_
 
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
+#include "base/functional/bind.h"
 #include "base/functional/callback.h"
+#include "base/location.h"
 #include "base/memory/weak_ptr.h"
 #include "base/run_loop.h"
 #include "base/timer/timer.h"
 #include "content/public/browser/browser_main_parts.h"
+#include "content/public/browser/browser_thread.h"
 #include "url/gurl.h"
 #include "web0/client/host/host_services.h"
 #include "web0/client/host_service_ui.h"
@@ -46,6 +50,11 @@ class BrowserMainParts : public content::BrowserMainParts,
   // main message loop: //content shuts the process down from there, step by
   // step. Safe from a native callback, as the quit of the application is.
   static void RequestQuit();
+
+  // A URL the system handed the application (2006): one `open_url` event to
+  // the subscribers of the startup script, on the thread the hub delivers
+  // on. Safe from a native callback, as the deep links of the system are.
+  static void OpenUrlOnUi(const std::string& url);
 
   // The windows of the process, for the parts of the client that see only a
   // WebContents: the navigation throttle finds the window that is loading.
@@ -129,7 +138,33 @@ class BrowserMainParts : public content::BrowserMainParts,
   void NewWindowTimeoutOnUi(uint64_t request);
   // `keepAlive(on)` and `exit(code)` of `web0:app`, on the UI thread (1604).
   void KeepAliveOnUi(bool on);
+  // The tray of a plugin holds the app up, on the UI thread (2003): the host
+  // service wakes this when the count may have changed, and the count itself
+  // is read here.
+  void KeepAliveTrayOnUi();
   void ExitOnUi(int code);
+
+  // One service of the host thread: `method` runs on the UI thread with the
+  // arguments of the call, once these parts are there. `closed` answers a
+  // call that finds the client on its way out, where the call has an answer.
+  template <typename... Arg>
+  auto PostToUi(void (BrowserMainParts::*method)(Arg...),
+                base::RepeatingCallback<void(Arg...)> closed = {}) {
+    return base::BindRepeating(
+        [](base::WeakPtr<BrowserMainParts> parts,
+           void (BrowserMainParts::*method)(Arg...),
+           base::RepeatingCallback<void(Arg...)> closed, Arg... arg) {
+          if (!parts.MaybeValid()) {
+            if (closed) {
+              closed.Run(std::move(arg)...);
+            }
+            return;
+          }
+          content::GetUIThreadTaskRunner({})->PostTask(
+              FROM_HERE, base::BindOnce(method, parts, std::move(arg)...));
+        },
+        weak_self_, method, std::move(closed));
+  }
 
   // What every window shares: the storage, the network context, and the one
   // renderer host of the single process.
@@ -159,14 +194,14 @@ class BrowserMainParts : public content::BrowserMainParts,
   // none.
   uint64_t quit_ask_ = 0;
   std::unique_ptr<base::OneShotTimer> quit_timer_;
-  // The `new_window` asks under way (1604), each with its deadline and what
-  // the answer needs of the request.
+  // The `new_window` asks under way (1604), by the id of the ask: what the
+  // answer needs of the request, and its deadline.
   struct NewWindowAsk {
     GURL url;
     int64_t opener_id = 0;
+    std::unique_ptr<base::OneShotTimer> deadline;
   };
-  std::map<uint64_t, std::unique_ptr<base::OneShotTimer>> new_window_timer_li_;
-  std::map<uint64_t, NewWindowAsk> new_window_ask_li_;
+  absl::flat_hash_map<uint64_t, NewWindowAsk> new_window_li_;
   // The pointer the host thread and the posted UI tasks hold: made on the UI
   // thread, where the factory lives, and dropped when this goes.
   base::WeakPtr<BrowserMainParts> weak_self_;

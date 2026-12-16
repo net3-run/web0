@@ -40,13 +40,13 @@ CPU 每核占用、内存与交换、磁盘与读写速率、每块网卡的上�
 
 ## 采样器
 
-`Sampler` 持有 `sysinfo` 的系统、磁盘、网卡与传感器，每次 `sample()` 刷新一遍。速率是两次读数之差除以间隔，CPU 占用也靠上一次读数，所以两次读数至少隔 `MINIMUM_CPU_UPDATE_INTERVAL`，来早了的调用会等够这个间隔。第一次读数没有前一次可比，不等，速率全为零。
+`Sampler` 持有 `sysinfo` 的系统、磁盘、网卡与传感器，每次 `sample()` 刷新一遍。速率是两次读数之差除以间隔，CPU 占用也靠上一次读数，所以两次读数至少隔 `MINIMUM_CPU_UPDATE_INTERVAL`，来早了的调用不等，直接把上一轮的读数原样拿回去。第一次读数没有前一次可比，不等，速率全为零。
 
 速率、内存、进程表的排序与过滤是不依赖主机的纯函数，测试喂的是数字，不看跑测试的那台机器：
 
 - `rate(count, elapsed)`：间隔为零时给零，不出除零。
 - `memory(total, available)`：已用是总量减可用，三者恒自洽。
-- `proc_li(proc_li, sort, text)`：按列排序，按名称或 PID 过滤，不分大小写；PID 过滤把每个命中行的 PID 转成字符串再比对。
+- `proc_li(proc_li, sort, text)`：按列排序，按名称或 PID 过滤，不分大小写；PID 过滤把 PID 的十进制位写进栈上缓冲再比对。
 
 `sysinfo` 的特性按目标裁：桌面开 `system`、`disk`、`network`、`component`，Android 与 iOS 不开 `component`，由 `Cargo.toml` 的目标依赖表写定。
 

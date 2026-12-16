@@ -9,8 +9,17 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+fearless_simd = "1.3.0"
+image = { workspace = true }
 resvg = "0.46.0"
-sha2 = { version = "0.11.3", default-features = false }
-sonic-rs = "0.5.12"
-thiserror = "2.0.21"
+sha2 = { workspace = true }
+sonic-rs = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
+
+# `force_support_fallback` compiles Level::Fallback, which the tests run the
+# kernel at beside Level::new.
+[dev-dependencies]
+fearless_simd = { version = "1.3.0", features = ["force_support_fallback"] }

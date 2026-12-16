@@ -3,19 +3,17 @@
 
 #include <atomic>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
-#include <vector>
 
 #include "base/functional/callback.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/no_destructor.h"
 #include "base/synchronization/lock.h"
 #include "base/task/sequenced_task_runner.h"
+#include "web0/plugin/delivery.h"
 #include "web0/plugin/event_kind.h"
 
 // The application lifecycle of the startup script (1604): what keeps the app
@@ -36,8 +34,8 @@ namespace web0 {
 enum class KeepAliveSource : uint32_t {
   // The startup script called `keepAlive(true)` of `web0:app`.
   kScript = 1u << 0,
-  // A tray icon is on the system tray. The tray plugin of a later card adds
-  // and removes this one through its ABI.
+  // A tray icon is on the system tray. The tray plugin adds and removes this
+  // one through the keep-alive entries of its ABI (2003).
   kTray = 1u << 1,
 };
 
@@ -56,34 +54,14 @@ class KeepAlive {
   uint32_t bits_ = 0;
 };
 
-// The keep-alive of the process, on the UI thread. The tray plugin of a later
-// card reaches it from its ABI entry; the startup script does through
-// `keepAlive` of `web0:app` (1604).
+// The keep-alive of the process, on the UI thread. The tray plugin reaches it
+// from the keep-alive entries of its ABI (2003); the startup script does
+// through `keepAlive` of `web0:app` (1604).
 KeepAlive& ProcessKeepAlive();
 
 // One ask the startup script may answer: the `before_quit` of an exit, or the
-// `new_window` of a page (1604). The first verdict wins, whatever came later
-// answers nothing.
-class PendingAsk {
- public:
-  // kPending: nobody answered. kOpen: the script said yes (`before_quit` may
-  // not say yes by its own call: there a missing answer is a yes). kBlocked:
-  // the script said no. kTimedOut: the deadline came first.
-  enum class State { kPending, kOpen, kBlocked, kTimedOut };
-
-  State state() const { return state_; }
-
-  // The script answered: `open` for a yes, `!open` for a prevent or a
-  // refusal. True where this call was the first verdict; false for an answer
-  // that came late or twice, which changes nothing.
-  bool Answer(bool open);
-  // The deadline came first. True where the ask was pending, and the state is
-  // kTimedOut from here on; false where a verdict was already in.
-  bool Timeout();
-
- private:
-  State state_ = State::kPending;
-};
+// `new_window` of a page (1604). The state machine is the one of `delivery.h`,
+// shared with the close ask of a window.
 
 // The kinds of the app events of the startup script (1604): the one table of
 // `event_kind.h`, closed: an `on` with a name outside it throws.
@@ -126,34 +104,17 @@ struct AppEventCallback {
 // The side of the startup script that hears the app events: its thread, and
 // the deliverer that enters the isolate for every callback. The runtime sets
 // it when it comes up and clears it when it stops.
-struct AppEventSink {
-  // The thread of the startup script, where every callback runs.
-  scoped_refptr<base::SequencedTaskRunner> runner;
-  // False once the runtime stopped: a delivery that arrives then answers
-  // nothing.
-  std::shared_ptr<std::atomic<bool>> alive;
-  void* dispatch = nullptr;
-  // Enters the isolate of the runtime and calls one callback of the
-  // subscription, with the scopes of the runtime up.
-  using DeliverFn = void (*)(void* dispatch,
-                             const AppEventCallback& cb,
-                             const AppEventPayload& payload);
-  DeliverFn deliver = nullptr;
-};
+using AppEventSink = EventSink<AppEventCallback, AppEventPayload>;
 
 // The app events and the pending asks of the process. The browser side asks
 // who would hear an event and delivers it; the runtime subscribes, answers
 // the asks and holds the only sink. One lock guards the tables, as the
 // window events of 1302 have theirs.
 //
-// Two id spaces keep `off` unambiguous: this hub gives every subscription and
-// every ask an id at or above kAppIdBase, and HostService gives its calls, its
-// subscriptions and its message subscriptions ids below it. A word of the one
-// space never names a live entry of the other, so `app.off(id)` of
-// `web0:app` is a no-op on a window subscription and `off` of `web0:window` is
-// a no-op on an app subscription.
-inline constexpr uint64_t kAppIdBase = uint64_t{1} << 52;
-
+// The ids of this hub and of HostService come from the one allocator of the
+// process (id.h, 1707): the kind of an id says which table it names, so
+// `app.off(id)` of `web0:app` is a no-op on a window subscription and `off` of
+// `web0:window` is a no-op on an app subscription.
 class AppEvents {
  public:
   static AppEvents& Get();
@@ -211,10 +172,6 @@ class AppEvents {
   struct Subscription {
     uint32_t kind_mask = 0;
     AppEventCallback cb;
-    // The data of the callback went, once; the erase and the drop are one
-    // step from the thread of the runtime, so a subscription is dropped
-    // exactly once.
-    bool dropped = false;
   };
 
   // One delivery, on the thread of the runtime: the subscription is looked
@@ -227,12 +184,8 @@ class AppEvents {
 
   mutable base::Lock lock_;
   AppEventSink sink_;
-  std::map<uint64_t, Subscription> subscription_li_;
-  std::map<uint64_t, PendingAsk> ask_li_;
-  // One counter of the id space that starts at kAppIdBase: a word a script
-  // holds names one thing of this hub for as long as the process lives, and
-  // no word of HostService.
-  uint64_t next_id_ = kAppIdBase;
+  EventHub<AppEventPayload, Subscription> hub_;
+  AskTable ask_;
 };
 
 }  // namespace web0

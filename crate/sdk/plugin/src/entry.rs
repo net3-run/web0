@@ -2,8 +2,8 @@
 //! registration of its descriptor, and the one export of the plugin.
 
 use core::{
-  ffi::{CStr, c_char, c_void},
-  mem::{offset_of, size_of},
+  ffi::{CStr, c_void},
+  mem::size_of,
   slice, str,
 };
 #[cfg(panic = "unwind")]
@@ -17,6 +17,7 @@ use crate::{
   arena,
   env::{ArgLi, Env, enter_call, host_table, set_host as install_host},
   error::JsError,
+  handle::Resource,
 };
 
 /// The fast entries the plugin ran, for the host test of the SDK (0310). The
@@ -139,6 +140,7 @@ pub fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, Panicked> {
 /// Runs `f` with the text of a panic, where the plugin is built to unwind. A
 /// closure of the UI thread answers the text its panic carried to the future
 /// of the plugin, rather than a generic one.
+#[cfg(feature = "host")]
 pub(crate) fn guarded_text<R>(f: impl FnOnce() -> R) -> Result<R, String> {
   #[cfg(panic = "unwind")]
   {
@@ -156,10 +158,11 @@ pub(crate) fn guarded_text<R>(f: impl FnOnce() -> R) -> Result<R, String> {
   }
 }
 
-/// Runs one call of a fast entry (0307): the env of the call comes from the
-/// isolate the options of the call name, and `f` reads the arguments of the
-/// fast form and answers the scalar. Where the call throws, the entry answers
-/// `zero`, and the exception pending on the isolate is the one the page reads.
+/// Runs one call of a fast entry (0307): `f` reads the arguments of the fast
+/// form and answers the scalar. The table of the host, the env of the context
+/// and the arena of the call are read only where the call needs them: a scalar
+/// signature touches none of them, a string enters the arena, and an error or a
+/// panic reads the env once to throw through it.
 ///
 /// An exception thrown here is never turned into a second call of the
 /// function: the fast path enters the C function after the types are checked,
@@ -174,53 +177,187 @@ pub(crate) fn guarded_text<R>(f: impl FnOnce() -> R) -> Result<R, String> {
 /// `opts` is the one V8 passed to the fast entry of this call, and `f` borrows
 /// the bytes of its arguments, which live for the call.
 #[doc(hidden)]
-pub unsafe fn fast_run<R, F>(opts: *mut sys::FastApiCallbackOptions, zero: R, f: F) -> R
+pub unsafe fn fast_run<R, F>(opts: *mut sys::FastApiCallbackOptions, f: F) -> R
 where
-  F: for<'scope> FnOnce(&Env<'scope>) -> Result<R, JsError>,
+  R: Default,
+  F: FnOnce() -> Result<R, JsError>,
 {
-  let Some(host) = host_table() else {
-    return zero;
-  };
-  let Some(env_of) = host.fast_env_of else {
-    return zero;
-  };
-  if opts.is_null() {
-    return zero;
-  }
-  // SAFETY: the options are the ones of this call.
-  let raw_env = unsafe { env_of((*opts).isolate) };
-  if raw_env.is_null() {
-    // The host threw the exception of a context that is gone; the answer is
-    // the default the fast path never reads.
-    return zero;
-  }
-  #[cfg(feature = "fast_count")]
-  FAST_ENTRIES.fetch_add(1, Ordering::Relaxed);
-  // SAFETY: the env is the one of the call, and the host made it.
-  let env = unsafe { Env::from_raw(raw_env, host) };
-  // The env of the call under way, which the drop of a handle reads.
-  let frame = enter_call(raw_env);
-  // The frame of the call, inside the guard: a borrow of the arena that fails
-  // cannot unwind across the boundary of the entry.
+  unsafe { finish_fast(opts, guarded(f)) }
+}
+
+/// Runs one call of a fast entry whose string arguments keep their bytes in
+/// the arena of the call: `f` runs inside it, and the bytes live until the next
+/// outermost call. The env of the call is still read only where it throws.
+///
+/// # Safety
+///
+/// The same as [`fast_run`], and the bytes `f` borrows live for the call.
+#[doc(hidden)]
+pub unsafe fn fast_run_arena<R, F>(opts: *mut sys::FastApiCallbackOptions, f: F) -> R
+where
+  R: Default,
+  F: FnOnce() -> Result<R, JsError>,
+{
   let call = || {
     let _frame = arena::enter();
-    f(&env)
+    f()
   };
-  let value = match guarded(call) {
+  unsafe { finish_fast(opts, guarded(call)) }
+}
+
+/// The answer of a fast entry from its call: the value it made, else the
+/// default the fast path never reads after the exception went out.
+unsafe fn finish_fast<R: Default>(
+  opts: *mut sys::FastApiCallbackOptions,
+  result: Result<Result<R, JsError>, Panicked>,
+) -> R {
+  #[cfg(feature = "fast_count")]
+  FAST_ENTRIES.fetch_add(1, Ordering::Relaxed);
+  match result {
+    Ok(Ok(value)) => value,
+    Ok(Err(error)) => {
+      unsafe { throw_fast(opts, &error) };
+      R::default()
+    }
+    Err(_) => {
+      unsafe { throw_fast(opts, &JsError::error("the plugin panicked")) };
+      R::default()
+    }
+  }
+}
+
+/// Throws the exception of a fast call that failed, on the cold path: the env
+/// of the call comes from the isolate the options name, and the host throws
+/// there as the slow entry does. A call without a context has no env to throw
+/// from, which the host reports on the isolate itself where the context went.
+#[cold]
+unsafe fn throw_fast(opts: *mut sys::FastApiCallbackOptions, error: &JsError) {
+  if error.is_pending() {
+    return;
+  }
+  let Some(env) = (unsafe { fast_env(opts) }) else {
+    return;
+  };
+  env.throw(error);
+}
+
+/// The env of one fast call, from the isolate the options name: the table of
+/// the host and the context the host maps the isolate to.
+unsafe fn fast_env(opts: *mut sys::FastApiCallbackOptions) -> Option<Env<'static>> {
+  let host = host_table()?;
+  let env_of = host.fast_env_of?;
+  // SAFETY: the options are the ones of this call.
+  let opts = unsafe { opts.as_ref() }?;
+  // SAFETY: the host maps the isolate of a live context to its env.
+  let raw = unsafe { env_of(opts.isolate) };
+  (!raw.is_null()).then(|| unsafe { Env::from_raw(raw, host) })
+}
+
+/// Runs one method of a resource on the fast path: the receiver crossed as the
+/// first argument, and `f` borrows it for the call. The host checks the type
+/// of the receiver and the borrows of the call, as the slow entry does; the
+/// host of the method releases the borrow when the entry returns.
+///
+/// # Safety
+///
+/// `opts` and `receiver` are the ones V8 passed to the fast entry of this call.
+#[doc(hidden)]
+pub unsafe fn fast_borrow<T, R, F>(
+  opts: *mut sys::FastApiCallbackOptions,
+  receiver: *const c_void,
+  f: F,
+) -> R
+where
+  T: Resource,
+  R: Default,
+  F: FnOnce(&T) -> Result<R, JsError>,
+{
+  let Some((env, box_)) = (unsafe { method_box::<T>(opts, receiver, false) }) else {
+    return R::default();
+  };
+  count_fast();
+  let call = || {
+    // SAFETY: the host lends the box of a `T` for the call.
+    f(unsafe { &*box_.cast::<T>() })
+  };
+  finish_method(env, guarded(call))
+}
+
+/// The same for an exclusive borrow of the receiver.
+///
+/// # Safety
+///
+/// The same as [`fast_borrow`].
+#[doc(hidden)]
+pub unsafe fn fast_borrow_mut<T, R, F>(
+  opts: *mut sys::FastApiCallbackOptions,
+  receiver: *const c_void,
+  f: F,
+) -> R
+where
+  T: Resource,
+  R: Default,
+  F: FnOnce(&mut T) -> Result<R, JsError>,
+{
+  let Some((env, box_)) = (unsafe { method_box::<T>(opts, receiver, true) }) else {
+    return R::default();
+  };
+  count_fast();
+  let call = || {
+    // SAFETY: the host lends the box of a `T` for the call, for writing.
+    f(unsafe { &mut *box_.cast::<T>() })
+  };
+  finish_method(env, guarded(call))
+}
+
+/// The box of the receiver of a method, where the host lends it: the type of
+/// the wrapper and the borrows of the call are the checks of the slow entry.
+unsafe fn method_box<T: Resource>(
+  opts: *mut sys::FastApiCallbackOptions,
+  receiver: *const c_void,
+  exclusive: bool,
+) -> Option<(Env<'static>, *mut c_void)> {
+  let env = unsafe { fast_env(opts) }?;
+  // The slot the slow entry fills for a receiver: the word of the wrapper
+  // object, which the host checks against the type of the method.
+  let slot = sys::Slot {
+    tag: sys::TAG_RES,
+    u: sys::SlotU {
+      val: receiver as sys::Value,
+    },
+  };
+  match env.borrow_slot::<T>(&slot, exclusive) {
+    Ok(box_) => Some((env, box_)),
+    Err(error) => {
+      if !error.is_pending() {
+        env.throw(&error);
+      }
+      None
+    }
+  }
+}
+
+/// The answer of a method of a resource from its call.
+fn finish_method<R: Default>(env: Env<'_>, result: Result<Result<R, JsError>, Panicked>) -> R {
+  match result {
     Ok(Ok(value)) => value,
     Ok(Err(error)) => {
       if !error.is_pending() {
         env.throw(&error);
       }
-      zero
+      R::default()
     }
     Err(_) => {
       env.throw(&JsError::error("the plugin panicked"));
-      zero
+      R::default()
     }
-  };
-  drop(frame);
-  value
+  }
+}
+
+/// Counts one call of a fast entry, where the test feature is on.
+fn count_fast() {
+  #[cfg(feature = "fast_count")]
+  FAST_ENTRIES.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The text of the one byte string of a fast call, read where V8 keeps the
@@ -306,11 +443,6 @@ pub unsafe fn register(
     }
   }
   if !method_li.is_empty() {
-    // The methods of a type are a group of the ABI of 0308: a host without it
-    // refuses the registration, so a method is never silently dropped.
-    if sys::callback_check(host) != sys::OK {
-      return sys::ERR_ABI;
-    }
     let Some(add_method) = host.add_method else {
       return sys::ERR_ABI;
     };
@@ -327,8 +459,7 @@ pub unsafe fn register(
 }
 
 /// Fills the table of the plugin the host allocated and keeps the table of the
-/// host. The calls of the life of a context go into the table where it is long
-/// enough to hold them.
+/// host. Both tables must be the ones of this ABI.
 ///
 /// # Safety
 ///
@@ -348,34 +479,17 @@ pub unsafe fn main(
   if status != sys::OK {
     return status;
   }
-  // The host allocated `out` with the bytes it carries; the plugin fills what
-  // fits and writes back what it filled.
-  let size = out.struct_size.min(size_of::<sys::Plugin>() as u32);
-  let need_name = sys::field_end::<*const c_char>(offset_of!(sys::Plugin, plugin_name));
-  let need_register = sys::field_end::<Option<sys::Register>>(offset_of!(sys::Plugin, register_fn));
-  // The table must hold the name and the one entry the host calls; a shorter
-  // one is an ABI this plugin cannot answer.
-  if (size as usize) < need_name.max(need_register) {
+  let size = size_of::<sys::Plugin>() as u32;
+  // The host allocates the table of this ABI; one of another length is no
+  // table to fill.
+  if out.struct_size != size {
     return sys::ERR_ABI;
   }
-  // The host zeroed the table it allocated; the plugin fills the fields it
-  // carries and writes back how many bytes it filled.
-  out.struct_size = size;
   out.abi_version = sys::ABI_VERSION;
   out.plugin_name = name.as_ptr();
   out.register_fn = Some(register_fn);
-  // The two calls of the life of a context are the tail of the table: a host of
-  // before them allocated a shorter one, which gets neither.
-  let need_created =
-    sys::field_end::<Option<sys::ContextFn>>(offset_of!(sys::Plugin, context_created));
-  let need_destroyed =
-    sys::field_end::<Option<sys::Release>>(offset_of!(sys::Plugin, context_destroyed));
-  if (size as usize) >= need_destroyed {
-    out.context_created = context_created;
-    out.context_destroyed = context_destroyed;
-  } else if (size as usize) >= need_created {
-    out.context_created = context_created;
-  }
+  out.context_created = context_created;
+  out.context_destroyed = context_destroyed;
   // SAFETY: the table is the one the host made, for the process.
   unsafe { set_host(host as *const sys::Host) };
   sys::OK

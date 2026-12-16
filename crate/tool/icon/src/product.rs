@@ -6,6 +6,7 @@ use std::{
   fs,
   iter::once,
   path::{Path, PathBuf},
+  thread,
 };
 
 use image::{
@@ -174,14 +175,29 @@ fn fit(art: &RgbaImage, frame: Frame) -> RgbaImage {
   // both sides so that its centre stays the centre of the frame.
   let left = (frame.width as i64 - art.width() as i64) / 2;
   let top = (frame.height as i64 - art.height() as i64) / 2;
-  for (x, y, pixel) in out.enumerate_pixels_mut() {
-    // The art pixel is named by its distance from the edge of the art, which
-    // can lie outside the frame.
-    let (sx, sy) = (x as i64 - left, y as i64 - top);
-    if sx < 0 || sy < 0 || sx >= art.width() as i64 || sy >= art.height() as i64 {
-      continue;
+  // The rectangle the frame and the art share, in the coordinates of the
+  // frame: what lies outside either one keeps the colour of the frame, and
+  // no pixel of it is ever visited.
+  let (x0, y0) = (left.max(0), top.max(0));
+  let (x1, y1) = (
+    (left + art.width() as i64).min(frame.width as i64),
+    (top + art.height() as i64).min(frame.height as i64),
+  );
+  let (col_count, row_count) = ((x1 - x0) as usize, (y1 - y0) as usize);
+  // The art rows run at the distance of the frame from the edges of the art.
+  let (at, from_top) = ((x0 - left) as usize, (y0 - top) as usize);
+  for (out_row, src_row) in out
+    .rows_mut()
+    .skip(y0 as usize)
+    .zip(art.rows().skip(from_top))
+    .take(row_count)
+  {
+    for (pixel, src) in out_row
+      .skip(x0 as usize)
+      .zip(src_row.skip(at).take(col_count))
+    {
+      *pixel = over(*pixel, *src);
     }
-    *pixel = over(*pixel, *art.get_pixel(sx as u32, sy as u32));
   }
   out
 }
@@ -240,15 +256,28 @@ pub fn phone(
   if cache.fresh("phone", &key, &file_li) {
     return Ok(dir.to_path_buf());
   }
-  for (density, width, height) in PHONE_LI {
-    let frame = Frame {
-      width,
-      height,
-      fit,
-      bg,
-    };
-    let img = draw(art, look, frame)?;
-    write(dir, &format!("{density}.png"), &png(&img)?)?;
+  // The sizes raster and encode side by side; the files land in the order of
+  // the table, whichever thread came first.
+  let png_li = thread::scope(|scope| -> Vec<Result<Vec<u8>>> {
+    let encode_li: Vec<_> = PHONE_LI
+      .iter()
+      .map(|&(_, width, height)| {
+        let frame = Frame {
+          width,
+          height,
+          fit,
+          bg,
+        };
+        scope.spawn(move || png(&draw(art, look, frame)?))
+      })
+      .collect();
+    encode_li
+      .into_iter()
+      .map(|encode| encode.join().expect("an encode does not panic"))
+      .collect()
+  });
+  for (bytes, (density, ..)) in png_li.into_iter().zip(PHONE_LI) {
+    write(dir, &format!("{density}.png"), &bytes?)?;
   }
   cache.keep("phone", &key)?;
   Ok(dir.to_path_buf())
@@ -324,16 +353,28 @@ pub fn tray(dir: impl AsRef<Path>, logo: &Logo, look: Look) -> Result<PathBuf> {
     radius: 0.0,
     ..look
   };
-  write_template(dir, TRAY_FILE_LI[0], logo, shape, TRAY_SIDE)?;
-  write_template(dir, TRAY_FILE_LI[1], logo, shape, TRAY_SIDE * 2)?;
-  let mut frame_li = Vec::with_capacity(TRAY_WIN_SIDE_LI.len());
-  for side in TRAY_WIN_SIDE_LI {
-    frame_li.push((side, dib(&logo.render(shape, side, false)?)));
-  }
-  write(dir, TRAY_FILE_LI[2], &ico(&frame_li))?;
-  for (name, side) in TRAY_FILE_LI[3..].iter().zip(TRAY_LINUX_SIDE_LI) {
-    let img = logo.render(shape, side, false)?;
-    write(dir, name, &png(&img)?)?;
+  // The five files raster and encode side by side, then land in the order of
+  // `TRAY_FILE_LI`, whichever thread came first; the frames of the `.ico`
+  // keep their own order, the small side first.
+  let png_li = thread::scope(|scope| -> [Result<Vec<u8>>; TRAY_FILE_LI.len()] {
+    let encode_li = [
+      scope.spawn(|| png(&template(logo, shape, TRAY_SIDE)?)),
+      scope.spawn(|| png(&template(logo, shape, TRAY_SIDE * 2)?)),
+      scope.spawn(|| {
+        let (small, large) = (TRAY_WIN_SIDE_LI[0], TRAY_WIN_SIDE_LI[1]);
+        let frame_li = [
+          (small, dib(&logo.render(shape, small, false)?)),
+          (large, dib(&logo.render(shape, large, false)?)),
+        ];
+        Ok(ico(&frame_li))
+      }),
+      scope.spawn(|| png(&logo.render(shape, TRAY_LINUX_SIDE_LI[0], false)?)),
+      scope.spawn(|| png(&logo.render(shape, TRAY_LINUX_SIDE_LI[1], false)?)),
+    ];
+    encode_li.map(|encode| encode.join().expect("an encode does not panic"))
+  });
+  for (bytes, name) in png_li.into_iter().zip(TRAY_FILE_LI) {
+    write(dir, name, &bytes?)?;
   }
   cache.keep("tray", &key)?;
   Ok(dir.to_path_buf())
@@ -363,6 +404,9 @@ fn installer_file_li(dir: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
+/// The files one image of a set encodes into: their names and their bytes.
+type Encoded = Vec<(String, Vec<u8>)>;
+
 /// The art of the installers in `dir`: the background of a macOS `.dmg` at
 /// Retina, and the side and the top image of a Windows installer, each one as
 /// a BMP for the kits that take a bitmap and as a PNG. The art covers its
@@ -376,12 +420,35 @@ pub fn installer(dir: impl AsRef<Path>, dmg: Art, win: Art, look: Look) -> Resul
   if cache.fresh("installer", &key, &installer_file_li(dir)) {
     return Ok(dir.to_path_buf());
   }
-  let img = draw(dmg, look, Frame::cover(DMG.0, DMG.1))?;
-  write(dir, DMG_FILE, &png(&img)?)?;
-  for (name, (width, height)) in WIN_BANNER_LI {
-    let img = draw(win, look, Frame::cover(width, height))?;
-    write(dir, &format!("{name}.bmp"), &bmp(&img))?;
-    write(dir, &format!("{name}.png"), &png(&img)?)?;
+  // The three images raster side by side, then land in the order of the set:
+  // the background first, then the banners, each with its bitmap before its
+  // PNG.
+  let set_li = thread::scope(|scope| -> Vec<Result<Encoded>> {
+    let mut encode_li = Vec::with_capacity(1 + WIN_BANNER_LI.len());
+    encode_li.push(scope.spawn(move || -> Result<Encoded> {
+      let img = draw(dmg, look, Frame::cover(DMG.0, DMG.1))?;
+      Ok(vec![(DMG_FILE.into(), png(&img)?)])
+    }));
+    for (name, (width, height)) in WIN_BANNER_LI {
+      encode_li.push(scope.spawn(move || -> Result<Encoded> {
+        // One draw serves the bitmap and the PNG of a banner.
+        let img = draw(win, look, Frame::cover(width, height))?;
+        let png = png(&img)?;
+        Ok(vec![
+          (format!("{name}.bmp"), bmp(&img)),
+          (format!("{name}.png"), png),
+        ])
+      }));
+    }
+    encode_li
+      .into_iter()
+      .map(|encode| encode.join().expect("an encode does not panic"))
+      .collect()
+  });
+  for set in set_li {
+    for (name, bytes) in set? {
+      write(dir, &name, &bytes)?;
+    }
   }
   cache.keep("installer", &key)?;
   Ok(dir.to_path_buf())

@@ -15,3 +15,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 web0_plugin = { path = "__SDK_PATH__" }
+
+# The fake host of the tests: `tests/host.rs` drives the entries of the ABI
+# through it, the way the host of the client does.
+[dev-dependencies]
+web0_plugin_test_host = { path = "__SDK_PATH__/../plugin_test_host" }

@@ -264,6 +264,10 @@ impl<T: ToJs> ToJs for Option<T> {
 /// a type the plugin does not take.
 const MAX_ELEMENTS: usize = 1 << 20;
 
+/// The number of elements one call of the host reads or writes: a `Vec<T>`
+/// crosses in batches of this size, with the tail in one last call.
+const ELEMENT_BATCH: usize = 64;
+
 /// The id of `length`, interned once for the process.
 fn length_key(env: &Env<'_>) -> u32 {
   static LENGTH: OnceLock<u32> = OnceLock::new();
@@ -286,9 +290,20 @@ impl<'scope, T: FromJs<'scope>> FromJs<'scope> for Vec<T> {
       return Err(JsError::type_error("the array is too long"));
     };
     let mut value_li = Vec::with_capacity(len);
-    for at in 0..len {
-      // The index fits a u32, as the length came from one.
-      value_li.push(env.at::<T>(arr, at as u32, "the element")?);
+    let mut slot_li = [none_slot(); ELEMENT_BATCH];
+    let mut at = 0usize;
+    while at < len {
+      let count = (len - at).min(ELEMENT_BATCH);
+      // The length is bounded by MAX_ELEMENTS, so the index fits a u32.
+      env.at_batch::<T>(arr, at as u32, &mut slot_li[..count])?;
+      for slot in &slot_li[..count] {
+        if slot.tag == sys::TAG_NONE && !T::ALLOWS_MISSING {
+          return Err(JsError::type_error("the element is missing"));
+        }
+        // SAFETY: the host filled the slots for this call.
+        value_li.push(unsafe { T::from_slot(env, slot)? });
+      }
+      at += count;
     }
     Ok(value_li)
   }
@@ -302,9 +317,17 @@ impl<T: ToJs> ToJs for Vec<T> {
     let len =
       u32::try_from(self.len()).map_err(|_| JsError::type_error("the array is too long"))?;
     let arr = env.new_array(len);
-    for (at, value) in self.iter().enumerate() {
-      // The length fits a u32, so the index does too.
-      env.put(arr, at as u32, value)?;
+    let mut slot_li = [none_slot(); ELEMENT_BATCH];
+    let mut at = 0usize;
+    for chunk in self.chunks(ELEMENT_BATCH) {
+      let count = chunk.len();
+      for (slot, value) in slot_li[..count].iter_mut().zip(chunk) {
+        // SAFETY: the env is the one of the call.
+        *slot = unsafe { value.to_slot(env)? };
+      }
+      // The length is bounded by MAX_ELEMENTS, so the index fits a u32.
+      env.put_batch(arr, at as u32, &slot_li[..count])?;
+      at += count;
     }
     // SAFETY: the env is the one of the call.
     unsafe { Value::to_slot(&arr, env) }

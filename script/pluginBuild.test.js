@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { expect, test } from 'bun:test'
 import { scriptRun, testOf } from '../lib/test.js'
 import { docText, tyJs, tySplit } from './lib/pluginDoc.js'
@@ -47,7 +47,6 @@ import {
   PLAN_RELEASE,
   PLAN_SRC,
   PLAN_TARGET,
-  PLAN_TOUCHED,
   artName,
   artOs,
   cargoArgv,
@@ -125,6 +124,7 @@ const tmp = testOf('/tmp/web0-plugin-build-'),
         '[ "$MODE" = "fail" ] && exit 3',
         '[ "$MODE" = "nometa" ] && exit 0',
         'if [ "$MODE" = "fresh" ] && [ -f "$B/compiled" ] && [ -z "$(find "$SRC" -newer "$B/compiled" -print 2>/dev/null)" ]; then exit 0; fi',
+        'if [ "$MODE" = "echo" ] && [ -f "$B/compiled" ] && [ -z "$(find "$SRC" -newer "$B/compiled" -print 2>/dev/null)" ]; then exit 0; fi',
         'if [ "$MODE" = "noplugin" ]; then',
         '  printf \'struct\\t\\tPoint\\tA point.\\nfield\\t\\tPoint\\tx\\tx\\tf64\\tThe x.\\n\' > "$WEB0_META_OUT"',
         '  exit 0',
@@ -133,13 +133,18 @@ const tmp = testOf('/tmp/web0-plugin-build-'),
         '  printf \'fn\\tone\\tadd\\ta:u32\\tu32\\tAdds.\\t\\tadd\\nfn\\ttwo\\tsub\\ta:u32\\tu32\\tSubtracts.\\t\\tsub\\n\' > "$WEB0_META_OUT"',
         '  exit 0',
         'fi',
-        'printf \'fn\\tdemo\\tadd\\ta:u32,b:u32\\tu32\\tAdds two numbers.\\t\\tadd\\nfn\\tdemo\\tlater\\tms:u32\\tu32\\tWaits.\\tasync\\tlater\\nresource\\tdemo\\tCounter\\t\\t\\nresource\\t\\tCounter\\tCounter\\tA counter.\\nmethod\\tdemo\\tCounter\\tcount\\t&self\\t\\tu32\\tReads the count.\\t\\nconst\\tdemo\\tMODE\\tdemo::MODE\\t\\nstruct\\t\\tPoint\\tA point.\\nfield\\t\\tPoint\\tx\\tx\\tf64\\tThe x.\\n\' > "$WEB0_META_OUT"',
+        'if [ "$MODE" = "echo" ]; then',
+        '  printf \'fn\\tdemo\\tadd\\ta:u32\\tu32\\t%s\\t\\tadd\\n\' "$(head -1 "$SRC")" > "$WEB0_META_OUT"',
+        'else',
+        '  printf \'fn\\tdemo\\tadd\\ta:u32,b:u32\\tu32\\tAdds two numbers.\\t\\tadd\\nfn\\tdemo\\tlater\\tms:u32\\tu32\\tWaits.\\tasync\\tlater\\nresource\\tdemo\\tCounter\\t\\t\\nresource\\t\\tCounter\\tCounter\\tA counter.\\nmethod\\tdemo\\tCounter\\tcount\\t&self\\t\\tu32\\tReads the count.\\t\\nconst\\tdemo\\tMODE\\tdemo::MODE\\t\\nstruct\\t\\tPoint\\tA point.\\nfield\\t\\tPoint\\tx\\tx\\tf64\\tThe x.\\n\' > "$WEB0_META_OUT"',
+        'fi',
         '[ "$MODE" = "noart" ] && exit 0',
         '[ "$MODE" = "nofile" ] && exit 0',
         'mkdir -p "$B/target"',
         'echo fake > "$B/target/libweb0_demo.dylib"',
         'printf \'{"reason":"compiler-artifact","manifest_path":"%s","target":{"kind":["cdylib"]},"filenames":["%s"]}\\n\' "$M" "$B/target/libweb0_demo.dylib"',
         '[ "$MODE" = "fresh" ] && touch "$B/compiled"',
+        '[ "$MODE" = "echo" ] && touch "$B/compiled"',
         'exit 0',
         ''
       ].join('\n')
@@ -150,11 +155,11 @@ const tmp = testOf('/tmp/web0-plugin-build-'),
   run = (...arg_li) => scriptRun('script/pluginBuild.js', ...arg_li),
   ARG_TARGET = ['--target', 'aarch64-apple-darwin'],
   textOf = (path) => readFile(path, 'utf8'),
-  // The cargo calls a stub recorded, 0 before the first one.
-  argvN = async (base) => {
-    const text = await textOf(join(base, 'argv')).catch(() => '')
-    return text === '' ? 0 : text.trim().split('\n').length
-  },
+  // The `cargo build` calls alone: a fallback `cargo metadata` is no build.
+  buildN = async (base) =>
+    (await textOf(join(base, 'argv')).catch(() => ''))
+      .split('\n')
+      .filter((line) => line.startsWith('build ')).length,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   waitFor = async (check) => {
     for (let n = 0; n < 200; ++n) {
@@ -213,18 +218,8 @@ const META = [
 ].join('\n')
 
 test('a record parses into the fields of its kind', () => {
-  const [
-    fn,
-    swap,
-    later,
-    method,
-    send,
-    resource,
-    full,
-    constant,
-    struct,
-    field
-  ] = metaParse(META)
+  const [fn, swap, later, method, send, resource, full, constant, struct, field] =
+    metaParse(META)
   expect(fn[RECORD_KIND]).toBe(KIND_FN)
   expect(fn[FN_RUST_NAME]).toBe('add')
   expect(fn[FN_JS_NAME]).toBe('add')
@@ -538,13 +533,39 @@ test('a build copies the library and writes the JSDoc', async () => {
   expect(await textOf(join(base, 'argv'))).toContain('--message-format=json')
 })
 
-test('the metadata file is absolute and its directory is removed after use', async () => {
+test('a build caches the records and a source change refreshes them', async () => {
+  const [base, dir] = await projMake()
+  await stubMake(base, 'echo')
+  await writeFile(join(dir, 'src', 'lib.rs'), '// first version\n')
+  const doc_path = join(dir, 'out', 'plugin', 'demo', 'web0.demo.js'),
+    cache = join(dir, 'target', 'web0-meta', 'proj.txt')
+  expect((await run('--manifest-path', dir, ...ARG_TARGET))[0]).toBe(0)
+  expect(await textOf(doc_path)).toContain('first version')
+  // Cargo re-expands no macro of unchanged sources: the cache answers, one
+  // build runs, and the sources keep their time.
+  const src_before = (await stat(join(dir, 'src', 'lib.rs'))).mtimeMs,
+    cache_text = await textOf(cache)
+  expect((await run('--manifest-path', dir, ...ARG_TARGET))[0]).toBe(0)
+  expect(await buildN(base)).toBe(2)
+  expect(await textOf(doc_path)).toContain('first version')
+  expect((await stat(join(dir, 'src', 'lib.rs'))).mtimeMs).toBe(src_before)
+  expect(await textOf(cache)).toBe(cache_text)
+  // A source the fingerprint no longer covers makes the macros write again.
+  await writeFile(join(dir, 'src', 'lib.rs'), '// second version\n')
+  expect((await run('--manifest-path', dir, ...ARG_TARGET))[0]).toBe(0)
+  expect(await buildN(base)).toBe(3)
+  expect(await textOf(doc_path)).toContain('second version')
+})
+
+test('the metadata cache stays under the target directory of the crate', async () => {
   const [base, dir] = await projMake()
   await stubMake(base, 'ok')
   await run('--manifest-path', dir, ...ARG_TARGET)
   const meta_path = (await textOf(join(base, 'meta_path'))).trim()
   expect(isAbsolute(meta_path)).toBe(true)
-  expect(existsSync(dirname(meta_path))).toBe(false)
+  expect(meta_path).toBe(join(dir, 'target', 'web0-meta', 'proj.txt'))
+  expect(await textOf(meta_path)).toContain('Adds two numbers.')
+  expect(existsSync(meta_path + '.fp')).toBe(true)
 })
 
 test('a dry run prints the command line and runs no cargo', async () => {
@@ -586,18 +607,16 @@ test('cargo on no PATH is a build failure, not a crash', async () => {
   expect(out).toContain('cargo')
 })
 
-test('no record of a macro is a metadata failure, after a touch', async () => {
+test('no record of a macro is a metadata failure without a second build', async () => {
   const [base, dir] = await projMake()
   await stubMake(base, 'nometa')
   const before = (await stat(join(dir, 'src', 'lib.rs'))).mtimeMs
   const [code, out] = await run('--manifest-path', dir, ...ARG_TARGET)
   expect(code).toBe(4)
   expect(out).toContain('the macros wrote no record')
-  // Cargo ran again with the sources touched.
-  expect(await argvN(base)).toBe(2)
-  expect(
-    (await stat(join(dir, 'src', 'lib.rs'))).mtimeMs
-  ).toBeGreaterThanOrEqual(before)
+  // One build, and the sources keep the time the user gave them.
+  expect(await buildN(base)).toBe(1)
+  expect((await stat(join(dir, 'src', 'lib.rs'))).mtimeMs).toBe(before)
 })
 
 test('metadata that names no plugin is a metadata failure', async () => {
@@ -613,9 +632,7 @@ test('metadata that names two plugins is a metadata failure', async () => {
   await stubMake(base, 'twoplugin')
   const [code, out] = await run('--manifest-path', dir, ...ARG_TARGET)
   expect(code).toBe(4)
-  expect(out).toContain(
-    'the metadata names one, two: one crate holds one plugin'
-  )
+  expect(out).toContain('the metadata names one, two: one crate holds one plugin')
 })
 
 test('a build without a compiler-artifact line falls back to cargo metadata', async () => {
@@ -812,42 +829,37 @@ test('a build the signal interrupts starts no client', async () => {
   expect(closed_li.length).toBe(2)
 })
 
-test('the touch of a build does not build again', async () => {
+test('a watch rebuilds on a source change and reuses the cache without one', async () => {
   const [base, dir] = await projMake()
   await stubMake(base, 'fresh')
-  // A build of the crate that leaves the artifact newer than the sources: the
-  // watch touches them to make cargo write the records again.
   expect((await run('--manifest-path', dir, ...ARG_TARGET))[0]).toBe(0)
   const plan = await watchPlan(dir),
     [watch_of, on_change_li] = watchFake(),
     [[start, stop], start_li] = clientFake(),
     run_p = watchRun(plan, watch_of, [start, stop])
   await waitFor(() => start_li.length === 1)
-  expect(plan[PLAN_TOUCHED]).toBeGreaterThan(0)
-  const count = await argvN(base)
-  // The event of the touch itself changes nothing.
+  const cached = await buildN(base)
+  // A source change is the event of the user and runs one more build.
+  await writeFile(join(dir, 'src', 'lib.rs'), '// changed\n')
   on_change_li[0]('lib.rs')
-  await sleep(400)
-  expect(await argvN(base)).toBe(count)
+  await waitFor(async () => (await buildN(base)) === cached + 1)
   process.emit('SIGINT')
   await run_p
 })
 
-test('a plugin without records does not build in a loop', async () => {
+test('a build without records leaves the sources alone', async () => {
   const [base, dir] = await projMake()
   await stubMake(base, 'nometa')
+  const before = (await stat(join(dir, 'src', 'lib.rs'))).mtimeMs
   const plan = await watchPlan(dir),
-    [watch_of, on_change_li] = watchFake(),
+    [watch_of] = watchFake(),
     [[start, stop], start_li] = clientFake(),
     run_p = watchRun(plan, watch_of, [start, stop])
-  // The build touched the sources and ran cargo once more.
-  await waitFor(async () => (await argvN(base)) === 2)
-  expect(plan[PLAN_TOUCHED]).toBeGreaterThan(0)
-  const count = await argvN(base)
-  on_change_li[0]('lib.rs')
-  await sleep(400)
-  expect(await argvN(base)).toBe(count)
+  await waitFor(async () => (await buildN(base)) === 1)
+  await sleep(100)
+  expect(await buildN(base)).toBe(1)
   expect(start_li).toEqual([])
+  expect((await stat(join(dir, 'src', 'lib.rs'))).mtimeMs).toBe(before)
   process.emit('SIGINT')
   await run_p
 })

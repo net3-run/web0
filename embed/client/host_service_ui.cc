@@ -1,12 +1,9 @@
 #include "web0/client/host_service_ui.h"
 
-#include <optional>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
-#include "base/base64.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
@@ -14,14 +11,9 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "content/public/browser/browser_thread.h"
-#include "content/public/browser/render_frame_host.h"
-#include "content/public/browser/web_contents.h"
-#include "url/gurl.h"
-#include "url/origin.h"
-#include "web0/plugin/cap.h"
 #include "web0/client/window.h"
 #include "web0/client/window_create.h"
-#include "web0/plugin/builtin.h"
+#include "web0/plugin/cap.h"
 
 namespace web0 {
 
@@ -42,11 +34,6 @@ gfx::Rect ToRect(const HostRect& rect) {
   return gfx::Rect(rect.x, rect.y, rect.width, rect.height);
 }
 
-url::Origin OriginOf(const HostCaller& caller) {
-  return caller.origin.empty() ? url::Origin()
-                               : url::Origin::Create(GURL(caller.origin));
-}
-
 HostResult ErrorOf(web0_pl_status_t status, std::string message = {}) {
   HostResult result;
   result.status = status;
@@ -54,65 +41,15 @@ HostResult ErrorOf(web0_pl_status_t status, std::string message = {}) {
   return result;
 }
 
-// The text as one string of JSON: the channel of a message rides in the
-// script the client runs in the page (1303). The quotes and the characters
-// of control go as their escapes; the rest stays as it is, where UTF-8 is
-// JSON as it is.
-std::string JsonStringOf(std::string_view text) {
-  std::string out;
-  out.reserve(text.size() + 2);
-  out.push_back('"');
-  for (const char c : text) {
-    switch (c) {
-      case '"':
-        out.append("\\\"");
-        break;
-      case '\\':
-        out.append("\\\\");
-        break;
-      case '\b':
-        out.append("\\b");
-        break;
-      case '\f':
-        out.append("\\f");
-        break;
-      case '\n':
-        out.append("\\n");
-        break;
-      case '\r':
-        out.append("\\r");
-        break;
-      case '\t':
-        out.append("\\t");
-        break;
-      default:
-        if (static_cast<unsigned char>(c) < 0x20) {
-          constexpr std::string_view digits = "0123456789abcdef";
-          out.append("\\u00");
-          out.push_back(digits[(static_cast<unsigned char>(c) >> 4) & 0xf]);
-          out.push_back(digits[static_cast<unsigned char>(c) & 0xf]);
-        } else {
-          out.push_back(c);
-        }
-    }
-  }
-  out.push_back('"');
-  return out;
-}
-
 }  // namespace
 
-HostServiceUi::HostServiceUi(WindowManager* manager) : manager_(manager) {}
+HostServiceUi::HostServiceUi(WindowManager* manager, KeepAliveFn keep_alive)
+    : manager_(manager), keep_alive_(std::move(keep_alive)) {}
 
 HostServiceUi::~HostServiceUi() = default;
 
 void HostServiceUi::Start() {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  // The client runs the receiver of the messages of the startup script in
-  // its pages, from this thread (`__web0Msg`, 1303). The engine lets an
-  // embedder of the shell class inject JavaScript into the main world only
-  // after one switch of the process, and this client is such an embedder.
-  content::RenderFrameHost::AllowInjectingJavaScript();
   alive_.store(true, std::memory_order_release);
   // The snapshot a plugin reads at once: the UI thread checks again.
   cap_bits_ = PlatformCapBits(manager_->capabilities());
@@ -127,6 +64,13 @@ void HostServiceUi::Stop() {
   // The service cancels the calls that wait, and no task reaches this hub
   // from here on.
   HostService::Get().SetUi(nullptr);
+}
+
+bool HostServiceUi::OnUiThread() const {
+  // The task of a call planned on the UI thread runs where it stands: the
+  // service releases its lock first, so the task may take it again.
+  return alive_.load(std::memory_order_acquire) &&
+         content::BrowserThread::CurrentlyOn(content::BrowserThread::UI);
 }
 
 bool HostServiceUi::PostToUi(base::OnceClosure task) {
@@ -177,60 +121,20 @@ void HostServiceUi::RunPosted(base::OnceClosure task) {
   std::move(task).Run();
 }
 
-int64_t HostServiceUi::Resolve(const HostCaller& caller) const {
-  if (!manager_) {
-    return 0;
-  }
-  switch (caller.kind) {
-    case CallerKind::kHost:
-      // The main script speaks for the application; its hint is the window it
-      // means, where it names one.
-      return caller.window_id;
-    case CallerKind::kPage: {
-      const int64_t id =
-          manager_->FindByFrame(caller.token_hi, caller.token_lo);
-      if (id == 0) {
-        return 0;
-      }
-      Window* window = manager_->Find(id);
-      if (!window) {
-        return 0;
-      }
-      // The document that is in the window now is the one the context was
-      // made for: a navigation that moved it is another caller.
-      content::WebContents* contents = window->web_contents();
-      content::RenderFrameHost* frame =
-          contents ? contents->GetPrimaryMainFrame() : nullptr;
-      if (!frame || frame->GetLastCommittedOrigin() != OriginOf(caller)) {
-        return 0;
-      }
-      return id;
-    }
-    case CallerKind::kWorker: {
-      // A worker has no token the host can see: its origin names the window,
-      // and more than one window of that origin is no window at all.
-      const std::vector<Window*> window_li =
-          manager_->FindByOrigin(OriginOf(caller));
-      return window_li.size() == 1 ? window_li.front()->id() : 0;
-    }
-  }
-  return 0;
+WindowCaller HostServiceUi::Resolve(const HostCaller& caller) const {
+  return manager_->CallerOf(caller);
 }
 
 bool HostServiceUi::CheckWindow(const HostCaller& caller, int64_t window_id) {
   if (!alive_.load(std::memory_order_acquire) || !manager_) {
     return false;
   }
-  const int64_t own = Resolve(caller);
-  if (caller.kind != CallerKind::kHost && own == 0) {
+  const WindowCaller who = Resolve(caller);
+  if (!who.is_host && who.window_id == 0) {
     return false;
   }
-  WindowCaller who;
-  who.is_host = caller.kind == CallerKind::kHost;
-  who.window_id = own;
-  who.origin = OriginOf(caller);
   return manager_->Allow(who, WindowAction::kRead,
-                         window_id != 0 ? window_id : own);
+                         window_id != 0 ? window_id : who.window_id);
 }
 
 HostSender HostServiceUi::SenderOf(const HostCaller& caller) {
@@ -239,19 +143,17 @@ HostSender HostServiceUi::SenderOf(const HostCaller& caller) {
   if (!alive_.load(std::memory_order_acquire) || !manager_) {
     return sender;
   }
-  const int64_t id = Resolve(caller);
-  Window* window = id != 0 ? manager_->Find(id) : nullptr;
+  const WindowCaller who = Resolve(caller);
+  Window* window = who.window_id != 0 ? manager_->Find(who.window_id) : nullptr;
   if (!window) {
     return sender;
   }
-  sender.window_id = id;
+  sender.window_id = who.window_id;
   sender.generation = window->generation();
   return sender;
 }
 
-void HostServiceUi::SendMessage(int64_t window_id,
-                                const std::string& channel,
-                                const std::vector<uint8_t>& bytes) {
+void HostServiceUi::SendMessage(int64_t window_id, HostMessage message) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   if (!manager_) {
     return;
@@ -262,50 +164,23 @@ void HostServiceUi::SendMessage(int64_t window_id,
                  << window_id;
     return;
   }
-  content::WebContents* contents = window->web_contents();
-  content::RenderFrameHost* frame =
-      contents ? contents->GetPrimaryMainFrame() : nullptr;
-  if (!frame || !frame->IsRenderFrameLive() ||
-      !frame->IsInLifecycleState(
-          content::RenderFrameHost::LifecycleState::kActive)) {
-    // A frame that has not committed has no `__web0Msg` yet: the message has
-    // nowhere to land (1303).
-    LOG(WARNING) << "web0: the page of window " << window_id
-                 << " has no frame for a message";
+  window->SendHostMessage(std::move(message));
+}
+
+void HostServiceUi::KeepAliveChanged() {
+  // The service calls this from the thread of the plugin context; the parts of
+  // the browser hear it on the UI thread and read the count there (2003).
+  if (!alive_.load(std::memory_order_acquire) || !keep_alive_) {
     return;
   }
-  // The bytes ride as a text of base64 and the channel as one string of
-  // JSON: a script of JavaScript is the only way into a page from the UI
-  // thread. The receiver answers nothing, so the call carries no callback.
-  // A window without `msg:host` has no `__web0Msg` to run.
-  static const std::optional<CapSet> msg_host = CapOfName("msg:host");
-  if (!msg_host || !HasCap(window->cap(), *msg_host)) {
-    LOG(WARNING) << "web0: the window " << window_id
-                 << " has no msg:host for a message of the startup script";
-    return;
-  }
-  std::string script;
-  // The head, the channel in JSON, the base64 of the bytes and the tail:
-  // one allocation for the whole call.
-  const size_t base64_len = 4 * ((bytes.size() + 2) / 3);
-  script.reserve(12 + channel.size() + base64_len);
-  script += "__web0Msg(";
-  script += JsonStringOf(channel);
-  script += ",\"";
-  script += base::Base64Encode(bytes);
-  script += "\")";
-  frame->ExecuteJavaScript(base::UTF8ToUTF16(script),
-                           content::RenderFrameHost::JavaScriptResultCallback());
+  keep_alive_.Run();
 }
 
 HostResult HostServiceUi::Create(const WindowOp& op) const {
   if (!manager_) {
     return ErrorOf(WEB0_PL_ERR_STATE);
   }
-  WindowCaller who;
-  who.is_host = op.caller.kind == CallerKind::kHost;
-  who.window_id = Resolve(op.caller);
-  who.origin = OriginOf(op.caller);
+  const WindowCaller who = Resolve(op.caller);
   CapSet caller_cap = kNoCap;
   if (who.is_host) {
     caller_cap = AllCap();
@@ -350,6 +225,34 @@ HostResult HostServiceUi::Create(const WindowOp& op) const {
   return result;
 }
 
+WindowManager::WriteDone HostServiceUi::BoundsDone(
+    scoped_refptr<HostServiceUi> self,
+    int64_t window_id,
+    uint32_t generation,
+    uint32_t cap,
+    Done done) {
+  return base::BindOnce(
+      [](scoped_refptr<HostServiceUi> self, int64_t window_id,
+         uint32_t generation, uint32_t cap, Done done, bool ok,
+         const gfx::Rect& /* bounds */) {
+        if (!self->alive_.load(std::memory_order_acquire) || !self->manager_) {
+          std::move(done).Run(ErrorOf(WEB0_PL_ERR_STATE));
+          return;
+        }
+        if (!ok) {
+          std::move(done).Run(ErrorOf(WEB0_PL_ERR_NO_WINDOW));
+          return;
+        }
+        HostResult result;
+        result.window_id = window_id;
+        result.generation = generation;
+        result.cap = cap;
+        result.state = ToHostState(self->manager_->StateOf(window_id));
+        std::move(done).Run(std::move(result));
+      },
+      std::move(self), window_id, generation, cap, std::move(done));
+}
+
 void HostServiceUi::RunWindowOp(const WindowOp& op, Done done) {
   if (!alive_.load(std::memory_order_acquire) || !manager_) {
     std::move(done).Run(ErrorOf(WEB0_PL_ERR_STATE));
@@ -359,16 +262,12 @@ void HostServiceUi::RunWindowOp(const WindowOp& op, Done done) {
     std::move(done).Run(Create(op));
     return;
   }
-  const int64_t own = Resolve(op.caller);
-  if (op.caller.kind != CallerKind::kHost && own == 0) {
+  const WindowCaller who = Resolve(op.caller);
+  if (!who.is_host && who.window_id == 0) {
     std::move(done).Run(ErrorOf(WEB0_PL_ERR_NO_WINDOW));
     return;
   }
-  const int64_t target = op.window_id != 0 ? op.window_id : own;
-  WindowCaller who;
-  who.is_host = op.caller.kind == CallerKind::kHost;
-  who.window_id = own;
-  who.origin = OriginOf(op.caller);
+  const int64_t target = op.window_id != 0 ? op.window_id : who.window_id;
   // One call, the capabilities it names, all of them: the shape switches of
   // a `set` want `win:shape` next to `win:write`, and a caller that lacks
   // either has the whole call refused (1303).
@@ -505,29 +404,10 @@ void HostServiceUi::RunWindowOp(const WindowOp& op, Done done) {
         if ((op.bounds_have & kEdgeHeight) != 0) {
           rect.height = op.bounds.height;
         }
-        auto wait = base::BindOnce(
-            [](scoped_refptr<HostServiceUi> self, int64_t window_id,
-               uint32_t generation, uint32_t cap, Done done, bool ok,
-               const gfx::Rect& /* bounds */) {
-              if (!self->alive_.load(std::memory_order_acquire) ||
-                  !self->manager_) {
-                std::move(done).Run(ErrorOf(WEB0_PL_ERR_STATE));
-                return;
-              }
-              if (!ok) {
-                std::move(done).Run(ErrorOf(WEB0_PL_ERR_NO_WINDOW));
-                return;
-              }
-              HostResult result;
-              result.window_id = window_id;
-              result.generation = generation;
-              result.cap = cap;
-              result.state = ToHostState(self->manager_->StateOf(window_id));
-              std::move(done).Run(std::move(result));
-            },
-            base::WrapRefCounted(this), target, window->generation(),
-            window->cap(), std::move(done));
-        manager_->SetBounds(target, ToRect(rect), std::move(wait));
+        manager_->SetBounds(
+            target, ToRect(rect),
+            BoundsDone(base::WrapRefCounted(this), target, window->generation(),
+                       window->cap(), std::move(done)));
         return;
       }
       break;
@@ -540,31 +420,11 @@ void HostServiceUi::RunWindowOp(const WindowOp& op, Done done) {
         std::move(done).Run(ErrorOf(WEB0_PL_ERR_UNSUPPORTED));
         return;
       }
-      auto wait = base::BindOnce(
-          [](scoped_refptr<HostServiceUi> self, int64_t window_id,
-             uint32_t generation, uint32_t cap, Done done, bool ok,
-             const gfx::Rect& /* bounds */) {
-            if (!self->alive_.load(std::memory_order_acquire) ||
-                !self->manager_) {
-              std::move(done).Run(ErrorOf(WEB0_PL_ERR_STATE));
-              return;
-            }
-            if (!ok) {
-              std::move(done).Run(ErrorOf(WEB0_PL_ERR_NO_WINDOW));
-              return;
-            }
-            HostResult result;
-            result.window_id = window_id;
-            result.generation = generation;
-            result.cap = cap;
-            result.state = ToHostState(self->manager_->StateOf(window_id));
-            std::move(done).Run(std::move(result));
-          },
-          base::WrapRefCounted(this), target, window->generation(),
-          window->cap(), std::move(done));
+      WindowManager::WriteDone wait =
+          BoundsDone(base::WrapRefCounted(this), target, window->generation(),
+                     window->cap(), std::move(done));
       if (op.kind == WindowOpKind::kMove) {
-        manager_->MoveTo(target,
-                         gfx::Point(op.bounds.x, op.bounds.y),
+        manager_->MoveTo(target, gfx::Point(op.bounds.x, op.bounds.y),
                          std::move(wait));
       } else {
         manager_->SetBounds(target, ToRect(op.bounds), std::move(wait));

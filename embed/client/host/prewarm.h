@@ -19,9 +19,9 @@ namespace web0::host {
 // The renderer of the single process, started before the first window. V8 is
 // initialized by Blink on the in-process renderer thread, and the startup
 // script cannot have an isolate before that (1601). The client starts a
-// process of the app's site and tells its owner when it is ready; the
-// SiteInstance is held for the life of the process, so every window and the
-// host share the one renderer.
+// process of the app's site and tells its owner when the signal of that
+// initialization came; the SiteInstance is held for the life of the process,
+// so every window and the host share the one renderer.
 class Prewarm : public content::RenderProcessHostObserver {
  public:
   using ReadyCallback = base::OnceCallback<void()>;
@@ -36,14 +36,14 @@ class Prewarm : public content::RenderProcessHostObserver {
   bool failed() const { return failed_; }
 
  private:
-  // content::RenderProcessHostObserver:
+  // content::RenderProcessHostObserver. The channel of the renderer may come
+  // up before or after its V8: the owner hears `OnV8Initialized` (1601).
   void RenderProcessReady(content::RenderProcessHost* host) override;
   void RenderProcessHostDestroyed(content::RenderProcessHost* host) override;
 
-  // The renderer's channel is ready; V8 may not be initialized yet. The
-  // startup script waits for the one-way guard Blink sets, polling until it
-  // is true (1601).
-  void WaitForV8();
+  // `gin::IsolateHolder::Initialize` finished in the renderer, posted to this
+  // thread: the isolate of the startup script may be made from here on (2001).
+  void OnV8Initialized();
   void OnDeadline();
   // Tells the owner once, on the UI thread, after this constructor returns.
   void Notify();
@@ -53,8 +53,6 @@ class Prewarm : public content::RenderProcessHostObserver {
   ReadyCallback on_ready_;
   bool ready_ = false;
   bool failed_ = false;
-  bool waiting_for_v8_ = false;
-  int v8_wait_count_ = 0;
   bool notified_ = false;
   base::OneShotTimer deadline_;
   base::WeakPtrFactory<Prewarm> weak_factory_{this};

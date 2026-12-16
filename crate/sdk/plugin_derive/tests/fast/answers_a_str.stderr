@@ -1,4 +1,4 @@
-error: the function takes no fast entry: the function answers a value of the host, which a fast entry cannot answer: V8 takes a scalar or nothing back
+error: the function takes no fast call: the function answers a value of the host, which a fast call cannot answer: V8 takes a scalar or nothing back
  --> tests/fast/answers_a_str.rs:4:4
   |
 4 | fn name(a: u32) -> &'static str {

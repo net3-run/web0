@@ -27,7 +27,6 @@ fn main() -> Result<()> {
 
   // 导航之后等加载完成
   client.navigate(&page, "data:text/html,<title>x</title>")?;
-  #[cfg(unix)]
   client.event_wait(Some(&page), "Page.loadEventFired", Duration::from_secs(10))?;
   let title = client.evaluate(&page, "document.title")?;
   println!("{}", sonic_rs::to_string(&title)?);

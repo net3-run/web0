@@ -17,7 +17,8 @@ const MODULE_LI = [
     'rule/buildMount.js',
     'rule/contentGn.js',
     'rule/iosBlink.js',
-    'rule/singleProcess.js'
+    'rule/singleProcess.js',
+    'rule/v8InitHook.js'
   ],
   ID_RE = /^[a-z][a-z0-9_]*$/,
   // A build file leaves the tree only when the rule says `force: true`.

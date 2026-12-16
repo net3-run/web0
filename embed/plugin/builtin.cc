@@ -1,12 +1,9 @@
 #include "web0/plugin/builtin.h"
 
 #include <algorithm>
-#include <map>
 #include <string>
-#include <utility>
+#include <string_view>
 
-#include "base/no_destructor.h"
-#include "base/synchronization/lock.h"
 #include "build/build_config.h"
 
 namespace web0 {
@@ -127,31 +124,51 @@ constexpr BuiltinExport kAppExportLi[] = {
     // the policy.
     {"loadPlugin", "", kCallerMain},
     {"allow", "", kCallerMain},
+    // The directories of the OS application (2006): `dir` computes one from
+    // the name of the client, and never creates it. The kinds are numbers,
+    // as the constants of `web0:window` are (1303). The main script alone:
+    // the directories of the application are the script's own, and a page
+    // has no use for where the OS keeps them.
+    {"dir", "", kCallerMain},
+    {"DATA", "", kCallerMain},
+    {"CACHE", "", kCallerMain},
+    {"CONFIG", "", kCallerMain},
+    {"TEMP", "", kCallerMain},
 };
+
+// The value of a kind of the standard directories (2006), by its name. The
+// table of the module carries the names; this one carries the numbers.
+constexpr BuiltinConstant kAppDirKindLi[] = {
+    {"DATA", static_cast<int32_t>(AppDirKind::kData)},
+    {"CACHE", static_cast<int32_t>(AppDirKind::kCache)},
+    {"CONFIG", static_cast<int32_t>(AppDirKind::kConfig)},
+    {"TEMP", static_cast<int32_t>(AppDirKind::kTemp)},
+};
+
+constexpr bool DirKindsMatchExports() {
+  for (const BuiltinConstant& kind : kAppDirKindLi) {
+    size_t count = 0;
+    const BuiltinExport* found = nullptr;
+    for (const BuiltinExport& entry : kAppExportLi) {
+      if (kind.name == entry.name) {
+        ++count;
+        found = &entry;
+      }
+    }
+    if (count != 1 || !found || found->cap[0] != '\0' ||
+        found->caller != kCallerMain) {
+      return false;
+    }
+  }
+  return true;
+}
+static_assert(DirKindsMatchExports());
 
 constexpr BuiltinModule kBuiltinModuleLi[] = {
     {"window", BuiltinModuleId::kWindow,
      static_cast<uint32_t>(BuiltinPlatform::kDesktop), kWindowExportLi},
     {"app", BuiltinModuleId::kApp, kBuiltinPlatformAll, kAppExportLi},
 };
-
-// One grant, as the UI thread published it.
-struct Grant {
-  int64_t window_id = 0;
-  uint32_t cap = 0;
-  std::string origin;
-};
-
-base::Lock& GrantLock() {
-  static base::NoDestructor<base::Lock> lock;
-  return *lock;
-}
-
-std::map<std::pair<uint64_t, uint64_t>, Grant>& GrantLi() {
-  static base::NoDestructor<std::map<std::pair<uint64_t, uint64_t>, Grant>>
-      grant_li;
-  return *grant_li;
-}
 
 // The words a module may not name a binding. Sorted, for the search by half.
 constexpr std::string_view kReservedLi[] = {
@@ -223,32 +240,6 @@ bool IsBuiltinName(std::string_view name) {
                      });
 }
 
-std::string BuiltinNameOfUrl(std::string_view url) {
-  constexpr std::string_view kScheme = "web0:";
-  constexpr size_t kMaxNameLen = 64;
-  if (!url.starts_with(kScheme)) {
-    return std::string();
-  }
-  std::string_view rest = url.substr(kScheme.size());
-  if (rest.starts_with("//")) {
-    rest.remove_prefix(2);
-  }
-  while (!rest.empty() && rest.front() == '/') {
-    rest.remove_prefix(1);
-  }
-  const size_t slash = rest.find('/');
-  const std::string_view name = rest.substr(0, slash);
-  // A slash past the name is a path, and no module of the client has one; a
-  // single trailing slash names the module all the same.
-  if (slash != std::string_view::npos && !rest.substr(slash + 1).empty()) {
-    return std::string();
-  }
-  if (name.empty() || name.size() > kMaxNameLen) {
-    return std::string();
-  }
-  return std::string(name);
-}
-
 bool IsBuiltinAvailable(const BuiltinModule& module,
                         BuiltinPlatform platform) {
   return ServesPlatform(module.platform, platform);
@@ -257,6 +248,15 @@ bool IsBuiltinAvailable(const BuiltinModule& module,
 const BuiltinConstant* FindWindowConstant(std::string_view name) {
   for (const BuiltinConstant& entry : kWindowConstantLi) {
     if (entry.name == name) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+const BuiltinConstant* FindAppDirKind(int32_t value) {
+  for (const BuiltinConstant& entry : kAppDirKindLi) {
+    if (entry.value == value) {
       return &entry;
     }
   }
@@ -319,84 +319,6 @@ std::string BuiltinSource(const BuiltinModule& module,
   }
   source.append("export {};\n");
   return source;
-}
-
-void GrantPublish(uint64_t token_hi,
-                  uint64_t token_lo,
-                  int64_t window_id,
-                  uint32_t grant,
-                  std::string_view origin) {
-  Grant entry;
-  entry.window_id = window_id;
-  entry.cap = grant;
-  entry.origin.assign(origin.data(), origin.size());
-  base::AutoLock lock(GrantLock());
-  GrantLi().insert_or_assign({token_hi, token_lo}, std::move(entry));
-}
-
-void GrantClear(uint64_t token_hi, uint64_t token_lo) {
-  base::AutoLock lock(GrantLock());
-  GrantLi().erase({token_hi, token_lo});
-}
-
-void GrantClearWindow(int64_t window_id) {
-  base::AutoLock lock(GrantLock());
-  std::erase_if(GrantLi(), [window_id](const auto& item) {
-    return item.second.window_id == window_id;
-  });
-}
-
-void GrantReset() {
-  base::AutoLock lock(GrantLock());
-  GrantLi().clear();
-}
-
-std::optional<uint32_t> GrantOfToken(uint64_t token_hi, uint64_t token_lo) {
-  base::AutoLock lock(GrantLock());
-  const auto at = GrantLi().find({token_hi, token_lo});
-  if (at == GrantLi().end()) {
-    return std::nullopt;
-  }
-  return at->second.cap;
-}
-
-std::optional<int64_t> GrantWindowOfToken(uint64_t token_hi,
-                                          uint64_t token_lo) {
-  base::AutoLock lock(GrantLock());
-  const auto at = GrantLi().find({token_hi, token_lo});
-  if (at == GrantLi().end()) {
-    return std::nullopt;
-  }
-  return at->second.window_id;
-}
-
-std::optional<uint32_t> GrantOfOrigin(std::string_view origin) {
-  if (origin.empty()) {
-    // An opaque document (a web window, a data: page) has no origin a worker
-    // could speak for.
-    return std::nullopt;
-  }
-  base::AutoLock lock(GrantLock());
-  // One window of the origin, with one grant: a second window, or another
-  // grant of the same window (a stale token), is no answer, and the caller
-  // gets no capability at all.
-  const Grant* found = nullptr;
-  for (const auto& [token, entry] : GrantLi()) {
-    if (entry.origin != origin) {
-      continue;
-    }
-    if (found &&
-        (found->window_id != entry.window_id || found->cap != entry.cap)) {
-      return std::nullopt;
-    }
-    if (!found) {
-      found = &entry;
-    }
-  }
-  if (!found) {
-    return std::nullopt;
-  }
-  return found->cap;
 }
 
 }  // namespace web0

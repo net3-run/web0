@@ -115,7 +115,9 @@ web0/
 1. `web0_plugin_sys`（`crate/sdk/plugin_sys`）：只有 `#[repr(C)]` 的类型、两张函数表与状态码，与 `embed/include/web0_plugin.h` 逐字段对应。不依赖其它 crate。
 2. `web0_plugin`（`crate/sdk/plugin`）：安全封装，含 `Env`、值、缓冲、句柄、异步、错误，以及测试用的假宿主。只依赖 `web0_plugin_sys`，不依赖 serde 与 tokio。
 3. `web0_plugin_derive`（`crate/sdk/plugin_derive`）：过程宏，依赖 `proc-macro2`、`quote` 与 `syn`；`web0_plugin` 只是 dev-dependencies，供 trybuild 夹具用，运行时不需要它。
-4. `web0:window` 与 `web0:app` 是客户端的内置模块，不是随包发布的 Rust 插件：模块表与导出在 `embed/plugin/builtin.cc`（1303、1603），依赖 V8 模板与宿主服务的胶水，属第 10 条「留 C++」的范围。`web0:window` 只在桌面平台存在；`web0:app` 给主脚本参数、路径、权限声明、保活与生命周期事件，移动端多一个 `load`。两者是保留的模块名，不用配置，以 ESM 导入。`web0_plugin_tray`（`crate/builtin/tray`）是可选的系统托盘演示插件 `web0:tray`，基于 `web0_plugin` SDK，只依赖 `sdk/`。`web0_plugin_example`（`crate/dev/plugin_example`）是宿主测试用的插件，不随应用发布。
+4. 内置模块与官方插件的边界（2006）：客户端内核只带两个内置模块（Core Builtin），其余一切能力都是随仓库发布的独立 Rust 插件（Official Plugins），由启动脚本按需 `loadPlugin`，不进默认闭包。
+   - Core Builtin 只有 `web0:window` 与 `web0:app`，不是随包发布的 Rust 插件：模块表与导出在 `embed/plugin/builtin.cc`（1303、1603），依赖 V8 模板与宿主服务的胶水，属第 10 条「留 C++」的范围。`web0:window` 只在桌面平台存在；`web0:app` 给主脚本参数、路径、权限声明、保活与生命周期事件，移动端多一个 `load`。两者是保留的模块名，不用配置，以 ESM 导入。判定红线：只有和 `//content` 生命周期、窗口树、启动参数或 OS 应用级入口强耦合的原语才进内置模块——窗口的建立、形态与事件，`arg_li`、`exe_dir`、`allow`、`loadPlugin`，`before_quit`、`window_all_closed`、`new_window`、`unresponsive`、`error`、`open_url` 这些应用级事件，以及 OS 标准应用目录 `dir(kind)`；`app_dir` 仍是站点根（入口脚本目录），与 `dir(DATA)` 等 OS 目录是两回事。
+   - Official Plugins 是 `crate/builtin/` 下的独立插件 crate，客户端内核不链接：现只有 `web0_plugin_tray`（`crate/builtin/tray`，托盘 `web0:tray`），`shortcut`、`dialog`、`store`、`fs` 等将来都落在这里，一律基于 `web0_plugin` SDK、只依赖 `sdk/`；`web0_plugin_example`（`crate/dev/plugin_example`）是宿主测试用的插件，不随应用发布，不在本清单。判定红线：不需要 `//content` 内部状态、能用插件 ABI（函数表加事件通道）表达的能力一律不进内置模块，内置模块也不为它们保留模块名。
 5. 脚手架与打包工具链（5 个 crate，收口面向应用开发者的全流程，零 Bun 依赖）：
    - `web0_cfg`（`crate/tool/cfg`）：只负责 NestedText `web0.nt`（`serde_nt`）、10 个跨端目标枚举（`strum`）与 `build_key`；应用的行为配置在启动脚本里，它不生成第二份配置文件；
    - `web0_icon`（`crate/tool/icon`）：用 `resvg`/`tiny-skia`，纯 Rust 完成 SVG 裁剪与 5 端图标/自定义产品图生成；裁剪参数由调用方从清单取值传入，不依赖 `web0_cfg`，也就不带 serde；

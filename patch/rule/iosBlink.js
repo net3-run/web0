@@ -16,7 +16,8 @@ const FILE = 'components/optimization_guide/core/BUILD.gn',
     '//components/test/data/optimization_guide/invalid_model.crx3',
     '//components/test/data/optimization_guide/simple_test.tflite'
   ],
-  sourceLi = (indent) => SOURCE_LI.map((source) => indent + '"' + source + '",')
+  sourceLi = (indent) =>
+    SOURCE_LI.map((source) => indent + '"' + source + '",')
 
 export const rule_li = [
   {

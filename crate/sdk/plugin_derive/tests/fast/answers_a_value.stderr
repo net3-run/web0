@@ -1,4 +1,4 @@
-error: the function takes no fast entry: the argument has no value of JS a fast entry can take: only the scalars of the SDK and single byte strings cross on their own
+error: the function takes no fast call: the argument has no value of JS a fast call can take: only the scalars of the SDK and single byte strings cross on their own
  --> tests/fast/answers_a_value.rs:4:4
   |
 4 | fn take(value: web0_plugin::Value<'_>) -> u32 {

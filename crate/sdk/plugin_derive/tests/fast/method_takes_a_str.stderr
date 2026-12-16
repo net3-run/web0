@@ -1,0 +1,5 @@
+error: the method takes no fast call: a method of a resource takes no text on the fast call: the borrow of its receiver needs the host, and the bytes of a string are no part of it
+ --> tests/fast/method_takes_a_str.rs:9:6
+  |
+9 |   fn len(&self, text: &str) -> u32 {
+  |      ^^^

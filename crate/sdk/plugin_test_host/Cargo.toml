@@ -1,0 +1,17 @@
+[package]
+name = "web0_plugin_test_host"
+homepage = "https://atomgit.com/net3/web0/blob/main/crate/sdk/plugin_test_host/README.md"
+description = "The host of the tests of the plugin SDK: the ABI table, the values it keeps and the window operations"
+keywords = ["webview", "chromium", "blink", "plugin", "test"]
+categories = []
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+web0_plugin = { path = "../plugin", default-features = false }
+
+[lints]
+workspace = true

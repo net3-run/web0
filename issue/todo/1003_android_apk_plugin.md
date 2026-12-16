@@ -39,7 +39,7 @@
 - `../git/crwebview/BUILD.gn:147`
 - `./embed/client/content_main_delegate.cc:41-51`
 - `./embed/client/config.h:36-39`
-- `./embed/plugin/plugin_host.cc:443`
+- `./embed/plugin/plugin_host.cc`（`PathOf`：插件库的路径布局）
 
 ## 五、验收标准与执行命令
 

@@ -22,8 +22,8 @@ if (import.meta.main) {
     'plan: ' +
       card_li.length +
       ' cards in ' +
-      (await phaseLi(issue_dir)).length +
-      ' phase dirs, errors ' +
+      phaseLi(card_li).length +
+      ' phases, errors ' +
       err_li.length
   )
   process.exit(code)

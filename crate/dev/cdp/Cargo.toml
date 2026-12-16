@@ -15,16 +15,22 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22.1"
 fastrand = "2.5.0"
-image = { version = "0.25.10", default-features = false, features = ["png"] }
-serde = { version = "1.0.229", default-features = false, features = [
-  "derive",
-  "std"
-] }
-serde_nt = "0.2.2"
+fearless_simd = "1.3.0"
+image = { workspace = true }
+serde = { workspace = true }
+serde_nt = { workspace = true }
 sha1 = { version = "0.11.0", default-features = false }
-sonic-rs = "0.5.12"
-thiserror = "2.0.21"
+sonic-rs = { workspace = true }
+thiserror = { workspace = true }
 web0_cfg = { version = "0.1.0", path = "../../tool/cfg" }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"
+
+[lints]
+workspace = true
+
+# `force_support_fallback` compiles Level::Fallback, which the tests run the
+# kernel at beside Level::new.
+[dev-dependencies]
+fearless_simd = { version = "1.3.0", features = ["force_support_fallback"] }

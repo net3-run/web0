@@ -39,11 +39,11 @@ let target_li = client.send(None, "Target.getTargets", json!({}))?;
 // 取走已经到达的事件，其余的留着
 let event_li = client.event_li("Page.loadEventFired");
 
-// 取下一条事件，没有就等，等到超时；只在 unix 上有
+// 取下一条事件，没有就等，等到超时
 let event = client.event_wait(Some(&page), "Page.loadEventFired", Duration::from_secs(10))?;
 ```
 
-`event_wait` 靠 poll 等管道或套接字可读，所以只在 unix 上有。
+`event_wait` 等管道或套接字可读，等到时限：unix 上靠 poll，其他地方靠套接字的读超时。
 
 读写都是阻塞的，没有超时：一条命令要等到回包，页面里的求值不返回就一直等。只有 `event_wait` 带时限，脚本里给整个进程设时限更稳妥。
 
@@ -87,7 +87,6 @@ fn main() -> Result<()> {
 
   // 导航之后等加载完成
   client.navigate(&page, "data:text/html,<title>x</title>")?;
-  #[cfg(unix)]
   client.event_wait(Some(&page), "Page.loadEventFired", Duration::from_secs(10))?;
   let title = client.evaluate(&page, "document.title")?;
   println!("{}", sonic_rs::to_string(&title)?);
@@ -124,7 +123,7 @@ step_li:
 - `open`：站点根下的页面。
 - `size`、`dpr`：视口与设备缩放，同一脚本在任何宿主上出同一尺寸的图。
 - `threshold`：与基准图相比允许的差异百分比，默认 0.5；`threshold_macos`、`threshold_linux`、`threshold_win` 按平台覆盖。
-- `wait`：等元素出现，100 毫秒一轮，15 秒超时。
+- `wait`：等元素出现，页面里的 MutationObserver 在出现时立即返回，15 秒超时。
 - `wait_ms`：等固定时间。
 - `shot`：截图；带 `golden` 时与脚本目录下的基准图逐像素比较，不同的像素标红，写到输出目录的同名 `.diff.png`。
 - `eval`：在页面里求值，`expect` 按类型比较，布尔、数字、字符串各算各的。
@@ -154,6 +153,8 @@ web0-cdp run test/main.nt --app <bundle|dir> [--entry main.js] --out out
 ## 库
 
 `spec` 解析脚本，`launch` 起浏览器并管好进程组，`server` 是给 Chrome 的静态服务，`compare` 比对两张图；`run` 就是它们加 `conn` 与 `cmd`。
+
+`launch` 从浏览器的标准错误里读到 `DevTools listening on ws://…` 才拿到端点，再等 `Target.targetCreated` 报出第一个页面：不读端口文件，也不轮询 `/json/list`。
 
 ```rust
 use std::path::Path;
