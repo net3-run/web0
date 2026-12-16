@@ -340,21 +340,21 @@ impl Logo {
     ];
     let of_x = |u: f32| (u - left) * scale + bx;
     let of_y = |v: f32| (v - top) * scale + by;
-    wipe_margin(
-      &mut pixmap,
-      square_px,
-      [
+    wipe_margin(Wipe {
+      canvas: &mut pixmap,
+      square: square_px,
+      drawing: [
         of_x(drawing_u[0]).floor() as i64,
         of_y(drawing_u[1]).floor() as i64,
         of_x(drawing_u[2]).ceil() as i64,
         of_y(drawing_u[3]).ceil() as i64,
       ],
-      [bx, by, bx + drawn_w, by + drawn_h],
+      box_rect: [bx, by, bx + drawn_w, by + drawn_h],
       crossed_li,
       span_li,
-      look.bg.unwrap_or(CLEAR),
-      bg.unwrap_or(CLEAR),
-    );
+      look: look.bg.unwrap_or(CLEAR),
+      frame: bg.unwrap_or(CLEAR),
+    });
     let mut img =
       RgbaImage::from_raw(width, height, pixmap.take()).ok_or(Error::Pixmap(width, height))?;
     let half = side as f32 / 2.0;
@@ -451,6 +451,21 @@ fn mix_pixel(canvas: &mut Pixmap, x: i64, y: i64, f: f32, base: Rgba<u8>) {
   }
 }
 
+/// The wipe of the margins around the box: the canvas, the square of the
+/// fit and the bounds of the drawing in the pixels of the canvas, the box
+/// in device coordinates, the per-edge verdicts of the crossing and the
+/// spanning, and the colours under both regions.
+struct Wipe<'a> {
+  canvas: &'a mut Pixmap,
+  square: [i64; 4],
+  drawing: [i64; 4],
+  box_rect: [f32; 4],
+  crossed_li: [bool; 4],
+  span_li: [bool; 4],
+  look: Rgba<u8>,
+  frame: Rgba<u8>,
+}
+
 /// Wipes what the drawing leaves outside the box it is cropped to: within
 /// the square back to `look`, the colour under the drawing, outside it back
 /// to `frame`, the colour of the frame. resvg lays the whole SVG down, so a
@@ -461,16 +476,17 @@ fn mix_pixel(canvas: &mut Pixmap, x: i64, y: i64, f: f32, base: Rgba<u8>) {
 /// it the box covers; an edge the drawing stays within leaves its pixels
 /// alone, and one it crosses without spanning goes into the band whole, so
 /// a logo that fills its box keeps the ones on its edges.
-fn wipe_margin(
-  canvas: &mut Pixmap,
-  square: [i64; 4],
-  drawing: [i64; 4],
-  box_rect: [f32; 4],
-  crossed_li: [bool; 4],
-  span_li: [bool; 4],
-  look: Rgba<u8>,
-  frame: Rgba<u8>,
-) {
+fn wipe_margin(margin: Wipe) {
+  let Wipe {
+    canvas,
+    square,
+    drawing,
+    box_rect,
+    crossed_li,
+    span_li,
+    look,
+    frame,
+  } = margin;
   // The pixel bounds of the drawing, and the rows and columns it shares
   // with the square.
   let (rx0, ry0) = (drawing[0].max(square[0]), drawing[1].max(square[1]));
