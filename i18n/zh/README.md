@@ -71,14 +71,26 @@ bun script/chromiumSync.js --init --sync
 源码树不进本仓库：`engine/src/` 在 `.gitignore` 里，只由同步脚本按 `engine/chromium.ver` 的发行 tag 浅取一层，完整历史有几十 GB。也因此不要在仓库根跑 `git clean -fdx`，它会连这棵树一起删。
 
 - `--init`：建源码树、远端、源码根里指向 `embed/` 的软链 `src/web0` 与 `engine/.gclient`。
-- `--sync`：五步，按 `engine/chromium.ver` 的 tag 浅取，同步依赖，清理残留，跑 hook，初始化树内的 depot_tools；结束时补建软链，`git clean` 会删掉它。
+- `--sync`：按 `engine/chromium.ver` 的 tag 浅取，预取依赖（见「差链路」），同步依赖，清理残留，跑 hook，初始化树内的 depot_tools；结束时补建软链，`git clean` 会删掉它。
 - `--tag <ver>`：切到另一个发行 tag，并写回 `engine/chromium.ver`。
 - `--target-os <os,...>`：在主机系统之外追加目标平台。
 - `--remote <url>`：取 tag 的源码远端，默认是树的 `origin`（首次是 [AtomGit 上的 net3/chromium](https://atomgit.com/net3/chromium)）。镜像落后上游时换成 [GitHub 上的 chromium/chromium](https://github.com/chromium/chromium) 这样的完整远端，树的 `origin` 不动；带 `--init` 时才同时把 `origin` 与 `engine/.gclient` 指向它。
 - `--nohooks`：同步之后不跑 hook。
-- `--dry-run`：只打印，不动任何文件。
+- `--dry-run`：只打印计划与每一步的命令，不动任何文件。
 
-升级内核走 `bun script/chromiumBump.js`，默认只报告：稳定通道的最新版本、补丁有没有漂移、上游的 GN 参数是否都还被读到。`--sync` 把源码树带到目标 tag，目标默认取通道最新的稳定版，`--tag <ver>` 另行指定，同步取 tag 的远端同样用 `--remote` 给；`--build` 接着把四个预设各编一遍；`--strict` 把漂移与没被读到的参数当成错误。钉着的版本比稳定通道还新时不算降级，树停在原地，直到通道追上它。
+### 差链路
+
+在容易断的国际链路上，gclient 的整仓长传输几乎走不到头。`--sync` 在取出 tag 之后、`gclient sync` 之前先做预取，把长传输拆小：
+
+- 按 DEPS 逐仓核对钉住的版本，缺哪版就浅取哪版。gclient 建的子仓没有任何 ref，取包时把本地 HEAD 报成 have（`--negotiation-include=HEAD`），服务端只发两版之间的差量。
+- 整包仍传不完的仓改走分批：先 `--filter=blob:none` 取提交与目录树，缺的 blob 64 个一批向临时的 promisor 远端要，一批失败对半拆，配置取完即删。
+- GCS 对象（clang 等）按 DEPS 里的 sha256 与 size 断点续传，下载完交给 gclient 自己的下载逻辑校验、解包、写标记，标记齐了同步时自动跳过。
+- 走网络的调用统一带 45 秒低速放弃与 HTTP/1.1，代理与直连交替重试；代理只从环境变量读，不写任何 git 配置。
+- CIPD 包不是 web0 的构建输入：`chromiumBump.js --sync --skip-cipd` 把它们留给下一次正常同步，日志里列出被跳过的包。
+
+同步命令自带 `UV_CONCURRENT_DOWNLOADS=2` 与 `UV_HTTP_TIMEOUT=300`，hook 里 uv 的下载在差链路上不再整体超时。
+
+升级内核走 `bun script/chromiumBump.js`，默认只报告：稳定通道的最新版本、补丁有没有漂移、上游的 GN 参数是否都还被读到。`--sync` 把源码树带到目标 tag，目标默认取通道最新的稳定版，`--tag <ver>` 另行指定，同步取 tag 的远端同样用 `--remote` 给；`--dry-run` 只打印同步的计划；`--skip-cipd` 见「差链路」；`--build` 接着把四个预设各编一遍；`--strict` 把漂移与没被读到的参数当成错误。钉着的版本比稳定通道还新时不算降级，树停在原地，直到通道追上它。
 
 ## 打补丁
 

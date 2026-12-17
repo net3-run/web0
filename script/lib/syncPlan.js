@@ -1,7 +1,9 @@
 import { DEPOT_TOOLS } from '../../lib/depot.js'
 
 // The plan of a sync as pure functions: what goes into `engine/.gclient`
-// and the five steps that bring the tree to the tag. `syncRun.js` runs them.
+// and the five steps that bring the tree to the tag. `syncRun.js` runs
+// them, with the prefetch of the pinned revisions between the first and
+// the second step, planned by `syncDeps.js` and run by `syncFetch.js`.
 
 const // The `target_os` values of gclient, nacl is gone from Chromium.
   OS_LI = ['android', 'chromeos', 'fuchsia', 'ios', 'linux', 'mac', 'win']
@@ -45,14 +47,15 @@ export const ERR_OS = 2, // an unknown target_os, or a host that is no build hos
   //   sync: --no-history and --delete_unversioned_trees keep the tree small,
   //         --reset drops the patches of patch.js, --nohooks defers the hooks.
   //         clang and the sysroots are GCS dependencies of DEPS, they arrive
-  //         here whatever --nohooks says.
+  //         here whatever --nohooks says. `skip_cipd` leaves the cipd
+  //         packages out, none of them is a build input of web0.
   //   clean: what sync left behind in the source tree.
   //   hooks: the toolchains. On mac they are mac_toolchain, the lastchange
   //          hooks, vpython3_common, landmines and dsymutil.
   //   bootstrap: the python3 and the cipd tools of the depot_tools the sync
   //          brought, without touching its checkout. Until then `gn`,
   //          `gclient` and `ninja` of the tree stop at a missing bootstrap.
-  stepLi = (tag, is_hook, remote = 'origin') => [
+  stepLi = (tag, is_hook, remote = 'origin', skip_cipd = false) => [
     [
       'fetch the tag',
       'src',
@@ -79,7 +82,8 @@ export const ERR_OS = 2, // an unknown target_os, or a host that is no build hos
           '--force',
           '--reset',
           '--nohooks',
-          '--delete_unversioned_trees'
+          '--delete_unversioned_trees',
+          ...(skip_cipd ? ['--ignore-dep-type', 'cipd'] : [])
         ]
       ]
     ],

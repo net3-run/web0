@@ -40,7 +40,7 @@ import {
   verQuery
 } from './chromiumBump.js'
 import { stepLi } from './lib/syncPlan.js'
-import { OPT_REMOTE } from './lib/syncRun.js'
+import { OPT_REMOTE, OPT_SKIP_CIPD, OPT_IS_DRY } from './lib/syncRun.js'
 
 const tmpMake = testOf('/tmp/web0-bump-'),
   TAG = '161.0.8207.0',
@@ -473,5 +473,33 @@ test('the sync of the bump fetches the tag from the remote of the line', async (
   )
   expect(origin_li.join('\n')).toContain(
     'git fetch --depth=1 --force origin +refs/tags/' + TAG
+  )
+})
+
+test('--skip-cipd and --dry-run reach the plan of the sync and pin nothing', async () => {
+  const [root_dir] = await treeMake()
+  const [code, line_li] = await outRun(() =>
+    bumpRun(
+      root_dir,
+      [],
+      [
+        [OPT_TAG, TAG],
+        [OPT_IS_SYNC, true],
+        [OPT_SKIP_CIPD, true],
+        [OPT_IS_DRY, true]
+      ]
+    )
+  )
+  expect(code).toBe(0)
+  const text = line_li.join('\n')
+  // The sync step carries --ignore-dep-type cipd, the prefetch says what it
+  // would do, and the tree the plan runs on stays as it is.
+  expect(text).toContain('--ignore-dep-type cipd')
+  expect(text).toContain('== prefetch ==')
+  expect(text).toContain(
+    'no DEPS at src yet, gclient brings the tree on its own'
+  )
+  expect((await read(join(root_dir, 'engine', 'chromium.ver'))).trim()).toBe(
+    TAG
   )
 })

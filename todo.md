@@ -54,12 +54,12 @@
 
 ## 1. 当前状态
 
-- 最近的按卡提交：`a042702` 2514 的 clippy 补救、`dda0565` 2516（patch 引擎收口）、`ecc3bd2` 2510（SDK 侧 wake 表分片）、`8dd50d2` 2514（icon Logo 单趟直渲）、`bfae677`/`32a7e1e` 2511（plugin_test_host 按职责拆分）、`18b04e1` 内核换到 stable 160.0.8195.35、`f6da906` 2513（sysinfo 采样按需求刷新）、`d6fe7a1` 2512（sysinfo 调度器虚拟时钟）、`1cf89e3` 同步与升级脚本 `--remote`、`3136779` 2005、`56453d4` 第三轮深度 review 拆出 P25；此前 `faa305f` 卡片甄别、`1a3870c` 2003、`97c01fc` 1901、`3dc8acf` 2001、`cdbb32c` 2201/2202。更早的 1303/1604/1605/1609/1306 消息通道、事件合并、托盘与宠物演示都在 `done`，细节看各卡与 `git log`。
+- 最近的按卡提交：`1e90173` 2508（SDK 宿主表归一化）、`dda0565` 2516（patch 引擎收口）、`ecc3bd2` 2510（SDK 侧 wake 表分片）、`a042702`/`8dd50d2` 2514（icon Logo 单趟直渲）、`bfae677`/`32a7e1e` 2511（plugin_test_host 按职责拆分）、`f6da906` 2513（sysinfo 采样按需求刷新）、`d6fe7a1` 2512（sysinfo 调度器虚拟时钟）、`18b04e1` 内核换到 stable 160.0.8195.35、`1cf89e3` 同步与升级脚本 `--remote`、`3136779` 2005、`56453d4` 第三轮深度 review 拆出 P25；此前 `faa305f` 卡片甄别、`1a3870c` 2003、`97c01fc` 1901、`3dc8acf` 2001、`cdbb32c` 2201/2202。更早的 1303/1604/1605/1609/1306 消息通道、事件合并、托盘与宠物演示都在 `done`，细节看各卡与 `git log`。
 - 入口只有主脚本 `.js`/`.mjs`；入口目录就是 `app://localhost/` 的根。主脚本的 `web0:window`、`web0:app` 已能 ESM 导入，页面与 worker 的内置模块在 1603 接上；没有全局 `web0`，没有 `client.json`/`--config`/`web0_conf`。
 - 1609 已落地并归档：`ModuleLoader` 对非内置 `web0:<name>` 合成插件模块，主脚本用 `kHost` `PluginContext` + 白名单，runtime Stop 注销；托盘 crate 的原生对象所有权缺陷（`menuSet` 悬垂弱引用、`rm` 过度释放）已修，registry 持有 `Retained`，多图标压力用例通过。
-- `issue` 现状：`bun tool/issuePlanCheck.js` 167 卡 25 工期 0 错误；`todo` 60、`ing` 0、`done` 102、`reviewed` 5。待开发的分布：P04 剩 2、P05–P07 全待（4/11/6）、P08 剩 2、P09–P11 全待（3/4/4）、P12 剩 4（含新立的 1205 差链路同步）、P14 剩 4、P15 剩 3、P20 剩 1、P25 剩 12，其余工期的卡都在 `done`。
+- `issue` 现状：`bun tool/issuePlanCheck.js` 167 卡 25 工期 0 错误；`todo` 58、`ing` 1、`done` 103、`reviewed` 5。待开发的分布：P04 剩 2、P05–P07 全待（4/11/6）、P08 剩 2、P09–P11 全待（3/4/4）、P12 剩 3、P14 剩 3（另有 1401 引擎三形态在 `ing`）、P15 剩 3、P20 剩 1、P25 剩 12，其余工期的卡都在 `done`。
 - 本轮完成（P17 之后）：P17 9/9、P18 8/8、P19 1901、P20 的 2001/2007–2010/2003/2006/2002、P21 4 张（2104 收官）、P22 2 张、P23 4 张、P24 4 张（2404 收官）。要点：窗口 ask/消息通道/订阅收成单一状态机与 `window_op`，ABI 删掉兼容分支，热路径容器全部扁平化；宿主模块 V8 code cache（P50 115.4→112.5 ms，P99 136.3→116.9 ms，31 模块二次启动 100% 命中）；`TRUST_WEB → app://` 导航收紧（NavPolicy + `X-Frame-Options` + loader fail-closed）与宿主 keepAlive ABI（`0x0001000B`，托盘持有 `KeepAliveGuard`，pet 不再用 `keepAlive(true)`）；2006 收口内置/官方插件边界并补 `web0:app` 的 `dir(kind)` 与 macOS `open_url`（OS 目录解析下沉 `embed/platform/`）；2104 采样器零阻塞 + O(N) Top-K、icon 交集合成 + `thread::scope` 并行（金标 32 文件逐字节一致，金标生成 29.5s→15.6s）。
-- 测试现状（2026-12-17，160 的构建）：`./test.sh` 全绿（bun 154 + cargo 341）；本机 `~/.cargo/config.toml` 的 `rustc-wrapper = "kache"` 会让 `web0_plugin_derive` 的 trybuild 用例超时、甚至拿到别的 fixture 的编译结果，绕开它跑 `RUSTC_WRAPPER= ./test.sh`；C++ 测试目标在 `engine/out/<构建键>/` 下直接跑（`./test.sh` 覆盖不到）：`web0_client_test` 12/12、`web0_host_test` 22/22、`web0_plugin_host_test` 135/135、`web0_plugin_v8_test` 34/34（v8_test 的存量失败 `ChannelClosedAfterContextClose` 由 2404 修掉）；客户端夹具要 dev 构建，`reload`、`bad_entry`、`interrupt_entry`、`mem`、`mem_nowin` 全过；`./sh/clippy.sh` 0；`gn check` OK；`bun patch.js --check` 25/25；`builtinDoc --check` ok；三个 issue 校验 0 错误。
+- 测试现状（2026-12-17，160 的构建）：`./test.sh` 全绿（bun 169 + cargo 341）；本机 `~/.cargo/config.toml` 的 `rustc-wrapper = "kache"` 会让 `web0_plugin_derive` 的 trybuild 用例超时、甚至拿到别的 fixture 的编译结果，绕开它跑 `RUSTC_WRAPPER= ./test.sh`；C++ 测试目标在 `engine/out/<构建键>/` 下直接跑（`./test.sh` 覆盖不到）：`web0_client_test` 12/12、`web0_host_test` 22/22、`web0_plugin_host_test` 135/135、`web0_plugin_v8_test` 34/34（v8_test 的存量失败 `ChannelClosedAfterContextClose` 由 2404 修掉）；客户端夹具要 dev 构建，`reload`、`bad_entry`、`interrupt_entry`、`mem`、`mem_nowin` 全过；`./sh/clippy.sh` 0；`gn check` OK；`bun patch.js --check` 25/25；`builtinDoc --check` ok；三个 issue 校验 0 错误。
 
 ## 2. 待办（按顺序）
 
@@ -87,7 +87,7 @@
 - 只有 `app://localhost` 能进特权形态；错误页按窗口记下的 URL 放行，别的 `data:` 不放行。
 - `unresponsive` 的 `--test` 限制见待办第 3 条；托盘真机图标、全屏/半透明只能人工验收。
 - `FastIntegerRangesLikeTheSlowEntry` 已修稳：`v8_test` 先驱动到快入口命中，不再偶发走慢入口。
-- 差链路换 tag：`chromiumBump.js --sync` 在 80–120 秒必断、60–80KB/s 的链路上 2026-12-16 连续 5 次失败，最后按卡 1205 二节的做法手工走完：按 DEPS 逐仓预取钉住的版本，`gclient sync --no-history --force --reset --nohooks --delete_unversioned_trees --ignore-dep-type cipd`，`git clean -ffd`，`gclient runhooks`，`ensure_bootstrap`，建软链，写 `engine/chromium.ver`，`bun patch.js --apply`。收进脚本归 1205。
+- 差链路换 tag（1205 已收进脚本）：`bun script/chromiumBump.js --sync --tag <ver> --skip-cipd`，先加 `--dry-run` 看预取清单与每一步的命令。同步在取出 tag 之后、`gclient sync` 之前按 DEPS 逐仓预取（条件按 gclient 自己的口径求值，`engine/.gclient` 定目标平台），缺的版本先浅取、整包传不完就分批，GCS 对象断点续传后交给 gclient 校验解包；`--skip-cipd` 把 CIPD 留给下一次正常同步。2026-12-16 那次是手工走完的（当时脚本连续 5 次失败），做法与取舍见 `issue/done/1205_sync_over_a_poor_link.md`。新脚本还没有在差链路上实测过，下一次换 tag 时对着日志核。
 - CIPD 有 5 组包还停在 161 的版本（updater、enterprise_companion、variations 测试数据、turbine、goldctl）：手工同步跳过了 CIPD，它们都不是 web0 的构建输入。网络好时跑一次 `bun script/chromiumSync.js` 补齐。
 - 手动跑 ninja 要 `env -u GOROOT -u GOTOOLCHAIN`：shell 的 `GOROOT` 指向 go 1.27.4，Dawn 的 tint 生成器会报 go 版本不匹配。`bun script/build.js` 已剔除这两个变量。
 

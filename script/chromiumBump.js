@@ -16,7 +16,9 @@ import {
 } from '../tool/lib/featureCheck.js'
 import { FEATURE_LI, LINK_LI } from './lib/featureTable.js'
 import {
+  OPT_IS_DRY,
   OPT_REMOTE,
+  OPT_SKIP_CIPD,
   OPT_SYNC,
   OPT_TAG as SYNC_TAG,
   syncRun
@@ -30,14 +32,17 @@ export const OPT_IS_CHECK = 1, // compare and report only, the default
 
 const USAGE =
     'usage: ./script/chromiumBump.js [--check-only | --sync] [--build]\n' +
-    '                                [--tag <ver>] [--remote <url>] [--strict]\n' +
-    '--remote is where the sync of --sync fetches the tag from.\n' +
+    '              [--skip-cipd] [--dry-run] [--tag <ver>] [--remote <url>] [--strict]\n' +
+    '--remote is where the sync of --sync fetches the tag from, --skip-cipd\n' +
+    'leaves the cipd packages of the sync out, --dry-run prints its plan.\n' +
     'an option takes the next argument as its value, or --name=<value>; a value\n' +
     'starting with - is taken only when it is a negative number.',
   SPEC = {
     '--check-only': [OPT_IS_CHECK, true],
     '--sync': [OPT_IS_SYNC, true],
     '--build': [OPT_IS_BUILD, true],
+    '--skip-cipd': [OPT_SKIP_CIPD, true],
+    '--dry-run': [OPT_IS_DRY, true],
     '--tag': [OPT_TAG],
     '--remote': [OPT_REMOTE],
     '--strict': [OPT_IS_STRICT, true]
@@ -150,11 +155,15 @@ export const ERR_ARGS = 2, // a bad option or a tag that is not four numbers
     )
     if (is_sync) {
       console.log('\n== sync ==')
-      // The fetch of the tag follows --remote when the line names a source.
+      // The fetch of the tag follows --remote when the line names a source;
+      // --dry-run keeps the sync to its printed plan, --skip-cipd leaves
+      // the cipd packages of DEPS out.
       const [code, out] = await syncRun(engine_dir, [
         [OPT_SYNC, true],
         [SYNC_TAG, target],
-        [OPT_REMOTE, optOf(opt_li, OPT_REMOTE)]
+        [OPT_REMOTE, optOf(opt_li, OPT_REMOTE)],
+        [OPT_IS_DRY, optOf(opt_li, OPT_IS_DRY, false)],
+        [OPT_SKIP_CIPD, optOf(opt_li, OPT_SKIP_CIPD, false)]
       ])
       if (code !== 0) {
         console.error('✗ [' + ERR_SYNC + '] sync exited ' + code + ': ' + out)

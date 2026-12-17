@@ -9,9 +9,12 @@ import { hostOs } from '../../lib/host.js'
 import { optOf } from '../../lib/arg.js'
 import { ROOT } from '../../lib/path.js'
 import { ERR_OS, gclientText, stepLi, targetOsLi } from './syncPlan.js'
+import { PF_OK, prefetchRun } from './syncFetch.js'
 
 // Brings `engine/` to the release tag of `engine/chromium.ver`: the plan of
-// `syncPlan.js`, run with its output on the terminal.
+// `syncPlan.js`, run with its output on the terminal. Before `gclient sync`
+// the prefetch of `syncFetch.js` brings every pinned revision and GCS
+// object to the machine, so the sync itself crosses no long transfer.
 
 const // `embed/` becomes //web0 of the build graph through this link in
   // the source root: GN cannot mount a directory outside of it.
@@ -23,6 +26,23 @@ const // `embed/` becomes //web0 of the build graph through this link in
   // A release tag, four numbers: one version names several commits,
   // `refs/tags/<ver>` is the one that was released.
   VER_RE = /^\d+\.\d+\.\d+\.\d+$/,
+  // The environment of every step of a sync: the downloads of uv one or
+  // two at a time with five minutes of patience, and git done with a link
+  // that gives up instead of hanging and speaks HTTP/1.1 where a proxy
+  // breaks the framing of HTTP/2. The proxy stays what the environment
+  // says, no git config ever learns it.
+  syncEnv = () => ({
+    ...process.env,
+    UV_CONCURRENT_DOWNLOADS: '2',
+    UV_HTTP_TIMEOUT: '300',
+    GIT_CONFIG_COUNT: '3',
+    GIT_CONFIG_KEY_0: 'http.lowSpeedLimit',
+    GIT_CONFIG_VALUE_0: '2000',
+    GIT_CONFIG_KEY_1: 'http.lowSpeedTime',
+    GIT_CONFIG_VALUE_1: '45',
+    GIT_CONFIG_KEY_2: 'http.version',
+    GIT_CONFIG_VALUE_2: 'HTTP/1.1'
+  }),
   // Commands of `--init` for the tree as it is: [command, directory], the
   // directory relative to `engine/`. A checkout keeps its history, only the
   // remote follows `--remote`.
@@ -73,6 +93,8 @@ export const CHROMIUM_GIT = 'https://atomgit.com/net3/chromium.git',
   // origin and .gclient of the tree at it
   OPT_IS_HOOK = 6, // false skips `gclient runhooks`
   OPT_IS_DRY = 7, // print `.gclient` and every command, touch nothing
+  OPT_SKIP_CIPD = 8, // gclient sync leaves the cipd packages out
+  ERR_DEPS = 9, // a DEPS file did not parse
   // Whether HEAD of the source tree is the tag: [0, commit, commit] or
   // [ERR_TAG, HEAD, tag commit].
   tagCheck = async (src_dir, tag) => {
@@ -103,6 +125,7 @@ export const CHROMIUM_GIT = 'https://atomgit.com/net3/chromium.git',
       is_sync = optOf(opt_li, OPT_SYNC, false),
       is_plan = !is_init && !is_sync,
       is_dry = optOf(opt_li, OPT_IS_DRY, false) || is_plan,
+      is_skip_cipd = optOf(opt_li, OPT_SKIP_CIPD, false),
       host_os = hostOs(),
       [os_code, os_li] = targetOsLi(host_os, optOf(opt_li, OPT_OS)),
       remote = optOf(opt_li, OPT_REMOTE, CHROMIUM_GIT),
@@ -123,7 +146,8 @@ export const CHROMIUM_GIT = 'https://atomgit.com/net3/chromium.git',
           ? stepLi(
               tag,
               optOf(opt_li, OPT_IS_HOOK, true),
-              optOf(opt_li, OPT_REMOTE)
+              optOf(opt_li, OPT_REMOTE),
+              is_skip_cipd
             )
           : [],
       show = ([cmd_li, cwd]) =>
@@ -138,14 +162,22 @@ export const CHROMIUM_GIT = 'https://atomgit.com/net3/chromium.git',
       console.log(
         '# ' + relative(ROOT, gclient_path) + '\n' + gclientText(remote, os_li)
       )
+      console.log(
+        '# every step runs with UV_CONCURRENT_DOWNLOADS=2 UV_HTTP_TIMEOUT=300\n' +
+          '# and git http.lowSpeedLimit=2000 http.lowSpeedTime=45 http.version=HTTP/1.1'
+      )
       if (init_li.length) {
         console.log('# --init')
         init_li.forEach(show)
       }
-      step_li.forEach(([title, cwd, cmd_li], idx) => {
+      for (const [idx, [title, cwd, cmd_li]] of step_li.entries()) {
         console.log('[' + (idx + 1) + '/' + step_li.length + '] ' + title)
         cmd_li.forEach((cmd) => show([cmd, cwd]))
-      })
+        // The prefetch sits where it runs: after the checkout of the tag,
+        // before gclient sync brings the dependencies in.
+        if (idx === 0)
+          await prefetchRun(src_dir, engine_dir, true, is_skip_cipd)
+      }
       // `git clean` of the third step removes the untracked link.
       if (step_li.length) console.log('(src) link ' + link_text)
       if (is_plan)
@@ -187,14 +219,24 @@ export const CHROMIUM_GIT = 'https://atomgit.com/net3/chromium.git',
         const [code] = await cmdRun(
           cmd[0] === 'gclient' ? [gclient, ...cmd.slice(1)] : cmd,
           resolve(engine_dir, cwd),
-          true
+          true,
+          syncEnv()
         )
         if (code !== 0) return [ERR_CMD, cmd.join(' '), code]
       }
-      // Right after the checkout, before anything is downloaded.
+      // Right after the checkout, before anything is downloaded: the
+      // revisions and GCS objects the sync would fetch come over first.
       if (idx === 0) {
         const check_li = await tagCheck(src_dir, tag)
         if (check_li[0] !== 0) return check_li
+        const [state, msg] = await prefetchRun(
+          src_dir,
+          engine_dir,
+          false,
+          is_skip_cipd
+        )
+        if (state !== PF_OK)
+          return [state === PF_DEPS ? ERR_DEPS : ERR_CMD, msg]
       }
     }
     // `git clean` removed the link, the build graph needs it back.
