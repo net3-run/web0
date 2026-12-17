@@ -58,6 +58,9 @@ fn serial() -> MutexGuard<'static, ()> {
   // before is no reason for this one to stay up.
   state.keep_alive = 0;
   state.keep_alive_any = false;
+  // The asks of the caller start from none, as `reset_window` does: a test of
+  // before that called `Env::caller` must not count into this one.
+  state.caller_gets = 0;
   drop(state);
   guard
 }
@@ -657,6 +660,9 @@ fn create_makes_a_tray_on_one_round_of_the_ui_thread() {
   assert_eq!(settled.tag, raw::TAG_VALUE);
   assert_ne!(settled.bits, 0, "the wrapper is a value");
   assert_eq!(res_count(), before + 1, "the host holds one tray");
+  // The whole path, the post and the take alike, named the caller from the
+  // env itself: the plugin never asked the host for it.
+  assert_eq!(lock_state().caller_gets, 0);
 }
 
 #[test]

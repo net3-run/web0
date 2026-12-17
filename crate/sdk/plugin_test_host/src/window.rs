@@ -306,7 +306,6 @@ unsafe fn window_unsubscribe(op: &raw::WindowOp) -> raw::Status {
 /// for the call.
 pub unsafe extern "C" fn ui_post(
   _env: *mut Env,
-  _caller: *const raw::Caller,
   task: *const raw::UiTask,
   call: *const raw::Call,
   out_token: *mut raw::CallToken,

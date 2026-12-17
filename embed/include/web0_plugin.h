@@ -32,7 +32,11 @@ extern "C" {
 // `struct_size`. Both sides must agree exactly: the version below, and the
 // `sizeof` of the struct this header declares. There is no shorter table and
 // no older version: a struct of another size answers WEB0_PL_ERR_ABI.
-#define WEB0_PL_ABI_VERSION 0x0001000Bu
+//
+// 0x0001000C (2509): `ui_post` takes no caller, the host names the caller of
+// the task from its own env; the life block of the bytes is checked by
+// reading its flag in place, with no entry of the table for it.
+#define WEB0_PL_ABI_VERSION 0x0001000Cu
 
 typedef int32_t web0_pl_status_t;
 enum {
@@ -622,13 +626,14 @@ typedef void (*web0_pl_buf_unpin_fn_t)(web0_pl_env_t env,
                                        web0_pl_buf_pin_t pin);
 
 // The life of the bytes of a context. A value the plugin keeps past the call
-// holds a reference: `buf_live` takes one, `buf_live_release` gives it back,
-// and `buf_live_alive` answers 0 once the context closed and freed its stores.
-// The reference outlives the context, so the check is safe after the close.
+// holds a reference: `buf_live` takes one, `buf_live_release` gives it back.
+// The reference outlives the context, so a check of the flag is safe after the
+// close.
 //
-// The block is two 32-bit atomics, the reference count then the live flag. A C
-// plugin that checks the life in a tight loop reads the flag in place instead of
-// calling `buf_live_alive`; the SDK does exactly that.
+// The block is two 32-bit atomics, the reference count then the live flag: 1
+// while the bytes of the context live, 0 once it closed and freed its stores.
+// A plugin that checks the life reads the flag in place; the SDK does exactly
+// that.
 typedef struct web0_pl_buf_live web0_pl_buf_live_t;
 
 // A reference to the life of the bytes of the context of `env`, 0 where the
@@ -636,8 +641,6 @@ typedef struct web0_pl_buf_live web0_pl_buf_live_t;
 typedef web0_pl_buf_live_t* (*web0_pl_buf_live_fn_t)(web0_pl_env_t env);
 // Gives a reference back; a null reference is a no-op.
 typedef void (*web0_pl_buf_live_release_fn_t)(web0_pl_buf_live_t* live);
-// 1 while the bytes of the context live, 0 once it closed.
-typedef int32_t (*web0_pl_buf_live_alive_fn_t)(const web0_pl_buf_live_t* live);
 
 // The windows and the UI thread (1302).
 //
@@ -1003,9 +1006,9 @@ typedef web0_pl_status_t (*web0_pl_window_op_fn_t)(
     web0_pl_call_token_t* out_token);
 
 // Runs `task` on the UI thread. `task` is the one of the plugin on WEB0_PL_OK,
-// and the plugin keeps it, and frees it, on any other status.
+// and the plugin keeps it, and frees it, on any other status. The identity of
+// the caller is the one of the env, which the host reads itself.
 typedef web0_pl_status_t (*web0_pl_ui_post_t)(web0_pl_env_t env,
-                                              const web0_pl_caller_t* caller,
                                               const web0_pl_ui_task_t* task,
                                               const web0_pl_call_t* call,
                                               web0_pl_call_token_t* out_token);
@@ -1066,7 +1069,6 @@ struct web0_pl_host_t {
   // The life of the bytes of a context (0305).
   web0_pl_buf_live_fn_t buf_live;
   web0_pl_buf_live_release_fn_t buf_live_release;
-  web0_pl_buf_live_alive_fn_t buf_live_alive;
   // The pool of the host (0306).
   web0_pl_spawn_blocking_t spawn_blocking;
   // The windows and the UI thread (1302).

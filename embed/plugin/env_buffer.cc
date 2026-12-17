@@ -284,10 +284,6 @@ void BufLiveRelease(web0_pl_buf_live_t* live) {
   BufferTable::ReleaseLive(live);
 }
 
-int32_t BufLiveAlive(const web0_pl_buf_live_t* live) {
-  return live && live->alive.load(std::memory_order_acquire) != 0 ? 1 : 0;
-}
-
 // The work of a plugin on a thread of the pool (0306): the thread has no env,
 // no V8 and no call of the host, and the allocation of the plugin frees there
 // once, after the work or in place of it (async_task.h).

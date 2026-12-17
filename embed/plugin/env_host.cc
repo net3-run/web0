@@ -327,7 +327,6 @@ web0_pl_status_t WindowOpEntry(web0_pl_env_t env,
 }
 
 web0_pl_status_t UiPost(web0_pl_env_t env,
-                        const web0_pl_caller_t* caller,
                         const web0_pl_ui_task_t* task,
                         const web0_pl_call_t* call,
                         web0_pl_call_token_t* out_token) {
@@ -337,9 +336,6 @@ web0_pl_status_t UiPost(web0_pl_env_t env,
   }
   if (!task || !out_token) {
     return WEB0_PL_ERR_ARG;
-  }
-  if (caller && !Exact(*caller)) {
-    return WEB0_PL_ERR_ABI;
   }
   return HostService::Get().PostUiTask(self->host_id(), *task, call, out_token);
 }

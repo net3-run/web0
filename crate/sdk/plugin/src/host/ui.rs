@@ -11,7 +11,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use web0_plugin_sys as sys;
 
-use super::{caller_raw, empty_result, take_call};
+use super::{empty_result, take_call};
 use crate::{
   entry,
   env::{Env, call_env, host_table},
@@ -127,15 +127,6 @@ where
         this.done = true;
         return Poll::Ready(Err(JsError::from(HostError::abi())));
       };
-      let caller_own = match caller_raw(env) {
-        Ok(caller) => caller,
-        Err(error) => {
-          this.done = true;
-          return Poll::Ready(Err(JsError::from(error)));
-        }
-      };
-      // The origin of the caller stays alive until the task is taken.
-      let caller = caller_own.to_sys();
       this.ctx = wake::register(cx.waker());
       let block = Arc::new(UiBlock {
         inner: Mutex::new(UiInner {
@@ -157,9 +148,9 @@ where
         waker: wake::abi(this.ctx),
       };
       let mut token: sys::CallToken = 0;
-      // SAFETY: the env is the one of the poll, the caller and the task live
-      // for the call, and the token is local.
-      let status = unsafe { post(env, &caller, &task, &call, &mut token) };
+      // SAFETY: the env is the one of the poll, the task and the call live for
+      // the entry, and the token is local.
+      let status = unsafe { post(env, &task, &call, &mut token) };
       if let Err(error) = HostError::of_status(status) {
         // The host did not take the task: the strong reference is the one of
         // the plugin still, and the closure goes with it.

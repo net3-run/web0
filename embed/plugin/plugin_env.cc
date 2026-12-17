@@ -87,7 +87,6 @@ const web0_pl_host_t* PluginHostTable() {
       .buf_unpin = &BufUnpin,
       .buf_live = &BufLive,
       .buf_live_release = &BufLiveRelease,
-      .buf_live_alive = &BufLiveAlive,
       .spawn_blocking = &SpawnBlocking,
       .caller_get = &CallerGet,
       .window_cap = &WindowCap,

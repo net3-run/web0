@@ -317,5 +317,5 @@ mod api {
 插件与宿主只在 ABI 版本与结构长度都相等时握手；不等就拒载，并在日志里打印两边的版本号。
 
 - SDK 版本 `0.1.0`：与仓库工作区同版，见根 `Cargo.toml` 的 `[workspace.package]`。
-- ABI 版本 `0x0001000B`：由 `embed/include/web0_plugin.h` 的 `WEB0_PL_ABI_VERSION` 给出，插件用同一头文件的常量应答。
+- ABI 版本 `0x0001000C`：由 `embed/include/web0_plugin.h` 的 `WEB0_PL_ABI_VERSION` 给出，插件用同一头文件的常量应答。
 - 结构长度是 `sizeof` 出来的字节数：宿主与插件必须用同一版头文件，表不做向下兼容，也没有更短的旧表。

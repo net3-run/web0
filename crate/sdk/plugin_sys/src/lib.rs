@@ -12,7 +12,11 @@ use core::{
 
 /// The ABI this crate was built against. A table of another value, or one of
 /// another length, is refused with [ERR_ABI].
-pub const ABI_VERSION: u32 = 0x0001_000B;
+///
+/// 0x0001_000C (2509): `ui_post` takes no caller, the host names the caller of
+/// the task from its own env; the life block of the bytes is checked by
+/// reading its flag in place, with no entry of the table for it.
+pub const ABI_VERSION: u32 = 0x0001_000C;
 
 /// The result of a call across the boundary.
 pub type Status = i32;
@@ -556,10 +560,10 @@ pub type CallerGet = unsafe extern "C" fn(env: *mut Env, out: *mut Caller) -> St
 /// The host answers the capabilities of the platform.
 pub type WindowCap = unsafe extern "C" fn(env: *mut Env, out: *mut u32) -> Status;
 
-/// The host runs a task of the plugin on the UI thread.
+/// The host runs a task of the plugin on the UI thread. The identity of the
+/// caller is the one of the env, which the host reads itself.
 pub type UiPost = unsafe extern "C" fn(
   env: *mut Env,
-  caller: *const Caller,
   task: *const UiTask,
   call: *const Call,
   out_token: *mut CallToken,
@@ -837,8 +841,6 @@ pub struct BufLive {
 pub type BufLiveFn = unsafe extern "C" fn(env: *mut Env) -> *mut BufLive;
 /// The host gives a reference back.
 pub type BufLiveReleaseFn = unsafe extern "C" fn(live: *mut BufLive);
-/// The host answers whether the bytes of the context still live.
-pub type BufLiveAliveFn = unsafe extern "C" fn(live: *const BufLive) -> i32;
 
 /// What the host offers. The groups are appended card by card.
 #[repr(C)]
@@ -883,7 +885,6 @@ pub struct Host {
   pub buf_unpin: Option<BufUnpinFn>,
   pub buf_live: Option<BufLiveFn>,
   pub buf_live_release: Option<BufLiveReleaseFn>,
-  pub buf_live_alive: Option<BufLiveAliveFn>,
   /// The pool of the host, for the work a plugin runs off the thread of its
   /// context.
   pub spawn_blocking: Option<SpawnBlocking>,
@@ -975,7 +976,6 @@ pub fn host_check(host: &Host) -> Status {
     host.buf_unpin.is_some(),
     host.buf_live.is_some(),
     host.buf_live_release.is_some(),
-    host.buf_live_alive.is_some(),
     host.spawn_blocking.is_some(),
     host.caller_get.is_some(),
     host.window_cap.is_some(),

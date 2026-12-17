@@ -264,7 +264,6 @@ web0_pl_status_t BufPin(web0_pl_env_t env,
 void BufUnpin(web0_pl_env_t env, web0_pl_buf_pin_t pin);
 web0_pl_buf_live_t* BufLive(web0_pl_env_t env);
 void BufLiveRelease(web0_pl_buf_live_t* live);
-int32_t BufLiveAlive(const web0_pl_buf_live_t* live);
 web0_pl_status_t SpawnBlocking(web0_pl_env_t env,
                                const web0_pl_blocking_desc_t* desc);
 web0_pl_status_t CallerGet(web0_pl_env_t env, web0_pl_caller_t* out);
@@ -274,7 +273,6 @@ web0_pl_status_t WindowOpEntry(web0_pl_env_t env,
                                const web0_pl_call_t* call,
                                web0_pl_call_token_t* out_token);
 web0_pl_status_t UiPost(web0_pl_env_t env,
-                        const web0_pl_caller_t* caller,
                         const web0_pl_ui_task_t* task,
                         const web0_pl_call_t* call,
                         web0_pl_call_token_t* out_token);

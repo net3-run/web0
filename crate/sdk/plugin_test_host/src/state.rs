@@ -241,9 +241,6 @@ pub struct State {
   pub abort_calls: usize,
   pub unpin_calls: usize,
   pub buf_new_calls: usize,
-  // The checks of the life of the bytes the SDK made through the table: the
-  // inline read of 2303 makes none.
-  pub live_alive_calls: usize,
   pub refuse_commit: bool,
   // The allocation the test refuses, and the life of the bytes of the context.
   pub refuse_alloc: bool,

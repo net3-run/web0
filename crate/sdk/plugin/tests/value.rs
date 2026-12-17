@@ -2584,13 +2584,10 @@ fn a_commit_the_host_refuses_leaves_the_bytes_with_the_plugin() {
 #[test]
 fn a_pin_keeps_the_bytes_past_the_call() {
   let _serial = serial();
-  let checks = lock_state().live_alive_calls;
   let at = buffer_of(&[3, 4, 5]);
   let (status, ret) = call(&api::__WEB0_FN_PIN_SUM, &[value_slot(buf_word(at))]);
   assert_eq!(status, raw::OK, "{:?}", thrown());
   assert_eq!((ret.tag, unsafe { ret.u.u64 }), (raw::TAG_U64, 12));
-  // The deref of the pinned bytes read the flag in place: no call of the host.
-  assert_eq!(lock_state().live_alive_calls, checks);
   // The pin went back with the value of the call.
   assert_eq!(pinned_count(), 0);
 }
@@ -3286,6 +3283,9 @@ fn work_of_the_ui_thread_comes_back() {
     Promise::Resolved(settled) => assert_eq!(settled.u32(), 2),
     Promise::Pending | Promise::Rejected(_) => panic!("the promise resolved"),
   }
+  // The whole path, the post and the take alike, named the caller from the
+  // env itself: the plugin never asked the host for it.
+  assert_eq!(lock_state().caller_gets, 0);
 }
 
 #[test]

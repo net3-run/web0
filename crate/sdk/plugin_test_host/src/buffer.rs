@@ -266,20 +266,6 @@ pub unsafe extern "C" fn buf_live_release(live: *mut raw::BufLive) {
   }
 }
 
-/// # Safety
-/// The pointers are the ones the ABI hands this entry, and they live
-/// for the call.
-pub unsafe extern "C" fn buf_live_alive(live: *const raw::BufLive) -> i32 {
-  if live.is_null() {
-    return 0;
-  }
-  // SAFETY: the block is the one `buf_live` handed over, and the flag is read
-  // as long as the caller holds a reference.
-  let block = unsafe { &*(live as *const FakeLive) };
-  lock_state().live_alive_calls += 1;
-  block.alive.load(Ordering::SeqCst) as i32
-}
-
 /// The keep-alive of the host of the tests (2003): one context, counted as the
 /// service counts it, and closed with `close_context`.
 /// # Safety

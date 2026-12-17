@@ -8,7 +8,7 @@ web0 插件接口的 Rust 声明，与头文件 `embed/include/web0_plugin.h` �
 
 ## 版本与握手
 
-ABI 版本是 `0x0001000B`。跨边界的结构都以 `abi_version` 与 `struct_size` 开头；两侧报的版本与本侧声明的 `sizeof` 必须完全相等，握手只有整表通过或整表拒绝，没有更短的旧表，也不逐字段探测。
+ABI 版本是 `0x0001000C`。跨边界的结构都以 `abi_version` 与 `struct_size` 开头；两侧报的版本与本侧声明的 `sizeof` 必须完全相等，握手只有整表通过或整表拒绝，没有更短的旧表，也不逐字段探测。
 
 ```rust
 use web0_plugin_sys::{Host, OK, host_check};
@@ -97,7 +97,7 @@ type Entry = unsafe extern "C" fn(
 - `buf_new(env, data, len, out)`：在沙箱内分配并拷贝一次，返回 `Uint8Array`；`OK` 之后字节归宿主。
 - `buf_pin(env, value, data, len, pin)`：钉住一个 `ArrayBuffer` 或视图的 backing store，返回字节与 pin（`web0_pl_buf_pin_t`，0 不是 pin）。
 - `buf_unpin(env, pin)`：释放一次 pin，未知的 pin 是无操作；上下文关闭时宿主释放剩下的 pin 与未提交的分配。
-- `buf_live(env)` / `buf_live_release` / `buf_live_alive`：上下文字节的寿命：`buf_live` 取一个引用，跨调用的值持有它；上下文关闭时把标记置死，`buf_live_alive` 因此可以安全地在关闭之后读；值 drop 时归还引用。
+- `buf_live(env)` / `buf_live_release`：上下文字节的寿命：`buf_live` 取一个引用，跨调用的值持有它；上下文关闭时把标记置死，因此在关闭之后读标记也安全；值 drop 时归还引用。寿命块是两个 32 位原子量（引用计数、存活标记），要查寿命就直接在原地读标记，不走宿主表。
 
 `TAG_BUF` 的槽只在这次调用的入口里有效。借用按 store 记在调用帧里：共享可以多次，独占只能一次，两者互斥；入口返回时（抛异常的调用也一样）全部归还。重入时冲突的借用由宿主的 `BufferTable` 拒绝，但参数封送只返回 bool，所以 JS 看到的是 `TypeError`（消息说明是“被借用”），`ERR_BORROW` 是宿主内部的口径。被 pin 钉住的 store 也不能独占借，反过来 pin 也不能钉住正在被独占借的 store。持有可写借用期间不要经 `obj_get`/`arr_get`/`obj_set`/`arr_set` 访问页面对象：那些调用会跑 getter 与 proxy trap，页面代码可以在那一刻 `transfer()` 或 `resize()`。
 
@@ -154,7 +154,7 @@ type WindowOpFn = unsafe extern "C" fn(
 
 `WIN_ON` 订阅窗口事件，订阅 id 当场返回；事件在上下文的线程上按 `(订阅, 种类)` 合并，最多一个在途任务。`WIN_OFF` 停止订阅并在上下文线程上释放 `data`，恰好一次；窗口关闭先发 `closed` 再清掉订阅。事件种类有 moved、resized、focused、blurred、closed、shown、hidden。
 
-`ui_post(env, caller, task, call, out_token)` 把 `web0_pl_ui_task_t { data, run, drop }` 投到 UI 线程：`run` 不碰 V8、不调宿主，返回的状态进结果；运行超过 16 毫秒记一条日志；`drop` 在 UI 线程（跑过）或 JS 线程（没跑）恰好一次。
+`ui_post(env, task, call, out_token)` 把 `web0_pl_ui_task_t { data, run, drop }` 投到 UI 线程：`run` 不碰 V8、不调宿主，返回的状态进结果；运行超过 16 毫秒记一条日志；`drop` 在 UI 线程（跑过）或 JS 线程（没跑）恰好一次。调用方身份与窗口操作一样由宿主从 env 自己读，不过边界。
 
 宿主表最后是 `keep_alive_add(env)` 与 `keep_alive_release(env)`（2003）：每个调用记一次该上下文的保活需求，释放记一次归还。同一上下文的多次需求按次数记账，归到 0 才熄灭；上下文关闭时宿主把它剩下的需求一次性清零，插件不必先成对释放。全局从没有需求变为有需求、或从有需求变为没有需求时，宿主通知 UI 线程一次；窗口全关后没有保活需求，应用才退出。未知上下文返回 `ERR_CLOSED`，多出来的释放是无操作。SDK 的 `KeepAliveGuard` 在这两个入口之上。
 
@@ -187,7 +187,7 @@ type WindowOpFn = unsafe extern "C" fn(
 谁分配谁释放。宿主用 PartitionAlloc，插件用它自己的分配器，两边互不释放：
 
 - 插件交给 JS 的字节由宿主在沙箱内分配，V8 在自己的账上释放；插件的 `Vec<u8>`、`Box<[u8]>` 走 `buf_new` 时宿主拷贝一次，插件的那份仍归插件。
-- 宿主交给插件的 `TAG_BUF` 字节只在这一次调用内有效，要留就用 `buf_pin` 钉住 backing store；钉住的值在上下文关闭之后读到 `buf_live_alive` 为 0，不再给字节。
+- 宿主交给插件的 `TAG_BUF` 字节只在这一次调用内有效，要留就用 `buf_pin` 钉住 backing store；钉住的值在上下文关闭之后读到寿命标记为 0，不再给字节。
 - 插件交给宿主保管的 future、闭包与不透明资源，由宿主在 JS 线程上用插件给的释放函数归还：V8 回收包装对象时、`own_take` 收回时，或上下文销毁时，恰好一次。
 - 释放函数在上下文的线程上跑，里面不能再调宿主：上下文正在销毁时，宿主表已经不能再用了。
 - `external_size` 报出的字节记在 V8 的外部内存账上，值被释放时恰好归还一次，V8 因此更早触发回收。

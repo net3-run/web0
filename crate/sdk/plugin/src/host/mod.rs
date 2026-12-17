@@ -116,19 +116,6 @@ pub enum CallerKind {
 }
 
 impl CallerKind {
-  /// The ABI value of each kind, in the order of the variants.
-  const ABI_LI: [(Self, sys::CallerKind); 3] = [
-    (Self::Host, sys::CALLER_HOST),
-    (Self::Page, sys::CALLER_PAGE),
-    (Self::Worker, sys::CALLER_WORKER),
-  ];
-
-  /// The ABI value of the kind.
-  #[must_use]
-  pub const fn abi(self) -> sys::CallerKind {
-    Self::ABI_LI[self as usize].1
-  }
-
   /// The kind an ABI value names. A value this ABI does not name is no caller.
   fn of(abi: sys::CallerKind) -> Result<Self, HostError> {
     match abi {
@@ -176,22 +163,6 @@ impl Caller {
       token_lo: raw.token_lo,
       origin,
     })
-  }
-
-  fn to_sys(&self) -> sys::Caller {
-    sys::Caller {
-      abi_version: sys::ABI_VERSION,
-      struct_size: size_of::<sys::Caller>() as u32,
-      kind: self.kind.abi(),
-      window_id: self.window_id.to_raw(),
-      context: self.context,
-      token_hi: self.token_hi,
-      token_lo: self.token_lo,
-      origin: sys::Str {
-        data: self.origin.as_ptr().cast(),
-        len: self.origin.len(),
-      },
-    }
   }
 }
 

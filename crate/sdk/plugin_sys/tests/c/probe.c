@@ -61,7 +61,6 @@ int main(void) {
       ROW_END(web0_pl_host_t, buf_unpin),
       ROW_END(web0_pl_host_t, buf_live),
       ROW_END(web0_pl_host_t, buf_live_release),
-      ROW_END(web0_pl_host_t, buf_live_alive),
       ROW_END(web0_pl_host_t, spawn_blocking),
       ROW_END(web0_pl_host_t, caller_get),
       ROW_END(web0_pl_host_t, window_cap),

@@ -21,8 +21,8 @@ use web0_plugin::{
 
 use crate::{
   buffer::{
-    buf_abort, buf_alloc, buf_commit, buf_live, buf_live_alive, buf_live_release, buf_new, buf_pin,
-    buf_unpin, keep_alive_add, keep_alive_release,
+    buf_abort, buf_alloc, buf_commit, buf_live, buf_live_release, buf_new, buf_pin, buf_unpin,
+    keep_alive_add, keep_alive_release,
   },
   channel::{add_fn, add_method, channel_call, channel_drop, channel_emit, channel_new},
   future::spawn_blocking,
@@ -97,7 +97,6 @@ pub fn install() -> &'static Host {
       buf_unpin: Some(buf_unpin),
       buf_live: Some(buf_live),
       buf_live_release: Some(buf_live_release),
-      buf_live_alive: Some(buf_live_alive),
       spawn_blocking: Some(spawn_blocking),
       caller_get: Some(caller_get),
       window_cap: Some(window_cap),
