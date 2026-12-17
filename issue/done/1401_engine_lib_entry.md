@@ -107,7 +107,8 @@ bundle 回到直链后，日常构建（`bun script/build.js`，只建 `web0:web
 - 触 `embed/client/engine_entry.cc`，默认目标：CXX 0.6 秒 + LINK 43.6 秒 + COPY_BUNDLE 0.02 秒，wall 60.2 秒。
 - 只动 `embed/client/main.cc`，默认目标：CXX 0.2 秒 + LINK 34.2 秒 + COPY_BUNDLE 0.01 秒，wall 54.9 秒。
 - 对照（返工前的口径）：bundle 链交付归档时，触碰 `engine_entry.cc` 后默认目标共 96 秒，其中 AR 重写归档 37.4 秒、LINK 30.6 秒——直链把 AR 这一步移出了日常回环。
-- 归档前协调者复测（`.ninja_log` 的边计时，同样有外部负载，负载均值 21–73）：触碰 `engine_entry.cc` 共 73 秒（LINK 40.6 秒，无 AR 步）；只动 `main.cc` 共 82 秒（LINK 52.0 秒）。LINK 随负载波动大，空闲机器上的绝对值没有量过。
+- 归档前协调者复测（`.ninja_log` 的边计时，同样有外部负载，负载均值 21–73）：触碰 `engine_entry.cc` 共 73 秒（LINK 40.6 秒，无 AR 步）；只动 `main.cc` 共 82 秒（LINK 52.0 秒）。
+- 归档后负载降到 15–18 时又测一次：触碰 `engine_entry.cc` 是 CXX 3.1 秒 + LINK 39.9 秒，wall 56 秒；只动 `main.cc` 是 LINK 39.9 秒，wall 57 秒。AR 步在三次复测里都没有出现；剩下的时间在链接本身，随负载在 30–52 秒之间波动。
 
 按需侧（点名构建 `web0:web0_engine_static` 与两个宿主时才发生）：AR 2.3 GB 重写、merge、245 MB 静态宿主链接，与返工前一致。
 

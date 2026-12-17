@@ -42,44 +42,39 @@ const ERR_TARGET = 2, // unknown target triple
       ? err_li.join('\n')
       : [...err_li.slice(0, half_n), '…', ...err_li.slice(-half_n)].join('\n')
   },
-  // Names of the build arguments `gn` declares for an output directory.
-  // `gn args --list` answers once `gn gen` wrote the directory, and that is
-  // the first step of the build anyway. Returns [0, names], [0, null] when
-  // there is nothing to check against, or [ERR_GN, what `gn` said] when the
-  // generation failed.
-  gnNameLi = async (out_dir, src_dir) => {
+  // Names of the arguments of `args.gn` the output warns about, '' when it
+  // warns of none. A warning of `gn gen` names the line of `args.gn` an
+  // argument that no buildfile declares sits on, and carries on as if the
+  // argument was unspecified, so every warning has to fail the build: one
+  // whose line cannot be read back is reported in the words of `gn`.
+  badArgOf = (out, line_li) =>
+    out
+      .split('\n')
+      .flatMap((line) => {
+        const at = line.match(
+          /^WARNING at build arg file .*:(\d+):\d+: Build argument has no effect/
+        )
+        if (!at) return []
+        const name = line_li[at[1] - 1]?.match(/^([a-z0-9_]+) = /)
+        return name ? [name[1]] : [line]
+      })
+      .join(', '),
+  // `gn gen` names one undeclared argument a generation: the next run
+  // names the next one, so the report tells the user to run again.
+  GN_NEXT_HINT =
+    ' (gn names one undeclared argument a generation, fix it and run again for the next)',
+  // The verification of the arguments is the `gn gen` itself: one
+  // generation writes the build and warns about an argument of `args.gn`
+  // no buildfile declares. Returns [0, ''] or [ERR_GN, what `gn` said].
+  gnVerify = async (out_dir, text, src_dir) => {
     // The tree carries its own `gn` once DEPS brought depot_tools. Without
-    // it or without a source tree there is nothing to check against.
+    // it or without a source tree there is nothing to run the check with.
     const gn = depotFind(dirname(src_dir), 'gn')
-    if (!gn || !existsSync(src_dir)) return [0, null]
-    const [gen_code, gen_out] = await cmdRun([gn, 'gen', out_dir], src_dir)
-    if (gen_code !== 0) return [ERR_GN, gnErrText(gen_out)]
-    const [code, out] = await cmdRun([gn, 'args', out_dir, '--list'], src_dir)
-    // `gn args --list` prints a name on its own line, its details indented.
-    return [
-      0,
-      code === 0
-        ? out.split('\n').filter((line) => /^[a-z0-9_]+$/.test(line))
-        : null
-    ]
-  },
-  // Arguments of `args.gn` that `gn` does not declare, or what `gn` failed
-  // on. The `web0_*` arguments live in `embed/web0.gni`: a build file
-  // loads it once `embed/BUILD.gn` is in the graph, so they are not checked.
-  // Returns [0, ''] or [ERR_GN, message].
-  gnVerify = async (out_dir, line_li, src_dir) => {
-    const [code, name_li] = await gnNameLi(out_dir, src_dir)
-    if (code || name_li === null) return [code, name_li]
-    const name_set = new Set(name_li),
-      bad = line_li
-        .flatMap((line) => {
-          const hit = line.match(/^([a-z0-9_]+) = /)
-          return hit && !hit[1].startsWith('web0_') && !name_set.has(hit[1])
-            ? [hit[1]]
-            : []
-        })
-        .join(', ')
-    return bad ? [ERR_GN, bad] : [0, '']
+    if (!gn || !existsSync(src_dir)) return [0, '']
+    const [code, out] = await cmdRun([gn, 'gen', out_dir], src_dir)
+    if (code !== 0) return [ERR_GN, gnErrText(out)]
+    const bad = badArgOf(out, text.split('\n'))
+    return bad ? [ERR_GN, bad + GN_NEXT_HINT] : [0, '']
   }
 
 export const ERR_GN = 5, // `gn` failed, or does not declare an argument
@@ -171,7 +166,7 @@ export const ERR_GN = 5, // `gn` failed, or does not declare an argument
       is_new = !existsSync(out_dir)
     await write(join(out_dir, 'args.gn'), text)
     // `gn gen` of the verification is the first step of the build.
-    const [verify_code, bad] = await gnVerify(out_dir, line_li, src_dir)
+    const [verify_code, bad] = await gnVerify(out_dir, text, src_dir)
     if (verify_code) {
       // `gn` refused the arguments: the directory holds nothing but the
       // `args.gn` this run wrote, a shell for the next run to trip over.

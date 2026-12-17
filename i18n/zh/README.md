@@ -151,7 +151,7 @@ xcodebuild -downloadComponent MetalToolchain
 
 `gn` 与 `ninja` 都取源码树里的版本。PATH 上的 ninja 写出的构建日志版本不同，新旧日志对不上时，一次增量会变成全量。宿主导出的 `GOROOT`、`GOTOOLCHAIN` 在调 ninja 前被清掉，Dawn 生成源码用的是树内的 Go。
 
-退出码 `5` 是 `gn gen` 没过，报错取 `gn` 输出里出错的那几行；`6` 是源码树里没有 ninja，即还没同步；`7` 是 ninja 失败；`8` 是写 `args.gn` 或拉起命令失败。
+退出码 `5` 是 `gn gen` 没过，参数未声明时报参数名（一次一个），其余报错取 `gn` 输出里出错的那几行；`6` 是源码树里没有 ninja，即还没同步；`7` 是 ninja 失败；`8` 是写 `args.gn` 或拉起命令失败。
 
 macOS 上的客户端是一个 `web0.app`：可执行文件在 `Contents/MacOS/`，pak、ICU 数据与 V8 快照在 `Contents/Resources/`。后两样 `//content` 只在 bundle 里找，直接从构建目录启动即可，挪动要整个 bundle 一起挪。
 

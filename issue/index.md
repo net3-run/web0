@@ -284,7 +284,7 @@ web0/
 10. 自定义协议钩子的名字是 `CreateNonNetworkNavigationURLLoaderFactory`（`./engine/src/content/public/browser/content_browser_client.h:1851`），不是 `RegisterNonNetworkNavigationURLLoaderFactories`。
 11. `use_on_device_model_service = false` 摘不掉 LiteRT：Blink platform 无条件依赖语言检测（`./engine/src/third_party/blink/renderer/platform/BUILD.gn:1860`），`content/utility` 无条件依赖端侧模型服务（`./engine/src/content/utility/BUILD.gn:62`）。
 12. `enable_pdf = false` 对体积没有意义：`//pdf:pdf` 到 `//content` 没有路径，PDF 查看器是 Chrome 层的插件，`//web0` 的构建闭包里 PDFium 是 0 个目标文件。
-13. `gn gen` 通过不代表参数生效：没声明的参数只得到一句警告，退出码仍是 0，而且一次只报第一个；声明的参数也可能动不了产物，比如 `enable_trace_logging` 全仓无人读取。核对要看 `gn args --list` 与构建闭包。
+13. `gn gen` 通过不代表参数生效：没声明的参数只得到一句警告，退出码仍是 0，而且一次只报第一个——构建脚本把这句警告拦成退出码 5，修掉一个再跑才报下一个（2515）；声明的参数也可能动不了产物，比如 `enable_trace_logging` 全仓无人读取。核对要看构建闭包。
 14. `media_use_ffmpeg` 与 `media_use_symphonia` 得一起关（160 上重核）：161 曾以 `media_options.gni:213` 的断言要求 ffmpeg 依赖 Symphonia 解码器，160 已删该断言，`media_use_symphonia_decoder = media_use_symphonia` 只是普通赋值（`./engine/src/media/media_options.gni:146`）；两个参数一起关现在是 `media-audio` 的设计选择，不再有断言约束。
 15. `wasm` 不能只靠参数关：`v8_enable_webassembly = false` 之后 V8 不编译 WebAssembly 的 JS 胶水（`./engine/src/v8/BUILD.gn:7103` 在开关之内），Blink 的脚本流式加载器却无条件引用 `v8::WasmModuleCompilation`（`./engine/src/third_party/blink/renderer/bindings/core/v8/script_streamer.cc:1880`），链接报未定义符号（2026-12-08 实测）。
 16. V8 快速调用的旧资料不适用于本版：`FastApiCallbackOptions` 没有 `fallback`（`./engine/src/v8/include/v8-fast-api-calls.h:461`）；TypedArray 与 ArrayBuffer 不再直接支持（`./engine/src/v8/include/v8-fast-api-calls.h:223`）；返回值不能是 JS 对象（`./engine/src/v8/include/v8-fast-api-calls.h:514`），因此 `async fn`（返回 Promise）不能走快速路径；Maglev 不支持快速调用。另外在 Turboshaft 降级路径（`./engine/src/v8/src/compiler/turboshaft/fast-api-call-lowering-reducer.h:120`）中，参数类型不符在进入 C 函数前就回退慢路径，而一旦进入快速入口并抛出异常则直接 `PropagateException`，**不再回退调用慢路径**，不存在副作用执行两次的风险。
@@ -335,7 +335,7 @@ web0/
 38. 权限的规则来源在启动脚本，不在配置文件，也不在另一份清单。Electron 的做法是每个 session 一个 `setPermissionRequestHandler` 回调，请求来了再问应用；那要求每一次权限请求都跨线程回到应用的 JS，回调不在时页面挂起。这里把规则在第一个窗口之前一次写好、编译成只读表，权限请求在 UI 线程上直接答，不回调 JS，也不弹提示。规则在启动脚本里与建窗写在一起，改权限不用改第二份文件，也不重新打包。
 39. 移动端的窗口接口没有意义：Android 是一个 Activity、iOS 是一个 `UIViewController`，系统不给应用设顶层视图的绝对位置，也没有多窗口。启动脚本在移动端只做两件事：`allow` 声明权限，`load(url)` 决定唯一的视图加载什么。`web0:window` 在移动端不可导入，`win:*` 一项都不授予。
 
-`gn gen` 每次只报第一个无效参数，所以核对参数名要看 `gn args --list`，不能只看退出码。
+`gn gen` 每次只报第一个无效参数，退出码仍是 0；构建脚本读 `gn gen` 的输出，把这句警告变成退出码 5，修掉一个再跑才报下一个（2515）。
 
 ## 十、应用模型：主脚本、模块导入、能力与线程
 

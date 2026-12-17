@@ -28,10 +28,11 @@ const tmpMake = testOf('/tmp/web0-build-'),
       tree.src_dir,
       ...arg_li
     ),
-  // A source tree with a stub of `gn` and one of `ninja`. The `gn` declares
-  // every name `args.gn` starts with. The `ninja` writes down its arguments
-  // and whether the Go of the host reached it, and stops on a `fail` file
-  // beside it. A decoy of `ninja` on the PATH says so when it ever runs.
+  // A source tree with a stub of `gn` and one of `ninja`. The `gn` does
+  // what a `gen` of valid arguments does, and notes that it ran: a build
+  // runs `gn` once. The `ninja` writes down its arguments and whether the
+  // Go of the host reached it, and stops on a `fail` file beside it. A
+  // decoy of `ninja` on the PATH says so when it ever runs.
   treeMake = async () => {
     const base = await tmpMake(),
       src_dir = join(base, 'src'),
@@ -46,10 +47,10 @@ const tmpMake = testOf('/tmp/web0-build-'),
     await mkdir(join(base, 'bin'))
     await mkdir(depot, { recursive: true })
     await mkdir(ninja_dir, { recursive: true })
-    // `$2` is the output directory, of `gen` as of `args`.
+    // `$2` is the output directory of `gen`, the one `gn` a build runs.
     await stub(join(depot, 'gn'), [
-      'grep -o "^[a-z0-9_]*" "$2/args.gn"',
-      'echo "    Current value (from default) = true"'
+      'echo "gen $2" >> "' + join(base, 'gn_call') + '"',
+      'echo "Done. Made 1 target from 1 file in 0ms"'
     ])
     await stub(ninja, [
       '# $2 is the output directory, the rest the targets.',
@@ -115,6 +116,8 @@ test('ninja is the one of the tree, the client is its first target', async () =>
     '-C ' + key_dir + ' web0:web0 web0:web0_core web0:web0_buildflags\n'
   )
   expect(await textOf(join(tree.base, 'ninja_env'))).toBe('')
+  // The verification is one `gn gen`, the only `gn` of the run.
+  expect(await textOf(join(tree.base, 'gn_call'))).toBe('gen ' + key_dir + '\n')
 })
 
 test('a dry run names the command line and needs no ninja', async () => {
@@ -133,6 +136,8 @@ test('a dry run names the command line and needs no ninja', async () => {
     'args: ' + key_dir + '/args.gn',
     'ninja: ' + tree.ninja + ' -C ' + key_dir + ' web0:web0'
   ])
+  // A dry run writes nothing and runs no `gn`.
+  expect(existsSync(join(tree.base, 'gn_call'))).toBe(false)
 })
 
 test('a tree without ninja is refused before anything runs', async () => {

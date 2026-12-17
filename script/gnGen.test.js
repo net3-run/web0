@@ -809,25 +809,39 @@ test('gn checks the arguments once it generated the directory', async () => {
     out_dir = join(base, 'out')
   await mkdir(bin_dir)
   await mkdir(src_dir)
-  // A stub of `gn gen <out>` and `gn args <out> --list`: it fails on a
-  // `fail` file beside it and prints the lines of it, and declares every
-  // name args.gn starts with, less the lines of a `forget` file in the
-  // output directory.
+  // A stub of `gn gen <out>`, the one `gn` a generation runs: it fails on a
+  // `fail` file beside it and prints the lines of it, and warns the way
+  // `gn` warns about an argument no buildfile declares, one warning per
+  // name of a `forget` file in the output directory, at the line of
+  // `args.gn` the name sits on.
   const stub = join(bin_dir, 'gn')
   await writeFile(
     stub,
     [
       '#!/bin/sh',
-      '# $1 is `gen` or `args`, $2 the output directory.',
-      'echo "$2" > "' + join(base, 'called') + '"',
+      '# $1 is `gen`, $2 the output directory.',
+      'echo "$1 $2" >> "' + join(base, 'called') + '"',
       'if [ -f "' + join(base, 'fail') + '" ]; then',
       '  cat "' + join(base, 'fail') + '" >&2',
       '  exit 1',
       'fi',
-      'grep -o "^[a-z0-9_]*" "$2/args.gn" | {',
-      '  if [ -f "$2/forget" ]; then grep -v -x -F -f "$2/forget"; else cat; fi',
-      '}',
-      'echo "    Current value (from default) = true"',
+      'if [ -f "$2/forget" ]; then',
+      '  while IFS= read -r name; do',
+      '    # A name of `!N` warns at the line N of `args.gn`, beyond the names',
+      '    # the file holds: a test reaches a warning at a line of its choosing.',
+      '    case $name in',
+      "      '!'*) n=${name#!} ;;",
+      '      *)',
+      '        n=$(grep -n "^$name = " "$2/args.gn")',
+      '        n=${n%%:*}',
+      '        ;;',
+      '    esac',
+      '    echo "WARNING at build arg file (use \\"gn args <out_dir>\\" to edit):$n:19: Build argument has no effect."',
+      '    echo "The variable \\"$name\\" was set as a build argument"',
+      '    echo "but never appeared in a declare_args() block in any buildfile."',
+      '  done < "$2/forget"',
+      'fi',
+      'echo "Done. Made 1 target from 1 file in 0ms"',
       ''
     ].join('\n')
   )
@@ -847,14 +861,39 @@ test('gn checks the arguments once it generated the directory', async () => {
     key_dir = join(out_dir, VECTOR_LI[0].build_key)
   const [ok_code] = await run()
   expect(ok_code).toBe(0)
-  // The directory of the build key, the same for `gen` and for `args`.
-  expect(await read(join(base, 'called'))).toBe(key_dir + '\n')
-  // An argument `gn` does not declare.
+  // One `gn gen`, the whole verification: nothing else spawns `gn`.
+  expect(await read(join(base, 'called'))).toBe('gen ' + key_dir + '\n')
+  // An argument `gn` does not declare. `gn gen` names one undeclared
+  // argument a generation, the report says so.
   await writeFile(join(key_dir, 'forget'), 'is_official_build\n')
-  expect(await run()).toEqual([5, '✗ [5] is_official_build\n'])
-  // `web0_*` is declared by embed/web0.gni, not in the graph yet.
-  await writeFile(join(key_dir, 'forget'), 'web0_net_http\n')
-  expect((await run())[0]).toBe(0)
+  expect(await run()).toEqual([
+    5,
+    '✗ [5] is_official_build (gn names one undeclared argument a generation, fix it and run again for the next)\n'
+  ])
+  // Every warning of the output names an argument, the report joins them.
+  await writeFile(join(key_dir, 'forget'), 'is_official_build\ntarget_os\n')
+  expect(await run()).toEqual([
+    5,
+    '✗ [5] is_official_build, target_os (gn names one undeclared argument a generation, fix it and run again for the next)\n'
+  ])
+  // A warning whose line of `args.gn` is no argument line, here the header
+  // comment: again the warning itself is what the report says.
+  await writeFile(join(key_dir, 'forget'), '!1\n')
+  expect(await run()).toEqual([
+    5,
+    expect.stringContaining(
+      'WARNING at build arg file (use "gn args <out_dir>" to edit):1:19: Build argument has no effect.'
+    )
+  ])
+  // A warning whose line is beyond `args.gn`: `gn` warned, so the run fails
+  // and the warning itself is what the report says.
+  await writeFile(join(key_dir, 'forget'), '!99999\n')
+  expect(await run()).toEqual([
+    5,
+    expect.stringContaining(
+      'WARNING at build arg file (use "gn args <out_dir>" to edit):99999:19: Build argument has no effect.'
+    )
+  ])
   // A `gn gen` that fails is reported in the words of `gn`.
   const fail = join(base, 'fail'),
     said = (text) => '✗ [5] ' + text + '\n'
