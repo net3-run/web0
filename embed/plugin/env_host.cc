@@ -3,7 +3,9 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
+#include "base/containers/span.h"
 #include "base/no_destructor.h"
 #include "v8/include/v8-exception.h"
 #include "v8/include/v8-primitive.h"
@@ -353,12 +355,18 @@ web0_pl_status_t CallTake(web0_pl_env_t env,
   if (!Exact(*out)) {
     return WEB0_PL_ERR_ABI;
   }
-  HostResult result;
-  const web0_pl_status_t status =
-      HostService::Get().TakeCall(self->host_id(), token, &result);
-  if (status != WEB0_PL_OK) {
-    return status;
+  // The slow path of the SDK takes one token, through the one critical
+  // section of the batch take (2505).
+  std::vector<HostService::ReadyCall> taken_li =
+      HostService::Get().TakeReadyCalls(self->host_id(),
+                                        base::span_from_ref(token));
+  if (taken_li.empty()) {
+    return WEB0_PL_PENDING;
   }
+  if (taken_li.front().status != WEB0_PL_OK) {
+    return taken_li.front().status;
+  }
+  const HostResult& result = taken_li.front().result;
   // `message` is borrowed for this call: the thread keeps the bytes the plugin
   // reads after the entry returns. The holder has no destructor, so a thread
   // exit runs none.

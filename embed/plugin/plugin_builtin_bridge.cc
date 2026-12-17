@@ -360,29 +360,33 @@ void PluginContext::DrainBuiltinCalls() {
     return;
   }
   v8::Context::Scope context_scope(context);
-  // The calls the service took, out of the map before a promise settles: a
-  // settle runs the microtasks of the page, and a call they start inserts
-  // another entry into the map.
+  // The drain asks the service for every token of the map at once: the finds
+  // and the takes of the ready slots are one critical section there, where a
+  // take per call took the lock once each (2505). The calls the service took
+  // come out of the map before a promise settles: a settle runs the
+  // microtasks of the page, and a call they start inserts another entry into
+  // the map.
   struct Taken {
-    uint64_t token;
     BuiltinCallEntry call;
     HostResult result;
     web0_pl_status_t status;
   };
+  std::vector<uint64_t> token_li;
+  token_li.reserve(builtin_call_li_.size());
+  for (const auto& [token, entry] : builtin_call_li_) {
+    token_li.push_back(token);
+  }
+  std::vector<HostService::ReadyCall> ready_li =
+      HostService::Get().TakeReadyCalls(record_->id, token_li);
   std::vector<Taken> taken_li;
-  for (auto& [token, call] : builtin_call_li_) {
-    HostResult result;
-    const web0_pl_status_t status =
-        HostService::Get().TakeCall(record_->id, token, &result);
-    if (status == WEB0_PL_PENDING) {
-      continue;
-    }
-    taken_li.push_back(Taken{token, std::move(call), result, status});
+  taken_li.reserve(ready_li.size());
+  for (HostService::ReadyCall& ready : ready_li) {
+    const auto at = builtin_call_li_.find(ready.token);
+    taken_li.push_back(Taken{std::move(at->second), std::move(ready.result),
+                             ready.status});
+    builtin_call_li_.erase(at);
   }
   bool settled = false;
-  for (Taken& taken : taken_li) {
-    builtin_call_li_.erase(taken.token);
-  }
   for (Taken& taken : taken_li) {
     SettleBuiltinCall(taken.call, taken.status, taken.result);
     settled = true;

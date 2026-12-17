@@ -5,12 +5,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include "absl/algorithm/container.h"
 
 #include "base/functional/bind.h"
 #include "base/location.h"
@@ -151,6 +152,13 @@ void HostService::CancelSubscriptionLocked(uint64_t subscription,
 void HostService::CancelLocked(uint64_t id, Cancel* out) {
   // `id` 0 cancels every context: the shutdown. A context of its own cancels
   // what names it, and answers no ask of a close, which belongs to the window.
+  //
+  // The flat tables answer no order, and none is owed: every entry of the
+  // walks below cancels itself, and the work they collect — the wakes, the
+  // drops of data, the answers of the asks — names one entry of its own by id,
+  // whose consumer (the waker of a context, the runner that drops, the ask
+  // that decides) reads nothing but that entry. The order of the ids the
+  // ordered tree used to answer named nothing (2505).
   const bool all = id == 0;
   for (auto it = call_li_.begin(); it != call_li_.end();) {
     if (!all && it->second.context != id) {
@@ -170,11 +178,13 @@ void HostService::CancelLocked(uint64_t id, Cancel* out) {
       }
     }
     if (!all) {
-      it = call_li_.erase(it);
+      // The flat table answers no next iterator from an erase: the walk
+      // steps on its own copy, which stays valid for the erase (2505).
+      call_li_.erase(it++);
       continue;
     }
-    int expected = Call::kPending;
-    if (it->second.state.compare_exchange_strong(expected, Call::kDone)) {
+    if (it->second.state == Call::kPending) {
+      it->second.state = Call::kDone;
       HostResult result;
       result.status = WEB0_PL_ERR_STATE;
       it->second.result = std::move(result);
@@ -187,7 +197,7 @@ void HostService::CancelLocked(uint64_t id, Cancel* out) {
   // A slot nobody waits for goes at once; one with a waker stays for the take
   // that follows the wake.
   if (all) {
-    std::erase_if(call_li_, [](const auto& item) {
+    absl::erase_if(call_li_, [](const auto& item) {
       return item.second.waker.ctx == 0 || !item.second.waker.wake;
     });
   }
@@ -206,10 +216,10 @@ void HostService::CancelLocked(uint64_t id, Cancel* out) {
   // The messages the context sent, and the ones on their way to it: the bytes
   // go here, on the thread that is closing (1303). A task that still names one
   // finds no entry, and drops nothing.
-  std::erase_if(msg_li_, [id, all](const auto& item) {
+  absl::erase_if(msg_li_, [id, all](const auto& item) {
     return all || item.second.sender == id || item.second.target == id;
   });
-  std::erase_if(send_li_, [id, all](const auto& item) {
+  absl::erase_if(send_li_, [id, all](const auto& item) {
     return all || item.second.context == id;
   });
   if (all) {
@@ -223,11 +233,33 @@ void HostService::CancelLocked(uint64_t id, Cancel* out) {
       }
     }
     close_li_.clear();
+    // The client is going, and every context unregisters right after it: no
+    // post of a page and no send of the script finds a receiver on a UI that
+    // is gone, so the route goes with the cancel and every later ask fails
+    // closed (2505).
+    host_id_ = 0;
+    page_li_.clear();
     return;
   }
   const auto at = context_li_.find(id);
   if (at == context_li_.end()) {
     return;
+  }
+  const ContextRecord& record = *at->second;
+  if (record.kind == CallerKind::kPage) {
+    // The context goes out of the list of its token alone: a same-origin
+    // subframe shares the token of its top frame, and the registrations
+    // that are left keep the route (2505).
+    const auto page = page_li_.find({record.token_hi, record.token_lo});
+    if (page != page_li_.end()) {
+      std::erase(page->second, id);
+      if (page->second.empty()) {
+        page_li_.erase(page);
+      }
+    }
+  }
+  if (record.kind == CallerKind::kHost && host_id_ == id) {
+    host_id_ = 0;
   }
   at->second->sink.alive->store(false, std::memory_order_release);
   context_li_.erase(at);
@@ -244,9 +276,26 @@ uint32_t HostService::Capabilities() const {
 }
 
 uint64_t HostService::RegisterContext(ContextRecord record) {
+  base::AutoLock lock(lock_);
+  // The id is allocated under the lock, so the list of a token is in id
+  // order, and the earliest registration is the smallest id — the one the
+  // walk over the table named before (2505). `AllocId` is one atomic
+  // fetch_add, which holds no lock of its own.
   const uint64_t id = AllocId(IdKind::kCall);
   record.id = id;
-  base::AutoLock lock(lock_);
+  // The route of the host channel takes the context here: the kind, the
+  // deliverer and the sequence are facts of the registration, and no thread
+  // writes them after it (2505). A page without a sequence, and a script
+  // without a deliverer, name no receiver.
+  if (record.kind == CallerKind::kHost && record.msg_deliver &&
+      record.sink.runner) {
+    host_id_ = id;
+  }
+  if (record.kind == CallerKind::kPage && record.sink.runner) {
+    // A token of a top frame names every context that speaks for it, and
+    // the earliest registration is the one the send names (2505).
+    page_li_[{record.token_hi, record.token_lo}].push_back(id);
+  }
   context_li_.emplace(id, std::make_shared<ContextRecord>(std::move(record)));
   return id;
 }
@@ -393,7 +442,8 @@ uint64_t HostService::AddCallLocked(uint64_t context,
                                     const web0_pl_waker_t& waker) {
   // The caller holds `lock_`, and `BeginLocked` found the context.
   const uint64_t token = AllocId(IdKind::kCall);
-  // A call holds an atomic of its state, so it is built in place.
+  // The slot is built in place and filled at once: nothing of it outlives the
+  // critical section, for the wake travels by token (2505).
   Call& call = call_li_[token];
   call.context = context;
   call.waker = waker;
@@ -480,26 +530,45 @@ web0_pl_status_t HostService::TakeCall(uint64_t context,
   if (!out) {
     return WEB0_PL_ERR_ARG;
   }
-  base::AutoLock lock(lock_);
-  const auto at = call_li_.find(token);
-  if (at == call_li_.end()) {
-    return WEB0_PL_ERR_CLOSED;
-  }
-  Call& call = at->second;
-  if (call.context != context) {
-    return WEB0_PL_ERR_ARG;
-  }
-  const int state = call.state.load(std::memory_order_acquire);
-  if (state == Call::kPending) {
+  std::vector<ReadyCall> taken_li =
+      TakeReadyCalls(context, base::span_from_ref(token));
+  if (taken_li.empty()) {
     return WEB0_PL_PENDING;
   }
-  if (state == Call::kCancelled) {
-    call_li_.erase(at);
-    return WEB0_PL_ERR_CLOSED;
+  if (taken_li.front().status != WEB0_PL_OK) {
+    return taken_li.front().status;
   }
-  *out = std::move(call.result);
-  call_li_.erase(at);
+  *out = std::move(taken_li.front().result);
   return WEB0_PL_OK;
+}
+
+std::vector<HostService::ReadyCall> HostService::TakeReadyCalls(
+    uint64_t context,
+    base::span<const uint64_t> token_li) {
+  // One critical section for the whole drain: the finds and the takes of the
+  // ready slots are one, where a take per token took the lock once each
+  // (2505). A slot that still waits stays, and names nothing in the answer.
+  std::vector<ReadyCall> taken_li;
+  taken_li.reserve(token_li.size());
+  base::AutoLock lock(lock_);
+  for (const uint64_t token : token_li) {
+    const auto at = call_li_.find(token);
+    if (at == call_li_.end()) {
+      taken_li.push_back({token, WEB0_PL_ERR_CLOSED, {}});
+      continue;
+    }
+    Call& call = at->second;
+    if (call.context != context) {
+      taken_li.push_back({token, WEB0_PL_ERR_ARG, {}});
+      continue;
+    }
+    if (call.state == Call::kPending) {
+      continue;
+    }
+    taken_li.push_back({token, WEB0_PL_OK, std::move(call.result)});
+    call_li_.erase(at);
+  }
+  return taken_li;
 }
 
 void HostService::CancelCall(uint64_t context, uint64_t token) {
@@ -511,8 +580,9 @@ void HostService::CancelCall(uint64_t context, uint64_t token) {
       return;
     }
     Call& call = at->second;
-    int expected = Call::kPending;
-    if (call.state.compare_exchange_strong(expected, Call::kCancelled)) {
+    // The block of a call the UI thread never ran goes back here: one that
+    // completed, or is running, frees it on the UI thread.
+    if (call.state == Call::kPending) {
       ui = call.ui;
     }
     call_li_.erase(at);
@@ -577,10 +647,12 @@ void HostService::Complete(uint64_t token, HostResult result) {
       return;
     }
     Call& call = at->second;
-    int expected = Call::kPending;
-    if (!call.state.compare_exchange_strong(expected, Call::kDone)) {
+    if (call.state != Call::kPending) {
+      // A cancel took the slot, or an answer was written already: the result
+      // goes nowhere.
       return;
     }
+    call.state = Call::kDone;
     call.result = std::move(result);
     waker = call.waker;
     if (waker.ctx == 0 || !waker.wake) {
@@ -758,17 +830,13 @@ bool HostService::PostHostMessage(uint64_t context, HostMessage message) {
       return false;
     }
     // The receiver is the one context of the startup script: it is the only
-    // one the posts of the pages go to (1303).
-    const auto target = std::find_if(
-        context_li_.begin(), context_li_.end(), [](const auto& item) {
-          return item.second->kind == CallerKind::kHost &&
-                 item.second->msg_deliver != nullptr &&
-                 item.second->sink.runner;
-        });
-    if (target == context_li_.end()) {
+    // one the posts of the pages go to (1303). The route holds the id whose
+    // registration named a deliverer and a sequence, so the ask is a lookup.
+    if (host_id_ == 0) {
       LOG(WARNING) << "web0: a page message found no startup script";
       return false;
     }
+    const uint64_t target = host_id_;
     DeliveryBudget::Ticket ticket;
     if (!msg_budget_->TryReserve(&ticket)) {
       // The channel is full: the newest ask is the one that goes (1303).
@@ -778,7 +846,7 @@ bool HostService::PostHostMessage(uint64_t context, HostMessage message) {
     PendingHostMessage& entry = msg_li_[id];
     entry.ticket = std::move(ticket);
     entry.sender = context;
-    entry.target = target->first;
+    entry.target = target;
     entry.caller.kind = at->second->kind;
     entry.caller.context = context;
     entry.caller.token_hi = at->second->token_hi;
@@ -805,8 +873,14 @@ bool HostService::PostHostMessage(uint64_t context, HostMessage message) {
 // static
 void HostService::RouteHostMessage(uint64_t message) {
   // On the UI thread: the identity of the sender is a fact of this thread.
+  // The find of the message, the read of the UI side and the check of the
+  // receiver are one critical section, and the window the resolve answers
+  // rides the delivery task: a message of this path takes the lock once here,
+  // where it took it three times (2505).
   HostService& service = Get();
   HostCaller caller;
+  HostUi* ui = nullptr;
+  scoped_refptr<base::SequencedTaskRunner> runner;
   {
     base::AutoLock lock(service.lock_);
     const auto at = service.msg_li_.find(message);
@@ -814,42 +888,28 @@ void HostService::RouteHostMessage(uint64_t message) {
       return;
     }
     caller = at->second.caller;
-  }
-  HostUi* ui = service.CurrentUi();
-  if (!ui) {
-    base::AutoLock lock(service.lock_);
-    service.msg_li_.erase(message);
-    return;
-  }
-  const HostSender sender = ui->SenderOf(caller);
-  scoped_refptr<base::SequencedTaskRunner> runner;
-  {
-    base::AutoLock lock(service.lock_);
-    const auto at = service.msg_li_.find(message);
-    if (at == service.msg_li_.end()) {
-      // The sender or the receiver closed while the resolve ran: the message
-      // went with them.
-      return;
-    }
-    if (sender.window_id == 0) {
-      LOG(WARNING) << "web0: a page message has no window to name";
-      service.msg_li_.erase(at);
-      return;
-    }
-    at->second.window_id = sender.window_id;
-    at->second.generation = sender.generation;
+    ui = service.ui_;
     const auto context = service.context_li_.find(at->second.target);
-    if (context == service.context_li_.end() ||
+    if (!ui || context == service.context_li_.end() ||
         !context->second->sink.alive->load(std::memory_order_acquire) ||
         !context->second->msg_deliver || !context->second->sink.runner) {
+      // The UI went, or the sender or the receiver closed: the message went
+      // with them.
       service.msg_li_.erase(at);
       return;
     }
     runner = context->second->sink.runner;
   }
+  const HostSender sender = ui->SenderOf(caller);
+  if (sender.window_id == 0) {
+    LOG(WARNING) << "web0: a page message has no window to name";
+    base::AutoLock lock(service.lock_);
+    service.msg_li_.erase(message);
+    return;
+  }
   if (!runner->PostTask(
-          FROM_HERE,
-          base::BindOnce(&HostService::DeliverHostMessage, message))) {
+          FROM_HERE, base::BindOnce(&HostService::DeliverHostMessage, message,
+                                    sender))) {
     // The receiver's sequence refused the task: no delivery waits for the
     // entry any more, so it goes here (1303).
     LOG(WARNING) << "web0: the sequence of the startup script refused a "
@@ -860,7 +920,7 @@ void HostService::RouteHostMessage(uint64_t message) {
 }
 
 // static
-void HostService::DeliverHostMessage(uint64_t message) {
+void HostService::DeliverHostMessage(uint64_t message, HostSender sender) {
   // On the runner of the startup script. The entry is taken out first: a
   // close that lands under the call finds no message to erase (1303).
   HostService& service = Get();
@@ -878,8 +938,8 @@ void HostService::DeliverHostMessage(uint64_t message) {
       service.msg_li_.erase(at);
       return;
     }
-    out.window_id = at->second.window_id;
-    out.generation = at->second.generation;
+    out.window_id = sender.window_id;
+    out.generation = sender.generation;
     out.channel = std::move(at->second.channel);
     out.bytes = std::move(at->second.bytes);
     out.store_li = std::move(at->second.store_li);
@@ -906,22 +966,34 @@ bool HostService::DeliverToPage(uint64_t token_hi,
                                 uint64_t token_lo,
                                 HostMessage message) {
   // On the UI thread, from the send of the startup script (2002). The page of
-  // the token is the one whose main frame committed it: the context lives on
-  // the thread of the frame, and the delivery is one task for that thread.
+  // the token is the one whose main frame committed it: the index of the
+  // registrations names its context, and the delivery is one task for the
+  // thread of the frame.
   HostService& service = Get();
   std::shared_ptr<ContextRecord> record;
   {
     base::AutoLock lock(service.lock_);
-    const auto at = std::find_if(
-        service.context_li_.begin(), service.context_li_.end(),
-        [token_hi, token_lo](const auto& item) {
-          const ContextRecord& entry = *item.second;
-          return entry.kind == CallerKind::kPage && entry.sink.runner &&
-                 entry.token_hi == token_hi && entry.token_lo == token_lo;
-        });
-    if (at != service.context_li_.end() &&
-        at->second->sink.alive->load(std::memory_order_acquire)) {
-      record = at->second;
+    const auto page = service.page_li_.find({token_hi, token_lo});
+    if (page != service.page_li_.end()) {
+      // The earliest registration of the token that is still alive takes the
+      // send, as the walk over the registrations answered before (2505). A
+      // name of the list whose context is gone goes out here, and a list
+      // that emptied goes with its key.
+      std::vector<uint64_t>& id_li = page->second;
+      size_t at = 0;
+      while (at < id_li.size()) {
+        const auto context = service.context_li_.find(id_li[at]);
+        if (context == service.context_li_.end() ||
+            !context->second->sink.alive->load(std::memory_order_acquire)) {
+          id_li.erase(id_li.begin() + at);
+          continue;
+        }
+        record = context->second;
+        break;
+      }
+      if (id_li.empty()) {
+        service.page_li_.erase(page);
+      }
     }
   }
   if (!record) {

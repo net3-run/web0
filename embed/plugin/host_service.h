@@ -5,12 +5,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
+#include "base/containers/span.h"
 #include "base/functional/callback.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/synchronization/lock.h"
@@ -182,6 +183,22 @@ class HostService {
   // The result of `token`: WEB0_PL_PENDING keeps the slot, WEB0_PL_OK takes
   // it with `out`, and WEB0_PL_ERR_CLOSED is a slot that was cancelled.
   web0_pl_status_t TakeCall(uint64_t context, uint64_t token, HostResult* out);
+  // One take of a drain: the token that was asked, and the answer of the
+  // service for it. `result` is set only where `status` is WEB0_PL_OK.
+  struct ReadyCall {
+    uint64_t token = 0;
+    web0_pl_status_t status = WEB0_PL_OK;
+    HostResult result;
+  };
+  // Takes every call of `token_li` that has an answer ready, in one critical
+  // section: a drain of N tokens takes the lock once, where a take per token
+  // took it N times (2505). A call that still waits stays in the table and
+  // names nothing here; a token the service does not hold, and one of another
+  // context, come back with the status of a single take. A token named twice
+  // in `token_li` is taken once, and its second name answers closed, for the
+  // take of the first removed the slot.
+  std::vector<ReadyCall> TakeReadyCalls(uint64_t context,
+                                        base::span<const uint64_t> token_li);
   void CancelCall(uint64_t context, uint64_t token);
 
   // One task of the plugin on the UI thread.
@@ -296,11 +313,18 @@ class HostService {
                           std::shared_ptr<UiCall>>>
         ui_li;
   };
-  // One slot of a call the UI thread fills.
+  // One slot of a call the UI thread fills. Every read and write of `state`
+  // holds `lock_` — the take, the cancel, the complete and the cancel of a
+  // shutdown each run under it — so it is a plain field, and the slot moves
+  // when the flat table rehashes: no pointer or reference of a Call outlives
+  // the critical section that produced it, for the wake and the block of a
+  // `ui_post` travel by token and by shared_ptr (2505). There is no
+  // cancelled state: the cancel of a call erased the slot in the same
+  // critical section that wrote it, so no observer could read it back.
   struct Call {
-    enum State : int { kPending = 0, kDone, kCancelled };
+    enum State : int { kPending = 0, kDone };
     uint64_t context = 0;
-    std::atomic<int> state{kPending};
+    State state = kPending;
     HostResult result;
     web0_pl_waker_t waker = {};
     // The block of a `ui_post`, where the call is one.
@@ -341,14 +365,13 @@ class HostService {
   // bytes and its stores from the sender to the receiver, on no thread in
   // between: it is erased on the thread that closes the sender or the
   // receiver, and moved out on the runner of the receiver. The window the
-  // sender speaks for is 0 until the UI thread resolved it.
+  // sender speaks for is not here: the resolve of the UI thread rides the
+  // delivery task, and no thread reads it from the entry in between (2505).
   struct PendingHostMessage {
     DeliveryBudget::Ticket ticket;
     uint64_t sender = 0;
     uint64_t target = 0;
     HostCaller caller;
-    int64_t window_id = 0;
-    uint32_t generation = 0;
     std::string channel;
     std::vector<uint8_t> bytes;
     std::vector<std::shared_ptr<v8::BackingStore>> store_li;
@@ -441,8 +464,9 @@ class HostService {
   // the runner of the startup script. A sender with no live window of its
   // own drops the message (1303).
   static void RouteHostMessage(uint64_t message);
-  // Delivers one message on the runner of the startup script (1303).
-  static void DeliverHostMessage(uint64_t message);
+  // Delivers one message on the runner of the startup script (1303): the
+  // window the resolve of the UI thread named rides the task.
+  static void DeliverHostMessage(uint64_t message, HostSender sender);
   // Hands one message to the V8 side of `record`, on the thread the record
   // runs on: the deliverer reads it there, where a value of the context
   // lives. A context that closed drops it (1303, 2002).
@@ -471,21 +495,33 @@ class HostService {
   mutable base::Lock lock_;
   HostUi* ui_ = nullptr;
   uint32_t cap_ = 0;
-  std::map<uint64_t, std::shared_ptr<ContextRecord>> context_li_;
+  absl::flat_hash_map<uint64_t, std::shared_ptr<ContextRecord>> context_li_;
   // The keep-alive demands of each context (2003): the edge between none and
   // some is what the app hears.
-  std::map<uint64_t, uint32_t> keep_alive_li_;
-  std::map<uint64_t, Call> call_li_;
+  absl::flat_hash_map<uint64_t, uint32_t> keep_alive_li_;
+  absl::flat_hash_map<uint64_t, Call> call_li_;
   EventHub<HostEvent, Subscription> subscription_li_;
   // The asks of a close that wait for their subscribers (1303).
-  std::map<uint64_t, CloseRequest> close_li_;
+  absl::flat_hash_map<uint64_t, CloseRequest> close_li_;
   // The messages of the host channel that wait: from a sender that is
   // resolving its window on the UI thread, and from one whose delivery is on
   // its way to the runner of the startup script (1303).
-  std::map<uint64_t, PendingHostMessage> msg_li_;
+  absl::flat_hash_map<uint64_t, PendingHostMessage> msg_li_;
   // The messages of the startup script that wait for the UI thread (1303):
   // their number is the one the cap of the channel keeps.
-  std::map<uint64_t, Send> send_li_;
+  absl::flat_hash_map<uint64_t, Send> send_li_;
+  // The route of the host channel (1303, 2505): the one startup script of
+  // the process, whose registration named a deliverer and a sequence. The
+  // client runs one host context at a time — a reload of the dev build stops
+  // the run that is up before the next one registers — so one id is the
+  // whole route.
+  uint64_t host_id_ = 0;
+  // The pages whose main frame committed each frame token (2002): the ids of
+  // the contexts whose sequence takes the sends of the startup script, the
+  // earliest registration first. A same-origin subframe speaks for the token
+  // of its top frame too, so a token names several live contexts (2505).
+  absl::flat_hash_map<std::pair<uint64_t, uint64_t>, std::vector<uint64_t>>
+      page_li_;
   // The budget of the channel of the host (1303): the messages from a page
   // and the ones to a page, each side at its cap.
   scoped_refptr<DeliveryBudget> msg_budget_ =

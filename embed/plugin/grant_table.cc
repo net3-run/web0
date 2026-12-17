@@ -1,9 +1,10 @@
 #include "web0/plugin/grant_table.h"
 
-#include <map>
 #include <string>
 #include <utility>
 
+#include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_map.h"
 #include "base/no_destructor.h"
 #include "base/synchronization/lock.h"
 
@@ -23,8 +24,12 @@ base::Lock& GrantLock() {
   return *lock;
 }
 
-std::map<std::pair<uint64_t, uint64_t>, Grant>& GrantLi() {
-  static base::NoDestructor<std::map<std::pair<uint64_t, uint64_t>, Grant>>
+// The token pair is the key, under `absl::Hash` of the flat table: the grants
+// of a frame are found once per bind, and the table is read on every thread
+// (2505).
+absl::flat_hash_map<std::pair<uint64_t, uint64_t>, Grant>& GrantLi() {
+  static base::NoDestructor<
+      absl::flat_hash_map<std::pair<uint64_t, uint64_t>, Grant>>
       grant_li;
   return *grant_li;
 }
@@ -51,7 +56,7 @@ void GrantClear(uint64_t token_hi, uint64_t token_lo) {
 
 void GrantClearWindow(int64_t window_id) {
   base::AutoLock lock(GrantLock());
-  std::erase_if(GrantLi(), [window_id](const auto& item) {
+  absl::erase_if(GrantLi(), [window_id](const auto& item) {
     return item.second.window_id == window_id;
   });
 }

@@ -1501,6 +1501,79 @@ TEST(HostService, AForeignContextCannotTakeACall) {
             WEB0_PL_OK);
 }
 
+TEST(HostService, OneDrainTakesAHundredConcurrentOps) {
+  HostServiceTest fixture;
+  constexpr int kThreadCount = 4;
+  constexpr int kPerThread = 25;
+  // One waker for every call of the drain, made once: the count of the wakes
+  // starts at zero here, and the threads only read it.
+  CallFixture call_of_test;
+  base::WaitableEvent start(base::WaitableEvent::ResetPolicy::MANUAL,
+                            base::WaitableEvent::InitialState::NOT_SIGNALED);
+  std::vector<std::vector<uint64_t>> token_li(kThreadCount);
+  std::vector<std::thread> thread_li;
+  thread_li.reserve(kThreadCount);
+  for (int at = 0; at < kThreadCount; ++at) {
+    thread_li.emplace_back([&start, &fixture, &call_of_test, &token_li, at] {
+      start.Wait();
+      for (int op_at = 0; op_at < kPerThread; ++op_at) {
+        WindowOp op;
+        op.kind = WindowOpKind::kShow;
+        op.window_id = 5;
+        uint64_t token = 0;
+        // No assertion in the threads: a refused start leaves its token out,
+        // and the counts after the join say so.
+        if (HostService::Get().StartOp(fixture.page, std::move(op),
+                                       &call_of_test.call,
+                                       &token) == WEB0_PL_OK) {
+          token_li[at].push_back(token);
+        }
+      }
+    });
+  }
+  start.Signal();
+  for (std::thread& thread : thread_li) {
+    thread.join();
+  }
+  EXPECT_EQ(HostService::Get().CallCount(),
+            static_cast<size_t>(kThreadCount * kPerThread));
+  fixture.ui.runner_->RunPendingTasks();
+  EXPECT_EQ(fixture.ui.ops, kThreadCount * kPerThread);
+  EXPECT_EQ(g_call_wakes, kThreadCount * kPerThread);
+  std::vector<uint64_t> asked_li;
+  asked_li.reserve(kThreadCount * kPerThread);
+  for (const std::vector<uint64_t>& part : token_li) {
+    asked_li.insert(asked_li.end(), part.begin(), part.end());
+  }
+  // One drain over the hundred tokens answers them all, whatever order the
+  // flat table holds them in (2505).
+  std::vector<HostService::ReadyCall> taken =
+      HostService::Get().TakeReadyCalls(fixture.page, asked_li);
+  ASSERT_EQ(taken.size(), asked_li.size());
+  std::vector<uint64_t> taken_token_li;
+  taken_token_li.reserve(taken.size());
+  for (const HostService::ReadyCall& ready : taken) {
+    EXPECT_EQ(ready.status, WEB0_PL_OK);
+    EXPECT_EQ(ready.result.window_id, 5);
+    EXPECT_EQ(ready.result.state.bounds.width, 800);
+    taken_token_li.push_back(ready.token);
+  }
+  // The answer is a set: every token once, none missed, none twice.
+  std::sort(taken_token_li.begin(), taken_token_li.end());
+  std::sort(asked_li.begin(), asked_li.end());
+  EXPECT_EQ(taken_token_li, asked_li);
+  EXPECT_EQ(HostService::Get().CallCount(), 0u);
+  // The slots are gone: a second drain answers closed for every token, and
+  // the table stays empty.
+  std::vector<HostService::ReadyCall> again =
+      HostService::Get().TakeReadyCalls(fixture.page, asked_li);
+  ASSERT_EQ(again.size(), asked_li.size());
+  for (const HostService::ReadyCall& ready : again) {
+    EXPECT_EQ(ready.status, WEB0_PL_ERR_CLOSED);
+  }
+  EXPECT_EQ(HostService::Get().CallCount(), 0u);
+}
+
 TEST(HostService, AnOutOfRangeMaskIsRefused) {
   HostServiceTest fixture;
   HostEventCallback cb;
@@ -1686,6 +1759,27 @@ TEST(HostService, TheCloseOfTheSenderTakesItsMessagesWithIt) {
   EXPECT_EQ(g_msg_delivered, 0);
 }
 
+TEST(HostService, APageMessageAfterTheHostWentIsRefusedUntilItIsBack) {
+  HostServiceTest fx;
+  fx.RegisterHost();
+  fx.ui.runner_->RunPendingTasks();
+  HostService::Get().UnregisterContext(fx.host);
+  // The route went with the receiver: the ask fails closed, and nothing
+  // waits anywhere (1303, 2505).
+  EXPECT_FALSE(HostService::Get().PostHostMessage(fx.page, MsgOf("chan", {2})));
+  EXPECT_EQ(HostService::Get().MessageCount(), 0u);
+  EXPECT_EQ(fx.ui.runner_->NumPendingTasks(), 0u);
+  EXPECT_EQ(fx.host_runner->NumPendingTasks(), 0u);
+  // A startup script that registers again takes the asks of the pages.
+  fx.RegisterHost();
+  ASSERT_TRUE(HostService::Get().PostHostMessage(fx.page, MsgOf("chan", {3})));
+  EXPECT_EQ(HostService::Get().MessageCount(), 1u);
+  fx.ui.runner_->RunPendingTasks();
+  fx.host_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 1);
+  EXPECT_EQ(MsgChannel(), "chan");
+}
+
 TEST(HostService, AShutdownLeavesNoMessageBehind) {
   HostServiceTest fx;
   fx.RegisterHost();
@@ -1752,6 +1846,22 @@ TEST(HostService, ThePageOfTheTokenTakesTheSendOnItsOwnThread) {
   EXPECT_EQ(fx.page_runner->NumPendingTasks(), 0u);
 }
 
+TEST(HostService, AShutdownClearsTheIndexOfThePages) {
+  HostServiceTest fx;
+  // The page of the fixture speaks for the frame token (1, 2), and the index
+  // of the registrations answers the send before the shutdown.
+  EXPECT_TRUE(HostService::Get().DeliverToPage(1, 2, MsgOf("chan", {1})));
+  EXPECT_EQ(fx.page_runner->NumPendingTasks(), 1u);
+  fx.page_runner->RunPendingTasks();
+  HostService::Get().SetUi(nullptr);
+  // The cancel of the shutdown empties the index of the pages: the token of
+  // a frame names no page from then on, and a send that races the shutdown
+  // goes nowhere (2505).
+  EXPECT_FALSE(HostService::Get().DeliverToPage(1, 2, MsgOf("chan", {2})));
+  EXPECT_EQ(fx.page_runner->NumPendingTasks(), 0u);
+  EXPECT_EQ(g_msg_delivered, 1);
+}
+
 TEST(HostService, OnlyThePageOfAKindTakesTheSendOfItsToken) {
   auto runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
   HostServiceTest fx;
@@ -1767,6 +1877,63 @@ TEST(HostService, OnlyThePageOfAKindTakesTheSendOfItsToken) {
   runner->RunPendingTasks();
   EXPECT_EQ(g_msg_delivered, 1);
   EXPECT_EQ(MsgBytes(), std::vector<uint8_t>({6}));
+}
+
+TEST(HostService, TheEarliestPageOfATokenTakesTheSend) {
+  HostServiceTest fx;
+  fx.RegisterHost();
+  // The fixture page is the main frame of the token (1, 2). A same-origin
+  // subframe speaks for the token of its top frame too, so the token names
+  // two live contexts now, the main frame first (2002, 2505).
+  auto subframe_runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  const auto subframe_of = [subframe_runner](uint64_t* out) {
+    ContextRecord record;
+    record.kind = CallerKind::kPage;
+    record.token_hi = 1;
+    record.token_lo = 2;
+    record.sink.runner = subframe_runner;
+    record.msg_deliver = &DeliverHostMessageProbe;
+    *out = HostService::Get().RegisterContext(std::move(record));
+  };
+  uint64_t subframe = 0;
+  subframe_of(&subframe);
+  ASSERT_NE(subframe, 0u);
+  EXPECT_NE(subframe, fx.page);
+  // The send of the script goes to the main frame, the earliest
+  // registration of the token.
+  EXPECT_TRUE(HostService::Get().DeliverToPage(1, 2, MsgOf("chan", {1})));
+  EXPECT_EQ(fx.page_runner->NumPendingTasks(), 1u);
+  EXPECT_EQ(subframe_runner->NumPendingTasks(), 0u);
+  fx.page_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 1);
+  // The subframe goes: the main frame keeps the route.
+  HostService::Get().UnregisterContext(subframe);
+  EXPECT_TRUE(HostService::Get().DeliverToPage(1, 2, MsgOf("chan", {2})));
+  EXPECT_EQ(fx.page_runner->NumPendingTasks(), 1u);
+  EXPECT_EQ(subframe_runner->NumPendingTasks(), 0u);
+  fx.page_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 2);
+  // A subframe that navigated back registers again, behind the main frame,
+  // and does not take the route over.
+  subframe_of(&subframe);
+  ASSERT_NE(subframe, 0u);
+  EXPECT_TRUE(HostService::Get().DeliverToPage(1, 2, MsgOf("chan", {3})));
+  EXPECT_EQ(fx.page_runner->NumPendingTasks(), 1u);
+  EXPECT_EQ(subframe_runner->NumPendingTasks(), 0u);
+  fx.page_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 3);
+  // The main frame goes: the send names the registration that is left, as
+  // the walk over the registrations answered before.
+  HostService::Get().UnregisterContext(fx.page);
+  fx.page = 0;
+  EXPECT_TRUE(HostService::Get().DeliverToPage(1, 2, MsgOf("chan", {4})));
+  EXPECT_EQ(subframe_runner->NumPendingTasks(), 1u);
+  subframe_runner->RunPendingTasks();
+  EXPECT_EQ(g_msg_delivered, 4);
+  // Every context of the token is gone: the send names no page.
+  HostService::Get().UnregisterContext(subframe);
+  EXPECT_FALSE(HostService::Get().DeliverToPage(1, 2, MsgOf("chan", {5})));
+  EXPECT_EQ(subframe_runner->NumPendingTasks(), 0u);
 }
 
 TEST(HostService, AnEventTheSequenceRefusesLeavesNoSlotWaiting) {
