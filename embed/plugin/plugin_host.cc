@@ -183,6 +183,90 @@ PluginHost::~PluginHost() = default;
 
 PluginHost::PluginHost() = default;
 
+bool PluginHost::LoadEntry(Plugin* built, PluginMainFn entry,
+                           const std::string& from) {
+  web0_pl_plugin_t plugin = {};
+  plugin.abi_version = WEB0_PL_ABI_VERSION;
+  plugin.struct_size = sizeof(plugin);
+  // The table of the host is a static of the process: it is always there.
+  const web0_pl_host_t* host = PluginHostTable();
+  loading_plugin_ = built;
+  const int status = entry(host, &plugin);
+  loading_plugin_ = nullptr;
+  if (status != WEB0_PL_OK || !Exact(plugin) || !plugin.plugin_name ||
+      plugin.plugin_name[0] == '\0') {
+    // Both versions in the log: the numbers say which side is behind.
+    LOG(WARNING) << "web0: the plugin refused the host: " << from << ", "
+                 << base::StringPrintf("plugin ABI 0x%08x, host ABI 0x%08x",
+                                       plugin.abi_version,
+                                       WEB0_PL_ABI_VERSION);
+    return false;
+  }
+  built->name = plugin.plugin_name;
+  if (!IsModuleName(built->name)) {
+    LOG(WARNING) << "web0: the plugin name is not a module name: "
+                 << built->name;
+    return false;
+  }
+  if (IsReservedName(built->name)) {
+    LOG(WARNING) << "web0: the plugin name is a module of the client: "
+                 << built->name;
+    return false;
+  }
+  if (Find(built->name)) {
+    LOG(WARNING) << "web0: a plugin of that name is already loaded: "
+                 << built->name;
+    return false;
+  }
+  built->context_created = plugin.context_created;
+  built->context_destroyed = plugin.context_destroyed;
+  if (plugin.register_fn) {
+    loading_plugin_ = built;
+    const int registered = plugin.register_fn(host);
+    loading_plugin_ = nullptr;
+    if (registered != WEB0_PL_OK) {
+      LOG(WARNING) << "web0: the plugin did not register: " << built->name;
+      return false;
+    }
+  }
+  LOG(INFO) << "web0: the plugin " << built->name << " is loaded, "
+            << built->fn_li.size() << " function(s), " << built->obj_li.size()
+            << " resource type(s)";
+  // The types of the plugin join the table of the process, which no context
+  // reads yet.
+  const size_t at = plugin_li_.size();
+  for (size_t index = 0; index < built->obj_li.size(); ++index) {
+    obj_at_.emplace(built->obj_li[index].type_id,
+                    std::pair<size_t, size_t>(at, index));
+  }
+  plugin_at_.emplace(built->name, at);
+  plugin_li_.push_back(std::move(*built));
+  return true;
+}
+
+void PluginHost::LoadStatic(std::string_view name, PluginMainFn entry) {
+  // One critical section, the one of `Load`: the static entries and the
+  // loaded libraries write one table, and a context never sees it move.
+  base::AutoLock lock(load_lock_);
+  if (ContextCount() > 0) {
+    // A renderer may read the table already: a plugin that joined it now would
+    // move the entries under it.
+    LOG(WARNING) << "web0: the plugin table does not change once a context is "
+                    "alive";
+    return;
+  }
+  // The name the host declares is what the log goes by; the name the plugin
+  // answers with is the one the table keeps, and `LoadEntry` checks it the
+  // way it checks a library's. A name the table holds already is refused
+  // here, as a second registration of the same entry is.
+  if (Find(name)) {
+    LOG(WARNING) << "web0: a plugin of that name is already loaded: " << name;
+    return;
+  }
+  Plugin built;
+  LoadEntry(&built, entry, std::string(name));
+}
+
 void PluginHost::Load(const std::vector<std::string>& plugin_li,
                       const base::FilePath& config_dir) {
   // One critical section: a context that came up cannot slip between the
@@ -201,6 +285,15 @@ void PluginHost::Load(const std::vector<std::string>& plugin_li,
     if (IsReservedName(name)) {
       LOG(WARNING) << "web0: the plugin name is a module of the client: "
                    << name;
+      continue;
+    }
+    // A name the table holds is a plugin of the process already: the static
+    // ones the engine registered (1401), and the dynamic ones of the paths
+    // its cfg carried. No library loads for it, and the entry the table has
+    // stays; a library that answers with a name the table holds is refused
+    // in `LoadEntry` below, as a second registration of it is.
+    if (Find(name)) {
+      LOG(INFO) << "web0: the plugin is in the table already: " << name;
       continue;
     }
     base::FilePath path = PathOf(name, config_dir);
@@ -232,66 +325,10 @@ void PluginHost::Load(const std::vector<std::string>& plugin_li,
       LOG(WARNING) << "web0: the library has no web0_plugin_main: " << path;
       continue;
     }
-    using MainFn = int (*)(const web0_pl_host_t*, web0_pl_plugin_t*);
-    auto main = reinterpret_cast<MainFn>(symbol);
-    web0_pl_plugin_t plugin = {};
-    plugin.abi_version = WEB0_PL_ABI_VERSION;
-    plugin.struct_size = sizeof(plugin);
+    auto main = reinterpret_cast<PluginMainFn>(symbol);
     Plugin built;
     built.library = library;
-    // The table of the host is a static of the process: it is always there.
-    const web0_pl_host_t* host = PluginHostTable();
-    loading_plugin_ = &built;
-    const int status = main(host, &plugin);
-    loading_plugin_ = nullptr;
-    if (status != WEB0_PL_OK || !Exact(plugin) || !plugin.plugin_name ||
-        plugin.plugin_name[0] == '\0') {
-      // Both versions in the log: the numbers say which side is behind.
-      LOG(WARNING) << "web0: the plugin refused the host: " << path << ", "
-                   << base::StringPrintf(
-                          "plugin ABI 0x%08x, host ABI 0x%08x",
-                          plugin.abi_version, WEB0_PL_ABI_VERSION);
-      continue;
-    }
-    built.name = plugin.plugin_name;
-    if (!IsModuleName(built.name)) {
-      LOG(WARNING) << "web0: the plugin name is not a module name: "
-                   << built.name;
-      continue;
-    }
-    if (IsReservedName(built.name)) {
-      LOG(WARNING) << "web0: the plugin name is a module of the client: "
-                   << built.name;
-      continue;
-    }
-    if (Find(built.name)) {
-      LOG(WARNING) << "web0: a plugin of that name is already loaded: "
-                   << built.name;
-      continue;
-    }
-    built.context_created = plugin.context_created;
-    built.context_destroyed = plugin.context_destroyed;
-    if (plugin.register_fn) {
-      loading_plugin_ = &built;
-      const int registered = plugin.register_fn(host);
-      loading_plugin_ = nullptr;
-      if (registered != WEB0_PL_OK) {
-        LOG(WARNING) << "web0: the plugin did not register: " << built.name;
-        continue;
-      }
-    }
-    LOG(INFO) << "web0: the plugin " << built.name << " is loaded, "
-              << built.fn_li.size() << " function(s), " << built.obj_li.size()
-              << " resource type(s)";
-    // The types of the plugin join the table of the process, which no context
-    // reads yet.
-    const size_t at = plugin_li_.size();
-    for (size_t index = 0; index < built.obj_li.size(); ++index) {
-      obj_at_.emplace(built.obj_li[index].type_id,
-                      std::pair<size_t, size_t>(at, index));
-    }
-    plugin_at_.emplace(built.name, at);
-    plugin_li_.push_back(std::move(built));
+    LoadEntry(&built, main, path.AsUTF8Unsafe());
   }
 }
 

@@ -282,6 +282,12 @@ mod api {
 
 `web0_plugin_main` 由 `#[plugin]` 生成并导出；宿主按名字加载后完成握手与登记。编译时若设置了 `WEB0_META_OUT`，过程宏把函数名、参数名、类型、`///` 注释与常量按行追加到该文件，供 0309 生成纯 JS 的 JSDoc 存根。
 
+## 静态形态
+
+`#[plugin]` 在 `web0_plugin_main` 之外无条件导出 `web0_plugin_static_<插件名>`（`#[plugin(name = "demo")]` 即 `web0_plugin_static_demo`），函数体转调 `web0_plugin_main`，业务代码一行不改，插件 crate 不用声明任何特性。动态库因此多一个导出符号：加载器按 `web0_plugin_main` 找入口，这个符号闲置无害，静态宿主则按名字收集它。宿主把这个入口放进 `static_plugin_li`（`web0/include/web0_engine.h`），插件与动态加载的库共用宿主的同一张表；同一份 crate 在两种形态下都这样编过。
+
+静态形态下插件编进宿主的可执行文件，要用引擎自己的 Rust 工具链编：交付归档 `libweb0_engine_static.a` 旁边的 `link_flag.json` 携带完整配方（`rustc` 路径、`--sysroot` 指到引擎链接的那份 std、panic 策略、过程宏等宿主 crate 另用的 flags），按它编出的 rlib 与归档在同一个 std 上，分配器垫片与 panic 的符号对得上。
+
 ## 快速调用
 
 同步函数落在宿主快速集内时，`#[export]` 自动生成 V8 Fast API 入口：TurboFan 优化过的调用点直接进 Rust，其余走慢入口，两边结果与错误文本一致。`#[export(fast)]` 在编译期断言签名可快；写在 `#[export] impl` 上时断言它的每个方法。

@@ -18,6 +18,7 @@
 环境与流程的坑，都是踩出来的：
 
 - 构建只跑 `bun script/build.js`（可跟 `web0:web0 web0:web0_plugin_host_test` 这类 ninja 目标）；先干跑看键：`bun script/build.js --dry-run`。多个会话/代理同时构建用 `/tmp/web0_build.lock` 串行，脚本自身不加锁。
+- 引擎三形态（1401）：可执行目标 `web0:web0` 直接链接 `web0_client`；`web0:web0_engine`（dylib，只导出 `web0_engine_run` 与 `web0_engine_version`）、`web0:web0_engine_static` 与合并、两个宿主是按需目标，默认构建不碰：`bun script/build.js web0:web0_engine web0:web0_engine_static web0:web0_engine_host_dylib web0:web0_engine_host_static`。两个宿主用 `embed/test/host_dylib.sh <out_dir>`、`embed/test/host_static.sh <out_dir>` 跑；交付归档 `libweb0_engine_static.a` 旁边是 `link_flag.json`（链接标志与静态插件的 Rust 配方）。`#[plugin]` 无条件多导出 `web0_plugin_static_<名>`，插件 crate 不声明任何特性。
 - ninja 只用 `engine/src/third_party/ninja/ninja`；`third_party/depot_tools/ninja` 是包装脚本，会回退到 PATH，两版 `.ninja_log` 格式不同，混用触发全量重编。已有代理误用系统 ninja 重置了 `engine/out` 的 `.ninja_log`，下一次用仓库 ninja 的全量构建约 18k 边，属已知副作用。
 - 构建时不动 `engine/src` 与 `embed/`；客户端在跑时不构建（构建会替换包里的可执行文件）。一次只跑一个客户端，`osascript … quit` 只送其中一个；启动客户端的脚本不要接管道，客户端继承写端，管道要等它退出。每个用例都写收尾，动手前先 `ps -axo pid,command | grep web0.app/Contents/MacOS/web0` 看有没有遗留。
 - 结束客户端：`osascript -e 'tell application id "org.web0.client" to quit'`。它报 -128 是 0202 的有意结果，进程照常退出。界面脚本没有辅助功能权限，点关闭只能人工。
@@ -40,6 +41,8 @@
 - 用 `CGEvent.postToPid` 投按键：应用不在前台时被丢弃；这台机器选中的输入法是搜狗拼音，自带的键盘布局把 `u i o p` 映射到数字，按美式键码投键要给事件附上字符。
 - 只有真面板才走得到的代码（文件对话框对 `accept` 的解析）在测试模式跑不到：临时加日志、重建、在 `--test` 下点一遍，验完删日志再重建；别为此开真的面板。
 - 子代理审查写明只读、不构建、不碰测试目录；它在跑的时候不改它正在看的文件；不要派它再开子代理。
+- GN 的 action 读不了 gn 自己写的 ninja 文件（声明不成 `inputs`），要依赖它就用 `depfile`（1401 的两个动作是先例）。GN 写出的边只有 `depfile = …` 没有 `deps = gcc`，ninja 不把这类依赖记进依赖表（`ninja -t deps` 查不到），每次扫描重读 depfile——验证用行为（干跑看动作重不重跑），别看依赖表。Python 脚本的编译检查用 `python3 -c 'compile(...)'`，别用会留 `__pycache__` 的方式。
+- 另一个项目（`~/rs/any/anydb`）的测试构建会把本机负载顶到几十，我们的构建随之慢好几倍：慢不等于挂死，先看进程；耗时的数字要注明当时有外部负载。
 
 开发流程（接手就照这个走，开发与审查都开子代理）：
 
@@ -54,16 +57,16 @@
 
 ## 1. 当前状态
 
-- 最近的按卡提交：`1e90173` 2508（SDK 宿主表归一化）、`dda0565` 2516（patch 引擎收口）、`ecc3bd2` 2510（SDK 侧 wake 表分片）、`a042702`/`8dd50d2` 2514（icon Logo 单趟直渲）、`bfae677`/`32a7e1e` 2511（plugin_test_host 按职责拆分）、`f6da906` 2513（sysinfo 采样按需求刷新）、`d6fe7a1` 2512（sysinfo 调度器虚拟时钟）、`18b04e1` 内核换到 stable 160.0.8195.35、`1cf89e3` 同步与升级脚本 `--remote`、`3136779` 2005、`56453d4` 第三轮深度 review 拆出 P25；此前 `faa305f` 卡片甄别、`1a3870c` 2003、`97c01fc` 1901、`3dc8acf` 2001、`cdbb32c` 2201/2202。更早的 1303/1604/1605/1609/1306 消息通道、事件合并、托盘与宠物演示都在 `done`，细节看各卡与 `git log`。
+- 最近的按卡提交：`7d441fb` 1205（差链路同步收进脚本）、`1e90173` 2508（SDK 宿主表归一化）、`dda0565` 2516（patch 引擎收口）、`ecc3bd2` 2510（SDK 侧 wake 表分片）、`a042702`/`8dd50d2` 2514（icon Logo 单趟直渲）、`bfae677`/`32a7e1e` 2511（plugin_test_host 按职责拆分）、`f6da906` 2513（sysinfo 采样按需求刷新）、`d6fe7a1` 2512（sysinfo 调度器虚拟时钟）、`18b04e1` 内核换到 stable 160.0.8195.35、`1cf89e3` 同步与升级脚本 `--remote`、`3136779` 2005、`56453d4` 第三轮深度 review 拆出 P25；此前 `faa305f` 卡片甄别、`1a3870c` 2003、`97c01fc` 1901、`3dc8acf` 2001、`cdbb32c` 2201/2202。更早的 1303/1604/1605/1609/1306 消息通道、事件合并、托盘与宠物演示都在 `done`，细节看各卡与 `git log`。
 - 入口只有主脚本 `.js`/`.mjs`；入口目录就是 `app://localhost/` 的根。主脚本的 `web0:window`、`web0:app` 已能 ESM 导入，页面与 worker 的内置模块在 1603 接上；没有全局 `web0`，没有 `client.json`/`--config`/`web0_conf`。
 - 1609 已落地并归档：`ModuleLoader` 对非内置 `web0:<name>` 合成插件模块，主脚本用 `kHost` `PluginContext` + 白名单，runtime Stop 注销；托盘 crate 的原生对象所有权缺陷（`menuSet` 悬垂弱引用、`rm` 过度释放）已修，registry 持有 `Retained`，多图标压力用例通过。
-- `issue` 现状：`bun tool/issuePlanCheck.js` 167 卡 25 工期 0 错误；`todo` 58、`ing` 1、`done` 103、`reviewed` 5。待开发的分布：P04 剩 2、P05–P07 全待（4/11/6）、P08 剩 2、P09–P11 全待（3/4/4）、P12 剩 3、P14 剩 3（另有 1401 引擎三形态在 `ing`）、P15 剩 3、P20 剩 1、P25 剩 12，其余工期的卡都在 `done`。
-- 本轮完成（P17 之后）：P17 9/9、P18 8/8、P19 1901、P20 的 2001/2007–2010/2003/2006/2002、P21 4 张（2104 收官）、P22 2 张、P23 4 张、P24 4 张（2404 收官）。要点：窗口 ask/消息通道/订阅收成单一状态机与 `window_op`，ABI 删掉兼容分支，热路径容器全部扁平化；宿主模块 V8 code cache（P50 115.4→112.5 ms，P99 136.3→116.9 ms，31 模块二次启动 100% 命中）；`TRUST_WEB → app://` 导航收紧（NavPolicy + `X-Frame-Options` + loader fail-closed）与宿主 keepAlive ABI（`0x0001000B`，托盘持有 `KeepAliveGuard`，pet 不再用 `keepAlive(true)`）；2006 收口内置/官方插件边界并补 `web0:app` 的 `dir(kind)` 与 macOS `open_url`（OS 目录解析下沉 `embed/platform/`）；2104 采样器零阻塞 + O(N) Top-K、icon 交集合成 + `thread::scope` 并行（金标 32 文件逐字节一致，金标生成 29.5s→15.6s）。
-- 测试现状（2026-12-17，160 的构建）：`./test.sh` 全绿（bun 169 + cargo 341）；本机 `~/.cargo/config.toml` 的 `rustc-wrapper = "kache"` 会让 `web0_plugin_derive` 的 trybuild 用例超时、甚至拿到别的 fixture 的编译结果，绕开它跑 `RUSTC_WRAPPER= ./test.sh`；C++ 测试目标在 `engine/out/<构建键>/` 下直接跑（`./test.sh` 覆盖不到）：`web0_client_test` 12/12、`web0_host_test` 22/22、`web0_plugin_host_test` 135/135、`web0_plugin_v8_test` 34/34（v8_test 的存量失败 `ChannelClosedAfterContextClose` 由 2404 修掉）；客户端夹具要 dev 构建，`reload`、`bad_entry`、`interrupt_entry`、`mem`、`mem_nowin` 全过；`./sh/clippy.sh` 0；`gn check` OK；`bun patch.js --check` 25/25；`builtinDoc --check` ok；三个 issue 校验 0 错误。
+- `issue` 现状：`bun tool/issuePlanCheck.js` 167 卡 25 工期 0 错误；`todo` 58、`ing` 0、`done` 104、`reviewed` 5。待开发的分布：P04 剩 2、P05–P07 全待（4/11/6）、P08 剩 2、P09–P11 全待（3/4/4）、P12 剩 3、P14 剩 3、P15 剩 3、P20 剩 1、P25 剩 12，其余工期的卡都在 `done`。
+- 本轮完成（P17 之后）：P17 9/9、P18 8/8、P19 1901、P20 的 2001/2007–2010/2003/2006/2002、P21 4 张（2104 收官）、P22 2 张、P23 4 张、P24 4 张（2404 收官）。要点：窗口 ask/消息通道/订阅收成单一状态机与 `window_op`，ABI 删掉兼容分支，热路径容器全部扁平化；宿主模块 V8 code cache（P50 115.4→112.5 ms，P99 136.3→116.9 ms，31 模块二次启动 100% 命中）；`TRUST_WEB → app://` 导航收紧（NavPolicy + `X-Frame-Options` + loader fail-closed）与宿主 keepAlive ABI（`0x0001000B`，托盘持有 `KeepAliveGuard`，pet 不再用 `keepAlive(true)`）；2006 收口内置/官方插件边界并补 `web0:app` 的 `dir(kind)` 与 macOS `open_url`（OS 目录解析下沉 `embed/platform/`）；2104 采样器零阻塞 + O(N) Top-K、icon 交集合成 + `thread::scope` 并行（金标 32 文件逐字节一致，金标生成 29.5s→15.6s）；1401 引擎三形态：dylib / 静态归档 / 可执行共用 `web0_engine_run`，静态插件表与无条件导出的 `web0_plugin_static_<名>`，交付归档并入 198 个 rlib（29918 个成员、2.4 GB），静态插件用引擎自带工具链编成 rlib，配方在 `link_flag.json`，客户端保持直链、交付归档是按需目标。
+- 测试现状（2026-12-17，160 的构建）：`./test.sh` 全绿（bun 169 + cargo 341）；本机 `~/.cargo/config.toml` 的 `rustc-wrapper = "kache"` 会让 `web0_plugin_derive` 的 trybuild 用例超时、甚至拿到别的 fixture 的编译结果，绕开它跑 `RUSTC_WRAPPER= ./test.sh`；C++ 测试目标在 `engine/out/<构建键>/` 下直接跑（`./test.sh` 覆盖不到）：`web0_client_test` 12/12、`web0_host_test` 22/22、`web0_plugin_host_test` 139/139（1401 加了四个静态表用例）、`web0_plugin_v8_test` 34/34（v8_test 的存量失败 `ChannelClosedAfterContextClose` 由 2404 修掉）；客户端夹具要 dev 构建，`reload`、`bad_entry`、`interrupt_entry`、`mem`、`mem_nowin` 全过；`./sh/clippy.sh` 0；`gn check` OK；`bun patch.js --check` 25/25；`builtinDoc --check` ok；三个 issue 校验 0 错误。
 
 ## 2. 待办（按顺序）
 
-1. **P20 剩余两张（2026-12-13 第二轮后）**：2006/2104/2002 已归档，2404（v8_test 通道关闭文案对齐）已立案归档；2005 已拆定客户端侧范围（`web0_dev` 编译期开关 + `ReloadHostScript` + stdin 行协议触发，文件监听与 `web0 dev` 编排归 1407）待认领；2004 等 1405（又等 1401 引擎三形态重编，是下个咽喉卡）；2006 的导出级 cap 示范另立卡待设计定稿。设计细节见各卡末尾的「甄别记录」。
+1. **P20 剩余两张（2026-12-13 第二轮后）**：2006/2104/2002 已归档，2404（v8_test 通道关闭文案对齐）已立案归档；2005 已拆定客户端侧范围（`web0_dev` 编译期开关 + `ReloadHostScript` + stdin 行协议触发，文件监听与 `web0 dev` 编排归 1407）待认领；1401 引擎三形态已归档，1405（脚手架的引擎供给）可以开工，2004 等 1405；2006 的导出级 cap 示范另立卡待设计定稿。设计细节见各卡末尾的「甄别记录」。
 2. **平台与工具链卡**：P04–P12、P14/P15 的剩余需要其他平台、全量重编引擎或 Docker/zigbuild，本机未做；动手前先看卡上前置与计划表。
 3. **`unresponsive` 夹具**：Chromium 只在输入事件等不到 ack 时判定，纯 `--test` 没有输入，20 秒后以 `host: FAIL:no unresponsive event` 退出 1。要验得加 0204 的合成鼠标事件，或留给人工。
 4. **人工验收**：托盘真机图标、全屏/半透明；托盘保活下的进程级退出（关窗不退、rm 后恢复退出）没有 GUI 驱动，集成测试只覆盖到宿主计数与全局状态边沿。

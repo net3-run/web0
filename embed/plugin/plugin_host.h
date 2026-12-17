@@ -55,6 +55,10 @@ struct Plugin {
   web0_pl_release_fn_t context_destroyed = nullptr;
 };
 
+// The entry of a plugin, the one a library names `web0_plugin_main` and a
+// static entry of the SDK names `web0_plugin_static_<plugin_name>` (1401).
+using PluginMainFn = int (*)(const web0_pl_host_t*, web0_pl_plugin_t*);
+
 // The plugin modules of the process, loaded once on the UI thread before the
 // first page and read from the renderer threads afterwards (0302). The table
 // is only written before the first `PluginContext` exists: a plugin loaded
@@ -70,11 +74,21 @@ class PluginHost {
 
   // Loads every name or path of `plugin_li`. A library that does not load, a
   // plugin that refuses the ABI, and a name already taken are logged and
-  // skipped; the client goes on. Nothing loads once a context is alive: the
-  // table a renderer reads must not move. `config_dir` is where a relative path
-  // of the config starts.
+  // skipped; the client goes on. A name the table holds is found here and no
+  // library loads for it: the static ones the engine registered (1401), and
+  // the dynamic ones of the paths its cfg carried. Nothing loads once a
+  // context is alive: the table a renderer reads must not move. `config_dir`
+  // is where a relative path of the config starts.
   void Load(const std::vector<std::string>& plugin_li,
             const base::FilePath& config_dir);
+
+  // Registers the static plugin `name` with `entry`, the one a library names
+  // `web0_plugin_main` (1401). The plugin joins the same table the loaded
+  // libraries join, without a library of its own: a `loadPlugin` of the name
+  // finds it there and loads nothing. A name that is taken, a name of the
+  // client, and a plugin that refuses the host are logged and skipped. The
+  // engine registers the static plugins of its cfg before the first window.
+  void LoadStatic(std::string_view name, PluginMainFn entry);
 
   // The plugin `name`, or null where none is loaded.
   const Plugin* Find(std::string_view name) const;
@@ -117,6 +131,14 @@ class PluginHost {
   // The path of one entry of `plugin_li`, or empty where it cannot be one.
   base::FilePath PathOf(std::string_view name,
                         const base::FilePath& config_dir) const;
+
+  // The part of a load the two kinds share (1401): the call of `entry`, the
+  // checks of the table it fills, the registration of its functions, and the
+  // append of what it built. `built` carries the library a dynamic load
+  // keeps, and stays without one for a static entry; `from` is what the log
+  // names the plugin by. False where the plugin refused the host or its name
+  // is not one to keep. The caller holds `load_lock_` and sees no context.
+  bool LoadEntry(Plugin* built, PluginMainFn entry, const std::string& from);
 
   // Guards the table and the count of contexts: `Load` holds it while it
   // checks the count and appends, and a context takes it while it changes the

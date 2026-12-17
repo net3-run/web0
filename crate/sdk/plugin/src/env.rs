@@ -68,11 +68,20 @@ pub(crate) struct HostFns {
   pub(crate) buf_live: sys::BufLiveFn,
   pub(crate) buf_live_release: sys::BufLiveReleaseFn,
   pub(crate) spawn_blocking: sys::SpawnBlocking,
+  // The entries of the `host` half: with the feature off the crate
+  // compiles no window, no call of the UI thread and no keep-alive, and a
+  // field nothing reads is a warning of the build of a plugin (2508).
+  #[cfg(feature = "host")]
   pub(crate) caller_get: sys::CallerGet,
+  #[cfg(feature = "host")]
   pub(crate) window_cap: sys::WindowCap,
+  #[cfg(feature = "host")]
   pub(crate) window_op: sys::WindowOpFn,
+  #[cfg(feature = "host")]
   pub(crate) ui_post: sys::UiPost,
+  #[cfg(feature = "host")]
   pub(crate) call_take: sys::CallTake,
+  #[cfg(feature = "host")]
   pub(crate) call_cancel: sys::CallCancel,
   pub(crate) value_call: sys::ValueCall,
   pub(crate) channel_new: sys::ChannelNew,
@@ -81,7 +90,9 @@ pub(crate) struct HostFns {
   pub(crate) channel_drop: sys::ChannelDrop,
   pub(crate) add_method: sys::AddMethod,
   pub(crate) fast_env_of: sys::FastEnvOf,
+  #[cfg(feature = "host")]
   pub(crate) keep_alive_add: sys::KeepAliveAdd,
+  #[cfg(feature = "host")]
   pub(crate) keep_alive_release: sys::KeepAliveRelease,
 }
 
@@ -128,11 +139,17 @@ impl HostFns {
       buf_live: host.buf_live?,
       buf_live_release: host.buf_live_release?,
       spawn_blocking: host.spawn_blocking?,
+      #[cfg(feature = "host")]
       caller_get: host.caller_get?,
+      #[cfg(feature = "host")]
       window_cap: host.window_cap?,
+      #[cfg(feature = "host")]
       window_op: host.window_op?,
+      #[cfg(feature = "host")]
       ui_post: host.ui_post?,
+      #[cfg(feature = "host")]
       call_take: host.call_take?,
+      #[cfg(feature = "host")]
       call_cancel: host.call_cancel?,
       value_call: host.value_call?,
       channel_new: host.channel_new?,
@@ -141,7 +158,9 @@ impl HostFns {
       channel_drop: host.channel_drop?,
       add_method: host.add_method?,
       fast_env_of: host.fast_env_of?,
+      #[cfg(feature = "host")]
       keep_alive_add: host.keep_alive_add?,
+      #[cfg(feature = "host")]
       keep_alive_release: host.keep_alive_release?,
     })
   }

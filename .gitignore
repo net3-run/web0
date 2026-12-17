@@ -17,3 +17,5 @@ target/
 /engine/.cipd/
 /engine/.gcs_entries
 /engine/_bad_scm/
+
+__pycache__/

@@ -466,7 +466,10 @@ source_set("web0_core") {
 
 # The C++ of the client beside its entry, see client/: the delegate of the
 # startup, the clients that answer for the browser process, the windows and
-# what they share. The window of each platform is in platform/.
+# what they share. The window of each platform is in platform/. The one
+# entry of the engine (1401) is here too: the executable, the library and
+# the static archive all link this set, and all three answer to
+# `web0_engine_run`.
 source_set("web0_client") {
   sources = [
     "client/app_url.h",
@@ -485,6 +488,9 @@ source_set("web0_client") {
     # The stdin line protocol of the dev build (2005).
     "client/dev_reload.cc",
     "client/dev_reload.h",
+    # The entry of the boundary of the engine, for the three shapes of the
+    # client (1401).
+    "client/engine_entry.cc",
     "client/file_dialog.cc",
     "client/file_dialog.h",
     "client/host/prewarm.cc",
@@ -590,7 +596,12 @@ source_set("web0_client") {
       "platform/mac/window_mac.h",
       "platform/mac/window_mac.mm",
     ]
-    deps += [ "//components/remote_cocoa/app_shim" ]
+    deps += [
+      "//components/remote_cocoa/app_shim",
+      # The entry of the engine reads the profile a child process receives
+      # (1401): every shape of the client carries the call.
+      "//sandbox/mac:seatbelt",
+    ]
   }
 }
 
@@ -720,9 +731,147 @@ if (is_mac) {
         [ "{{bundle_executable_dir}}/plugin/example/libweb0_example.so" ]
   }
 
+  # The engine as one library (1401): the startup of //content behind the
+  # two functions of web0_engine.h, for a host that loads it. Everything
+  # inside is hidden; the list of exports keeps the two entries of the
+  # boundary, and no resource rides along: the host puts the pak, the ICU
+  # data and the snapshot of V8 beside its own executable.
+  shared_library("web0_engine") {
+    public_deps = [ ":web0_client" ]
+
+    ldflags = [ "-Wl,-exported_symbols_list," +
+                rebase_path("client/web0_engine.exports", root_build_dir) ]
+    inputs = [ "client/web0_engine.exports" ]
+  }
+
+  # The engine as one archive (1401): the objects of //content, //v8,
+  # //skia and //web0 in one file a host of its own links.
+  # `complete_static_lib` merges the objects of every dependency, and the
+  # thin_archive config goes out, so the file holds the objects and not
+  # references to the build tree.
+  static_library("web0_engine_static") {
+    complete_static_lib = true
+    configs -= [ "//build/config/compiler:thin_archive" ]
+
+    public_deps = [ ":web0_client" ]
+  }
+
+  # The link flags of the archive, beside it (1401): a host of the static
+  # form links the archive with the list of this file and nothing else. The
+  # list is read off the link of the client, the host the engine ships as,
+  # so it is the one the engine itself links with, and the file is written
+  # beside the archive. Beside it, the list of the rlibs the merge below
+  # takes, and in the file, the recipe a static plugin compiles with.
+  action("web0_engine_link_flags") {
+    script = "engine_link_flags.py"
+    outputs = [
+      "$root_out_dir/link_flag.json",
+      "$root_out_dir/web0_engine_rust_lib.list",
+    ]
+    # The ninja files the script reads are gn's to write, and gn allows no
+    # inputs on them: the depfile tells ninja of the two, and gn rewrites
+    # the files only when their content changes, so a build where neither
+    # moved skips this target.
+    depfile = "$target_gen_dir/web0_engine_link_flags.d"
+    args = [
+      # The ninja file of the executable of the bundle, written when the
+      # build tree was generated.
+      rebase_path("$root_build_dir/obj/web0/web0_executable.ninja",
+                  root_build_dir),
+      rebase_path("$root_build_dir/toolchain.ninja", root_build_dir),
+      # The ninja file of the archive of the engine: its `alink` names the
+      # objects the delivery carries, by which the archives of the link the
+      # delivery misses stand out.
+      rebase_path(get_label_info(":web0_engine_static", "target_out_dir") +
+                  "/web0_engine_static.ninja", root_build_dir),
+      rebase_path("$root_out_dir/link_flag.json", root_build_dir),
+      rebase_path("$root_out_dir/web0_engine_rust_lib.list", root_build_dir),
+      rebase_path(depfile, root_build_dir),
+    ]
+  }
+
+  # The archive of the delivery (1401): the Rust side of the closure joins
+  # the objects of C++, so a host of the static form links the archive and
+  # the rlibs of its own plugin, with no list of the engine's. The client
+  # builds without it: the bundle links the objects directly, and this
+  # target is one a host of the static form asks for by name.
+  action("web0_engine_static_merge") {
+    script = "engine_static_merge.py"
+    # The archive and the list are the inputs the merge reads: the deps of
+    # an action are order dependencies alone, so without them a change of
+    # the engine would leave the delivery stale.
+    inputs = [
+      get_label_info(":web0_engine_static", "target_out_dir") +
+      "/libweb0_engine_static.a",
+      "$root_out_dir/web0_engine_rust_lib.list",
+    ]
+    outputs = [ "$root_out_dir/libweb0_engine_static.a" ]
+    args = [
+      rebase_path(get_label_info(":web0_engine_static", "target_out_dir") +
+                  "/libweb0_engine_static.a", root_build_dir),
+      rebase_path("$root_out_dir/web0_engine_rust_lib.list", root_build_dir),
+      rebase_path("$root_out_dir/libweb0_engine_static.a", root_build_dir),
+      rebase_path("//third_party/llvm-build/Release+Asserts/bin/llvm-ar",
+                  root_build_dir),
+    ]
+    deps = [
+      ":web0_engine_link_flags",
+      ":web0_engine_static",
+    ]
+  }
+
+  # The host of the library form (1401): a C program of its own that links
+  # nothing of the engine and loads it from beside itself, the way a host
+  # of its own does. The run script of the test builds the plugin with
+  # cargo and hands its library to the host.
+  executable("web0_engine_host_dylib") {
+    sources = [ "test/host_dylib.c" ]
+  }
+
+  # The host of the archive form (1401): the target runs the link a host of
+  # its own runs — the rlibs of the plugin, the archive of the delivery,
+  # the flags of link_flag.json and nothing else of the engine. The rlibs
+  # come from the run of cargo the script drives, with the recipe of the
+  # file: the rustc of the tree, the sysroot the engine links, the panic of
+  # the engine. The shell the plugin exports is what `static_plugin_li`
+  # names.
+  action("web0_engine_host_static") {
+    script = "test/host_static_link.py"
+    # The archive, the manifest and the manifest of the link are the inputs
+    # the run reads; the deps of an action are order dependencies alone, so
+    # the host would stay stale on an engine change without them. The
+    # sources of the plugin are ninja's to hear of through the depfile the
+    # script writes from the dep-info of cargo, and what to recompile
+    # inside the run stays cargo's to judge (1401).
+    inputs = [
+      "$root_out_dir/libweb0_engine_static.a",
+      "$root_out_dir/link_flag.json",
+      "//../../crate/dev/plugin_example/Cargo.toml",
+    ]
+    outputs = [ "$root_out_dir/web0_engine_host_static" ]
+    depfile = "$target_gen_dir/web0_engine_host_static.d"
+    args = [
+      rebase_path("//", root_build_dir),
+      rebase_path("test/host_static.c", root_build_dir),
+      rebase_path("$root_out_dir/libweb0_engine_static.a", root_build_dir),
+      rebase_path("//../../crate/dev/plugin_example/Cargo.toml",
+                  root_build_dir),
+      rebase_path("$root_out_dir/link_flag.json", root_build_dir),
+      rebase_path("$root_out_dir/web0_engine_host_static", root_build_dir),
+      rebase_path(depfile, root_build_dir),
+    ]
+    deps = [
+      ":web0_engine_link_flags",
+      ":web0_engine_static_merge",
+    ]
+  }
+
   # The client of macOS: one bundle, one executable that holds the whole
   # engine. There is no framework and no helper: the client runs in a
-  # single process (0202).
+  # single process (0202). The bundle links the client directly, as it did
+  # before 1401: the archive of the static form is a delivery for hosts of
+  # their own, and no build of the client pays for it but the one that
+  # names it.
   mac_app_bundle("web0") {
     output_name = "web0"
     sources = [ "client/main.cc" ]
@@ -731,7 +880,6 @@ if (is_mac) {
       ":web0_client",
       "//base",
       "//content/public/app",
-      "//sandbox/mac:seatbelt",
     ]
 
     info_plist = "platform/mac/Info.plist"

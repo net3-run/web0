@@ -7,7 +7,7 @@ use std::ffi::CString;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::{
-  AttrStyle, Attribute, Error, Expr, ExprArray, ImplItem, Item, ItemMod, LitCStr, Path,
+  AttrStyle, Attribute, Error, Expr, ExprArray, Ident, ImplItem, Item, ItemMod, LitCStr, Path,
   PathArguments, Type, parse::ParseStream,
 };
 
@@ -138,6 +138,9 @@ pub fn expand(attr: PluginAttr, item: ItemMod) -> syn::Result<TokenStream> {
       .map_err(|_| Error::new(Span::call_site(), "a name has no zero"))?,
     Span::call_site(),
   );
+  // The name is one of a module (0309), so it goes into an identifier as it
+  // is: the shell of the static form is named after the plugin.
+  let static_ident = Ident::new(&format!("web0_plugin_static_{name}"), Span::call_site());
   let ident = &item.ident;
   let mut desc_li = Vec::new();
   let mut export_name_li: Vec<(String, Span)> = Vec::new();
@@ -446,6 +449,22 @@ pub fn expand(attr: PluginAttr, item: ItemMod) -> syn::Result<TokenStream> {
           #context_destroyed,
         )
       }
+    }
+
+    // The shell a static host links (1401), beside the one the loader of a
+    // library finds: the same table with another name, so a host of either
+    // shape calls one `web0_plugin_main`. It is exported on every crate that
+    // takes the macro, without a cfg of the crate the macro lands in — the
+    // cfg reads the features there, which the macro cannot name, and a crate
+    // that declares none takes the warning of the unexpected cfg at the
+    // invocation, where no allow of the expansion reaches. The loader of a
+    // library never asks for the name, so the extra export rides idle.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn #static_ident(
+      host: *const ::web0_plugin::raw::Host,
+      out: *mut ::web0_plugin::raw::Plugin,
+    ) -> ::web0_plugin::raw::Status {
+      unsafe { web0_plugin_main(host, out) }
     }
   })
 }

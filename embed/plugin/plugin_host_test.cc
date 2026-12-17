@@ -119,8 +119,8 @@ TEST(PluginHost, LoadsAndDeduplicates) {
   EXPECT_EQ(ret.tag, WEB0_PL_TAG_I32);
   EXPECT_EQ(ret.u.i32, 42);
 
-  // The resource type came through with its name and its drop (0304), and the
-  // table of the process finds it by the address the plugin named.
+  // The resource type came through with its name and its drop (0304), and
+  // the table of the process finds it by the address the plugin named.
   ASSERT_EQ(plugin->obj_li.size(), 1u);
   const web0_pl_obj_desc_t& point = plugin->obj_li[0];
   EXPECT_EQ(std::string(point.type_name), "point");
@@ -152,6 +152,140 @@ TEST(PluginHost, LoadsAndDeduplicates) {
   EXPECT_EQ(moved.tag, WEB0_PL_TAG_U32);
   EXPECT_EQ(moved.u.u32, 9u);
   EXPECT_EQ(PluginHost::Get().FindMethods(&point), nullptr);
+}
+
+// The static entries of the engine (1401): they join the one table the
+// loaded libraries join, without a library of their own.
+
+// The entry of a static plugin of the test, whose name and table alone are
+// read. `FakeDemoCall` is the entry of the one function the registration
+// names: the descriptor has to carry one, and the host reads no call of it.
+web0_pl_status_t FakeDemoCall(web0_pl_env_t /* env */,
+                              const web0_pl_slot_t* /* arg_li */,
+                              uint32_t /* argc */,
+                              web0_pl_slot_t* /* ret */) {
+  return WEB0_PL_OK;
+}
+
+web0_pl_status_t FakeDemoRegister(const web0_pl_host_t* host) {
+  static const web0_pl_tag_t tag_li[] = {WEB0_PL_TAG_U32, WEB0_PL_TAG_U32};
+  web0_pl_fn_desc_t desc = {};
+  desc.abi_version = WEB0_PL_ABI_VERSION;
+  desc.struct_size = sizeof(desc);
+  desc.name = "add";
+  desc.arg_tag_li = tag_li;
+  desc.argc = 2;
+  desc.ret_tag = WEB0_PL_TAG_U32;
+  desc.entry = &FakeDemoCall;
+  return host->add_fn(host, &desc);
+}
+
+int FakeDemoEntry(const web0_pl_host_t* /* host */, web0_pl_plugin_t* out) {
+  out->abi_version = WEB0_PL_ABI_VERSION;
+  out->struct_size = sizeof(*out);
+  out->plugin_name = "demo";
+  out->register_fn = &FakeDemoRegister;
+  return WEB0_PL_OK;
+}
+
+// The same entry with no registration: the table carries the plugin alone.
+int FakeExampleEntry(const web0_pl_host_t* /* host */,
+                     web0_pl_plugin_t* out) {
+  out->abi_version = WEB0_PL_ABI_VERSION;
+  out->struct_size = sizeof(*out);
+  out->plugin_name = "example";
+  return WEB0_PL_OK;
+}
+
+// An entry that names its plugin after a module of the client.
+int FakeWindowEntry(const web0_pl_host_t* /* host */, web0_pl_plugin_t* out) {
+  out->abi_version = WEB0_PL_ABI_VERSION;
+  out->struct_size = sizeof(*out);
+  out->plugin_name = "window";
+  return WEB0_PL_OK;
+}
+
+TEST(PluginHost, AStaticEntryJoinsTheTable) {
+  const size_t before = PluginHost::Get().plugin_li().size();
+  PluginHost::Get().LoadStatic("demo", &FakeDemoEntry);
+  const Plugin* demo = PluginHost::Get().Find("demo");
+  ASSERT_NE(demo, nullptr);
+  // No library stands behind a static entry: the plugin joined the table
+  // the libraries join, and it registered what its table carried.
+  EXPECT_EQ(demo->library, nullptr);
+  ASSERT_EQ(demo->fn_li.size(), 1u);
+  EXPECT_EQ(demo->fn_li[0].name, "add");
+  EXPECT_EQ(demo->context_created, nullptr);
+  EXPECT_EQ(demo->context_destroyed, nullptr);
+  // One entry joined the table of the process, and it is the one `Find`
+  // answers.
+  EXPECT_EQ(PluginHost::Get().plugin_li().size(), before + 1);
+}
+
+TEST(PluginHost, AStaticNameIsLoadedOnce) {
+  // The entry of the name, whatever test ran before: the registration of
+  // the test's own is refused when the name is taken already, and the
+  // first `Find` answers the entry that holds it either way.
+  PluginHost::Get().LoadStatic("demo", &FakeDemoEntry);
+  const Plugin* demo = PluginHost::Get().Find("demo");
+  ASSERT_NE(demo, nullptr);
+  const size_t before = PluginHost::Get().plugin_li().size();
+  // A name the table holds answers a Load before any path is resolved: the
+  // static entry stays, and no library is looked for to displace it.
+  PluginHost::Get().Load({"demo"}, base::FilePath());
+  EXPECT_EQ(PluginHost::Get().Find("demo"), demo);
+  // The static side refuses the name the same way.
+  PluginHost::Get().LoadStatic("demo", &FakeDemoEntry);
+  EXPECT_EQ(PluginHost::Get().Find("demo"), demo);
+  // Still one entry of the name, whatever the door it knocked on.
+  EXPECT_EQ(PluginHost::Get().plugin_li().size(), before);
+}
+
+TEST(PluginHost, AStaticEntryOfAReservedNameIsRefused) {
+  const size_t before = PluginHost::Get().plugin_li().size();
+  // The host declares the plugin "foo"; the entry answers "window", a
+  // module of the client: the name the table keeps is the one the entry
+  // self-reports, and neither name joins the table.
+  PluginHost::Get().LoadStatic("foo", &FakeWindowEntry);
+  EXPECT_EQ(PluginHost::Get().Find("foo"), nullptr);
+  EXPECT_EQ(PluginHost::Get().Find("window"), nullptr);
+  EXPECT_EQ(PluginHost::Get().plugin_li().size(), before);
+}
+
+TEST(PluginHost, AStaticEntryAndALibraryShareOneTable) {
+  base::FilePath exe_dir;
+  ASSERT_TRUE(base::PathService::Get(base::DIR_EXE, &exe_dir));
+  const std::string example = exe_dir.AppendASCII("web0_example.so").value();
+  // Library first: the plugin of the library holds the name, and a static
+  // entry of the same name is refused. The entry of the library stays what
+  // it was.
+  PluginHost::Get().Load({example}, base::FilePath());
+  const Plugin* library = PluginHost::Get().Find("example");
+  ASSERT_NE(library, nullptr);
+  EXPECT_NE(library->library, nullptr);
+  const size_t before = PluginHost::Get().plugin_li().size();
+  PluginHost::Get().LoadStatic("example", &FakeExampleEntry);
+  EXPECT_EQ(PluginHost::Get().Find("example"), library);
+  EXPECT_EQ(PluginHost::Get().plugin_li().size(), before);
+  EXPECT_NE(PluginHost::Get().Find("example")->library, nullptr);
+
+  // Reverse, at a table of the test's own: the static entry joins first,
+  // and the library that names itself the same after it is refused by name
+  // before anything of it registers — no library enters. The test takes
+  // its own host, so the table of the process keeps what it had.
+  {
+    PluginHost host;
+    host.LoadStatic("example", &FakeExampleEntry);
+    const Plugin* static_entry = host.Find("example");
+    ASSERT_NE(static_entry, nullptr);
+    EXPECT_EQ(static_entry->library, nullptr);
+    host.Load({example}, base::FilePath());
+    EXPECT_EQ(host.Find("example"), static_entry);
+    EXPECT_EQ(static_entry->library, nullptr);
+    EXPECT_EQ(host.plugin_li().size(), 1u);
+  }
+  // The table of the process took nothing from the host of the test.
+  EXPECT_EQ(PluginHost::Get().plugin_li().size(), before);
 }
 
 // The fast call of 0307: the binding of an entry whose tags the host takes,
